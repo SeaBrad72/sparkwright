@@ -4,9 +4,10 @@
 # names that marker when it goes missing. The table is the check's whole subject — the script has no
 # per-case knowledge at all — so adding a marker is a table row, never a new conformance/*.sh.
 #
-# FORMAT — one row per marker, exactly FIVE tab-separated fields. `#` comments and blank lines skipped.
+# FORMAT — one row per marker, FIVE tab-separated fields, plus an optional SIXTH (below). `#` comments
+# and blank lines skipped.
 #
-#     <case>\t<file>\t<regex>\t<label>\t<scope>
+#     <case>\t<file>\t<regex>\t<label>\t<scope>[\tabsent]
 #
 #   case   the check name a verify.sh row and CI step invoke: `sh conformance/doc-markers.sh <case>`.
 #   file   repo-root-relative path of the document that must carry the marker.
@@ -17,6 +18,14 @@
 #   scope  `kit` — the document is the kit's OWN, so the case renders N/A on an adopter tree (no
 #                  docs/ROADMAP-KIT.md and none of the case's files present).
 #          `any` — the document is expected wherever the check runs; absence is a FAIL.
+#   sixth  OPTIONAL, exactly `absent` and nothing else. A five-field row is a PRESENCE row, as above. An
+#          `absent` row inverts it: the third field is then a FIXED STRING (grep -F, never a regex) that
+#          must NOT appear on any line of the file. The row fails `FAIL: <label> (present in <file>)`
+#          when it does, `(missing in <file>)` when the file is absent, `(unreadable <file>)` when it
+#          cannot be read. Any other sixth value, or any other field count, is a `malformed row`.
+#   Two field rules (dm_lint): NO field may be empty (an empty regex matches every line, a vacuous
+#          pass: `empty pattern` for the third field, `empty field <k>` for any other), and NO pattern
+#          may start with `-` (`pattern starts with -`: grep would read it as an option).
 #
 # --selftest generates, for EVERY row, a mutant that strips the matching lines from a fixture copy
 # and requires RED WITH THAT ROW'S LABEL. So a row that cannot be killed is a row that is not really
@@ -115,3 +124,39 @@ collected-not-gated	scripts/dora.sh	^# collected-not-gated:	collected-not-gated:
 adopter-claims-honest	docs/enterprise/compliance-crosswalk.md	Least-privilege OIDC in CI \(push-only provenance job\).*Kit-assisted \|	adopter-claims-honest: OIDC row relabeled Kit-assisted	any
 adopter-claims-honest	docs/operations/harness-adapters.md	already inside the guard-core set	adopter-claims-honest: AGENTS.md is inside guard-core, not outside it	any
 adopter-claims-honest	DEVELOPMENT-PROCESS.md	re-sync procedure for genuinely overlapping parallel work was proposed and	adopter-claims-honest: re-sync procedure named as rejected by its design sitting, not promised	any
+#
+# ── doctor-advice (SWAS-1100) — the doctor timing and handover advice, at its ten Markdown sites, stays
+#    as the card wrote it: sixteen PRESENCE rows hold the new sentences and eight `absent` rows (fixed
+#    strings) hold the old ones gone, so a docs-only PR that restores an old sentence reds the required
+#    `docs-links` step. The two doctor.sh sites are held by doctor's own selftest (DOCPG-A1, DOCPG-A2).
+#    Labels end ` #<NN>` (the row number), so none is a prefix of another. Sites 4, 6 and 7 share a new
+#    sentence in one file; each presence row is anchored on that site's own unchanged words on the same
+#    line. Scope `kit`: the files are the kit's text as it ships; an adopter's later edit is theirs.
+#    HONEST CEILING: matching is line-level. A present row proves a phrase is on some line, not that the
+#    sentence around it is right; an old sentence re-wrapped across a different line break than today's
+#    evades its absent row (a revert restores the exact old lines and is caught). Site 12's stderr note
+#    has no row: conduct, not enforced.
+doctor-advice	docs/operations/doctor.md	about 100 s in all if none answers	doctor-advice: site 3 present #01	kit
+doctor-advice	docs/operations/doctor.md	The 100 s is the sum of doctor's bounds	doctor-advice: site 3 present #02	kit
+doctor-advice	docs/operations/doctor.md	of bounded tracker reads	doctor-advice: site 3 absent #03	kit	absent
+doctor-advice	docs/operations/doctor.md	The 20 s is a timeout limit	doctor-advice: site 3 absent #04	kit	absent
+doctor-advice	docs/operations/doctor.md	Use --quick for the advisory lines in seconds when the network answers	doctor-advice: site 12 present #05	kit
+doctor-advice	docs/operations/doctor.md	run doctor with the harness's own background mode, which keeps the output	doctor-advice: site 12 present #06	kit
+doctor-advice	docs/operations/doctor.md	so the full run is still owed	doctor-advice: site 12 present #07	kit
+doctor-advice	docs/operations/doctor.md	Use --quick for the advisory lines in under a minute	doctor-advice: site 12 absent #08	kit	absent
+doctor-advice	docs/adoption/vc-hosts.md	says which you have .*plus up to about 100 s when a network read does not answer	doctor-advice: site 4 present #09	kit
+doctor-advice	docs/adoption/vc-hosts.md	prints the same in plain words .*plus up to about 100 s when a network read does not answer	doctor-advice: site 6 present #10	kit
+doctor-advice	docs/adoption/vc-hosts.md	names a disagreement between the two .*plus up to about 100 s when a network read does not answer	doctor-advice: site 7 present #11	kit
+doctor-advice	docs/adoption/vc-hosts.md	plus up to about 20 s when it reads a tracker	doctor-advice: site 4/6/7 absent #12	kit	absent
+doctor-advice	docs/adoption/vc-hosts.md	prints that line in seconds; it is never a pass	doctor-advice: site 5 present #13	kit
+doctor-advice	docs/adoption/vc-hosts.md	is still owed \(under an agent's command timeout, run it with the harness's own background mode	doctor-advice: site 5 present #14	kit
+doctor-advice	docs/adoption/vc-hosts.md	made by `mktemp` outside the repository	doctor-advice: site 5 present #15	kit
+doctor-advice	docs/adoption/vc-hosts.md	which keeps the output; the progress lines are on stderr	doctor-advice: site 5 present #16	kit
+doctor-advice	docs/adoption/vc-hosts.md	and every `actuate` and `land` print that line	doctor-advice: site 5 absent #17	kit	absent
+doctor-advice	START-HERE.md	plus up to about 100 s when a network read does not answer	doctor-advice: site 8 present #18	kit
+doctor-advice	START-HERE.md	plus up to about 20 s when it reads a tracker	doctor-advice: site 8 absent #19	kit	absent
+doctor-advice	docs/onboarding/operator-card.md	about 100 s when a network read does not answer	doctor-advice: site 9 present #20	kit
+doctor-advice	docs/onboarding/operator-card.md	about 20 s of tracker reads	doctor-advice: site 9 absent #21	kit	absent
+doctor-advice	templates/JIRA-SETUP-TEMPLATE.md	runs as <agent>.*plus up to about 100 s when a network read does not answer	doctor-advice: site 10 present #22	kit
+doctor-advice	templates/JIRA-SETUP-TEMPLATE.md	prints it too: 3 s .*plus up to about 100 s when a network read does not answer	doctor-advice: site 11 present #23	kit
+doctor-advice	templates/JIRA-SETUP-TEMPLATE.md	plus up to about 20 s when it reads a tracker	doctor-advice: site 10/11 absent #24	kit	absent

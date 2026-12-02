@@ -11,7 +11,7 @@ semantic axes (intent/scope, plan alignment, overclaim judgment) remain agent/hu
 sh scripts/sparkwright doctor
   ├─ conformance/verify.sh       [GATING]    every registered conformance check
   ├─ conformance/claims-registry.sh [GATING] every headline claim's verifier (kit-self; N/A on an adopter tree; the row counts N-A claims)
-  ├─ git ground-truth            [ADVISORY]  branch, dirty-tree, tag alignment (tag: the kit's own tree only)
+  ├─ git ground-truth            [ADVISORY]  branch, dirty-tree, tag alignment (tag: the kit's own tree only) · live-guard lag (relative to the last git fetch)
   └─ conformance/kit-current.sh  [ADVISORY]  is the kit you ADOPTED behind the current release?
 ```
 
@@ -27,7 +27,7 @@ The split is intentional and the naming is exact.
 |--------------|---------|----------------------------------------------------|
 | `conformance`| GATING  | `conformance/verify.sh` (all checks)               |
 | `claims`     | GATING (kit-self) | `conformance/claims-registry.sh`; `N/A (kit-self…)` on an adopter tree. The row carries the registry's N-A count, e.g. `PASS (2 N-A: verified nothing here, …)`: an N-A claim's verifier exited 0 but declared it checked nothing, so it is never counted as holding |
-| `git`        | ADVISORY| branch · dirty-tree · tag alignment (the kit's own tree only: the tag is the kit's release tag, so an adopter's row and header carry no `untagged/unreleased` note and no `latest-tag:`) |
+| `git`        | ADVISORY| branch · dirty-tree · tag alignment (the kit's own tree only: the tag is the kit's release tag, so an adopter's row and header carry no `untagged/unreleased` note and no `latest-tag:`) · live-guard lag (relative to the last git fetch) |
 | `kit-update` | ADVISORY| `conformance/kit-current.sh` — adopted kit vs current release |
 
 A FAIL or UNVERIFIED on either gating dimension sets exit 1. A failing row says why under itself: the battery's FAIL and UNVERIFIED rows by name (at most 10, or `(verify failed without naming a row)`), or the claims registry's FAIL lines; the `Overall: FAIL` line names the dimensions that failed. The git dimension is ADVISORY only
@@ -124,6 +124,7 @@ Doctor asks origin for `.kit/dials.conf` and `CLAUDE.md` on its default branch, 
 | `unknown - could not read origin's default branch` | offline, no access, or a network setting (`http.proxy`, `http.sslCAInfo`, a per-repository SSH key or URL rule) kept only in this checkout, which this read does not use |
 | `unknown - could not read .kit/dials.conf at origin's tip here` | the tip is not fetched (`git fetch origin`), or the file is not a regular file |
 | `unknown - origin is not a network URL (https or ssh)` | a local path, `file://`, or a helper form. A network URL here is `https://`, `http://`, `ssh://`, `git://` or scp-like `host:path` |
+| `unknown - origin did not answer in <N> s` | doctor stopped the read at its bound (10 s): a slow or unreachable network, or an ssh origin waiting on a prompt. Run `git ls-remote origin HEAD` yourself to see why |
 
 All are INFO: no warn, no exit moves. **Who loses the line:** people who keep SSH keys or URL rules per repository (until they clear the finding), every linked-worktree session, GitHub Actions runs, people with a global `includeIf` split or a repo-only proxy, who may get no warning naming why, and a genuine `blob:none` partial clone whose `kit-base` blob is absent, whose `kit-update` row reads UNVERIFIED where a plain read would fetch the blob. The line also carries the prompt to declare a merge relationship, so an undeclared adopter in any of these setups is not prompted until doctor runs somewhere clean. **How many people this is: unknown** (there is no adopter census). If `merge relationship: unknown` sits beside `checkout-git: OK` and an origin you can reach, the read itself may be broken: report it.
 
@@ -137,8 +138,9 @@ A full run takes 25-50 min on an adopter tree [estimate, the 2026-10-14 field ru
 byte-identical to a run without it. A `--selftest-e2e` run stays silent.
 
 ```
-doctor: 7 steps; estimate 25-50 min on an adopter tree (an estimate from the 2026-10-14 field run; ...). Use --quick for the advisory lines in under a minute.
+doctor: 7 steps; estimate 25-50 min on an adopter tree (an estimate from the 2026-10-14 field run; ...). Use --quick for the advisory lines in seconds when the network answers. Under an agent's command timeout, run doctor with the harness's own background mode, which keeps the output (the progress lines are on stderr), and read that output when the run ends; a person in a terminal sends stdout and stderr to a new file made by mktemp outside the repository (make it first with mktemp "${TMPDIR:-/tmp}/doctor.XXXXXX", then redirect to the path it printed) and reads that file. --quick is never a pass, so the full run is still owed.
 doctor [1/7] conformance battery (conformance/verify.sh) ...
+doctor [1/7]   still running row 3/<T> agent-autonomy (2m00s; step 2m04s)
 doctor [1/7]   row 3/<T> agent-autonomy PASS (14m02s)
 doctor [1/7] done in 41m10s (row <T>/<T> reported)
 doctor [2/7] claims registry: N/A on this tree (kit-self), skipped
@@ -152,6 +154,9 @@ doctor: finished in 41m31s
 - **`row i/T name STATUS (elapsed)`** relays one line per result row of `verify.sh`. `T` is read at run time from the
   `^check ` lines of `conformance/verify.sh`; no count is written down anywhere. The time is elapsed, not an ETA: row times
   vary by two orders of magnitude, so an extrapolation would be wrong where it matters most.
+- **`still running row i/T name (row time; step time)`** is a heartbeat: one line every 30 s while a single row runs, naming the
+  row that is running now, how long that row has run and how long the step has run. A row that finishes inside one tick prints
+  none. Like every line here it is on stderr; stdout is unchanged.
 - **The verdict never comes from that stream.** `verify.sh`'s exit status travels through a status file (POSIX `sh` has no
   `pipefail`). A status file that is missing, empty or not a number (an interrupted run, a killed child) renders
   `conformance FAIL`, never PASS.
@@ -162,7 +167,17 @@ doctor: finished in 41m31s
 
 **`--quick`** skips exactly two steps, conformance and claims, and still runs git, kit-update, permissions, the tracker
 credential line and the forge identity line. It took 3 s in one measured run [measured on a cold adoption of v3.247.0, 2026-11-15 UTC, n = 1, on a markdown-board project with no tracker reads]. It prints its own estimate (`doctor: --quick: N steps; estimate under 1 min
-(plus up to about 20 s of bounded tracker reads); conformance and claims are NOT run.`). The 20 s is a timeout limit, not a measurement.
+when the network answers (every other network read is bounded: about 100 s in all if none answers, tracker reads included; macOS's gh TLS probe is not bounded yet); conformance and claims are NOT run.`).
+The 100 s is the sum of doctor's bounds (table below), not a measurement.
+
+| Read | Bound |
+|---|---|
+| `kit-update` (`git ls-remote --tags` to the kit's release source) | 20 s |
+| each `gh api` read (user, repository, default branch, protection) | 10 s |
+| each origin read (`git ls-remote` for the merge relationship) | 10 s |
+| tracker reads | as today (see the tracker credential line); not changed by the bounds above |
+
+Doctor stops a read at its bound, names it on stderr (`doctor: <read> did not answer in <N> s; doctor stopped it`) and reads it as unknown, never as a pass. The macOS gh TLS probe is not bounded yet; doctor prints a line before it runs. **A ceiling over ssh:** a killed `git ls-remote` over ssh (the read of origin or of the kit's release source) can leave its `ssh` child running, and that child can still ask about a host key or a passphrase on the terminal after doctor has finished; `GIT_TERMINAL_PROMPT=0` does not stop it. Doctor adds no ssh option, so your own `core.sshCommand` or `GIT_SSH_COMMAND` still applies. A host-key or passphrase prompt that appears after doctor has finished comes from doctor's read of origin or of the kit's release source. The prompt names the host. Answering yes trusts that host's key, so check it against that host's published fingerprint first, or answer no or press Ctrl-C. Under a harness with no terminal, ssh cannot prompt on one, but if an `SSH_ASKPASS` program is configured, ssh may still show its dialog: answer no there too.
 
 - The conformance row reads `UNVERIFIED (skipped by --quick: run doctor without --quick for this verdict)`. So does the
   claims row on a kit-marked tree. On an unmarked (adopter) tree claims stays `N/A (kit-self…)`, because the dimension does

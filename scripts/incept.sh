@@ -20,6 +20,34 @@
 # Guardrails: Run on a fresh clone; interactive by default (--noninteractive for CI); the DB-region strip refuses an open-ended range (both markers required) so it can never wipe gates to EOF.
 set -eu
 
+# --- SWAS-1089: which of the guard's 14 environment-seatbelt names are set in THIS run's environment. Captured FIRST, before incept runs git or exports anything of its own, so only what the person
+#     started incept with is read. The list is incept's own copy of the guard's 883-ENV names (incept cannot source the guard), in the guard's order; conformance/inception-done.sh holds it equal to the guard's
+#     line as text. Names only, never values. A name set, even empty, makes the guard decline the agent's first push of main.
+RL_NAMES_ALL="KIT_GUARD_CORE GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_EXEC_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS"   # MUT-1089-RLPARITY
+relaunch_live_names() {  # -> the listed names set in the environment, space-separated, in the guard's order; a fixed case, no eval
+  _rv=""
+  for _rn in $RL_NAMES_ALL; do
+    case "$_rn" in
+      KIT_GUARD_CORE) [ -z "${KIT_GUARD_CORE+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_DIR) [ -z "${GIT_DIR+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_WORK_TREE) [ -z "${GIT_WORK_TREE+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_COMMON_DIR) [ -z "${GIT_COMMON_DIR+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_EXEC_PATH) [ -z "${GIT_EXEC_PATH+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_CONFIG_PARAMETERS) [ -z "${GIT_CONFIG_PARAMETERS+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_CONFIG_COUNT) [ -z "${GIT_CONFIG_COUNT+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_CONFIG_GLOBAL) [ -z "${GIT_CONFIG_GLOBAL+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_CONFIG_SYSTEM) [ -z "${GIT_CONFIG_SYSTEM+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_CONFIG_NOSYSTEM) [ -z "${GIT_CONFIG_NOSYSTEM+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_SSH) [ -z "${GIT_SSH+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_SSH_COMMAND) [ -z "${GIT_SSH_COMMAND+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      GIT_ASKPASS) [ -z "${GIT_ASKPASS+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+      SSH_ASKPASS) [ -z "${SSH_ASKPASS+x}" ] || _rv="${_rv:+$_rv }$_rn" ;;
+    esac
+  done
+  printf '%s\n' "$_rv"
+}
+RELAUNCH_LIVE=$(relaunch_live_names)   # MUT-1089-RLLIVE
+
 # --- The stamping library (SWAS-1009): esc, sedi, strip_db_region, strip_template_banner, the pipeline origin
 #     stamp, the CODEOWNERS transform, the REQUIRED-CHECKS fill, the tracker conf and the board-governance row.
 #     Sourced FIRST, from incept's OWN resolved directory and never the cwd: two seams below run with a cwd that
@@ -73,6 +101,7 @@ if [ "${1:-}" = "__db-curate" ]; then curate_db_backed "${2:-1}"; exit 0; fi
 #     STACK CI MODE TEAM PROTECT_HINT GUARD_STEP (set by the main flow, or by the seam's placeholders).
 # --- SWAS-934: the run environment. Names only, never values: the names file and the printed line carry variable NAMES (the line, as "$NAME" references).
 RELAUNCH_NAMES=""; RELAUNCH_ROOT=""   # set empty here so an exported value is never read; the seam sets them from its arguments
+ORIGIN_SET=absent   # SWAS-1094: an exported value is never read (the seam skips the preamble, and set -eu at the top would end on an unset name); only --origin present or the main flow's origin read sets it
 run_env_names() {  # the set names, one per line, in the fixed order; nothing unless a trigger name is set and non-empty
   _re_t=""
   [ -z "${CLAUDE_CONFIG_DIR:-}" ] || _re_t="${_re_t}CLAUDE_CONFIG_DIR "   # MUT-RUNENV-TRIGGER
@@ -119,7 +148,22 @@ relaunch_root_ok() {  # <root> -> 0 iff the human reads exactly what they paste:
   done
   return 0
 }
-print_relaunch() {  # the launch line: plain, or the redirected form with NAME="$NAME" references; the root single-quoted
+relaunch_listed_names() {  # -> the names that close the guard's first-push admission, space-separated in the guard's order: GIT_CONFIG_GLOBAL or GIT_CONFIG_NOSYSTEM when recorded, plus every listed name set in incept's own environment
+  _rl_out=""
+  for _rl_n in $RL_NAMES_ALL; do
+    _rl_hit=0
+    case " $RELAUNCH_LIVE " in *" $_rl_n "*) _rl_hit=1 ;; esac
+    case "$_rl_n" in GIT_CONFIG_GLOBAL|GIT_CONFIG_NOSYSTEM) case " $RELAUNCH_NAMES " in *" $_rl_n "*) _rl_hit=1 ;; esac ;; esac   # MUT-1089-RLGLOBAL
+    [ "$_rl_hit" -eq 0 ] || _rl_out="${_rl_out:+$_rl_out }$_rl_n"
+  done
+  printf '%s\n' "$_rl_out"
+}
+print_relaunch() {  # the launch block, then (when a listed name is set) the line saying who makes the first push
+  print_relaunch_block
+  _pr_lst=$(relaunch_listed_names)
+  [ -z "$_pr_lst" ] || printf '%s\n' "With ${_pr_lst} set, the guard will not admit the agent's first push of main (it declines: the environment check failed). A person makes that one push from their own terminal, in the project root, from a shell without these variables: git push origin main. Every later change goes through a branch and a PR as usual."   # MUT-1089-RLFP
+}
+print_relaunch_block() {  # the launch line: plain, or the redirected form with NAME="$NAME" references; the root single-quoted
   _pr_root="${RELAUNCH_ROOT:-$PWD}"
   if ! relaunch_root_ok "$_pr_root"; then
     printf '%s\n' "Start your agent session here: the project root holds a control, bidi or zero-width character, so no line is printed to paste; cd into it by hand and start the session there."
@@ -149,6 +193,17 @@ print_relaunch() {  # the launch line: plain, or the redirected form with NAME="
   printf '%s\n' "Then check, once: /hooks lists a PreToolUse hook running .claude/hooks/guard.sh, and /status shows Project settings on its Setting sources line. sh scripts/preflight.sh names any of these that the new session lacks."
 }
 print_epilogue() {
+  if [ -n "$(relaunch_listed_names)" ]; then   # SWAS-1089: a name that closes the guard's first-push admission is set, so a person pushes
+    _ep_push="the agent commits the baseline after your paste; then a person runs git push origin main (see the line under \"Start your agent session here\" below) and the agent reads it back with git ls-remote --heads origin main."
+  else
+    _ep_push="the agent commits the baseline after your paste, then runs git push origin main and reads it back with git ls-remote --heads origin main."
+  fi
+  if [ "$ORIGIN_SET" = present ]; then   # SWAS-1094: origin is already set, so no person creates and adds one
+    _ep_origin="origin is set; "
+  else
+    _ep_origin="a person creates the empty repository and adds it as origin; "
+  fi
+  STEP3_TEXT="Commit the incepted baseline — the FIRST commit (see docs/adoption/inception-bootstrap.md): ${_ep_origin}${_ep_push}"
 cat <<EOF
 
 ✅ Inception scaffolding complete for "${NAME}" (kit v${VER}, stack ${STACK}, CI ${CI}, mode ${MODE}, governance ${TEAM}).
@@ -157,7 +212,7 @@ Note: the kit's principles doc moved to ENGINEERING-PRINCIPLES.md; this new CLAU
 Do the judgment steps incept does NOT automate (see START-HERE.md):
   1. One draft carries CLAUDE.md §1 (charter: problem, vision, success metrics, scope), §3 (per-project config: autonomy tiers, SLO, operator fluency, review routing, WIP) and §4 (roles): the agent writes docs/inception-draft/PROJECT-CLAUDE.md from your words; a person pastes all three into CLAUDE.md before the baseline commit, then deletes docs/inception-draft/ (the guard refuses the agent's own write to CLAUDE.md (Edit, Write or a shell write); later edits go through a dev clone and a PR).
   2. Record the real stack decision in docs/architecture/ADR-000-stack.md.
-  3. Commit the incepted baseline — the FIRST commit (see docs/adoption/inception-bootstrap.md): a person creates the empty repository and adds it as origin; the agent commits the baseline after your paste, then runs git push origin main and reads it back with git ls-remote --heads origin main.
+  3. ${STEP3_TEXT}
      After the first push, share the kit base so teammates can run kit-update: sh scripts/kit-update.sh --publish-base
   4. ${PROTECT_HINT}
   5. Per-project config (CLAUDE.md §3: autonomy tiers, SLO, review routing, WIP): done in step 1's draft and pasted before the baseline commit.
@@ -196,10 +251,38 @@ print_local_bind_step() {
   _lb_s=$(local_bind_step "${STACK:-}")
   [ -z "$_lb_s" ] || printf '\n%s\n' "$_lb_s"
 }
+# SWAS-1088: the redirected-config step, printed after the local-bind step. A human step: an agent never edits a settings file; the command writes no file.
+# It names the variable, never its value ("$CLAUDE_CONFIG_DIR" is literal text here; the person's shell expands it). printf only, no heredoc.
+ccd_step() {  # -> the step, a one-line note for a relative value, or nothing (variable unset)
+  [ -n "${CLAUDE_CONFIG_DIR:-}" ] || return 0   # MUT-CCDSTEP
+  case "$CLAUDE_CONFIG_DIR" in
+    /*) ;;
+    *)
+      printf '%s\n' "note: CLAUDE_CONFIG_DIR is set but is not an absolute path, so no write-protect step is offered for it (preflight does not read a relative value)."
+      return 0 ;;
+  esac
+  _ccd_t=$CLAUDE_CONFIG_DIR
+  while [ "${_ccd_t%/}" != "$_ccd_t" ]; do _ccd_t=${_ccd_t%/}; done
+  if [ -z "$_ccd_t" ]; then   # MUT-CCDSLASH: a value of only slashes names no directory (preflight matches nothing for it)
+    printf '%s\n' "note: CLAUDE_CONFIG_DIR is set but names no directory (it is only slashes), so no write-protect step is offered for it."
+    return 0
+  fi
+  printf '%s\n' "One more human step, only if you keep Claude Code's config in a redirected directory (CLAUDE_CONFIG_DIR is set): the shipped write-protect names ~/.claude, not that directory."
+  printf '%s\n' "  a. You (a person, never the agent), in your own terminal, run this; it prints a fragment and writes no file:"
+  printf '%s\n' '       jq -n --arg d "${CLAUDE_CONFIG_DIR:?}" --arg r "$(CDPATH= cd -- "$CLAUDE_CONFIG_DIR" && pwd -P)" '"'"'["settings.json","settings.local.json",".claude.json","CLAUDE.md"] as $f | ["hooks","agents","skills","commands","plugins"] as $g | ([$d,$r] | map(sub("/+$";"")) | unique | map(select(. != ""))) as $b | {sandbox:{filesystem:{denyWrite:[$b[] as $x | ($f+$g)[] | $x+"/"+.]}},permissions:{deny:[$b[] as $x | (($f[] | "Edit(/"+$x+"/"+.+")"), ($g[] | "Edit(/"+$x+"/"+.+"/**)"))]}}'"'"
+  printf '%s\n' "  b. You merge that fragment into .claude/settings.local.json (untracked), never into the committed .claude/settings.json."
+  printf '%s\n' "  Then sh scripts/preflight.sh prints an ok line for the redirected file (a static read, not a proof of what the shell can do). Details: docs/operations/runtime-guards.md, \"A redirected config directory (CLAUDE_CONFIG_DIR)\"."
+}
+print_ccd_step() {
+  _ccd_s=$(ccd_step)
+  [ -z "$_ccd_s" ] || printf '\n%s\n' "$_ccd_s"
+}
 # Internal/testing seam: print ONLY the closing epilogue with placeholder values, then exit
 # (inception-done.sh --selftest's epilogue leg drives this; argument-borne, never an env var).
 if [ "${1:-}" = "__emit-local-bind" ]; then local_bind_step "${2:-}"; exit 0; fi
+if [ "${1:-}" = "__emit-ccd-step" ]; then ccd_step; exit 0; fi
 if [ "${1:-}" = "__run-env-names" ]; then run_env_names; exit 0; fi
+if [ "${1:-}" = "__listed-names" ]; then relaunch_listed_names; exit 0; fi   # SWAS-1089: new.sh asks which first-push-closing names are set in this run (names only)
 if [ "${1:-}" = "__emit-epilogue" ]; then
   shift
   while [ $# -gt 0 ]; do   # SWAS-934: optional --names "<space list>" and --root <path>, argument-borne like the seam itself
@@ -207,6 +290,7 @@ if [ "${1:-}" = "__emit-epilogue" ]; then
       --names) RELAUNCH_NAMES="${2:-}" ;;
       --root) RELAUNCH_ROOT="${2:-}" ;;
       --team) EMIT_TEAM="${2:-}" ;;   # SWAS-907 R2: the governance answer, argument-borne like the others
+      --origin) if [ "${2:-}" = present ]; then ORIGIN_SET=present; fi ;;   # SWAS-1094: any other value reads absent
     esac
     if [ $# -ge 2 ]; then shift 2; else shift; fi
   done
@@ -1066,6 +1150,7 @@ replace_kit_own() {  # <file> <template> -> 0 if the file is now the adopter's (
 # `[owner/repo]` placeholder and is named in the closing message — a wrong channel is worse than a blank.
 CHANNEL_REPO=''; CHANNEL_WHY=''
 _rko_origin=$(git remote get-url origin 2>/dev/null || true)
+[ -z "$_rko_origin" ] || ORIGIN_SET=present   # MUT-ORIGINSET
 if [ -z "$_rko_origin" ]; then
   CHANNEL_WHY='no-origin'
 else
@@ -1958,3 +2043,4 @@ case "$CI" in
 esac
 print_epilogue
 print_local_bind_step
+print_ccd_step

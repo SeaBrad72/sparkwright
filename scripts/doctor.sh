@@ -6,7 +6,7 @@
 # Four posture dimensions:
 #   conformance [GATING]   — sh conformance/verify.sh
 #   claims      [GATING]   — sh conformance/claims-registry.sh (kit-self: N/A on an adopter tree, see below)
-#   git         [ADVISORY] — branch, dirty-tree, tag alignment on the kit's own tree (WARN-only; never hard-fails alone)
+#   git         [ADVISORY] — branch, dirty-tree, tag alignment on the kit's own tree · live-guard lag (relative to the last git fetch) (WARN-only; never hard-fails alone)
 #   kit-update  [ADVISORY] — is the kit you ADOPTED behind the current release? (conformance/kit-current.sh)
 #
 # WHY kit-update IS HERE (P1.2/T7). The kit's own recurring failure — its board calls it KW21 — is a
@@ -37,7 +37,7 @@
 # Those reads SEND THE CREDENTIAL to the conf's base_url (S-L3); doctor does not compare that host to any pin.
 # Forge identity (SWAS-124): a default run makes two `gh api` reads (user, then the repository's permissions) and `--as agent` a third
 # (`-i user`, for the token-expiry header), to github.com only (host-gated on origin's literal host, so an SSH host alias reports no
-# adapter), sending gh's credential. Doctor sets no timeout of its own on them; gh's own network timeouts apply.
+# adapter), sending gh's credential. Doctor stops each after 10 s (SWAS-1100); gh's own network timeouts also apply.
 # Merge relationship and branch protection (SWAS-207b): two more INFO-only reads. The default run reads `.kit/dials.conf` and `CLAUDE.md`
 # from origin's default branch with git (`ls-remote` against origin, run from `/` so this checkout's git config does not apply to it, and not at all while the checkout-git row has a finding; no forge call and no credential beyond git's own) to print the
 # `merge relationship:` lines, and makes two more `gh api` reads (the default branch, then its protection) for the `branch protection:`
@@ -722,7 +722,9 @@ case "$1 $2" in
       pull) echo '{"admin":false,"maintain":false,"push":false,"triage":false,"pull":true}' ;;
       unreadable) echo "null" ;;
       *) echo '{"admin":false,"maintain":false,"push":true,"triage":true,"pull":true}' ;;
-    esac ;;
+    esac
+    # SWAS-1084 A1: the owner login and type the widened read asks for, as two more lines when the file `fowner` holds them
+    [ ! -s "$d/fowner" ] || cat "$d/fowner" ;;
 esac
 exit 0
 FSTUB
@@ -791,6 +793,41 @@ FSTUB
   [ "$_frc" = 1 ] || { echo "doctor --selftest: FAIL (forge-agent-noseat: --as agent on admin with no seat exited $_frc, expected 1)"; sfail=1; }
   printf '%s\n' "$_o" | grep -qF 'admin on acme/widgets — HOLDS ADMIN:' \
     || { echo "doctor --selftest: FAIL (forge-agent-noseat: --as agent on admin with no seat did not print the HOLDS ADMIN line)"; sfail=1; }
+  # forge-owner-is-login / forge-owner-case (A1, SWAS-1084 C1): the admin FAIL names the CAUSE when the owner the API answers (never the URL's)
+  # is a User whose login is the session's, case-insensitively; the exit code stays 1 (no new exit). The three partners hold the comparison
+  # in place (MUT-OWNERCMP drops it): another owner, an Organisation owner of the same name, and the same owner with no answer on the owner lines.
+  _fo_cause="agent-fixture owns acme/widgets: an agent session must not run as the repository's owner. Create the repository under the human account (or transfer it) and invite the agent with push only (docs/operations/forge-identity-switch.md)"
+  printf 'agent-fixture\nUser\n' > "$_fgd/fowner"; _fg_run admin "$_gh_o" '--as agent'
+  { [ "$_frc" = 1 ] && printf '%s\n' "$_o" | grep -qF "agent identity: FAIL — agent-fixture holds admin on acme/widgets" && printf '%s\n' "$_o" | grep -qF "$_fo_cause"; } \
+    || { echo "doctor --selftest: FAIL (forge-owner-is-login: an owner equal to the login did not name the cause, or the rc moved off 1 (rc $_frc))"; sfail=1; }
+  printf 'AGENT-Fixture\nUser\n' > "$_fgd/fowner"; _fg_run admin "$_gh_o" '--as agent'
+  { [ "$_frc" = 1 ] && printf '%s\n' "$_o" | grep -qF "$_fo_cause"; } \
+    || { echo "doctor --selftest: FAIL (forge-owner-case: an owner equal to the login in another case did not name the cause (rc $_frc))"; sfail=1; }
+  printf 'someone-else\nUser\n' > "$_fgd/fowner"; _fg_run admin "$_gh_o" '--as agent'
+  { [ "$_frc" = 1 ] && printf '%s\n' "$_o" | grep -qF 'holds admin on acme/widgets' && ! printf '%s\n' "$_o" | grep -qF 'owns acme/widgets'; } \
+    || { echo "doctor --selftest: FAIL (forge-owner-is-login: a different owner was told the session owns the repository (rc $_frc))"; sfail=1; }
+  printf 'agent-fixture\nOrganization\n' > "$_fgd/fowner"; _fg_run admin "$_gh_o" '--as agent'
+  { [ "$_frc" = 1 ] && ! printf '%s\n' "$_o" | grep -qF 'owns acme/widgets'; } \
+    || { echo "doctor --selftest: FAIL (forge-owner-is-login: an Organisation owner of the same name was told the session owns the repository (rc $_frc))"; sfail=1; }
+  rm -f "$_fgd/fowner"; _fg_run admin "$_gh_o" '--as agent'
+  { [ "$_frc" = 1 ] && ! printf '%s\n' "$_o" | grep -qF 'owns acme/widgets'; } \
+    || { echo "doctor --selftest: FAIL (forge-owner-is-login: no owner answer named a cause (rc $_frc))"; sfail=1; }
+  # mutant MUT-OWNERCMP (owner-cmp-dropped): a temp copy whose comparison line is replaced by `true`, so ANY User owner reads as the login;
+  # the different-owner partner must then print the cause (it names the survival), and it must still reach the admin line (else it is vacuous)
+  if _mut_make owner-cmp-dropped '/# MUT-OWNERCMP$/s/.*/  true/' && sh -n "$_mut_dir/scripts/doctor.sh"; then
+    : > "$_fgd/flog"; printf '%s' admin > "$_fgd/fmode"; printf 'someone-else\nUser\n' > "$_fgd/fowner"
+    _o=$(DOCTOR_VERIFY_CMD=true DOCTOR_CLAIMS_CMD=true DOCTOR_KITCURRENT_CMD=true \
+      DOCTOR_FORGE_CMD="sh $_fgd/fstub" DOCTOR_FORGE_ORIGIN="$_gh_o" DOCTOR_FORGE_TODAY=2026-10-12 DOCTOR_FORGE_SEATCONF="$_fgd/seat.conf" \
+      GH_TOKEN='' GITHUB_TOKEN='' GITHUB_PERSONAL_ACCESS_TOKEN='' \
+      sh "$_mut_dir/scripts/doctor.sh" --selftest-e2e --as agent 2>&1) || true
+    printf '%s\n' "$_o" | grep -qF 'holds admin on acme/widgets' \
+      || { echo "doctor --selftest: FAIL (mutant owner-cmp-dropped: the mutated copy never reached the admin line - vacuous)"; sfail=1; }
+    printf '%s\n' "$_o" | grep -qF 'owns acme/widgets' \
+      || { echo "doctor --selftest: FAIL (mutant owner-cmp-dropped survived: the different-owner cell would stay green)"; sfail=1; }
+  else
+    [ ! -f "${_mut_dir:-/nonexistent}/scripts/doctor.sh" ] || { echo "doctor --selftest: FAIL (mutant owner-cmp-dropped does not parse)"; sfail=1; }
+  fi
+  rm -rf "${_mut_dir:-/nonexistent}" 2>/dev/null || true; rm -f "$_fgd/fowner"
   _fg_sc=''
   _fg_run admin "$_gh_o"
   printf '%s\n' "$_o" | grep -qxF "forge identity: agent-fixture (User) — admin on acme/widgets — HOLDS ADMIN: agent sessions must run as the push-only machine user; run 'sparkwright doctor --as agent'" \
@@ -833,7 +870,7 @@ FSTUB
     || { echo "doctor --selftest: FAIL (forge: a set GH_TOKEN did not render the names-only advisory)"; sfail=1; }
   printf '%s\n' "$_o" | grep -qF -e 'SECRETMARK' -e 'ORIGMARK' \
     && { echo "doctor --selftest: FAIL (forge: a token value or an origin credential reached doctor output)"; sfail=1; } || true
-  grep -qxF 'api repos/acme/widgets --jq .permissions' "$_fgd/flog" \
+  grep -qxF 'api repos/acme/widgets --jq (.permissions|tojson),.owner.login,.owner.type' "$_fgd/flog" \
     || { echo "doctor --selftest: FAIL (forge: a credentialed origin did not resolve to acme/widgets: $(cat "$_fgd/flog"))"; sfail=1; }
   _fg_run push 'git@github.com:acme/widgets.git'
   printf '%s\n' "$_o" | grep -qxF "forge credential: origin is SSH (git push uses the SSH key, not gh's login; doctor cannot see whose key it is)" \
@@ -1983,6 +2020,523 @@ GOLD
   chmod 755 "$_st/unr/sub" 2>/dev/null || true
   rm -rf "$_st" 2>/dev/null || true
 
+  # — SWAS-1042 D1-D3: the git row carries a note when the main checkout's live guard lags origin (read through `preflight --hooks-lag-only`), only behind the git-plants gate.
+  #   Each fixture is a real repository on main with doctor.sh and preflight.sh committed in it (so the dirty check reads clean), a tracking ref standing in for origin, and no server.
+  _dh_t=$(mktemp -d); _dh_ab=$(cd "$(dirname "$0")" && pwd)
+  _dh_g() { env -i PATH="$PATH" HOME="$_dh_t" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c user.name=k -c user.email=k@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main "$@" >/dev/null 2>&1 || :; }
+  _dh_fx() {  # <name> <lag|equal>: a checkout whose origin/main is one .claude/hooks commit ahead (lag) or equal; sets _dh_d
+    _dh_d="$_dh_t/$1"; rm -rf "$_dh_d"; mkdir -p "$_dh_d/scripts" "$_dh_d/.claude/hooks" "$_dh_d/hooks"
+    cp "$0" "$_dh_d/scripts/doctor.sh"; cp "$_dh_ab/preflight.sh" "$_dh_d/scripts/preflight.sh"
+    printf 'g0\n' > "$_dh_d/.claude/hooks/g"; printf 'p0\n' > "$_dh_d/hooks/pre-push"
+    _dh_g -C "$_dh_d" init -q .; _dh_g -C "$_dh_d" add -A; _dh_g -C "$_dh_d" commit -q -m base
+    _dh_g -C "$_dh_d" remote add origin "$_dh_t/$1-origin.git"
+    if [ "$2" = lag ]; then
+      printf 'g1\n' > "$_dh_d/.claude/hooks/g"; _dh_g -C "$_dh_d" commit -q -am guard1
+      _dh_g -C "$_dh_d" update-ref refs/remotes/origin/main HEAD; _dh_g -C "$_dh_d" reset -q --hard HEAD~1
+    else
+      _dh_g -C "$_dh_d" update-ref refs/remotes/origin/main HEAD
+    fi
+    _dh_g -C "$_dh_d" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  }
+  _dh_run() {  # <dir> [PATH prefix] -> _dh_row: the git row of one default-posture run in that checkout
+    _dh_o=$( cd "$1" && env -i PATH="${2:+$2:}$PATH" HOME="$_dh_t" DOCTOR_VERIFY_CMD=true DOCTOR_CLAIMS_CMD=true sh scripts/doctor.sh --selftest-e2e 2>/dev/null ) || :
+    _dh_row=$(printf '%s\n' "$_dh_o" | grep -E '^  git +' | head -1) || :
+  }
+  _dh_note='WARN: the live guard lags origin/main by 1 commit(s) that touch .claude/hooks or hooks/pre-push (relative to your last git fetch). Fix: git pull --ff-only in '
+  _dh_fx dlag lag; _dh_lag=$_dh_d; _dh_run "$_dh_lag"
+  case "$_dh_row" in
+    *"$_dh_note"*) ;;
+    *) echo "doctor --selftest: FAIL (DOCHOOKSLAG-warn: a lagging main checkout's git row lacks the lag note: $_dh_row)"; sfail=1 ;;
+  esac
+  printf '%s\n' "$_dh_row" | grep -qE '^  git +WARN ' || { echo "doctor --selftest: FAIL (DOCHOOKSLAG-warn: a lagging main checkout's git row does not read WARN: $_dh_row)"; sfail=1; }
+  _dh_fx dequal equal; _dh_run "$_dh_d"
+  case "$_dh_row" in
+    *"[branch=main;"*) ;;
+    *) echo "doctor --selftest: FAIL (DOCHOOKSLAG-equal: the equal fixture printed no git row, so the cell proves nothing: $_dh_row)"; sfail=1 ;;
+  esac
+  case "$_dh_row" in
+    *"lags origin"*) echo "doctor --selftest: FAIL (DOCHOOKSLAG-equal: an equal main checkout's git row carries a lag note: $_dh_row)"; sfail=1 ;;
+  esac
+  _dh_fx dgate lag; _dh_gate=$_dh_d; _dh_g -C "$_dh_gate" config core.fsmonitor true
+  mkdir -p "$_dh_t/stub"; _dh_real=$(command -v git); rm -f "$_dh_t/glog"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' "$_dh_t/glog" "$_dh_real" > "$_dh_t/stub/git"; chmod 755 "$_dh_t/stub/git"
+  _dh_run "$_dh_gate" "$_dh_t/stub"
+  case "$_dh_row" in
+    *"dirty check UNVERIFIED"*) ;;
+    *) echo "doctor --selftest: FAIL (DOCHOOKSLAG-gated: a planted core.fsmonitor did not close the git-plants gate, so the cell proves nothing: $_dh_row)"; sfail=1 ;;
+  esac
+  case "$_dh_row" in
+    *"lags origin"*) echo "doctor --selftest: FAIL (DOCHOOKSLAG-gated: a closed git-plants gate still printed a lag note: $_dh_row)"; sfail=1 ;;
+  esac
+  if [ -s "$_dh_t/glog" ] && grep -qF '.claude/hooks' "$_dh_t/glog"; then echo "doctor --selftest: FAIL (DOCHOOKSLAG-gated: a git call read .claude/hooks while the git-plants gate was closed)"; sfail=1; fi
+  # mutants: MUT-DOCHL drops doctor's call to the mode (killed by D1); MUT-DOCHLGATE drops the gate test on that call (killed by D3: a recorded git call carries .claude/hooks)
+  sed '/# MUT-DOCHL$/s/--hooks-lag-only/--git-plants-only/' "$0" > "$_dh_lag/scripts/doctor.sh"
+  if cmp -s "$0" "$_dh_lag/scripts/doctor.sh"; then echo "doctor --selftest: FAIL (mutant MUT-DOCHL did not apply: the sed expression matched nothing)"; sfail=1
+  else
+    _dh_run "$_dh_lag"
+    case "$_dh_row" in
+      *"lags origin"*) echo "doctor --selftest: FAIL (mutant MUT-DOCHL survived: the lag note is still in the row)"; sfail=1 ;;
+    esac
+  fi
+  cp "$0" "$_dh_lag/scripts/doctor.sh"
+  sed '/# MUT-DOCHLGATE$/s/"\$_git_skip" = 0/"$_git_skip" != 99/' "$0" > "$_dh_gate/scripts/doctor.sh"
+  if cmp -s "$0" "$_dh_gate/scripts/doctor.sh"; then echo "doctor --selftest: FAIL (mutant MUT-DOCHLGATE did not apply: the sed expression matched nothing)"; sfail=1
+  else
+    rm -f "$_dh_t/glog"; _dh_run "$_dh_gate" "$_dh_t/stub"
+    if [ -s "$_dh_t/glog" ] && grep -qF '.claude/hooks' "$_dh_t/glog"; then :; else echo "doctor --selftest: FAIL (mutant MUT-DOCHLGATE survived: no git call read .claude/hooks with the gate test dropped)"; sfail=1; fi
+  fi
+  rm -rf "$_dh_t" 2>/dev/null || true
+
+  # — SWAS-1100: the heartbeat cells DOCPG-H1 to DOCPG-H5 and DOCPG-A1, and the mutants MUT-PGTICK, MUT-PGTKSTATE, MUT-PGTKKILL, MUT-PGTKGATE
+  #   and MUT-FD9SCOPE. Each fixture is a temp tree (the _dh_fx pattern) holding a copy of this script, preflight.sh and a fake
+  #   conformance/verify.sh whose check() runs its command as verify.sh does and prints "  [control] <name> PASS". A seam run with
+  #   DOCTOR_VERIFY_CMD empty reaches _pg_verify on that file. Every cell reds through _hb_red, so a mutant's run can be asked
+  #   WHICH FAIL text it hit. Time figures are [E], not measured: a cell costs a few seconds, and each probe adds a 3 s wait.
+  _hb_t=$(mktemp -d 2>/dev/null) || _hb_t=''
+  if [ -z "$_hb_t" ]; then
+    _pq_fail "DOCPG-H1: mktemp -d made no scratch directory, so the heartbeat cells ran nothing"
+  else
+    _hb_bad=0; _hb_why=''; _hb_force=''; _hb_tick=''
+    _hb_red() {  # <text>: this cell reds, with that FAIL text
+      _hb_bad=1; _hb_why="${_hb_why:+$_hb_why; }$1"
+    }
+    _hb_tree() {  # <name> <check rows, one per line>: a fixture tree; sets _hb_d
+      _hb_d="$_hb_t/$1"; rm -rf "$_hb_d"; mkdir -p "$_hb_d/scripts" "$_hb_d/conformance"
+      cp "$0" "$_hb_d/scripts/doctor.sh"; cp "$_dh_ab/preflight.sh" "$_hb_d/scripts/preflight.sh"
+      {
+        # shellcheck disable=SC2016  # the fake verify.sh's own text, literal on purpose
+        printf 'check() { _hk_k=$1; _hk_n=$2; shift 2; _hk_o=$("$@" 2>&1); printf "  [%%s] %%s PASS\\n" "$_hk_k" "$_hk_n"; }\n'
+        printf '%s\n' "$2"
+      } > "$_hb_d/conformance/verify.sh"
+    }
+    _hb_doc() {  # <tree> <stdout file> <stderr file or FIFO>: one seam run of that tree's doctor, stdin /dev/null; _hb_force and _hb_tick pick the heartbeat seams
+      # shellcheck disable=SC2086  # the two seam words hold no blanks
+      ( cd "$1" && env -i PATH="$PATH" HOME="$1" GIT_CEILING_DIRECTORIES="$1" ${_hb_force:+DOCTOR_PG_FORCE=1} ${_hb_tick:+DOCTOR_PG_TICK=$_hb_tick} sh scripts/doctor.sh --selftest-e2e </dev/null >"$2" 2>"$3" ) || :
+    }
+    _hb_probe() {  # <cell> <tree>: doctor's stderr through a FIFO in a scratch directory outside the tree; sets _hb_pok, _hb_eof, _hb_perr
+      _hb_pok=0; _hb_eof=0; _hb_perr=''
+      _hb_pd=$(mktemp -d 2>/dev/null) || _hb_pd=''
+      if [ -z "$_hb_pd" ]; then _hb_red "$1 FAIL: mktemp -d made no scratch directory, so the probe ran nothing"; return 0; fi
+      _hb_pf="$_hb_pd/f"
+      mkfifo "$_hb_pf" 2>/dev/null || :
+      if [ ! -p "$_hb_pf" ]; then _hb_red "$1 FAIL: mkfifo made no FIFO, so the probe ran nothing"; rm -rf "$_hb_pd"; return 0; fi
+      { cat < "$_hb_pf"; echo 'done' >&3; } 3>"$_hb_pd/eof" >"$_hb_pd/err" </dev/null 2>/dev/null &
+      _hb_doc "$2" "$_hb_pd/out" "$_hb_pf"
+      sleep 3
+      if [ -s "$_hb_pd/eof" ]; then _hb_eof=1; fi
+      _hb_perr=$(cat "$_hb_pd/err" 2>/dev/null) || _hb_perr=''
+      [ "$_hb_eof" = 1 ] || { : <>"$_hb_pf"; } 2>/dev/null || :
+      rm -rf "$_hb_pd"
+      _hb_pok=1
+    }
+    _hb_h1() {  # <tree>: a row that runs longer than one tick is named on a heartbeat line
+      _hb_bad=0; _hb_why=''; _hb_force=1; _hb_tick=1
+      _hb_doc "$1" "$1/out.f" "$1/err.f"
+      grep -qF 'still running row 2/2 slow-row' "$1/err.f" 2>/dev/null || _hb_red "DOCPG-H1 FAIL: stderr holds no 'still running row 2/2 slow-row' line"
+    }
+    _hb_h2() {  # <tree>: the ticker is stopped at the battery's end, so doctor's stderr closes promptly
+      _hb_bad=0; _hb_why=''; _hb_force=1; _hb_tick=20
+      _hb_probe DOCPG-H2 "$1"
+      [ "$_hb_pok" = 1 ] || return 0
+      printf '%s\n' "$_hb_perr" | grep -qE '^doctor \[1/[0-9]+\] done in ' || _hb_red "DOCPG-H2 FAIL: stderr holds no step 1 'done in' line (the run did not reach the battery)"
+      _hb_late=$(printf '%s\n' "$_hb_perr" | awk '/^doctor \[1\/[0-9]+\] done in /{s=1; next} s && /still running/{c++} END{print c+0}')
+      [ "$_hb_late" = 0 ] || _hb_red "DOCPG-H2 FAIL: (b) a 'still running' line came after step 1's 'done in' line"
+      [ "$_hb_eof" = 1 ] || _hb_red "DOCPG-H2 FAIL: (c) doctor's stderr had no end of file 3 s after doctor returned (a ticker still holds it)"
+    }
+    _hb_h3() {  # <tree>: rows shorter than one tick print no heartbeat
+      _hb_bad=0; _hb_why=''; _hb_force=1; _hb_tick=3
+      _hb_doc "$1" "$1/out.f" "$1/err.f"
+      grep -qF 'row 5/5 s5 PASS' "$1/err.f" 2>/dev/null || _hb_red "DOCPG-H3 FAIL: the five rows were not relayed (the run did not reach the battery)"
+      if grep -qF 'still running' "$1/err.f" 2>/dev/null; then _hb_red "DOCPG-H3 FAIL: a heartbeat line printed for rows shorter than one tick"; fi
+    }
+    _hb_h4() {  # <tree after _hb_h1>: stdout is byte-identical with and without the heartbeat
+      _hb_bad=0; _hb_why=''; _hb_force=''; _hb_tick=1
+      _hb_doc "$1" "$1/out.u" "$1/err.u"
+      [ -s "$1/out.f" ] || _hb_red "DOCPG-H4 FAIL: the forced run printed no stdout (the cell proves nothing)"
+      cmp -s "$1/out.f" "$1/out.u" || _hb_red "DOCPG-H4 FAIL: stdout differs with and without the heartbeat"
+    }
+    _hb_h5() {  # <tree>: fd 9 is closed while the battery runs, so a row's orphan does not hold doctor's stderr open
+      _hb_bad=0; _hb_why=''; _hb_force=1; _hb_tick=20
+      _hb_probe DOCPG-H5 "$1"
+      [ "$_hb_pok" = 1 ] || return 0
+      printf '%s\n' "$_hb_perr" | grep -qE '^doctor \[1/[0-9]+\] done in ' || _hb_red "DOCPG-H5 FAIL: stderr holds no step 1 'done in' line (the run did not reach the battery)"
+      [ "$_hb_eof" = 1 ] || _hb_red "DOCPG-H5 FAIL: doctor's stderr had no end of file 3 s after doctor returned (a battery row's orphan holds a copy)"
+    }
+    _hb_a1() {  # <tree>: the adopter announce line carries the background advice, the mktemp form printed literally, and none of the old forms
+      _hb_bad=0; _hb_why=''; _hb_force=1; _hb_tick=''
+      _hb_doc "$1" "$1/out.f" "$1/err.f"
+      _hb_al=$(grep -F 'on an adopter tree' "$1/err.f" 2>/dev/null | head -1) || _hb_al=''
+      [ -n "$_hb_al" ] || _hb_red "DOCPG-A1 FAIL: no adopter announce line on stderr"
+      # shellcheck disable=SC2016  # the printed mktemp form holds a literal dollar
+      for _hb_nd in 'in seconds when the network answers' "with the harness's own background mode, which keeps the output" '(the progress lines are on stderr)' 'a person in a terminal' 'made by mktemp outside the repository' 'mktemp "${TMPDIR:-/tmp}/doctor.XXXXXX"' 'still owed'; do
+        printf '%s\n' "$_hb_al" | grep -qF -e "$_hb_nd" || _hb_red "DOCPG-A1 FAIL: the announce line lacks: $_hb_nd"
+      done
+      for _hb_nd in 'in under a minute' 'for example under'; do
+        ! printf '%s\n' "$_hb_al" | grep -qF -e "$_hb_nd" || _hb_red "DOCPG-A1 FAIL: the announce line still holds: $_hb_nd"
+      done
+    }
+    _hb_once() {  # <mutant> <BRE>: this script holds exactly one line the mutant's address matches, else a FAIL and rc 1
+      _hb_c=$(grep -c -e "$2" "$0") || _hb_c=0
+      [ "$_hb_c" = 1 ] && return 0
+      _pq_fail "mutant $1: its address matches $_hb_c line(s) of doctor.sh, want 1"; return 1
+    }
+    _hb_apply() {  # <mutant> <sed expr> <lines it removes>: the tree in _hb_d gets a mutated doctor.sh; rc 1 (and a FAIL) when it changed nothing or the line count is off
+      sed "$2" "$0" > "$_hb_d/scripts/doctor.sh"
+      if cmp -s "$0" "$_hb_d/scripts/doctor.sh"; then _pq_fail "mutant $1 did not apply: the sed expression matched nothing"; return 1; fi
+      _hb_n0=$(wc -l < "$0"); _hb_n1=$(wc -l < "$_hb_d/scripts/doctor.sh")
+      [ "$((_hb_n0 - _hb_n1))" -eq "$3" ] && return 0
+      _pq_fail "mutant $1 changed the line count by $((_hb_n0 - _hb_n1)), want $3: its address reaches more than its target"; return 1
+    }
+    _hb_kill() {  # <mutant> <FAIL text>: the cell that just ran on the mutated tree must have reddened with that text
+      case $_hb_why in
+        *"$2"*) ;;
+        *) _pq_fail "mutant $1 survived: the cell did not red with '$2' (got: ${_hb_why:-nothing})" ;;
+      esac
+    }
+    _hb_r1='check control fast-row true
+check control slow-row sleep 3'
+    _hb_r2='check control fast-row true
+check control slow-row sleep 2'
+    _hb_r3='check control s1 sleep 1
+check control s2 sleep 1
+check control s3 sleep 1
+check control s4 sleep 1
+check control s5 sleep 1'
+    _hb_r5='check control fast-row true
+check control orphan-row sh -c "sleep 20 >/dev/null 2>&1 &"'
+
+    # the cells, on the unmutated script
+    _hb_tree h1 "$_hb_r1"; _hb_h1 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _hb_h4 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _hb_tree h2 "$_hb_r2"; _hb_h2 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _hb_tree h3 "$_hb_r3"; _hb_h3 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _hb_tree h5 "$_hb_r5"; _hb_h5 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _hb_tree a1 'check control r1 true'; _hb_a1 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+
+    # the mutants. MUT-PGTICK and MUT-PGTKKILL and MUT-PGTKGATE are range-addressed to the body they edit; MUT-PGTKSTATE uses its marker; MUT-FD9SCOPE a whole line
+    _hb_tree mpt "$_hb_r1"
+    # shellcheck disable=SC2016  # a sed script, literal on purpose
+    if _hb_apply MUT-PGTICK '/^_pg_verify() {$/,/^}$/{/_pg_tick "/d;}' 1; then _hb_h1 "$_hb_d"; _hb_kill MUT-PGTICK 'DOCPG-H1 FAIL'; fi
+    _hb_tree mps "$_hb_r1"
+    # shellcheck disable=SC2016  # a sed script, literal on purpose
+    if _hb_once MUT-PGTKSTATE '# MUT-PGTKSTATE$' && _hb_apply MUT-PGTKSTATE '/# MUT-PGTKSTATE$/s/^.*$/    :/' 0; then _hb_h1 "$_hb_d"; _hb_kill MUT-PGTKSTATE 'DOCPG-H1 FAIL'; fi
+    _hb_tree mpk "$_hb_r2"
+    # shellcheck disable=SC2016  # a sed script, literal on purpose
+    if _hb_apply MUT-PGTKKILL '/^_pg_verify() {$/,/^}$/{/^ *\[ -z "\$_pv_tkp" ] || kill /d;}' 1; then _hb_h2 "$_hb_d"; _hb_kill MUT-PGTKKILL 'DOCPG-H2 FAIL: (c)'; fi
+    _hb_tree mpg "$_hb_r3"
+    # shellcheck disable=SC2016  # a sed script, literal on purpose
+    if _hb_apply MUT-PGTKGATE '/^_pg_tick() {$/,/^}$/{/-ge "\$PG_TICK" ] || continue$/d;}' 1; then _hb_h3 "$_hb_d"; _hb_kill MUT-PGTKGATE 'DOCPG-H3 FAIL: a heartbeat'; fi
+    _hb_tree mfs "$_hb_r5"
+    # shellcheck disable=SC2016  # a sed script, literal on purpose
+    if _hb_once MUT-FD9SCOPE '^  _pg_verify \$_args$' && _hb_apply MUT-FD9SCOPE 's/^  _pg_verify \$_args$/  exec 9>\&2; _pg_verify $_args/' 0; then _hb_h5 "$_hb_d"; _hb_kill MUT-FD9SCOPE 'DOCPG-H5 FAIL'; fi
+
+    # — the structural cells DOCPG-H6, DOCPG-H7, DOCPG-A2 and DOCNET-B4 and their twelve mutants. They read a doctor.sh as TEXT and run no doctor, so they
+    #   are fast. Each cell takes the file to read and reds through _hb_red, so a mutant's run can be asked WHICH FAIL text it hit. Every count below is
+    #   a WHOLE-LINE count (after leading blanks), or a function body found by its exact opening line, so this block's own patterns and sed texts,
+    #   which sit inside longer lines, are never counted and never open a body. No line here holds the joined text of the TLS probe: _sx_probe is built
+    #   at run time from two parts written on separate lines.
+    _sx_c9='exec 9>&-'
+    _sx_o9='exec 9>&2'
+    _sx_pa='kit_gh_tls_pin'
+    _sx_pb='; fi'
+    _sx_probe="$_sx_pa$_sx_pb"
+    _hb_d="$_hb_t/sx"; mkdir -p "$_hb_d/scripts" 2>/dev/null || :
+    _sx_body() {  # <file> <exact opening line>: the lines after that line, up to the next line that is exactly "}"
+      awk -v o="$2" '$0 == o { b = 1; next } b && $0 == "}" { exit } b { print }' "$1"
+    }
+    # shellcheck disable=SC2016  # awk programs, literal on purpose
+    _sx_h6() {  # <file>: four opens and three closes of fd 9, each close where the design puts it, the probe pair around the probe line
+      _hb_bad=0; _hb_why=''
+      _sx_n=$(awk '{ s = $0; sub(/^[ \t]+/, "", s) } s == "exec 9>&2" { o++ } s == "exec 9>&-" { c++ } END { print o + 0, c + 0 }' "$1") || _sx_n=''
+      [ "$_sx_n" = '4 3' ] || _hb_red "DOCPG-H6 FAIL: count"
+      awk '{ s = $0; sub(/^[ \t]+/, "", s) }
+        prev { if (s == "_pg_end") good = 1; prev = 0 }
+        $0 == "exec 9>&-" { c++; prev = 1 }
+        END { if (c == 1 && good) exit 0; exit 1 }' "$1" || _hb_red "DOCPG-H6 FAIL: step 4 close not directly before _pg_end"
+      awk '{ s = $0; sub(/^[ \t]+/, "", s) }
+        prev { if (s == "_pg_end") good = 1; prev = 0 }
+        $0 == "if _fg_enabled; then" { a++; inr = (a == 1); next }
+        inr && $0 == "fi" { inr = 0; next }
+        inr && s == "exec 9>&-" { c++; prev = 1 }
+        END { if (a == 1 && c == 1 && good) exit 0; exit 1 }' "$1" || _hb_red "DOCPG-H6 FAIL: step 7 close not directly before _pg_end"
+      awk -v n="$_sx_probe" '{ S[NR] = $0; sub(/^[ \t]+/, "", S[NR]); if (index($0, n) > 0) { c++; p = NR } }
+        END { if (c == 1 && p > 1 && S[p - 1] == "exec 9>&-" && S[p + 1] == "exec 9>&2") exit 0; exit 1 }' "$1" || _hb_red "DOCPG-H6 FAIL: probe pair"
+    }
+    # shellcheck disable=SC2016  # awk programs, literal on purpose
+    _sx_h7() {  # <file>: the verify directory's traps, stop and ticker, read from _pg_verify's and _pg_tick's bodies
+      _hb_bad=0; _hb_why=''
+      _sx_body "$1" '_pg_verify() {' | awk -v q="'" '
+        BEGIN { e = q " EXIT" }
+        { s = $0; sub(/^[ \t]+/, "", s) }
+        index(s, "trap " q) == 1 && substr(s, length(s) - length(e) + 1) == e { n++; k = index(s, "kill \"$_pv_tkp\""); r = index(s, "rm -rf \"$_pv_tk\"") }
+        END { if (n == 1 && k > 0 && r > 0 && k < r) exit 0; exit 1 }' || _hb_red "DOCPG-H7 FAIL: trap"
+      _sx_body "$1" '_pg_verify() {' | awk -v q="'" '
+        BEGIN { e = q " EXIT" }
+        { s = $0; sub(/^[ \t]+/, "", s) }
+        index(s, "trap " q) == 1 && substr(s, length(s) - length(e) + 1) == e { next }
+        index(s, "} | _pg_rows ") == 1 { a++; an = NR }
+        index(s, "rm -rf \"$_pv_tk\"") > 0 { r++; rn = NR }
+        index(s, "trap - ") == 1 { t++; tn = NR; tw = (s == "trap - EXIT HUP INT QUIT TERM") }
+        END { if (a == 1 && r == 1 && rn > an && t == 1 && tw && tn > rn) exit 0; exit 1 }' || _hb_red "DOCPG-H7 FAIL: stop"
+      _sx_body "$1" '_pg_verify() {' | awk -v q="'" '
+        { s = $0; sub(/^[ \t]+/, "", s) }
+        s == ("trap " q "exit 129" q " HUP") { h++; hn = NR }
+        s == ("trap " q "exit 130" q " INT") { i++; jn = NR }
+        s == ("trap " q "exit 131" q " QUIT") { u++; un = NR }
+        s == ("trap " q "exit 143" q " TERM") { m++; mn = NR }
+        index(s, "} | _pg_rows ") == 1 { a++; an = NR }
+        END { if (a == 1 && h == 1 && i == 1 && u == 1 && m == 1 && hn < an && jn < an && un < an && mn < an) exit 0; exit 1 }' || _hb_red "DOCPG-H7 FAIL: signals"
+      _sx_tb=$(_sx_body "$1" '_pg_tick() {') || _sx_tb=''
+      if [ -z "$_sx_tb" ]; then _hb_red "DOCPG-H7 FAIL: ticker"
+      elif printf '%s\n' "$_sx_tb" | grep -qE '(^|[[:space:];|&(])rm([[:space:]]|$)'; then _hb_red "DOCPG-H7 FAIL: ticker"
+      fi
+    }
+    _sx_a2c() {  # <site> <text> <want>: that text sits on exactly <want> of the announce lines in _sx_an
+      _sx_got=$(printf '%s\n' "$_sx_an" | grep -cF -e "$2") || _sx_got=0
+      [ "$_sx_got" = "$3" ] || _hb_red "DOCPG-A2 FAIL: site $1: \"$2\" on $_sx_got announce line(s), want $3"
+    }
+    _sx_a2() {  # <file>: the two doctor.sh advice sites, counted on the announce lines only; sets _hb_pass on a clean read
+      _hb_bad=0; _hb_why=''; _hb_pass=''
+      _sx_an=$(grep '^    echo "doctor: ' "$1" 2>/dev/null) || _sx_an=''
+      _sx_a2c 1 'about 100 s in all if none answers' 1
+      _sx_a2c 1 'of bounded tracker reads' 0
+      _sx_a2c 2 'Use --quick for the advisory lines in seconds when the network answers.' 2
+      _sx_a2c 2 'made by mktemp outside the repository' 2
+      _sx_a2c 2 'so the full run is still owed' 2
+      _sx_a2c 2 'in under a minute' 0
+      [ "$_hb_bad" != 0 ] || _hb_pass='DOCPG-A2 PASS (sites 1 and 2)'
+    }
+    # shellcheck disable=SC2016  # awk programs, literal on purpose
+    _sx_b4() {  # <file>: the _fg_lsr capture lines number two, and each names the out mode
+      _hb_bad=0; _hb_why=''
+      _sx_n=$(awk '{ s = $0; sub(/^[ \t]+/, "", s) } index(s, "_fl_rc=0; _dr_bounded ") == 1 { c++ } END { print c + 0 }' "$1") || _sx_n=''
+      [ "$_sx_n" = 2 ] || _hb_red "DOCNET-B4 FAIL: _fg_lsr call line count $_sx_n, want 2"
+      _sx_n=$(awk '{ s = $0; sub(/^[ \t]+/, "", s) }
+        index(s, "_fl_rc=0; _dr_bounded ") == 1 && index(s, "_fl_rc=0; _dr_bounded \"$DR_T_NET\" \"merge relationship: git ls-remote to origin\" out ") != 1 { c++ }
+        END { print c + 0 }' "$1") || _sx_n=''
+      [ "$_sx_n" = 0 ] || _hb_red "DOCNET-B4 FAIL: _fg_lsr call is not in out mode"
+    }
+    _sx_mut() {  # <mutant> <cell function> <FAIL text> <sed expr> <lines it removes>: the copy in _hb_d is mutated, the cell reads it, and must red with that text
+      if _hb_apply "$1" "$4" "$5"; then "$2" "$_hb_d/scripts/doctor.sh"; _hb_kill "$1" "$3"; fi
+    }
+
+    # the cells, on the unmutated script
+    _sx_h6 "$0"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _sx_h7 "$0"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _sx_a2 "$0"; { [ "$_hb_bad" = 0 ] && [ "$_hb_pass" = 'DOCPG-A2 PASS (sites 1 and 2)' ]; } || _pq_fail "DOCPG-A2: no PASS line (${_hb_why:-no FAIL text either})"
+    _sx_b4 "$0"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+
+    # the mutants. Every sed is addressed to one whole line, one function body or one marker, and every one keeps the cmp -s guard (in _hb_apply)
+    # and a line-count check. MUT-FD9CLOSE4 deletes step 4's top-level close; the three FD9 moves keep the counts and change one place.
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-FD9CLOSE4 _sx_h6 'DOCPG-H6 FAIL: count' '/^exec 9>&-$/d' 1
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-FD9MOVE4 _sx_h6 'DOCPG-H6 FAIL: step 4 close not directly before _pg_end' '/^exec 9>&-$/{
+N
+/\n_pg_end$/{
+s/^exec 9>&-\n//
+a\
+'"$_sx_c9"'
+}
+}' 0
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-FD9CLOSE7 _sx_h6 'DOCPG-H6 FAIL: step 7 close not directly before _pg_end' '/^if _fg_enabled; then$/,/^fi$/{
+/^ *exec 9>&-$/d
+/^ *_pg_end$/a\
+\  '"$_sx_c9"'
+}' 0
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-FD9PROBE _sx_h6 'DOCPG-H6 FAIL: probe pair' '/^_fg_identity() {$/,/^}$/{
+/^ *exec 9>&-$/{
+N
+N
+/'"$_sx_probe"'/{
+s/\n *exec 9>&2$//
+i\
+\  '"$_sx_o9"'
+}
+}
+}' 0
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-VDTRAP _sx_h7 'DOCPG-H7 FAIL: trap' '/^_pg_verify() {$/,/^}$/{s#; \[ -z "\$_pv_tk" ] || rm -rf "\$_pv_tk" 2>/dev/null || :##;}' 0
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-VDTICK _sx_h7 'DOCPG-H7 FAIL: ticker' '/^_pg_tick() {$/,/^}$/{/kill -0 /s# || exit 0# || { rm -rf "$_pt_d" 2>/dev/null || :; exit 0; }#;}' 0
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-VDRESET _sx_h7 'DOCPG-H7 FAIL: stop' '/^_pg_verify() {$/,/^}$/{
+/^ *trap - EXIT HUP INT QUIT TERM$/d
+/^ *} | _pg_rows /a\
+\  trap - EXIT HUP INT QUIT TERM
+}' 0
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    _sx_mut MUT-VDRESET2 _sx_h7 'DOCPG-H7 FAIL: stop' '/^_pg_verify() {$/,/^}$/{
+/^ *} | _pg_rows /a\
+\  trap - EXIT INT TERM
+}' -1
+    _sx_mut MUT-VDHUP _sx_h7 'DOCPG-H7 FAIL: signals' "/^_pg_verify() {\$/,/^}\$/{/^ *trap 'exit 129' HUP\$/d;}" 1
+    if _hb_once MUT-LSROUT '# MUT-RELOUT$'; then
+      _sx_mut MUT-LSROUT _sx_b4 'DOCNET-B4 FAIL: _fg_lsr call is not in out mode' '/# MUT-RELOUT$/s/ out env / split env /' 0
+    fi
+    # the two announce-line mutants: addressed on the announce lines, each of which holds its phrase once
+    _hb_tree mpa 'check control r1 true'
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-PGADV '^    echo "doctor: .*on an adopter tree' && _hb_apply MUT-PGADV '/^    echo "doctor: .*on an adopter tree/s/in seconds when the network answers\./in under a minute./' 0; then
+      _hb_a1 "$_hb_d"; _hb_kill MUT-PGADV 'DOCPG-A1 FAIL'
+      _sx_a2 "$_hb_d/scripts/doctor.sh"; _hb_kill MUT-PGADV 'DOCPG-A2 FAIL: site 2'
+    fi
+    _hb_d="$_hb_t/sx"
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-ADVQ '^    echo "doctor: --quick: '; then
+      _sx_mut MUT-ADVQ _sx_a2 'DOCPG-A2 FAIL: site 1' '/^    echo "doctor: --quick: /s/estimate under 1 min when the network answers (every other[^)]*)/estimate under 1 min (plus up to about 20 s of bounded tracker reads)/' 0
+    fi
+
+    # — SWAS-1100 Task 6c: the network cells DOCNET-B1, DOCNET-B2, DOCNET-B2b, DOCNET-B3 and DOCNET-S1, and their eleven mutants. B1 to B3 run a seam tree
+    #   against stand-ins that sleep 20 s and assert the run ended in under 15 s (B1, B2 and B3 at a 1 s bound, B2b at 3 s, so the three reads that must answer
+    #   inside its bound have room); S1 is a real run of a committed checkout. Every time figure here is [E], not measured. Each cell reds through _hb_red,
+    #   so a mutant's run can be asked WHICH FAIL text it hit. Every mutant is addressed on its own marker line, on one whole line, or in one function body,
+    #   and keeps the cmp -s guard (in _hb_apply and _nx_two); a mutant with two edits proves each edit by its own cmp -s.
+    _nx_sd="$_hb_t/s1x"
+    _nx_g() {  # <git args>: git in a clean environment, silent (the _dh_g form)
+      env -i PATH="$PATH" HOME="$_hb_t" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c user.name=k -c user.email=k@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main "$@" >/dev/null 2>&1 || :
+    }
+    _nx_run() {  # <tree> <stdout file> <stderr file> [VAR=value ...]: one seam run of that tree's doctor with the battery and claims stubbed out; sets _nx_el, the whole seconds it took
+      _nx_tr=$1; _nx_out=$2; _nx_err=$3; shift 3
+      _nx_t0=$(date +%s)
+      ( cd "$_nx_tr" && env -i PATH="$PATH" HOME="$_nx_tr" GIT_CEILING_DIRECTORIES="$_nx_tr" DOCTOR_VERIFY_CMD=true DOCTOR_CLAIMS_CMD=true "$@" sh scripts/doctor.sh --selftest-e2e </dev/null >"$_nx_out" 2>"$_nx_err" ) || :
+      _nx_t1=$(date +%s); _nx_el=$((_nx_t1 - _nx_t0))
+    }
+    _nx_slow() {  # <path>: a stand-in that sleeps 20 s; exec, so the bound's kill takes the sleep itself and no orphan is left
+      printf '#!/bin/sh\nexec sleep 20\n' > "$1"; chmod 755 "$1"
+    }
+    _nx_prot_stub() {  # <path>: a gh stand-in that answers the identity, permission and default-branch reads and sleeps 20 s on the protection read
+      cat > "$1" <<'_NX_STUB_EOF'
+#!/bin/sh
+case "$*" in
+  "api user --jq .login,.type") printf 'o-agent\nUser\n' ;;
+  "api repos/o/r --jq .permissions") echo '{"admin":false,"maintain":false,"push":true,"triage":true,"pull":true}' ;;
+  "api repos/o/r --jq .default_branch") echo main ;;
+  "api repos/o/r/branches/main/protection") exec sleep 20 ;;
+  *) exit 1 ;;
+esac
+_NX_STUB_EOF
+      chmod 755 "$1"
+    }
+    _nx_tb1() {  # <name>: a seam tree holding the sleeping stand-in (cells B1 and B2)
+      _hb_tree "$1" 'check control r1 true'; _nx_slow "$_hb_d/slow.sh"
+    }
+    _nx_tb2b() {  # <name>: a seam tree holding the protection stand-in (cell B2b)
+      _hb_tree "$1" 'check control r1 true'; _nx_prot_stub "$_hb_d/prot.sh"
+    }
+    _nx_tb3() {  # <name>: a seam tree holding the origin stand-in, which logs one line per call and then sleeps 20 s (cell B3)
+      _hb_tree "$1" 'check control r1 true'
+      printf '#!/bin/sh\necho call >> "%s"\nexec sleep 20\n' "$_hb_d/lsr.log" > "$_hb_d/lsr.sh"; chmod 755 "$_hb_d/lsr.sh"
+    }
+    _nx_ts1() {  # <name>: the S1 fixture, a clean committed checkout of two fake rows and a fake kit-current that sleeps 3 s, origin on a closed port; the origin stand-in and its marker sit outside the tree
+      _hb_tree "$1" "$_hb_r1"
+      printf 'sleep 3\nprintf "kit-current: CURRENT\\n"\n' > "$_hb_d/conformance/kit-current.sh"
+      _nx_g -C "$_hb_d" init -q .; _nx_g -C "$_hb_d" add -A; _nx_g -C "$_hb_d" commit -q -m base
+      _nx_g -C "$_hb_d" remote add origin https://127.0.0.1:1/o/r.git
+      mkdir -p "$_nx_sd" 2>/dev/null || :
+      printf '#!/bin/sh\n: > "%s"\nprintf "ref: refs/heads/main\\tHEAD\\n"\n' "$_nx_sd/marker" > "$_nx_sd/lsr.sh"; chmod 755 "$_nx_sd/lsr.sh"
+    }
+    _nx_fast() {  # <cell>: the run that just ended took under 15 s, 5 s short of the 20 s stand-in
+      [ "$_nx_el" -lt 15 ] || _hb_red "$1 FAIL: the run took $_nx_el s, want under 15 s (the 20 s stand-in was not stopped)"
+    }
+    _nx_b1() {  # <tree>: a kit-current read that hangs is stopped at its bound and named; the row reads N/A, never OK
+      _hb_bad=0; _hb_why=''
+      _nx_run "$1" "$1/out.b1" "$1/err.b1" DOCTOR_NET_T=1 DOCTOR_KITCURRENT_CMD="$1/slow.sh"
+      _nx_fast DOCNET-B1
+      grep -qE '^  kit-update +N/A +\[.*did not answer in 1 s' "$1/out.b1" 2>/dev/null || _hb_red "DOCNET-B1 FAIL: the kit-update row does not read N/A with 'did not answer in 1 s'"
+      grep -qF 'kit-update: git ls-remote --tags' "$1/err.b1" 2>/dev/null || _hb_red "DOCNET-B1 FAIL: stderr does not name 'kit-update: git ls-remote --tags'"
+    }
+    _nx_b2() {  # <tree>: a gh read that hangs is stopped and named on the run's own stderr; the forge line reads its unauth state
+      _hb_bad=0; _hb_why=''
+      _nx_run "$1" "$1/out.b2" "$1/err.b2" DOCTOR_NET_T=1 DOCTOR_FORGE_CMD="$1/slow.sh" DOCTOR_FORGE_ORIGIN=https://github.com/o/r.git
+      _nx_fast DOCNET-B2
+      grep -qF 'forge: gh api user' "$1/err.b2" 2>/dev/null || _hb_red "DOCNET-B2 FAIL: stderr does not name 'forge: gh api user'"
+      grep -qF 'forge identity: not readable — could not read the login' "$1/out.b2" 2>/dev/null || _hb_red "DOCNET-B2 FAIL: the forge line does not read its unauth state"
+    }
+    _nx_b2b() {  # <tree>: a protection read that hangs reads not readable, never enforced
+      _hb_bad=0; _hb_why=''
+      _nx_run "$1" "$1/out.b2b" "$1/err.b2b" DOCTOR_NET_T=3 DOCTOR_FORGE_ORIGIN=https://github.com/o/r.git DOCTOR_FORGE_CMD="$1/prot.sh"
+      _nx_fast DOCNET-B2b
+      grep -qxF 'branch protection: not readable — the read failed (not the plan-upgrade answer and not a missing rule)' "$1/out.b2b" 2>/dev/null || _hb_red "DOCNET-B2b FAIL: stdout lacks the protection line 'not readable — the read failed'"
+      if grep -q '^branch protection: enforced' "$1/out.b2b" 2>/dev/null; then _hb_red "DOCNET-B2b FAIL: stdout holds a 'branch protection: enforced' line for a read that did not answer"; fi
+    }
+    _nx_b3() {  # <tree>: an origin ls-remote that hangs is stopped and named, the second read is skipped, and the line reads the timeout reason
+      _hb_bad=0; _hb_why=''
+      rm -f "$1/lsr.log"
+      _nx_run "$1" "$1/out.b3" "$1/err.b3" DOCTOR_NET_T=1 DOCTOR_FORGE_CMD=false DOCTOR_FORGE_ORIGIN=https://example.invalid/o/r.git DOCTOR_FORGE_LSR_CMD="$1/lsr.sh"
+      _nx_fast DOCNET-B3
+      grep -qxF "merge relationship: unknown - origin did not answer in 1 s (git ls-remote), so doctor stopped the read. The verbs read it themselves, and read team when they can't" "$1/out.b3" 2>/dev/null || _hb_red "DOCNET-B3 FAIL: stdout lacks the timeout reason line of the merge relationship"
+      grep -qF 'merge relationship: git ls-remote to origin' "$1/err.b3" 2>/dev/null || _hb_red "DOCNET-B3 FAIL: stderr does not name 'merge relationship: git ls-remote to origin'"
+      _nx_n=0; [ ! -f "$1/lsr.log" ] || _nx_n=$(wc -l < "$1/lsr.log" | tr -d ' ')
+      [ "$_nx_n" = 1 ] || _hb_red "DOCNET-B3 FAIL: the origin stand-in was called $_nx_n time(s), want 1 (no second read, no fall-back to main)"
+      grep -qxF 'SELFTEST forge warn counted: 0' "$1/out.b3" 2>/dev/null || _hb_red "DOCNET-B3 FAIL: stdout lacks 'SELFTEST forge warn counted: 0'"
+    }
+    _nx_s1() {  # <tree>: a REAL run of the committed checkout honours none of the new seams; stdout, stderr and the marker live outside the tree
+      _hb_bad=0; _hb_why=''
+      rm -f "$_nx_sd/marker" "$_nx_sd/out" "$_nx_sd/err"
+      ( cd "$1" && env -i PATH="$PATH" HOME="$_hb_t" GIT_CONFIG_NOSYSTEM=1 DOCTOR_NET_T=1 DOCTOR_PG_TICK=1 DOCTOR_PG_FORCE=1 DOCTOR_FORGE_LSR_CMD="$_nx_sd/lsr.sh" sh scripts/doctor.sh </dev/null >"$_nx_sd/out" 2>"$_nx_sd/err" ) || :
+      grep -qE '^  kit-update +OK +\[CURRENT\]' "$_nx_sd/out" 2>/dev/null || _hb_red "DOCNET-S1 FAIL: the kit-update row does not read OK with the stand-in's note (a 1 s bound would have read UNVERIFIED)"
+      if grep -qF 'still running' "$_nx_sd/err" 2>/dev/null; then _hb_red "DOCNET-S1 FAIL: stderr holds a 'still running' line (a 1 s tick would have printed one)"; fi
+      [ ! -e "$_nx_sd/marker" ] || _hb_red "DOCNET-S1 FAIL: the origin stand-in ran in a real run (its marker file exists)"
+      grep -qF "merge relationship: unknown - could not read origin's default branch" "$_nx_sd/out" 2>/dev/null || _hb_red "DOCNET-S1 FAIL: the relationship line is not the net arm, so the real read was not reached"
+    }
+    _nx_two() {  # <mutant> <sed edit 1> <sed edit 2> <lines both remove>: the copy in _hb_d gets both edits; each must change the text on its own, and the line count must be as stated
+      sed "$2" "$0" > "$_hb_d/m1.sh"
+      if cmp -s "$0" "$_hb_d/m1.sh"; then _pq_fail "mutant $1 did not apply: its first edit matched nothing"; rm -f "$_hb_d/m1.sh"; return 1; fi
+      sed "$3" "$_hb_d/m1.sh" > "$_hb_d/scripts/doctor.sh"
+      if cmp -s "$_hb_d/m1.sh" "$_hb_d/scripts/doctor.sh"; then _pq_fail "mutant $1 did not apply: its second edit matched nothing"; rm -f "$_hb_d/m1.sh"; return 1; fi
+      rm -f "$_hb_d/m1.sh"
+      _hb_n0=$(wc -l < "$0"); _hb_n1=$(wc -l < "$_hb_d/scripts/doctor.sh")
+      [ "$((_hb_n0 - _hb_n1))" -eq "$4" ] && return 0
+      _pq_fail "mutant $1 changed the line count by $((_hb_n0 - _hb_n1)), want $4: an address reaches more than its target"; return 1
+    }
+
+    # the cells, on the unmutated script
+    _nx_tb1 b1; _nx_b1 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _nx_tb1 b2; _nx_b2 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _nx_tb2b b2b; _nx_b2b "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _nx_tb3 b3; _nx_b3 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+    _nx_ts1 s1; _nx_s1 "$_hb_d"; [ "$_hb_bad" = 0 ] || _pq_fail "$_hb_why"
+
+    # the mutants of B1 to B3. Each sed is addressed on its marker line or in one function body; every one asserts the FAIL text of its cell.
+    _nx_tb1 mnk
+    if _hb_once MUT-NETKILL '# MUT-NETKILL$' && _hb_apply MUT-NETKILL '/# MUT-NETKILL$/d' 1; then _nx_b1 "$_hb_d"; _hb_kill MUT-NETKILL 'DOCNET-B1 FAIL: the run took'; fi
+    _nx_tb1 mkc
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-KCBOUND '# MUT-KCBOUND$' && _hb_apply MUT-KCBOUND '/# MUT-KCBOUND$/s/_dr_bounded .* merged //' 0; then _nx_b1 "$_hb_d"; _hb_kill MUT-KCBOUND 'DOCNET-B1 FAIL: the run took'; fi
+    _nx_tb1 mnn
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-NETNAME '# MUT-NETFD9$' && _hb_apply MUT-NETNAME '/# MUT-NETFD9$/s/ "\$_dr_l" / "" /' 0; then _nx_b1 "$_hb_d"; _hb_kill MUT-NETNAME "DOCNET-B1 FAIL: stderr does not name"; fi
+    _nx_tb1 mnf
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-NETFD9 '# MUT-NETFD9$' && _hb_apply MUT-NETFD9 '/# MUT-NETFD9$/s/>&9/>\&2/' 0; then _nx_b2 "$_hb_d"; _hb_kill MUT-NETFD9 "DOCNET-B2 FAIL: stderr does not name"; fi
+    _nx_tb1 mgb
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-GHBOUND '# MUT-GHBOUND$' && _hb_apply MUT-GHBOUND '/# MUT-GHBOUND$/s/_dr_bounded "\$DR_T_NET" "\$_fgg_l" split //' 0; then _nx_b2 "$_hb_d"; _hb_kill MUT-GHBOUND 'DOCNET-B2 FAIL: the run took'; fi
+    _nx_tb2b mgr
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_apply MUT-GHRC '/^_fg_gh() {$/,/^}$/s/return "\$_fgg_rc"/return 0/' 0; then _nx_b2b "$_hb_d"; _hb_kill MUT-GHRC "DOCNET-B2b FAIL: stdout holds"; fi
+    _nx_tb3 mlb
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-LSRBOUND '# MUT-LSRBOUND$' && _hb_apply MUT-LSRBOUND '/# MUT-LSRBOUND$/s/_dr_bounded "\$DR_T_NET" "merge relationship: git ls-remote to origin" out //' 0; then _nx_b3 "$_hb_d"; _hb_kill MUT-LSRBOUND 'DOCNET-B3 FAIL: the run took'; fi
+    _nx_tb3 mls
+    if _hb_once MUT-LSRSKIP '# MUT-LSRSKIP$' && _hb_apply MUT-LSRSKIP '/# MUT-LSRSKIP$/d' 1; then _nx_b3 "$_hb_d"; _hb_kill MUT-LSRSKIP 'DOCNET-B3 FAIL: the origin stand-in was called'; fi
+
+    # the mutants of S1: two edits each, the else-arm line deleted and the SEAMS test on the use removed, each edit proved by its own cmp -s
+    _nx_ts1 msl
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-SEAMLSR '^  DOCTOR_FORGE_LSR_CMD=""$' && _nx_two MUT-SEAMLSR '/^  DOCTOR_FORGE_LSR_CMD=""$/d' '/^_fg_lsr() {/,/^}$/s/if \[ "\$SEAMS" -eq 1 ]/if [ -n "$DOCTOR_FORGE_LSR_CMD" ]/' 1; then _nx_s1 "$_hb_d"; _hb_kill MUT-SEAMLSR 'DOCNET-S1 FAIL: the origin stand-in ran'; fi
+    _nx_ts1 msn
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-SEAMNET '^  DOCTOR_NET_T=""$' && _hb_once MUT-SEAMNET '# MUT-SEAMNET$' && _nx_two MUT-SEAMNET '/^  DOCTOR_NET_T=""$/d' '/# MUT-SEAMNET$/s/\[ "\$SEAMS" -eq 0 ] || //' 1; then _nx_s1 "$_hb_d"; _hb_kill MUT-SEAMNET 'DOCNET-S1 FAIL: the kit-update row'; fi
+    _nx_ts1 mst
+    # shellcheck disable=SC2016  # sed scripts, literal on purpose
+    if _hb_once MUT-SEAMTICK '^  DOCTOR_PG_TICK=""$' && _hb_once MUT-SEAMTICK '# MUT-SEAMTICK$' && _nx_two MUT-SEAMTICK '/^  DOCTOR_PG_TICK=""$/d' '/# MUT-SEAMTICK$/s/\[ "\$SEAMS" -eq 0 ] || //' 1; then _nx_s1 "$_hb_d"; _hb_kill MUT-SEAMTICK "DOCNET-S1 FAIL: stderr holds a 'still running' line"; fi
+    rm -rf "$_hb_t" 2>/dev/null || true
+  fi
+
   [ "$sfail" -eq 0 ] && { echo "doctor --selftest: OK"; exit 0; } || exit 1
 fi
 
@@ -2089,6 +2643,11 @@ if [ "$SEAMS" -eq 1 ]; then
   # SWAS-207b: fixture FILES standing in for .kit/dials.conf and CLAUDE.md as origin's default branch holds them (empty = unreadable).
   DOCTOR_FORGE_DIALS="${DOCTOR_FORGE_DIALS:-}"
   DOCTOR_FORGE_GOV="${DOCTOR_FORGE_GOV:-}"
+  # SWAS-1100 seams (honored ONLY here): progress forced on, the heartbeat tick, every network bound, and a stand-in for the origin ls-remote.
+  DOCTOR_PG_FORCE="${DOCTOR_PG_FORCE:-}"
+  DOCTOR_PG_TICK="${DOCTOR_PG_TICK:-}"
+  DOCTOR_NET_T="${DOCTOR_NET_T:-}"
+  DOCTOR_FORGE_LSR_CMD="${DOCTOR_FORGE_LSR_CMD:-}"
 else
   DOCTOR_VERIFY_CMD=""
   DOCTOR_CLAIMS_CMD=""
@@ -2114,7 +2673,87 @@ else
   DOCTOR_FORGE_SEATCONF=".kit/ratification-seats.conf"
   DOCTOR_FORGE_DIALS=""
   DOCTOR_FORGE_GOV=""
+  DOCTOR_PG_FORCE=""
+  DOCTOR_PG_TICK=""
+  DOCTOR_NET_T=""
+  DOCTOR_FORGE_LSR_CMD=""
 fi
+
+# SWAS-1100: the network bounds (seconds) and the heartbeat tick. A real run uses the constants; only under SEAMS=1 may a validated
+# DOCTOR_NET_T / DOCTOR_PG_TICK (digits, not zero) replace them, so no unvalidated text reaches sleep or arithmetic.
+DR_T_NET=10
+DR_T_KIT=20
+PG_TICK=30
+[ "$SEAMS" -eq 0 ] || case "$DOCTOR_NET_T" in 0|*[!0-9]*|'') ;; *) DR_T_NET=$DOCTOR_NET_T; DR_T_KIT=$DOCTOR_NET_T ;; esac   # MUT-SEAMNET
+[ "$SEAMS" -eq 0 ] || case "$DOCTOR_PG_TICK" in 0|*[!0-9]*|'') ;; *) PG_TICK=$DOCTOR_PG_TICK ;; esac   # MUT-SEAMTICK
+
+# SWAS-1100: _dr_bounded <seconds> <label> <merged|split|out> <cmd...> runs one network read under a time bound (the _tcr_call pattern,
+# scripts/tracker-cred.sh). Returns the command's status; 124 always means "stopped at its bound", 125 always means "not run", and a
+# command's own 124 or 125 comes back as 123. A note goes to fd 9 (doctor's saved stderr, open only where bounded reads run). The
+# command runs as "$@", never through eval, with stdin /dev/null and fd 9 closed; its output goes to a file in a scratch directory
+# and is relayed only when it was not stopped. No EXIT trap is set here (it would replace _pg_verify's). Every status is captured
+# and every kill, wait, rm and cat ends in || : so set -e cannot abort a timeout before the note and the marker are written.
+_dr_bounded() {
+  _dr_s=$1; _dr_l=$2; _dr_m=$3
+  shift 3
+  _dr_d=$(mktemp -d 2>/dev/null) || _dr_d=''
+  if [ -z "$_dr_d" ]; then
+    printf 'doctor: %s not run: no scratch space\n' "$_dr_l" 2>/dev/null >&9 || :
+    return 125
+  fi
+  case "$_dr_m" in
+    merged)
+      "$@" </dev/null >"$_dr_d/o" 2>&1 9>&- &
+      ;;
+    split)
+      "$@" </dev/null >"$_dr_d/o" 2>"$_dr_d/e" 9>&- &
+      ;;
+    out)
+      "$@" </dev/null >"$_dr_d/o" 2>/dev/null 9>&- &
+      ;;
+    *)
+      printf 'doctor: %s not run: unknown output mode\n' "$_dr_l" 2>/dev/null >&9 || :
+      rm -rf "$_dr_d" 2>/dev/null || :
+      return 125
+      ;;
+  esac
+  _dr_p=$!
+  (
+    _dr_sl=''
+    trap '[ -z "$_dr_sl" ] || kill "$_dr_sl" 2>/dev/null || :; exit 0' TERM
+    # shellcheck disable=SC2217  # the background sleep is detached from every inherited descriptor on purpose, stdin included
+    sleep "$_dr_s" </dev/null >/dev/null 2>&1 9>&- &
+    _dr_sl=$!
+    wait "$_dr_sl" || :
+    printf '' > "$_dr_d/t" 2>/dev/null || :
+    kill "$_dr_p" 2>/dev/null || :   # MUT-NETKILL
+    kill -0 $$ 2>/dev/null || rm -rf "$_dr_d" 2>/dev/null || :
+  ) </dev/null >/dev/null 2>&1 9>&- &
+  _dr_w=$!
+  _dr_rc=0; wait "$_dr_p" || _dr_rc=$?
+  kill "$_dr_w" 2>/dev/null || :
+  wait "$_dr_w" 2>/dev/null || :
+  if [ -e "$_dr_d/t" ]; then
+    printf 'doctor: %s did not answer in %s s; doctor stopped it (a process it started may still finish on its own)\n' "$_dr_l" "$_dr_s" 2>/dev/null >&9 || :   # MUT-NETFD9
+    rm -rf "$_dr_d" 2>/dev/null || :
+    return 124
+  fi
+  case "$_dr_rc" in 124|125) _dr_rc=123 ;; esac
+  case "$_dr_m" in
+    merged)
+      cat "$_dr_d/o" || :
+      ;;
+    split)
+      [ "$_dr_rc" -ne 0 ] || cat "$_dr_d/o" || :
+      cat "$_dr_d/e" >&2 || :
+      ;;
+    out)
+      [ "$_dr_rc" -ne 0 ] || cat "$_dr_d/o" || :
+      ;;
+  esac
+  rm -rf "$_dr_d" 2>/dev/null || :
+  return "$_dr_rc"
+}
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════
 # forge identity. Posture and act sheet: docs/operations/separation-of-duties.md §Forge identity and
@@ -2130,12 +2769,22 @@ _fg_enabled() {  # a real run always reads; under --selftest-e2e only when the s
   [ "$SEAMS" -eq 0 ] || [ -n "$DOCTOR_FORGE_CMD" ]
 }
 _fg_gh() {
+  # SWAS-1100: the label is fixed text chosen here from an allowlist of the endpoint; it holds no owner, repo, branch or URL value.
+  case "$2" in
+    user) _fgg_l='forge: gh api user' ;;
+    -i) if [ "${3:-}" = user ]; then _fgg_l='forge: gh api user'; else _fgg_l='forge: gh api'; fi ;;
+    repos/*/branches/*/protection) _fgg_l='forge: gh api repos/<owner>/<repo>/branches/<branch>/protection' ;;
+    repos/*/*/*) _fgg_l='forge: gh api' ;;
+    repos/*) _fgg_l='forge: gh api repos/<owner>/<repo>' ;;
+    *) _fgg_l='forge: gh api' ;;
+  esac
   if [ "$SEAMS" -eq 1 ]; then
     # shellcheck disable=SC2086  # deliberate word-split of the seam command, like the other DOCTOR_*_CMD seams
-    $DOCTOR_FORGE_CMD "$@"
+    _fgg_rc=0; _dr_bounded "$DR_T_NET" "$_fgg_l" split $DOCTOR_FORGE_CMD "$@" || _fgg_rc=$?   # MUT-GHBOUND
   else
-    gh "$@"
+    _fgg_rc=0; _dr_bounded "$DR_T_NET" "$_fgg_l" split gh "$@" || _fgg_rc=$?
   fi
+  return "$_fgg_rc"
 }
 _fg_origin() {
   if [ "$SEAMS" -eq 1 ]; then printf '%s' "$DOCTOR_FORGE_ORIGIN"; else git remote get-url origin 2>/dev/null || true; fi
@@ -2218,7 +2867,7 @@ _fg_gate_type() {
 #   nogh        gh is not installed                   ci       gh api user answered 403 (CI's GITHUB_TOKEN cannot read its identity)
 #   unauth      gh api user failed another way        unreadable  the login is known but its permission on the repo is not
 _fg_identity() {
-  FG_STATE=''; FG_LOGIN=''; FG_TYPE=''; FG_LEVEL=''; FG_HOST=''; FG_OWNER=''; FG_REPO=''; FG_SSH=0; FG_HTTPS=0
+  FG_STATE=''; FG_LOGIN=''; FG_TYPE=''; FG_LEVEL=''; FG_HOST=''; FG_OWNER=''; FG_REPO=''; FG_SSH=0; FG_HTTPS=0; FG_AOWNER=''; FG_ATYPE=''
   _fi_url=$(_fg_origin)
   if [ -z "$_fi_url" ]; then FG_STATE=noorigin; return 0; fi
   if ! _fg_parse "$_fi_url"; then FG_STATE=nohost; FG_HOST='an unrecognised origin'; return 0; fi
@@ -2241,7 +2890,12 @@ _FG_PUSH_EOF
   FG_HOST=$_fi_fh; FG_OWNER=$_fi_fo; FG_REPO=$_fi_fr; FG_SSH=$_fi_fs; FG_HTTPS=$_fi_fx
   if [ "$SEAMS" -eq 0 ] && ! command -v gh >/dev/null 2>&1; then FG_STATE=nogh; return 0; fi
   # SWAS-945: the probe, once, before the first gh read (a real run only: under the seam _fg_gh runs a fixture command, not gh)
+  if [ "$SEAMS" -eq 0 ] && [ "${PROGRESS:-0}" -eq 1 ] && [ "$AS_SET" -eq 0 ] && [ -z "${SSL_CERT_FILE:-}" ] && [ -z "${SSL_CERT_DIR:-}" ] && [ "$(uname -s 2>/dev/null || :)" = Darwin ]; then
+    printf 'doctor [%d/%d]   gh TLS probe (gh api rate_limit, macOS only; not bounded yet)\n' "$PG_K" "$PG_N" >&2
+  fi
+  exec 9>&-
   if [ "$SEAMS" -eq 0 ] && command -v kit_gh_tls_pin >/dev/null 2>&1; then kit_gh_tls_pin; fi
+  exec 9>&2
   # L5: a failed mktemp must not abort the default doctor (set -e): it is an unreadable identity, like any other read failure
   _fi_d=$(mktemp -d 2>/dev/null) || { FG_STATE=unauth; return 0; }
   _fi_rc=0; _fi_out=$(_fg_gh api user --jq '.login,.type' 2>"$_fi_d/err") || _fi_rc=$?
@@ -2251,9 +2905,13 @@ _FG_PUSH_EOF
   fi
   FG_LOGIN=$(_fg_gate_login "$(printf '%s\n' "$_fi_out" | sed -n '1p')")
   FG_TYPE=$(_fg_gate_type "$(printf '%s\n' "$_fi_out" | sed -n '2p')")
-  _fi_rc=0; _fi_perm=$(_fg_gh api "repos/$FG_OWNER/$FG_REPO" --jq .permissions 2>/dev/null) || _fi_rc=$?
+  # SWAS-1084 A1: the SAME read, widened (no new call) to the owner the forge holds (never FG_OWNER, which is the URL's): line 1 the
+  # permissions (compact), line 2 the owner's login, line 3 its type. tojson keeps the permissions to one line whatever gh prints.
+  _fi_rc=0; _fi_perm=$(_fg_gh api "repos/$FG_OWNER/$FG_REPO" --jq '(.permissions|tojson),.owner.login,.owner.type' 2>/dev/null) || _fi_rc=$?
   rm -rf "$_fi_d"
-  _fi_p=$(printf '%s' "$_fi_perm" | tr -d ' \n\r')
+  _fi_ol=$(printf '%s\n' "$_fi_perm" | sed -n '2p'); _fi_ot=$(printf '%s\n' "$_fi_perm" | sed -n '3p')
+  if [ -n "$_fi_ol" ]; then FG_AOWNER=$(_fg_gate_login "$_fi_ol"); FG_ATYPE=$(_fg_gate_type "$_fi_ot"); fi
+  _fi_p=$(printf '%s\n' "$_fi_perm" | sed -n '1p' | tr -d ' \n\r')
   FG_STATE=unreadable
   [ "$_fi_rc" -eq 0 ] || return 0
   # the keys the seat verified: admin, maintain, pull, push, triage. A response without admin AND push is unreadable (fail-closed).
@@ -2278,6 +2936,12 @@ _fg_seat_declared() {
   [ -r "$DOCTOR_FORGE_SEATCONF" ] || return 0
   _fs_n=$(sed -n 's/^SEAT=//p' "$DOCTOR_FORGE_SEATCONF" 2>/dev/null | grep -c '' || true)
   [ "${_fs_n:-0}" -gt 0 ]
+}
+# _fg_owner_is_login: A1 (SWAS-1084). True when the owner the forge API answered is a User whose login is the session's, compared
+# case-insensitively (logins are case-insensitive on the forge). It names a CAUSE only; no exit code reads it.
+_fg_owner_is_login() {
+  [ "$FG_ATYPE" = User ] && [ -n "$FG_AOWNER" ] && [ "$FG_AOWNER" != '?' ] || return 1
+  [ "$(printf '%s' "$FG_AOWNER" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$FG_LOGIN" | tr '[:upper:]' '[:lower:]')" ]   # MUT-OWNERCMP
 }
 # _fg_line [agent]: the identity line for the current FG_STATE. Under --as agent (the explicit gate) an admin or maintain login
 # always reads HOLDS ADMIN; in the default run it does so only where a ratification seat is declared, else it is an INFO line.
@@ -2369,8 +3033,15 @@ _fg_rel_blob() {  # <tip> <path>: the blob (regular files only); rc 0 printed | 
   GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 git cat-file blob "$_fb_o" 2>/dev/null
 }
 _fg_lsr() {  # <--symref or empty> <url> <ref>: the ONE network read of the merge-relationship lines. From `/` (no repository, so this checkout's config does not apply), -- before the url (a value is never an option), nothing printed on stderr
-  # shellcheck disable=SC2086  # $1 is one flag or nothing
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git -C / -c protocol.ext.allow=never -c protocol.file.allow=never ls-remote $1 -- "$2" "$3" 2>/dev/null   # MUT-RELOUT
+  if [ "$SEAMS" -eq 1 ]; then
+    # shellcheck disable=SC2086  # $1 is one flag or nothing; the seam command is word-split like the other DOCTOR_*_CMD seams
+    _fl_rc=0; _dr_bounded "$DR_T_NET" "merge relationship: git ls-remote to origin" out $DOCTOR_FORGE_LSR_CMD $1 -- "$2" "$3" 2>/dev/null || _fl_rc=$?   # MUT-LSRBOUND
+  else
+    # shellcheck disable=SC2086  # $1 is one flag or nothing
+    _fl_rc=0; _dr_bounded "$DR_T_NET" "merge relationship: git ls-remote to origin" out env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git -C / -c protocol.ext.allow=never -c protocol.file.allow=never ls-remote $1 -- "$2" "$3" 2>/dev/null || _fl_rc=$?   # MUT-RELOUT
+  fi
+  [ "$_fl_rc" -ne 124 ] || printf '' > "$_rr_d/timeout" 2>/dev/null || :
+  return "$_fl_rc"
 }
 _fg_origin_url() {  # <absolute checkout root>: remote.origin.url as git 2.48.1 reads it, from ./.git/config alone (gp_cfgread's form in preflight.sh); other gits can differ (errata E3). An empty value resets the list there (url=a, url=, url=b: git 2.48.1 uses b), so awk restarts at an empty line and keeps the first value after it
   ( cd / && env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 git -c core.fsmonitor=false -c core.hooksPath=/dev/null config --no-includes --file "$1/.git/config" --get-all remote.origin.url 2>/dev/null ) | awk '$0 == "" { have = 0; first = ""; next } !have { first = $0; have = 1 } END { print first }'
@@ -2384,20 +3055,28 @@ _fg_rel_skipwhy() {  # sets FG_REL_WHY: the cause of the skip, for the one row t
 }
 _fg_rel_read() {
   FG_REL_READ=0; FG_REL_WHY=net; FG_REL_DIAL=undeclared; FG_REL_GOV=undeclared; _rr_govbad=0
-  if [ "$SEAMS" -eq 1 ]; then
+  if [ "$SEAMS" -eq 1 ] && [ -z "$DOCTOR_FORGE_LSR_CMD" ]; then
     [ -n "$DOCTOR_FORGE_DIALS$DOCTOR_FORGE_GOV" ] || return 0
     _rr_dial=''; _rr_gov=''
     [ -z "$DOCTOR_FORGE_DIALS" ] || _rr_dial=$(cat "$DOCTOR_FORGE_DIALS" 2>/dev/null || true)
     [ -z "$DOCTOR_FORGE_GOV" ] || _rr_gov=$(cat "$DOCTOR_FORGE_GOV" 2>/dev/null || true)
   else
-    # SWAS-680: no network read while the checkout-git row has a finding or could not clear the checkout (`_git_skip` is set by section 3, under --quick too).
-    if [ "${_git_skip:-1}" != 0 ]; then FG_REL_READ=2; _fg_rel_skipwhy; return 0; fi   # MUT-RELSKIP
-    # Then the question goes to origin from outside any repository, so this checkout's own config does not apply to it. That authenticates nothing: a global rule or an edited kit-base can still forge the answer.
-    _rr_url=$(_fg_origin_url "$(pwd)")
-    [ -n "$_rr_url" ] || { FG_REL_WHY=net; return 0; }
-    _rr_kind=$(sh scripts/preflight.sh --url-kind "$_rr_url" 2>/dev/null) || _rr_kind=''
-    [ "$_rr_kind" = remote ] || { FG_REL_WHY=form; return 0; }
+    if [ "$SEAMS" -eq 1 ]; then
+      # SWAS-1100: under the LSR seam the network path runs on the seam's origin; the skip, empty-URL and --url-kind tests have their own cells.
+      _rr_url=$DOCTOR_FORGE_ORIGIN
+    else
+      # SWAS-680: no network read while the checkout-git row has a finding or could not clear the checkout (`_git_skip` is set by section 3, under --quick too).
+      if [ "${_git_skip:-1}" != 0 ]; then FG_REL_READ=2; _fg_rel_skipwhy; return 0; fi   # MUT-RELSKIP
+      # Then the question goes to origin from outside any repository, so this checkout's own config does not apply to it. That authenticates nothing: a global rule or an edited kit-base can still forge the answer.
+      _rr_url=$(_fg_origin_url "$(pwd)")
+      [ -n "$_rr_url" ] || { FG_REL_WHY=net; return 0; }
+      _rr_kind=$(sh scripts/preflight.sh --url-kind "$_rr_url" 2>/dev/null) || _rr_kind=''
+      [ "$_rr_kind" = remote ] || { FG_REL_WHY=form; return 0; }
+    fi
+    # SWAS-1100: a scratch directory for the timeout marker; the two reads run in subshells, so a variable set there would be lost.
+    _rr_d=$(mktemp -d 2>/dev/null) || { FG_REL_WHY=net; return 0; }
     _rr_hd=$(_fg_lsr --symref "$_rr_url" HEAD | awk '$1 == "ref:" && $3 == "HEAD" { print $2; exit }' || true)
+    if [ -f "$_rr_d/timeout" ]; then rm -rf "$_rr_d" 2>/dev/null || :; FG_REL_WHY=timeout; return 0; fi   # MUT-LSRSKIP
     case "$_rr_hd" in
       refs/heads/?*) ;;
       *) _rr_hd=refs/heads/main ;;
@@ -2406,6 +3085,8 @@ _fg_rel_read() {
       *[!A-Za-z0-9._/-]*) _rr_hd=refs/heads/main ;;
     esac
     _rr_tip=$(_fg_lsr '' "$_rr_url" "$_rr_hd" | awk -v r="$_rr_hd" '$2 == r { s = $1; n++ } END { if (n == 1) print s }' || true)
+    if [ -f "$_rr_d/timeout" ]; then rm -rf "$_rr_d" 2>/dev/null || :; FG_REL_WHY=timeout; return 0; fi
+    rm -rf "$_rr_d" 2>/dev/null || :
     [ -n "$_rr_tip" ] || { FG_REL_WHY=net; return 0; }
     GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 git cat-file -e "${_rr_tip}^{commit}" 2>/dev/null || { FG_REL_WHY=tip; return 0; }
     # Regular files only, and no replace refs (the verbs' pv_rel_blob): a symlinked .kit or dials.conf is NOT read, so doctor never
@@ -2471,6 +3152,7 @@ _fg_rel_why_line() {  # the one INFO row for a read that did not happen (FG_REL_
     2:status) printf 'merge relationship: not read - git status failed in this checkout (see the git row above). %s Fix what git reports, or read .kit/dials.conf on your forge\n' "$_rw_end" ;;
     0:tip) printf "merge relationship: unknown - could not read .kit/dials.conf at origin's tip here (git fetch origin, if the tip is not fetched). The verbs read it themselves, and read team when they can't\n" ;;
     0:form) printf "merge relationship: unknown - origin is not a network URL (https or ssh), so doctor did not read it. The verbs read it themselves, and read team when they can't\n" ;;
+    0:timeout) printf "merge relationship: unknown - origin did not answer in %s s (git ls-remote), so doctor stopped the read. The verbs read it themselves, and read team when they can't\n" "$DR_T_NET" ;;
     *) printf "merge relationship: unknown - could not read origin's default branch (offline, no access, or a network setting kept only in this checkout, which this read does not use). The verbs read it themselves, and read team when they can't\n" ;;
   esac
 }
@@ -2578,7 +3260,9 @@ _fg_agent() {
     unreadable) echo "agent identity: FAIL — the permission on $FG_OWNER/$FG_REPO is unreadable (fail-closed)"; return 1 ;;
   esac
   case "$FG_LEVEL" in
-    admin) echo "agent identity: FAIL — $FG_LOGIN holds admin on $FG_OWNER/$FG_REPO; agent sessions must run as the push-only machine user (docs/operations/forge-identity-switch.md)"; return 1 ;;
+    admin) echo "agent identity: FAIL — $FG_LOGIN holds admin on $FG_OWNER/$FG_REPO; agent sessions must run as the push-only machine user (docs/operations/forge-identity-switch.md)"
+      if _fg_owner_is_login; then echo "agent identity: CAUSE — $FG_LOGIN owns $FG_OWNER/$FG_REPO: an agent session must not run as the repository's owner. Create the repository under the human account (or transfer it) and invite the agent with push only (docs/operations/forge-identity-switch.md)"; fi
+      return 1 ;;
     maintain) echo "agent identity: FAIL — $FG_LOGIN holds maintain on $FG_OWNER/$FG_REPO; agent sessions must run as the push-only machine user (docs/operations/forge-identity-switch.md)"; return 1 ;;
     push) ;;
     *) echo "agent identity: FAIL — $FG_LOGIN holds only $FG_LEVEL on $FG_OWNER/$FG_REPO, so a lane cannot push"; return 1 ;;
@@ -2588,6 +3272,7 @@ _fg_agent() {
   return 0
 }
 if [ "$AS_SET" -eq 1 ]; then
+  exec 9>&2
   _fg_rc=0; _fg_agent || _fg_rc=$?
   exit "$_fg_rc"
 fi
@@ -2637,6 +3322,7 @@ _why_claims() {
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════
 PROGRESS=0
 [ "$SEAMS" -ne 0 ] || PROGRESS=1
+[ -z "$DOCTOR_PG_FORCE" ] || PROGRESS=1
 PG_K=0
 PG_N=0
 PG_T0=0
@@ -2684,11 +3370,11 @@ _pg_announce() {  # the upfront estimate: a dated sentence, never computed (doct
   _pg_count
   [ "$PROGRESS" -eq 1 ] || return 0
   if [ "$QUICK" -eq 1 ]; then
-    echo "doctor: --quick: $PG_N steps; estimate under 1 min (plus up to about 20 s of bounded tracker reads); conformance and claims are NOT run." >&2
+    echo "doctor: --quick: $PG_N steps; estimate under 1 min when the network answers (every other network read is bounded: about 100 s in all if none answers, tracker reads included; macOS's gh TLS probe is not bounded yet); conformance and claims are NOT run." >&2
   elif _pg_kit_tree; then
-    echo "doctor: $PG_N steps; estimate 55-95 min on the kit's own tree (an estimate from the 2026-10-15 measurements: the guard battery alone measured 30 min and the claims registry runs it again). Use --quick for the advisory lines in under a minute." >&2
+    echo "doctor: $PG_N steps; estimate 55-95 min on the kit's own tree (an estimate from the 2026-10-15 measurements: the guard battery alone measured 30 min and the claims registry runs it again). Use --quick for the advisory lines in seconds when the network answers. Under an agent's command timeout, run doctor with the harness's own background mode, which keeps the output (the progress lines are on stderr), and read that output when the run ends; a person in a terminal sends stdout and stderr to a new file made by mktemp outside the repository (make it first with mktemp \"\${TMPDIR:-/tmp}/doctor.XXXXXX\", then redirect to the path it printed) and reads that file. --quick is never a pass, so the full run is still owed." >&2
   else
-    echo "doctor: $PG_N steps; estimate 25-50 min on an adopter tree (an estimate from the 2026-10-14 field run; the guard battery alone measured 30 min). Use --quick for the advisory lines in under a minute." >&2
+    echo "doctor: $PG_N steps; estimate 25-50 min on an adopter tree (an estimate from the 2026-10-14 field run; the guard battery alone measured 30 min). Use --quick for the advisory lines in seconds when the network answers. Under an agent's command timeout, run doctor with the harness's own background mode, which keeps the output (the progress lines are on stderr), and read that output when the run ends; a person in a terminal sends stdout and stderr to a new file made by mktemp outside the repository (make it first with mktemp \"\${TMPDIR:-/tmp}/doctor.XXXXXX\", then redirect to the path it printed) and reads that file. --quick is never a pass, so the full run is still owed." >&2
   fi
 }
 _pg_finish() {
@@ -2707,6 +3393,7 @@ _pg_rows() {
       *) continue ;;
     esac
     _pr_i=$((_pr_i + 1))
+    { printf '%s %s\n' "$_pr_i" "$(date +%s)" > "$_pv_tk/n" && mv -f "$_pv_tk/n" "$_pv_tk/s"; } 2>/dev/null || :   # MUT-PGTKSTATE
     [ "$PROGRESS" -eq 1 ] || continue
     _pr_r=${_pr_l#*] }
     _pr_r=${_pr_r#"${_pr_r%%[! ]*}"}
@@ -2714,23 +3401,63 @@ _pg_rows() {
     printf 'doctor [%d/%d]   row %d/%s %s %s (%s)\n' "$PG_K" "$PG_N" "$_pr_i" "$_pr_tot" "${_pr_r%% *}" "${_pr_r##* }" "$_pr_took" >&2
   done
 }
+# _pg_tick <verify dir> <row total>: the heartbeat, run in the background by _pg_verify with stdout on /dev/null. Each tick it reads the
+# state file s ("<rows done> <epoch>") and, when the current row has run for a whole tick, prints one line to stderr. It never
+# removes anything: the live parent owns the verify directory (an exited parent only ends the ticker).
+_pg_tick() {
+  set +e
+  _pt_d=$1; _pt_t=$2; _pt_n=0; _pt_sl=''
+  trap '[ -z "$_pt_sl" ] || kill "$_pt_sl" 2>/dev/null || :; exit 0' TERM
+  while :; do
+    # shellcheck disable=SC2217  # the background sleep is detached from every inherited descriptor on purpose, stdin included
+    sleep "$PG_TICK" </dev/null >/dev/null 2>&1 &
+    _pt_sl=$!
+    wait "$_pt_sl" || :
+    _pt_n=$((_pt_n + 1))
+    [ "$_pt_n" -le 360 ] || exit 0
+    kill -0 $$ 2>/dev/null || exit 0
+    _pt_done=''; _pt_ep=''
+    read -r _pt_done _pt_ep 2>/dev/null < "$_pt_d/s" || :
+    case "$_pt_done" in ''|*[!0-9]*) continue ;; esac
+    case "$_pt_ep" in ''|*[!0-9]*) continue ;; esac
+    [ "$_pt_done" -lt "$_pt_t" ] || continue
+    _pt_now=$(date +%s)
+    [ "$((_pt_now - _pt_ep))" -ge "$PG_TICK" ] || continue
+    _pt_name=$(printf '%s\n' "$_pv_names" | sed -n "$((_pt_done + 1))p")
+    _pt_rowt=$(_pg_fmt "$((_pt_now - _pt_ep))")
+    _pt_stept=$(_pg_fmt "$((_pt_now - PG_T0))")
+    printf 'doctor [%d/%d]   still running row %d/%s %s (%s; step %s)\n' "$PG_K" "$PG_N" "$((_pt_done + 1))" "$_pt_t" "$_pt_name" "$_pt_rowt" "$_pt_stept" >&2
+  done
+}
 # _pg_verify [args]: run conformance/verify.sh, stream its rows to _pg_rows, and set _vrc (its exit status) and _vout (its output).
 # POSIX sh has no pipefail, so the exit status leaves the pipeline through a STATUS FILE. FAIL-CLOSED: a status file that is missing,
 # empty or not a number (the run was interrupted, the child was killed, the write failed) is _vrc=1, never 0. The rows only ever
 # decide what is printed to stderr, never the verdict.
 _pg_verify() {
+  _pv_tkp=''
   _pv_kf=conformance/verify-kitself.rows; [ -f "$_pv_kf" ] || _pv_kf=""   # the kit-self rows file (SWAS-607) runs last; its rows are part of T
   _pv_tot=$(cat conformance/verify.sh ${_pv_kf:+"$_pv_kf"} 2>/dev/null | grep -c '^check ') || _pv_tot=0
-  _pv_st=$(mktemp "${TMPDIR:-/tmp}/doctor-vstatus.XXXXXX") || { _vrc=1; _vout=''; return 0; }
-  _pv_out=$(mktemp "${TMPDIR:-/tmp}/doctor-vout.XXXXXX") || { rm -f "$_pv_st"; _vrc=1; _vout=''; return 0; }
-  trap 'rm -f "$_pv_st" "$_pv_out"' EXIT
+  _pv_tk=$(mktemp -d "${TMPDIR:-/tmp}/doctor-verify.XXXXXX") || { _vrc=1; _vout=''; return 0; }
+  [ -n "$_pv_tk" ] || { _vrc=1; _vout=''; return 0; }
+  _pv_st="$_pv_tk/status"
+  _pv_out="$_pv_tk/out"
+  _pv_names=$(cat conformance/verify.sh ${_pv_kf:+"$_pv_kf"} 2>/dev/null | awk '/^check / { print $3 }') || _pv_names=''
+  trap '[ -z "$_pv_tkp" ] || kill "$_pv_tkp" 2>/dev/null || :; [ -z "$_pv_tk" ] || rm -rf "$_pv_tk" 2>/dev/null || :' EXIT
+  trap 'exit 129' HUP
   trap 'exit 130' INT
+  trap 'exit 131' QUIT
   trap 'exit 143' TERM
+  { printf '0 %s\n' "$(date +%s)" > "$_pv_tk/s"; } 2>/dev/null || :
+  if [ "$PROGRESS" -eq 1 ]; then
+    _pg_tick "$_pv_tk" "$_pv_tot" </dev/null >/dev/null 9>&- &
+    _pv_tkp=$!
+  fi
   {
     if sh conformance/verify.sh "$@" 2>&1; then _pv_r=0; else _pv_r=$?; fi
     echo "$_pv_r" > "$_pv_st"
   } | _pg_rows "$_pv_tot" "$_pv_out" || true
-  trap - EXIT INT TERM
+  [ -z "$_pv_tkp" ] || kill "$_pv_tkp" 2>/dev/null || :
+  _pv_tkp=''
   _pv_raw=$(cat "$_pv_st" 2>/dev/null) || _pv_raw=''
   case "$_pv_raw" in
     ''|*[!0-9]*) _vrc=1 ;;
@@ -2738,7 +3465,9 @@ _pg_verify() {
   esac
   _vout=$(cat "$_pv_out" 2>/dev/null) || _vout=''
   _pv_seen=$(printf '%s\n' "$_vout" | grep -c -e '^  \[control\] ' -e '^  \[doc\] ') || _pv_seen=0
-  rm -f "$_pv_st" "$_pv_out"
+  rm -rf "$_pv_tk" 2>/dev/null || :
+  _pv_tk=''
+  trap - EXIT HUP INT QUIT TERM
 }
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -3198,6 +3927,17 @@ else
   _git_notes="${_git_notes}clean; "
 fi
 
+# SWAS-1042: a main checkout whose live guard (.claude/hooks, hooks/pre-push) lags origin's default branch is told so here, relative to the last `git fetch` (a land never moves the tracking ref).
+# It reads the one line `preflight --hooks-lag-only` prints (captured, never shown raw), only behind the git-plants gate; advisory, so it never moves the exit.
+_git_hl=""
+if [ "$_git_skip" = 0 ] && [ -f scripts/preflight.sh ]; then   # MUT-DOCHLGATE
+  _git_hl=$(sh scripts/preflight.sh --hooks-lag-only 2>/dev/null | grep -E '^  warn hooks: ' | head -n 1) || _git_hl=""   # MUT-DOCHL
+fi
+if [ -n "$_git_hl" ]; then
+  _git_notes="${_git_notes}WARN: ${_git_hl#  warn hooks: }; "
+  _git_warn=1
+fi
+
 # SWAS-223: the tag is the kit's release tag, so an adopter tree (no kit marker) neither checks it nor ends the row on a dangling "; ".
 if ! _pg_kit_tree; then   # MUT-DOCTAGGATE2
   _git_notes=${_git_notes%; }
@@ -3229,14 +3969,28 @@ _pg_end
 # N/A prints its REASON (the check's own first line). A silent skip would be indistinguishable from a
 # check that quietly did nothing — which is the exact failure this dimension exists to kill.
 _pg_begin "kit-update (conformance/kit-current.sh; one bounded network read)"
+exec 9>&2
+_kc_cmd=''
 if [ -n "$DOCTOR_KITCURRENT_CMD" ]; then
-  if _kout=$($DOCTOR_KITCURRENT_CMD 2>&1); then _krc=0; else _krc=$?; fi
+  _kc_cmd=$DOCTOR_KITCURRENT_CMD
 elif [ -f "conformance/kit-current.sh" ]; then
-  if _kout=$(sh conformance/kit-current.sh 2>&1); then _krc=0; else _krc=$?; fi
+  _kc_cmd='sh conformance/kit-current.sh'
+fi
+if [ -n "$_kc_cmd" ]; then
+  # SWAS-1100: one bounded call for both arms; 124 (stopped) and 125 (not run) become the UNVERIFIED state (rc 2), never BEHIND.
+  if _kout=$(_dr_bounded "$DR_T_KIT" "kit-update: git ls-remote --tags to the kit's release source" merged $_kc_cmd); then _krc=0; else _krc=$?; fi   # MUT-KCBOUND
+  if [ "$_krc" -eq 124 ]; then
+    _krc=2
+    _kout="kit-current: UNVERIFIED — the kit's release source did not answer in $DR_T_KIT s (git ls-remote --tags); doctor stopped the read. Staleness is UNKNOWN, not assumed current."
+  elif [ "$_krc" -eq 125 ]; then
+    _krc=2
+    _kout="kit-current: UNVERIFIED — doctor could not run the read of the kit's release source (doctor's stderr says why). Staleness is UNKNOWN, not assumed current."
+  fi
 else
   _kout="kit-current: N/A — conformance/kit-current.sh is not present in this tree."
   _krc=3
 fi
+exec 9>&-
 _pg_end
 # The check's own first line IS the note — doctor never re-states its verdict in its own words (that
 # would be a second source of truth about staleness, free to drift from the check that computed it).
@@ -3439,6 +4193,7 @@ fi
 # it is silent unless the seam names a stand-in, and then also prints whether it counted a warn (the Overall line cannot say,
 # because the git dimension warns on a dirty tree).
 if _fg_enabled; then
+  exec 9>&2
   _pg_begin "forge identity (read-only forge reads)"
   _fg_identity
   _fg_line
@@ -3456,6 +4211,7 @@ if _fg_enabled; then
   _fg_w=$((_fg_w+FG_PROT_WARN))
   warns=$((warns+_fg_w))
   [ "$SEAMS" -eq 0 ] || echo "SELFTEST forge warn counted: $_fg_w"
+  exec 9>&-
   _pg_end
 fi
 

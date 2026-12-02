@@ -787,7 +787,7 @@ selftest() {
       printf '{"name":"%s","conclusion":"%s"}\n' "$_lj" "$_lgc"
     done > "$_lgd/evjobs"
     printf '{"name":"conformance","conclusion":"success"}\n' >> "$_lgd/evjobs"
-    printf '{"name":"a1-premise","conclusion":"success"}\n{"name":"a1-premise-full","conclusion":"success"}\n' >> "$_lgd/evjobs"
+    printf '{"name":"a1-premise","conclusion":"success"}\n{"name":"a1-premise-full","conclusion":"success"}\n{"name":"plant-proof","conclusion":"success"}\n{"name":"shape-c-proof","conclusion":"success"}\n{"name":"aa-undef-proof","conclusion":"success"}\n' >> "$_lgd/evjobs"
     [ "$_lgk" = nogate ] || printf '{"name":"gate","conclusion":"success"}\n' >> "$_lgd/evjobs"
     {
       printf '#!/bin/sh\ncase "$*" in\n'
@@ -798,8 +798,25 @@ selftest() {
       # LGH_NOREV=1 (SWAS-207b): the ONE-ACCOUNT forge — the reviews call answers NOTHING, so no approval can be derived
       if [ -n "${LGH_NOREV:-}" ]; then printf '  */reviews*) : ;;\n'
       else printf '  */reviews*) printf "APPROVED\\t%%s\\t%%s\\tUser\\n" "%s" "%s" ;;\n' "$1" "$2"; fi
+      # SWAS-1084 V1: the session-login and repository-owner reads. The DEFAULT is a session that is not the owner (a non-owner User), so every
+      # cell above this one is unaffected. LGH_V1 shapes it: session (the owner IS the session, in another case), org (an Organisation owner),
+      # inst403 (the installation-token answer on `user`), rl403 (any other 403 on `user`), readfail (the owner read fails).
+      case "${LGH_V1:-}" in
+        inst403) printf '  "api user"*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;\n' ;;
+        rl403) printf '  "api user"*) echo "gh: You have exceeded a secondary rate limit (HTTP 403)" >&2; exit 1 ;;\n' ;;
+        noise) printf '  "api user"*) echo "warning: a new release of gh is available" >&2; echo "v1-session" ;;\n' ;;   # a login on stdout, a warning on stderr
+        nlogin) printf '  "api user"*) printf "v1-session\\nv1-other\\n" ;;\n' ;;   # two lines on stdout
+        longlogin) printf '  "api user"*) echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;\n' ;;   # 40 bytes
+        nulllogin) printf '  "api user"*) echo "null" ;;\n' ;;   # what jq prints for an absent .login
+        *) printf '  "api user"*) echo "v1-session" ;;\n' ;;
+      esac
+      _lgv1o="v1-human"; _lgv1t="User"
+      case "${LGH_V1:-}" in session|noise) _lgv1o="V1-Session" ;; org) _lgv1t="Organization" ;; typeunk) _lgv1t="" ;; esac
+      if [ "${LGH_V1:-}" = readfail ]; then printf '  "api repos/{owner}/{repo} "*) exit 1 ;;\n'
+      else printf '  "api repos/{owner}/{repo} "*) printf "%%s\\n" "%s" "%s" ;;\n' "$_lgv1o" "$_lgv1t"; fi
       # SWAS-1031: `land --update-behind` asks the forge to update the PR branch; the stub records the call's arguments (appended, so a cell can count calls)
       printf '  *update-branch*) printf "%%s\\n" "$*" >> "%s" ;;\n' "$D/gh-upd.args"
+      printf '  *"pr merge"*) printf "%%s\\n" "$*" >> "%s" ;;\n' "$D/gh-merge.args"
       printf '  *) printf "AuthorLogin\\n" ;;\nesac\n'
     } > "$_lgd/gh"
     chmod +x "$_lgd/gh"
@@ -809,12 +826,16 @@ selftest() {
   # Runs in $LOA with PROMOTION_NOTES_REF=$LR2 so nothing here can touch the real ledger. A
   # `branch/<name>` scope is only a unique leg label here: the forge derivation needs a PR scope, so it
   # is sent as `PR #77` (the shim above answers for any PR number).
+  # LLAND_RAW=1 passes <merge-cmd> to `land` unchanged; unset (or any other value) appends the pin token
+  # ` --match-head-commit <approved-sha>` to it, as a caller of `land` is now expected to supply. An empty <merge-cmd> is passed through as
+  # empty (land's default merge), with no pin appended.
   lland() {
     _lmc="$1"; _lasha="$2"; _lcls="$3"; _lscope="$4"; shift 4
     case "$_lscope" in branch/?*) _lscope="PR #77" ;; esac
+    if [ "${LLAND_RAW:-}" = 1 ] || [ -z "$_lmc" ]; then _lmcp="$_lmc"; else _lmcp="$_lmc --match-head-commit $_lasha"; fi
     _lghd="$(lgh "$_lasha" "solo maintainer")"
     if _ld_out="$( cd "$LOA" && PATH="$_lghd:$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" land \
-          --ref 77 --merge-cmd "$_lmc" --approved-sha "$_lasha" --approved-by "solo maintainer" \
+          --ref 77 --merge-cmd "$_lmcp" --approved-sha "$_lasha" --approved-by "solo maintainer" \
           --go-by "the owner" --gate release-candidate --rung rc --class "$_lcls" \
           --scope "$_lscope" --token "GO: land at $_lasha" "$@" 2>&1 )"; then _ldc=0; else _ldc=$?; fi
   }
@@ -858,15 +879,20 @@ selftest() {
   # C5: a hand-planted legacy `gate: promotion` note (the 218 in the ledger) is still READ by log and sync. The legacy note is a real record
   # rewritten in place, so its shape is whatever record writes today.
   mkorigin g948leg
+  # SWAS-1093: the approved commit is ONE commit made in A and not pushed (ahead of origin's main), never LOSHA, which IS origin's tip: a merge GO
+  # on the tip is labelled `order: recorded-after-merge`, and this cell plants and reads the plain shape. The rule is unchanged.
+  ( cd "$LOA" && printf 'ahead\n' >> f.txt && git add f.txt && git commit -qm ahead ) >/dev/null 2>&1 \
+    || { echo "FAIL: 948-C5: could not make the unpushed commit"; st=1; }
+  _g9ah="$(git -C "$LOA" rev-parse HEAD)"
   g9_rl() {
-    ( cd "$LOA" && PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" record --no-push --approved-sha "$LOSHA" --approved-by "solo maintainer" \
+    ( cd "$LOA" && PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" record --no-push --approved-sha "$_g9ah" --approved-by "solo maintainer" \
         --gate merge --rung integration --class control-plane --scope "PR #948" --token "GO: 948 legacy" >/dev/null 2>&1 )
   }
   g9_rl || { echo "FAIL: 948-C5: could not record the fixture note"; st=1; }
-  ( cd "$LOA" && git notes --ref="$LR2" show "$LOSHA" | sed 's/^gate: merge$/gate: promotion/' | git notes --ref="$LR2" add -f -F - "$LOSHA" ) >/dev/null 2>&1 \
+  ( cd "$LOA" && git notes --ref="$LR2" show "$_g9ah" | sed 's/^gate: merge$/gate: promotion/' | git notes --ref="$LR2" add -f -F - "$_g9ah" ) >/dev/null 2>&1 \
     || { echo "FAIL: 948-C5: could not plant the legacy note"; st=1; }
-  if git -C "$LOA" notes --ref="$LR2" show "$LOSHA" 2>/dev/null | grep -qx 'gate: promotion'; then :; else echo "FAIL: 948-C5: the planted note carries no 'gate: promotion' line (the cell would be vacuous)"; st=1; fi
-  if _g9lg="$( cd "$LOA" && PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" log 2>&1 )" && printf '%s' "$_g9lg" | grep -qF "$LOSHA"; then
+  if git -C "$LOA" notes --ref="$LR2" show "$_g9ah" 2>/dev/null | grep -qx 'gate: promotion'; then :; else echo "FAIL: 948-C5: the planted note carries no 'gate: promotion' line (the cell would be vacuous)"; st=1; fi
+  if _g9lg="$( cd "$LOA" && PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" log 2>&1 )" && printf '%s' "$_g9lg" | grep -qF "$_g9ah"; then
     echo "PASS: 948-C5: log still reads a planted 'gate: promotion' note"
   else echo "FAIL: 948-C5: log did not list the planted legacy note; out=$_g9lg"; st=1; fi
   if _g9sy="$( cd "$LOA" && PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" sync --dry-run 2>&1 )" && ! printf '%s' "$_g9sy" | grep -qF "invalid --gate"; then
@@ -1230,7 +1256,7 @@ selftest() {
   # --go-by stays REQUIRED in solo (0d(i) is kept)
   mkorigin lsologoby; lsolo_base MERGE_RELATIONSHIP=solo
   rm -f "$LAND_MARK"
-  if _ld_out="$( cd "$LOA" && PATH="$(lgh "$LOSHA" "x"):$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" land --ref 77 --merge-cmd "$LAND_STUB" \
+  if _ld_out="$( cd "$LOA" && PATH="$(lgh "$LOSHA" "x"):$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" land --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $LOSHA" \
         --approved-sha "$LOSHA" --approved-by "solo maintainer" --gate release-candidate --rung rc \
         --class control-plane --scope "PR #77" --token "GO" 2>&1 )"; then _ldc=0; else _ldc=$?; fi
   lsolo_report "land SOLO NEGATIVE: no --go-by is still refused (0d(i) kept), nothing merged" refuse "--go-by"
@@ -1334,7 +1360,7 @@ Kit-Row: ROW-LANDWARN"
     git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
   LOSHA3="$(git -C "$LOA" rev-parse HEAD)"
   if _ld_out="$( cd "$LOA" && PATH="$(lgh "$LOSHA3" "solo maintainer"):$PATH" PROMOTION_NOTES_REF="$LR2" BOARD_CLAIM_REMOTE="$LO/no-such-remote.git" \
-        $VSH "$VERIFY" land --ref 77 --merge-cmd "$LAND_STUB" --approved-sha "$LOSHA3" \
+        $VSH "$VERIFY" land --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $LOSHA3" --approved-sha "$LOSHA3" \
         --approved-by "solo maintainer" --go-by "the owner" --gate release-candidate --rung rc \
         --class control-plane --scope "PR #77" --token "GO: land at $LOSHA3" 2>&1 )"; then _ldc=0; else _ldc=$?; fi
   if [ "$_ldc" = 0 ] && [ -f "$LAND_MARK" ] && printf '%s' "$_ld_out" | grep -q 'WARN' \
@@ -2039,7 +2065,7 @@ EOF
     _mgh="$(lgh "$MG_ASHA" "${MG_ABY:-solo maintainer}")"   # the authenticated non-author approval the CP bar needs
     if _ld_out="$( cd "$LOA/${MG_SUB:-}" && env -u KIT_RUNAWAY_SANDBOX -u RUNAWAY_TALLY -u RUNAWAY_BUDGET_CONFIG -u RUNAWAY_METERING_GATE \
           HOME="$MG_H" $MG_ENVX PATH="$_mgh:$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$MG_K/scripts/promotion-verify.sh" land \
-          --ref 77 --merge-cmd "$LAND_STUB" --approved-sha "$MG_ASHA" --approved-by "${MG_ABY:-solo maintainer}" \
+          --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $MG_ASHA" --approved-sha "$MG_ASHA" --approved-by "${MG_ABY:-solo maintainer}" \
           --go-by "the owner" --gate release-candidate --rung rc --class control-plane \
           --scope "PR #77" --token "GO: land mg" 2>&1 )"; then _ldc=0; else _ldc=$?; fi
   }
@@ -2272,7 +2298,7 @@ EOF
   fxl_land() {   # <repo dir> -> _ldc, _ld_out: a land of the repository's head through the adopter-layout gate COPY
     _fxsha="$(git -C "$1" rev-parse HEAD)"
     if _ld_out="$( cd "$1" && PATH="$(lgh "$_fxsha" "solo maintainer"):$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$FXAD/scripts/promotion-verify.sh" land \
-          --ref 77 --merge-cmd "$LAND_STUB" --approved-sha "$_fxsha" --approved-by "solo maintainer" --go-by "the owner" \
+          --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $_fxsha" --approved-sha "$_fxsha" --approved-by "solo maintainer" --go-by "the owner" \
           --gate release-candidate --rung rc --class control-plane --scope "PR #77" --token "GO: land at $_fxsha" 2>&1 )"; then _ldc=0; else _ldc=$?; fi
   }
   if [ "$(fx_facts "$FXAD")" = "0 0 0" ]; then echo "PASS: FXL-c: the layout facts are read at the gate checkout (an adopter-layout copy reads 0 0 0)"
@@ -3739,7 +3765,7 @@ EOF
   # (the earlier land section's cleanup removed $LAND_STUB with the land-* fixtures: recreate a stub)
   LAND_STUB="$LROOT/c2-stub"; printf '#!/bin/sh\ntouch %s\n' "'$LAND_MARK'" > "$LAND_STUB"; chmod +x "$LAND_STUB"
   _c2_path="$PATH"; PATH="$(lgh "$LOSHA" "solo maintainer"):$PATH"
-  lplant "$LOA" "refs/notes/kit-land-confirm-" land --ref 77 --merge-cmd "$LAND_STUB" --approved-sha "$LOSHA" --approved-by "solo maintainer" --go-by "the owner" --gate release-candidate --rung rc --class control-plane --scope "PR #77" --token "GO: land c2"
+  lplant "$LOA" "refs/notes/kit-land-confirm-" land --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $LOSHA" --approved-sha "$LOSHA" --approved-by "solo maintainer" --go-by "the owner" --gate release-candidate --rung rc --class control-plane --scope "PR #77" --token "GO: land c2"
   PATH="$_c2_path"; _wnr=""
   if [ "$LRC" != 0 ] && printf '%s' "$LOUT" | grep -qF "refs/notes/kit-land-confirm-$_wpid" && [ ! -f "$LAND_MARK" ] \
      && git -C "$LOA" rev-parse -q --verify "refs/notes/$LR2" >/dev/null && onote "$LOSHA"; then _lc=0; else _lc=1; fi
@@ -4004,6 +4030,95 @@ EOF
   _j323 CAPm _f_cap 's/^  if \[ -n "\${lbody:-}" \]; then _nw_kept=\$((_nw_kept + 1)); fi$/  :/' "not counting the land record writes a 65th record"
 
   # =====================================================================================
+  # SWAS-1042: after a land whose merged diff touches .claude/hooks or hooks/pre-push, land's LAST line is a `hooks:` line: the lag line preflight's --hooks-lag-only reports for the
+  # checkout land ran in (judged against origin's tip AFTER the land), else a generic line that claims nothing about the checkout. After any other land the last line is today's.
+  # Fixture: a clone on main holding .claude/hooks, hooks/pre-push and a copy of scripts/preflight.sh, pushed as origin's main; feat = the approved head (one commit on the base, or on an
+  # earlier guard commit already on origin); the merge stub fetches feat into the bare origin from inside it, the way a forge merge does, so it never touches the checkout's refs; only land's own post-merge --refmap= fetch can then reach the checkout's tracking ref, which the cell checks.
+  # =====================================================================================
+  _hl_fx() {   # <name> <guard|earlier|nopf> [onfeat] -> mkorigin + the fixture above; LOSHA = feat, LOHLB = the base, LOHLMERGE = the merge stub
+    mkorigin "$1"; rm -f "$LAND_MARK"
+    ( set -e; cd "$LOA"
+      git branch -M main
+      mkdir -p .claude/hooks scripts hooks; printf 'g0\n' > .claude/hooks/g; printf 'p0\n' > hooks/pre-push
+      if [ "$2" != nopf ]; then cp "$KITROOT/scripts/preflight.sh" scripts/preflight.sh; fi
+      git add -A; git commit -qm guard-base; git push -q origin HEAD:refs/heads/main; git fetch -q origin
+      git checkout -q -b feat
+      if [ "$2" = earlier ]; then
+        printf 'g1\n' > .claude/hooks/g; git commit -qam earlier-guard; git push -q "$LO/remote.git" HEAD:refs/heads/main
+        printf 'x\n' >> f.txt; git commit -qam feat-head
+      else
+        printf 'g1\n' > .claude/hooks/g; git commit -qam feat-guard
+      fi
+      if [ "${3:-}" != onfeat ]; then git checkout -q main; fi ) >/dev/null 2>&1
+    LOSHA="$(git -C "$LOA" rev-parse feat)"; LOHLB="$(git -C "$LOA" rev-parse main)"; LOHLMERGE="$LO/merge-stub"
+    printf '#!/bin/sh\ntouch %s\ngit --git-dir=%s fetch -q %s +refs/heads/feat:refs/heads/main\n' "'$LAND_MARK'" "'$LO/remote.git'" "'$LOA'" > "$LOHLMERGE"; chmod +x "$LOHLMERGE"
+  }
+  _hl_last() { printf '%s\n' "$_ld_out" | tail -n 1; }
+  _hl_ran() { if { [ "$_ldc" = 0 ] || [ "$_ldc" = 3 ]; } && [ -f "$LAND_MARK" ]; then _op323=0; fi; LOUT="$_ld_out"; LRC="$_ldc"; }
+  _hl_gen_ok() {   # the last line is land's generic hooks line, naming the 12-character tip prefixes
+    case "$(_hl_last)" in
+      "  warn hooks: origin/main moved from $(printf '%.12s' "$LOHLB") to $(printf '%.12s' "$LOSHA"), and the change touches .claude/hooks or hooks/pre-push; "*) return 0 ;;
+    esac
+    return 1
+  }
+  _f_hlwarn() {   # L1: a guard-changing land from a checkout of main: the lag line, relative to origin's tip after the land; the tracking ref does not move
+    _hl_fx "$1" guard; _hl_t0="$(git -C "$LOA" rev-parse refs/remotes/origin/main)"
+    lland "$LOHLMERGE" "$LOSHA" control-plane "branch/$1"; _hl_ran
+    _hl_t1="$(git -C "$LOA" rev-parse refs/remotes/origin/main)"
+    _hl_want="  warn hooks: the live guard lags origin/main by 1 commit(s) that touch .claude/hooks or hooks/pre-push (relative to origin's tip after this land). Fix: git pull --ff-only in $(cd "$LOA" && pwd -P) (a control-plane update: who may run it, and how under the sandbox, is in docs/operations/runtime-guards.md)"
+    if [ "$_hl_t0" = "$_hl_t1" ] && [ "$(_hl_last)" = "$_hl_want" ]; then return 0; fi
+    # failure only: name which half failed (the runner prints LOUT after "cell failed rc=... out=")
+    LOUT="$(printf '%s\ndiag: t0=[%s] t1=[%s] git=[%s]\ndiag: last=[%s]\ndiag: want=[%s]' "$LOUT" "$_hl_t0" "$_hl_t1" "$(git --version 2>&1)" "$(_hl_last)" "$_hl_want")"
+    return 1
+  }
+  _f_hlnone() {   # L2: the checkout already lags by an EARLIER guard commit; this merge touches neither path: no hooks line
+    _hl_fx "$1" earlier
+    lland "$LOHLMERGE" "$LOSHA" control-plane "branch/$1"; _hl_ran
+    [ "$_ldc" = 0 ] && ! printf '%s' "$_ld_out" | grep -q 'warn hooks:'
+  }
+  _f_hlunmoved() {   # L3: origin has not moved: no hooks line
+    _hl_fx "$1" guard
+    lland "$LAND_STUB" "$LOSHA" control-plane "branch/$1"; _hl_ran
+    [ "$_ldc" = 0 ] && printf '%s' "$_ld_out" | grep -q 'has not moved yet' && ! printf '%s' "$_ld_out" | grep -q 'warn hooks:'
+  }
+  _f_hlgen() {   # L4: land from a clone on a slice branch (the mode is silent there): the generic line
+    _hl_fx "$1" guard onfeat
+    lland "$LOHLMERGE" "$LOSHA" control-plane "branch/$1"; _hl_ran
+    [ "$_ldc" = 0 ] && _hl_gen_ok
+  }
+  _f_hlnopf() {   # L5: no scripts/preflight.sh in the checkout: the generic line, no stderr about the missing script, exit unchanged
+    _hl_fx "$1" nopf
+    lland "$LOHLMERGE" "$LOSHA" control-plane "branch/$1"; _hl_ran
+    [ "$_ldc" = 0 ] && _hl_gen_ok && ! printf '%s' "$_ld_out" | grep -q 'preflight.sh'
+  }
+  _f_hlnonhex() {   # L6: _land_ntip forced to a branch name that is a valid revision at a guard-changing commit: no hooks line (the hex test refuses it)
+    _hl_fx "$1" guard; _h6="$LROOT/hl6-$1"; rm -rf "$_h6"
+    case "$VERIFY" in
+      "$LROOT"/m323-*) cp -R "${VERIFY%/scripts/promotion-verify.sh}" "$_h6" ;;
+      *) _jx="$(fx_facts "$FX_OWN")"; tr_copy "$_h6" "${_jx%% *}" "${_jx##* }" "$(printf '%s' "$_jx" | cut -d' ' -f2)" ;;
+    esac
+    cp "$_h6/scripts/promotion-verify.sh" "$_h6/pre.sh"
+    sed 's/^  _land_ntip="\$(pv_remote_ref_sha "\$_land_bref" || true)"$/  _land_ntip=feat/' "$_h6/pre.sh" > "$_h6/scripts/promotion-verify.sh"
+    if cmp -s "$_h6/pre.sh" "$_h6/scripts/promotion-verify.sh"; then echo "FAIL: $1: the fixture edit forcing _land_ntip changed nothing"; st=1; return 1; fi
+    _hl_v0="$VERIFY"; VERIFY="$_h6/scripts/promotion-verify.sh"
+    lland "$LOHLMERGE" "$LOSHA" control-plane "branch/$1"; _hl_ran
+    VERIFY="$_hl_v0"
+    [ "$_ldc" = 0 ] && [ -f "$LAND_MARK" ] && ! printf '%s' "$_ld_out" | grep -q 'warn hooks:'
+  }
+  _j323 land-hookslag-warn _f_hlwarn - "a guard-changing land from a checkout of main ends with the lag line (basis: origin's tip after this land) and leaves the tracking ref where it was"
+  _j323 land-hookslag-warn-mhl _f_hlwarn '/MUT-LANDHL/s/sh scripts\/preflight\.sh/true/' "MUT-LANDHL: dropping land's preflight call prints the generic line instead of the lag line"
+  _j323 land-hookslag-warn-magainst _f_hlwarn '/MUT-LANDAGAINST/s/ --against "\$_land_ntip"//' "MUT-LANDAGAINST: without --against the stale tracking ref reads equal, so the generic line prints instead of the lag line"
+  _j323 land-hookslag-none _f_hlnone - "a land whose merge touches neither guard path prints no hooks line, although the checkout already lags from an earlier land"
+  _j323 land-hookslag-none-mdiff _f_hlnone '/# MUT-LANDDIFF$/s/^.*$/    _land_hrc=1/' "MUT-LANDDIFF: forcing the diff gate open prints the earlier lag"
+  _j323 land-hookslag-unmoved _f_hlunmoved - "origin has not moved: no hooks line"
+  _j323 land-hookslag-generic _f_hlgen - "land from a clone on a slice branch ends with the generic hooks line naming both 12-character tip prefixes"
+  _j323 land-hookslag-generic-mgen _f_hlgen '/# MUT-LANDGEN$/s/^.*$/      else :; fi/' "MUT-LANDGEN: dropping the generic line leaves land's last line the board tail"
+  _j323 land-hookslag-no-preflight _f_hlnopf - "no scripts/preflight.sh: the generic line, no stderr naming the script, exit unchanged"
+  _j323 land-hookslag-no-preflight-mfile _f_hlnopf '/MUT-LANDFILE/s/\[ -f "\$ROOT\/scripts\/preflight\.sh" \]/true/' "MUT-LANDFILE: dropping the file test makes sh report the missing script on stderr"
+  _j323 land-hookslag-nonhex _f_hlnonhex - "a non-hex tip that is a valid revision (a branch name) prints no hooks line: the hex test refuses it"
+  _j323 land-hookslag-nonhex-mhex _f_hlnonhex '/MUT-LANDHEX/s/^.*$/    if [ "${_land_hl:-0}" -eq 1 ]; then   # MUT-LANDHEX/' "MUT-LANDHEX: dropping the hex test prints the generic line with the branch name in it"
+
+  # =====================================================================================
   # SWAS-1031 (PR B): a behind head's refusal names the fix (`--update-behind`, rc 6, nothing recorded), and a MERGE head must be a plain update
   # from main (the belt: B1 two parents, B2 the second parent is an ancestor of origin's tip, B3 the tree is merge-tree's). Cells L1031-*; the
   # belt cells run one serial land of an H' built in a fixture origin: a base merge (ok), an evil merge, an octopus, a foreign second parent, a
@@ -4119,6 +4234,163 @@ EOF
   _j323 M-BELT-B3 _f_l1031_b_evil '/MUT-1031-BELT-B3/ s/ && {.*; }; then/ \&\& false; then/' "the merge-tree compare off lets an evil merge land"
   _j323 M-BELTB4 _f_l1031_b_overlap '/MUT-1031-BELTB4/ s#^.*$#  _pb_mb="$(git -C "$ROOT" merge-base "$_pb_p1" "$_pb_p2")"; for _b4 in $(git -C "$ROOT" diff --name-only "$_pb_mb" "$_pb_p2"); do if git -C "$ROOT" diff --name-only "$_pb_mb" "$_pb_p1" | grep -qx "$_b4"; then _pb_why="B4: $_b4 changed on both sides"; fi; done#' "adding a per-path main-bytes-only test to the belt refuses a clean overlapping base merge"
   _j323 M-BELTLANE _f_l1031_b_code '/MUT-1031-BELTLANE/ s#^.*$#  _pb_mb="$(git -C "$ROOT" merge-base "$_pb_p1" "$_pb_p2")"; for _bl in $(git -C "$ROOT" diff --name-only "$_pb_mb" "$_pb_p2"); do if [ "${_bl%.md}" = "$_bl" ]; then _pb_why="LANE: main moved $_bl, not docs-only"; fi; done#' "adding a docs-only classify test to the belt refuses a base merge whose main move is code"
+  J323_COPY=0
+
+  # =====================================================================================
+  # SWAS-1153 (plan: docs/plans/2026-11-29-swas-1153-merge-cmd-binding-plan.md, task 2): a caller's --merge-cmd to land must be one pinned,
+  # immediate merge of --ref in this repo. Red-first cells for the route, pin and shape checks. Every command goes through lland with
+  # LLAND_RAW=1, so land receives it exactly as written, and the lgh shim records any merge argv in $D/gh-merge.args ("args file empty"
+  # means that file is absent or empty). The text @H@ in a command stands for the fixture's head, filled in after mkorigin.
+  # =====================================================================================
+  J323_COPY=1
+  _mc_ran() {   # <label> <merge-cmd> -> one land of exactly that command through the gate under test; sets _ldc, _ld_out, LOUT, LRC
+    mkorigin "$1"; rm -f "$LAND_MARK" "$D/gh-merge.args"
+    _mc_cmd="$(printf '%s' "$2" | LC_ALL=C sed "s|@H@|$LOSHA|g; s|@B@|$D/mcbin|g")"
+    LLAND_RAW=1; lland "$_mc_cmd" "$LOSHA" control-plane "branch/$1"; LLAND_RAW=""
+    _l1_ran
+  }
+  _mc_refused() {   # <cause> -> rc 1, no merge marker, no merge argv recorded, and the cell's OWN cause clause in the output
+    [ "$_ldc" = 1 ] && [ ! -f "$LAND_MARK" ] && [ ! -s "$D/gh-merge.args" ] \
+      && printf '%s' "$_ld_out" | grep -qF -e "$1"
+  }
+  _mc_one() {   # <label> <merge-cmd> <cause> -> one land of that command, refused with that cause
+    _mc_ran "$1" "$2"; _mc_refused "$3"
+  }
+  _f_mcmd_otherpr1() {   # a pinned merge of ANOTHER pull request: refused, the GO note is recorded, nothing merged; also with tabs between the words
+    _mc_bad=0
+    _mc_one "$1-a" 'gh pr merge 78 --squash --match-head-commit @H@' 'LAND REFUSED: --merge-cmd merges 78, not --ref 77.' \
+      && printf '%s' "$_ld_out" | grep -qF -e 'The GO note IS recorded' || _mc_bad=1
+    _mc_t="$(printf '\t')"
+    _mc_one "$1-b" "gh${_mc_t}pr${_mc_t}merge${_mc_t}78${_mc_t}--squash --match-head-commit @H@" 'LAND REFUSED: --merge-cmd merges 78, not --ref 77.' || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_otherpr2() {   # PIN: a second positional after the right operand reaches the forge stub exactly as written, once
+    _mc_ran "$1" 'gh pr merge 77 78 --squash --match-head-commit @H@'
+    [ -f "$D/gh-merge.args" ] && [ "$(wc -l < "$D/gh-merge.args" | tr -d ' ')" = 1 ] \
+      && grep -qxF -e "pr merge 77 78 --squash --match-head-commit $LOSHA" "$D/gh-merge.args"
+  }
+  _f_mcmd_nopin() {   # no --match-head-commit pin: refused, naming the approved sha
+    _mc_one "$1" 'gh pr merge 77 --squash' 'must pin --match-head-commit' \
+      && printf '%s' "$_ld_out" | grep -qF -e "($LOSHA)"
+  }
+  _f_mcmd_shape() {   # a '#' hides the pin from the shell: refused by the shape check (the vet does not see it)
+    _mc_one "$1" 'gh pr merge 77 --squash # --match-head-commit @H@' "carries a '#'"
+  }
+  _f_mcmd_repo() {   # seven spellings that point the merge at another repo, each refused with its own line
+    _mc_bad=0
+    _mc_one "$1-a" 'gh -R o/r pr merge 77 --squash --match-head-commit @H@' 'redirects the repo (-R)' || _mc_bad=1
+    _mc_one "$1-b" 'gh pr merge 77 --repo o/r --squash --match-head-commit @H@' 'redirects the repo (--repo)' || _mc_bad=1
+    _mc_one "$1-c" 'gh pr merge 77 --repo=o/r --squash --match-head-commit @H@' 'redirects the repo (--repo=o/r)' || _mc_bad=1
+    _mc_one "$1-d" 'GH_REPO=o/r gh pr merge 77 --squash --match-head-commit @H@' 'sets the environment (GH_REPO=o/r)' || _mc_bad=1
+    _mc_one "$1-e" 'gh pr merge 77 -Ro/r --squash --match-head-commit @H@' 'redirects the repo (-Ro/r)' || _mc_bad=1
+    _mc_one "$1-f" 'gh pr merge 77 -R=o/r --squash --match-head-commit @H@' 'redirects the repo (-R=o/r)' || _mc_bad=1
+    _mc_one "$1-g" 'gh pr merge 77 -sR o/r --squash --match-head-commit @H@' 'redirects the repo (-sR)' || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_auto() {   # an auto-merge fires outside the lease: refused in both spellings
+    _mc_bad=0
+    _mc_one "$1-a" 'gh pr merge 77 --auto --squash --match-head-commit @H@' 'asks for an auto-merge (--auto), which fires outside the lease' || _mc_bad=1
+    _mc_one "$1-b" 'gh pr merge 77 --auto=true --squash --match-head-commit @H@' 'asks for an auto-merge (--auto), which fires outside the lease' || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_nooperand() {   # no PR operand (gh would merge the current branch's PR): its own line, never the wrong-operand line
+    _mc_one "$1" 'gh pr merge --squash --match-head-commit @H@' "names no pull request (it would merge the current branch's)" \
+      && ! printf '%s' "$_ld_out" | grep -qF -e 'not --ref'
+  }
+  _f_mcmd_lead() {   # a token before gh (env, command) can change what runs: refused naming it
+    _mc_bad=0
+    _mc_one "$1-a" 'env gh pr merge 77 --squash --match-head-commit @H@' 'runs env before gh' || _mc_bad=1
+    _mc_one "$1-b" 'command gh pr merge 77 --squash --match-head-commit @H@' 'runs command before gh' || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_gap() {   # pr and merge NOT adjacent: not one gh pr merge, so the gh-only rule refuses it (it names gh, so the operand is never trusted)
+    _mc_one "$1" 'gh pr --squash merge 78 --match-head-commit @H@' 'names gh but is not one gh pr merge'
+  }
+  _f_mcmd_ok() {   # PIN: the right operand with the pin goes through: the argv reaches the forge stub once, and no --merge-cmd refusal is printed; also with double spaces (the shell's eval makes the argv single-spaced)
+    _mc_bad=0
+    _mc_ran "$1-a" 'gh pr merge 77 --squash --match-head-commit @H@'
+    { [ -f "$D/gh-merge.args" ] && [ "$(wc -l < "$D/gh-merge.args" | tr -d ' ')" = 1 ] \
+      && grep -qxF -e "pr merge 77 --squash --match-head-commit $LOSHA" "$D/gh-merge.args" \
+      && ! printf '%s' "$_ld_out" | grep -qF -e 'REFUSED: --merge-cmd'; } || _mc_bad=1
+    _mc_ran "$1-b" 'gh  pr  merge  77  --squash --match-head-commit @H@'
+    { [ -f "$D/gh-merge.args" ] && [ "$(wc -l < "$D/gh-merge.args" | tr -d ' ')" = 1 ] \
+      && grep -qxF -e "pr merge 77 --squash --match-head-commit $LOSHA" "$D/gh-merge.args" \
+      && ! printf '%s' "$_ld_out" | grep -qF -e 'REFUSED: --merge-cmd'; } || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_adminq() {   # PIN of the order: a double-quoted --admin (pinned by lland, not raw) is refused by the VET's own --admin line, not a later check's
+    mkorigin "$1"; rm -f "$LAND_MARK" "$D/gh-merge.args"
+    _mc_aq="$(printf '%s "--admin"' "$LAND_STUB")"
+    lland "$_mc_aq" "$LOSHA" control-plane "branch/$1"; _l1_ran
+    [ "$_ldc" != 0 ] && [ ! -f "$LAND_MARK" ] \
+      && printf '%s' "$_ld_out" | grep -qF -e 'LAND REFUSED: --merge-cmd carries an --admin token'
+  }
+  _f_mcmd_paren() {   # a parenthesis would run a subshell that hides gh from the route check: refused by the shape check
+    _mc_one "$1" '(gh pr merge 78 --squash --match-head-commit @H@ )' "carries a parenthesis"
+  }
+  _f_mcmd_ghonly() {   # a gh command that is not gh, pr, merge as three adjacent words (spelled exactly) is refused with its own line
+    _mc_bad=0
+    _mc_one "$1-a" 'gh api -X PUT repos/o/r/pulls/78/merge --match-head-commit @H@' 'names gh but is not one gh pr merge' || _mc_bad=1
+    _mc_one "$1-b" 'gh pm 78 --squash --match-head-commit @H@' 'names gh but is not one gh pr merge' || _mc_bad=1
+    _mc_one "$1-c" 'gh pm pr merge 77 --squash --match-head-commit @H@' 'names gh but is not one gh pr merge' || _mc_bad=1
+    _mc_one "$1-d" 'gh pr edit -t merge 77 --match-head-commit @H@' 'names gh but is not one gh pr merge' || _mc_bad=1
+    _mc_one "$1-e" 'gh PR merge 77 --squash --match-head-commit @H@' 'names gh but is not one gh pr merge' || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_ghpath() {   # gh named by a path, in upper case, or with a .exe, is still gh: the route check sees the merge of 78 and refuses it
+    _mc_b="$D/mcbin"; mkdir -p "$_mc_b"
+    for _mc_nm in gh GH gh.exe; do
+      printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n' "$D/gh-merge.args" > "$_mc_b/$_mc_nm"
+      chmod +x "$_mc_b/$_mc_nm"
+    done
+    _mc_bad=0
+    _mc_one "$1-a" '@B@/gh pr merge 78 --squash --match-head-commit @H@' 'merges 78, not --ref 77.' || _mc_bad=1
+    _mc_one "$1-b" '@B@/GH pr merge 78 --squash --match-head-commit @H@' 'merges 78, not --ref 77.' || _mc_bad=1
+    _mc_one "$1-c" '@B@/gh.exe pr merge 78 --squash --match-head-commit @H@' 'merges 78, not --ref 77.' || _mc_bad=1
+    [ "$_mc_bad" = 0 ]
+  }
+  _f_mcmd_hibyte() {   # a byte that is invalid in UTF-8 (0xFF) before --repo must not hide the redirect: refused, under a UTF-8 locale
+    # On BSD tr (macOS) this pins the LC_ALL=C fix (an unpinned tr stops at the byte and the route check never sees --repo); on GNU tr
+    # (Linux CI) it passes either way. There is no mutant for it, because a mutant would survive on GNU tr.
+    _mc_hb="$(printf '\377')"
+    _mc_lcset=0
+    if [ "${LC_ALL+set}" = set ]; then _mc_lcold="$LC_ALL"; _mc_lcset=1; fi
+    LC_ALL=en_US.UTF-8; export LC_ALL
+    _mc_one "$1" "gh pr merge 77 --subject=X$_mc_hb --repo o/r --squash --match-head-commit @H@" 'redirects the repo (--repo)'
+    _mc_rc=$?
+    if [ "$_mc_lcset" = 1 ]; then LC_ALL="$_mc_lcold"; export LC_ALL; else unset LC_ALL; fi
+    return "$_mc_rc"
+  }
+  _j323 L1151-MCMD-OTHERPR1 _f_mcmd_otherpr1 - "a pinned merge of another pull request (78, not --ref 77) is refused with its own line, the GO note IS recorded, nothing merged; the same with tabs between the words"
+  _j323 L1151-MCMD-OTHERPR2 _f_mcmd_otherpr2 - "a second positional after the right operand (77 78) reaches the forge stub exactly as written, once (pin)"
+  _j323 L1151-MCMD-NOPIN _f_mcmd_nopin - "a caller merge command with no --match-head-commit pin is refused, naming the approved sha"
+  _j323 L1151-MCMD-SHAPE _f_mcmd_shape - "a caller merge command carrying a # is refused by the shape check before any merge"
+  _j323 L1151-MCMD-REPO _f_mcmd_repo - "seven spellings that redirect the repo (-R o/r, --repo o/r, --repo=o/r, GH_REPO=o/r, -Ro/r, -R=o/r, -sR o/r) are each refused with their own line"
+  _j323 L1151-MCMD-AUTO _f_mcmd_auto - "--auto and --auto=true are each refused as an auto-merge that fires outside the lease"
+  _j323 L1151-MCMD-NOOPERAND _f_mcmd_nooperand - "a gh pr merge with no PR operand is refused with the no-operand line, not the wrong-operand line"
+  _j323 L1151-MCMD-LEAD _f_mcmd_lead - "env and command before gh are each refused naming the leading token"
+  _j323 L1151-MCMD-GAP _f_mcmd_gap - "pr and merge not adjacent (gh pr --squash merge 78) is refused as not one gh pr merge"
+  _j323 L1151-MCMD-OK _f_mcmd_ok - "a gh pr merge of --ref with the pin goes through to the forge stub once and prints no --merge-cmd refusal (pin); the same with double spaces between the words"
+  _j323 L1151-MCMD-ADMINQ _f_mcmd_adminq - "a double-quoted --admin is refused with the vet's own --admin line (the vet runs first; pin of the order)"
+  _j323 L1151-MCMD-PAREN _f_mcmd_paren - "a command with a parenthesis (a subshell around gh) is refused by the shape check before any merge"
+  _j323 L1151-MCMD-GHONLY _f_mcmd_ghonly - "gh api, a gh alias (gh pm), an alias before pr merge (gh pm pr merge 77), merge as a flag value (gh pr edit -t merge 77) and a differently spelled pr (gh PR merge 77) are each refused as not one gh pr merge"
+  _j323 L1151-MCMD-GHPATH _f_mcmd_ghpath - "gh named by a path (dir/gh), in upper case (dir/GH) or with a .exe (dir/gh.exe) is still seen as gh: a merge of 78 is refused, not run"
+  _j323 L1151-MCMD-HIBYTE _f_mcmd_hibyte - "a command with a byte invalid in UTF-8 (0xFF) before --repo is still refused for the --repo redirect, under a UTF-8 locale (pins LC_ALL=C on BSD tr; no mutant)"
+  # SWAS-1153 mutants: each breaks one rule of the gate copy; its killer cell must then FAIL.
+  _j323 M1151-MCMDPR _f_mcmd_otherpr1 '/MUT-1153-PR/d' "deleting the operand-versus-ref comparison lets a pinned merge of another pull request through"
+  _j323 M1151-MCMDPIN _f_mcmd_nopin '/MUT-1153-LANDPIN/ s/if ! pv_merge_cmd_pins/if false \&\& ! pv_merge_cmd_pins/' "switching the pin check off in land lets an unpinned caller merge command through"
+  _j323 M1151-MCMDSHAPE _f_mcmd_shape '/MUT-1153-LANDSHAPE/d' "deleting land's shape check lets a command with a # (which hides the pin from the shell) through"
+  _j323 M1151-MCMDORDER _f_mcmd_adminq 's/pv_merge_cmd_vet land "\$merge_cmd" || return 1/pv_actuate_cmd_shape "$merge_cmd" land || return 1; &/' "running the shape check before the vet makes a double-quoted --admin refused by the shape line, not the vet's own --admin line"
+  _j323 M1151-MCMDREPO _f_mcmd_repo '/MUT-1153-REPO/d;/MUT-1153-SDR/d;/MUT-1153-ENV/d' "deleting the repo-redirect arms (--repo, -R in a short cluster, an environment assignment) lets those spellings through"
+  _j323 M1151-MCMDAUTO _f_mcmd_auto '/MUT-1153-AUTO/d' "deleting the --auto arm lets an auto-merge through"
+  _j323 M1151-MCMDNOOP _f_mcmd_nooperand '/MUT-1153-NOOP/d' "deleting the no-operand arm lets a gh pr merge with no pull request named through, to be caught later as a wrong operand"
+  _j323 M1151-MCMDLEAD _f_mcmd_lead '/MUT-1153-LEAD/d' "deleting the leading-token check lets env or command before gh through"
+  _j323 M1151-MCMDPAREN _f_mcmd_paren '/MUT-1153-PAREN/d' "deleting the parenthesis arm of the shape check lets a subshell-wrapped gh pr merge past the route check"
+  _j323 M1151-MCMDGHONLY _f_mcmd_ghonly '/MUT-1153-GHONLY/d' "deleting the gh-only check lets gh api and a gh alias through"
+  _j323 M1151-MCMDBASE _f_mcmd_ghpath '/MUT-1153-BASE/ s/_mr_base=.*/_mr_base="$_mr_norm"   # MUT-1153-BASE/' "not stripping the path off the first token hides dir/gh from the route check, so a merge of 78 runs"
+  _j323 M1151-MCMDFOLD _f_mcmd_ghpath '/MUT-1153-FOLD/ s/_mr_lc=.*/_mr_lc="$_mr_base"   # MUT-1153-FOLD/' "not case-folding the first token hides dir/GH from the route check, so a merge of 78 runs"
+  _j323 M1151-MCMDADJ _f_mcmd_ghonly '/MUT-1153-ADJ/ s/ && \[ "\$_mr_i" = "\$((_mr_gh + [12]))" ]//' "dropping the adjacency test (pr at gh+1, merge at gh+2) lets gh pm pr merge 77 be read as a pr merge of 77, which passes and runs"
+  _j323 M1151-MCMDEXE _f_mcmd_ghpath '/MUT-1153-EXE/d' "not ignoring a trailing .exe hides dir/gh.exe from the route check, so a merge of 78 runs"
   J323_COPY=0
 
   # =====================================================================================
@@ -4598,7 +4870,7 @@ EOF
   _sg_land() {   # <stub dir> -> _ld_out, _ldc: one `land` with the stub ahead of lgh's forge shim
     _sgl_d="$1"; _sgl_gh="$(lgh "$LOSHA" "solo maintainer")"
     if _ld_out="$( cd "$LOA" && SG_NEXT="$_sgl_gh/gh" PROMOTION_VERIFY_SG_POLL="${SG_POLL:-2}" PATH="$_sgl_d:$_sgl_gh:$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" land \
-          --ref 77 --merge-cmd "$LAND_STUB" --approved-sha "$LOSHA" --approved-by "solo maintainer" --go-by "the owner" \
+          --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $LOSHA" --approved-sha "$LOSHA" --approved-by "solo maintainer" --go-by "the owner" \
           --gate release-candidate --rung rc --class control-plane --scope "PR #77" --token "GO: land at $LOSHA" 2>&1 )"; then _ldc=0; else _ldc=$?; fi
     case "$_ld_out" in *'merge relationship: '*) _op323=0 ;; esac
   }
@@ -4720,6 +4992,77 @@ EOF
   _j323 HO4m2 _f_ho4 's@^  pv_handover land .*MUT-HO-OK$@  :@' "without the print before the success text the count is one"
   _j323 HO4m3 _f_ho4 's@merged on your recorded GO, bound to the head sha@merged on an authenticated non-author forge approval@' "reverting the solo success text claims a forge approval that no forge gave"
   J323_COPY=0; LGH_NOREV=""
+
+  # =====================================================================================
+  # SWAS-1084 V1 (design C0b): `land` refuses when the repository's owner, read from the forge API, is a User whose login is the session's own
+  # (case-insensitive), outside a solo fallback, BEFORE any note or merge. Every cell runs a TEAM base (the fallback is exempt) and asserts its
+  # OWN line; the refused cells also assert no note on origin or in the clone's ledger. Only an installation-token 403 passes `user` (with a notice).
+  # MUT-V1URL reads the owner from the origin URL (whose owner differs from the API's here); MUT-V1OPEN passes on a failed read; MUT-V1ANY403
+  # passes on any 403. Each mutant is run by _j323 against a COPY of the gate and passes only when its cell then FAILS.
+  # =====================================================================================
+  _v1_run() {   # <cell name> <LGH_V1 mode|-> -> one team `land`, _ld_out and _ldc
+    _sg_fx "$1" MERGE_RELATIONSHIP=team 0
+    if [ "$2" = - ]; then LGH_V1=""; else LGH_V1="$2"; fi
+    _sg_land "$SG_D"; LGH_V1=""
+  }
+  _v1_nonote() { ! onote "$LOSHA" && ! git -C "$LOA" notes --ref="$LR2" show "$LOSHA" >/dev/null 2>&1; }
+  _f_v1a() {   # the owner is the session (another case): refused, no note, nothing merged
+    _v1_run "$1" session
+    _sg_refused "LAND REFUSED: 'V1-Session' owns this repository" && _v1_nonote
+  }
+  _f_v1b() {   # an Organisation owner: allowed, merged
+    _v1_run "$1" org
+    _sg_merged && ! printf '%s' "$_ld_out" | grep -qF 'REFUSED'
+  }
+  _f_v1c() {   # an installation token (403 + the integration text) passes `user` with a notice, and the repos read still runs: merged
+    _v1_run "$1" inst403
+    _sg_merged && printf '%s' "$_ld_out" | grep -qF 'NOTICE — the session is an App installation token'
+  }
+  _f_v1d() {   # any other 403 on `user` (a secondary rate limit) refuses
+    _v1_run "$1" rl403
+    _sg_refused "LAND REFUSED: the session's login could not be read" && _v1_nonote
+  }
+  _f_v1e() {   # the owner read fails: refused
+    _v1_run "$1" readfail
+    _sg_refused "LAND REFUSED: the repository's owner could not be read" && _v1_nonote
+  }
+  _f_v1f() {   # a stderr warning beside a valid login that IS the owner: still refused (the warning must not make the compare unequal)
+    _v1_run "$1" noise
+    _sg_refused "LAND REFUSED: 'V1-Session' owns this repository" && _v1_nonote
+  }
+  _f_v1g() {   # an owner type that is neither User nor Organization (empty here): refused, no note
+    _v1_run "$1" typeunk
+    _sg_refused "LAND REFUSED: the repository's owner type is neither User nor Organization" && _v1_nonote
+  }
+  _f_v1h() {   # a session login holding a newline (two lines on stdout): refused by the single-plain-login check
+    _v1_run "$1" nlogin
+    _sg_refused "LAND REFUSED: the session's login is not a single plain login" && _v1_nonote
+  }
+  _f_v1i() {   # a 40-byte session login: refused by the length check
+    _v1_run "$1" longlogin
+    _sg_refused "LAND REFUSED: the session's login is longer than a forge login can be" && _v1_nonote
+  }
+  _f_v1j() {   # a session login that reads exactly null (jq's answer for an absent login): refused, never compared
+    _v1_run "$1" nulllogin
+    _sg_refused "LAND REFUSED: the session's login is not a single plain login" && _v1_nonote
+  }
+  J323_COPY=1; LGH_NOREV=""
+  _j323 land-owner-login-null-refused _f_v1j - "V1: a session login that reads null refuses"
+  _j323 land-owner-type-unknown-refused _f_v1g - "V1: an owner type that is neither User nor Organization refuses (it never reads as a pass)"
+  _j323 land-owner-type-unknown-refused-MUT-V1TYPE _f_v1g '/MUT-V1TYPE$/d' "without the type allowlist an unknown owner type passes the owner check"
+  _j323 land-owner-login-newline-refused _f_v1h - "V1: a session login of two lines refuses"
+  _j323 land-owner-login-long-refused _f_v1i - "V1: a 40-byte session login refuses"
+  _j323 land-owner-stderr-noise-refused _f_v1f - "V1: a stderr warning beside the session's login does not turn the owner compare into a pass"
+  _j323 land-owner-stderr-noise-refused-MUT-V1MERGE _f_v1f '/MUT-V1MERGE$/s@.*@  if ! _ov_sess="$(gh api user --jq .login 2>\&1)"; then@' "restoring the merged stdout+stderr capture puts the warning in the login, so the plain-login check refuses first with a different line and the owner-refusal cell reds"
+  _j323 land-owner-session-refused _f_v1a - "V1: an owner who is the session (in another case) -> refused before any note, nothing merged"
+  _j323 land-owner-session-refused-MUT-V1URL _f_v1a '/MUT-V1URL$/s@.*@  _ov_rc=0; _ov_own="$(git remote get-url origin | awk -F/ '\''{print $(NF-1)}'\''; echo User)"@' "reading the owner from the URL (a plain login that differs from the API's, which is the session) passes V1, so the merge runs and the refusal cell reds"
+  _j323 land-owner-org-allowed _f_v1b - "V1: an Organisation owner is allowed and merges"
+  _j323 land-owner-installation-403-notice _f_v1c - "V1: an installation token's 403 passes with a notice, and the owner read still runs"
+  _j323 land-owner-ratelimit-403-refused _f_v1d - "V1: any other 403 on the session read refuses"
+  _j323 land-owner-ratelimit-403-refused-MUT-V1ANY403 _f_v1d '/MUT-V1ANY403$/s@.*@      *HTTP*) _ov_inst=1 ;;@' "passing on any 403 merges for a rate-limited session"
+  _j323 land-owner-read-fails-refused _f_v1e - "V1: a failed owner read refuses"
+  _j323 land-owner-read-fails-refused-MUT-V1OPEN _f_v1e '/MUT-V1OPEN$/d' "without the guard line a failed owner read falls through to the owner-type check, which refuses with a different line, so the read-fails cell reds"
+  J323_COPY=0
 
   # =====================================================================================
   # SWAS-944: `record --gate design` checks its basis BEFORE it writes (design 2026-11-18-record-input-at-write-944 §2e rev 3, errata E2 + E3).
@@ -4902,7 +5245,8 @@ EOF
     _ri_pre "$LF/A"
     _RI_GLOB='*'; _rir "$LF/A" "$ASHA" branch/ri16b "$_riX"; unset _RI_GLOB; _ri_ran
     _ri_neg "$LF/A" "CB_DESIGN_GLOB must not match every path" || _ri16ok=1
-    if _ri16o="$( cd "$KITROOT" && CB_DESIGN_GLOB='*' $VSH conformance/ceremony-binding.sh 2>&1 )"; then _ri16c=0; else _ri16c=$?; fi
+    # SWAS-1050 S1b (erratum E2 item 2, branch A): the gate refuses a universal glob at file scope, before it reads any working tree, so this run needs no live root; it runs in the ledger fixture and names the script by the live root (hardening, held by ci-gates PV-CB-FX)
+    if _ri16o="$( cd "$LF/A" && CB_DESIGN_GLOB='*' $VSH "$KITROOT/conformance/ceremony-binding.sh" 2>&1 )"; then _ri16c=0; else _ri16c=$?; fi
     [ "$_ri16c" = 2 ] && printf '%s' "$_ri16o" | grep -qF 'CB_DESIGN_GLOB must not match every path' || _ri16ok=1
     ( cd "$LF/A" && mkdir -p docs/designs && printf '# A\n\nA design under an overridden glob.\nIt carries several real lines so it is more than a stub.\nThe approved commit adds it.\n' > docs/designs/a.md \
         && git add docs/designs/a.md && git commit -qm dd ) >/dev/null 2>&1; _ri16d="$(_ri_head "$LF/A")"
@@ -4985,7 +5329,7 @@ EOF
       git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
     _ri18="$(git -C "$LOA" rev-parse HEAD)"; _ri18g="$(lgh "$_ri18" "solo maintainer")"
     if _ri18o="$( cd "$LOA" && PATH="$_ri18g:$PATH" PROMOTION_NOTES_REF="$LR2" $VSH "$VERIFY" land \
-          --ref 77 --merge-cmd "$LAND_STUB" --approved-sha "$_ri18" --approved-by "solo maintainer" \
+          --ref 77 --merge-cmd "$LAND_STUB --match-head-commit $_ri18" --approved-sha "$_ri18" --approved-by "solo maintainer" \
           --go-by "the owner" --gate design --rung integration --class control-plane \
           --scope "PR #77" --token "GO: land design at $_ri18" --basis "$_riX" 2>&1 )"; then _ri18c=0; else _ri18c=$?; fi
     case "$_ri18o" in *'syntax error'*|*'not found'*) ;; *) if [ "$_ri18c" = 0 ] || [ "$_ri18c" = 2 ]; then _op323=0; fi ;; esac
@@ -5129,6 +5473,330 @@ EOF
   _j323 RI22c2m _f_ri22c2 's/^      if \[ "\$_eg_b" = "\$1" \]; then return 0; fi$/      if true; then return 0; fi/' "dropping the basis comparison accepts any design GO of the scope"
   _j323 RI22d _f_ri22d - "E2: an -errata-2.md basis beside its design GO is recorded (the numbered form)"
   _j323 RI22e _f_ri22e - "E2: an inherited <P>:<errata path> basis is refused"
+
+  # =====================================================================================
+  # SWAS-1093: a merge GO recorded AFTER the merge it approves says so. `record --gate merge` asks whether the approved sha is already on
+  # origin's default branch (ancestry, then merge-tree, then a tree walk) and labels the note `order: recorded-after-merge <40-hex>`
+  # (plus ` (change present)` on the merge-tree leg). Every cell runs the real gate (_j323 ... -) and then a sed-edited copy that must not
+  # hold. The order test lives in scripts/promotion-verify.sh (_pv_order_tip, _pv_order_leg, _pv_order_test). C11 (the Owed list's own
+  # sentence) lives in scripts/new.sh; its half of C6b (the gate named in the Owed line) is that script's cell N1. The cells split C9 in
+  # three (sync accepts the labelled shape, refuses a malformed value, still refuses a one-act note that carries an order line).
+  # =====================================================================================
+  J323_COPY=0
+  OSHIM_DIR=""
+  # _o93rec <clone> <sha> <scope> <gate> [extra record args...] -> LRC, LOUT (stdout and stderr together). A merge-style record by default;
+  # OSHIM_DIR, when set, leads PATH for this one call (a git shim). Later extra args win (--token, --basis, --no-push).
+  _o93rec() {
+    _cd="$1"; _cs="$2"; _cp="$3"; _cg="$4"; shift 4
+    if LOUT="$( cd "$_cd" && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@e GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@e PATH="${OSHIM_DIR:+$OSHIM_DIR:}$PATH" PROMOTION_NOTES_REF="$LR" $VSH "$VERIFY" record \
+          --approved-sha "$_cs" --approved-by "solo maintainer" --gate "$_cg" --rung integration \
+          --class control-plane --scope "$_cp" --token "GO: $_cp" "$@" 2>&1 )"; then
+      LRC=0; else LRC=$?; fi
+  }
+  _o93note() { git -C "$1" notes --ref="$LR" show "$2" 2>/dev/null; }   # <clone> <sha>: the note on that commit
+  # _o93ran: the record RAN to its own verdict (rc 0 or the refusal's 2, no crash): only then may a mutant's red count as a kill.
+  _o93ran() { _opok && { [ "$LRC" = 0 ] || [ "$LRC" = 2 ]; }; }
+  # _o93sq <fixture> <behind 0|1> -> mkledger, then A's feature head is SQUASH-merged onto origin's main and pushed. Sets O93K (A's trunk branch),
+  # O93H (the feature head), O93T (the squash commit, origin's tip). behind=1: trunk moves on first, so the head is BEHIND trunk (its tree is
+  # not the squash's). rc 1 when origin's main is not the squash commit (the fixture failed).
+  _o93sq() {
+    mkledger "$1"; O93K="$(git -C "$LF/A" rev-parse --abbrev-ref HEAD)"
+    ( set -e; cd "$LF/A"
+      git checkout -q -b ofeat; printf 'feat change\n' > feat.txt; git add feat.txt; git commit -q -m feat
+      git checkout -q "$O93K"
+      if [ "$2" = 1 ]; then printf 'other\n' > other.txt; git add other.txt; git commit -q -m other; fi
+      git merge --squash ofeat >/dev/null 2>&1
+      git commit -q -m squash
+      git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
+    O93H="$(git -C "$LF/A" rev-parse ofeat)"; O93T="$(git -C "$LF/A" rev-parse HEAD)"
+    [ "$(git --git-dir="$LF/remote.git" rev-parse refs/heads/main)" = "$O93T" ]
+  }
+  # _o93nf <fixture> -> mkledger, then A's feature head is merged with --no-ff and trunk moves on, pushed. Sets O93K, O93H (the head), O93M (the merge
+  # commit), O93T (origin's tip, one commit past the merge). rc 1 when origin's main is not O93T.
+  _o93nf() {
+    mkledger "$1"; O93K="$(git -C "$LF/A" rev-parse --abbrev-ref HEAD)"
+    ( set -e; cd "$LF/A"
+      git checkout -q -b ofeat; printf 'feat change\n' > feat.txt; git add feat.txt; git commit -q -m feat
+      git checkout -q "$O93K"
+      git merge -q --no-ff ofeat -m merge >/dev/null 2>&1
+      git rev-parse HEAD > "$LF/o93m"
+      printf 'other\n' > other.txt; git add other.txt; git commit -q -m other
+      git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
+    O93H="$(git -C "$LF/A" rev-parse ofeat)"; O93M="$(cat "$LF/o93m" 2>/dev/null || true)"; O93T="$(git -C "$LF/A" rev-parse HEAD)"
+    [ "$(git --git-dir="$LF/remote.git" rev-parse refs/heads/main)" = "$O93T" ]
+  }
+  # _o93oldgit -> OSHIM_DIR = a dir whose `git` fails `merge-tree --write-tree` with exit 129 (git before 2.38; the L1031-B-OLDGIT shape), else passes through.
+  _o93oldgit() {
+    _og_real="$(command -v git)"; OSHIM_DIR="$D/o93-oldgit"; mkdir -p "$OSHIM_DIR"
+    printf '#!/bin/sh\ncase "$*" in\n  *merge-tree*--write-tree*) echo "git: merge-tree: unknown option" >&2; exit 129 ;;\nesac\nexec "%s" "$@"\n' "$_og_real" > "$OSHIM_DIR/git"
+    chmod +x "$OSHIM_DIR/git"
+  }
+  # The three squash-shaped legs. The merge-tree leg's note line names the squash commit (the tip) with ` (change present)`; the tree leg names
+  # the squash commit without it.
+  _f_o93_c1() {   # a squash of a head that was not behind trunk: labelled by the merge-tree leg
+    _o93sq "$1" 0 || return 1
+    _o93rec "$LF/A" "$O93H" branch/c1 merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && _o93note "$LF/A" "$O93H" | grep -qxF "order: recorded-after-merge $O93T (change present)" \
+      && printf '%s' "$LOUT" | grep -qF 'by merge-tree' && printf '%s' "$LOUT" | grep -qF 'RECORDED AFTER MERGE'
+  }
+  _f_o93_c1b() {   # the same on a git whose merge-tree --write-tree fails (exit 129): the tree leg labels it, with no "(change present)"
+    _o93sq "$1" 0 || return 1
+    _o93oldgit; _o93rec "$LF/A" "$O93H" branch/c1b merge; OSHIM_DIR=""
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && _o93note "$LF/A" "$O93H" | grep -qxF "order: recorded-after-merge $O93T" \
+      && printf '%s' "$LOUT" | grep -qF 'by tree' && printf '%s' "$LOUT" | grep -qF 'RECORDED AFTER MERGE'
+  }
+  _f_o93_c1c() {   # the head was BEHIND trunk when squashed (its tree is not the squash's): only the merge-tree leg finds it
+    _o93sq "$1" 1 || return 1
+    [ "$(git -C "$LF/A" rev-parse "$O93H^{tree}")" != "$(git -C "$LF/A" rev-parse "$O93T^{tree}")" ] || return 1   # the fixture is not vacuous: the trees differ
+    _o93rec "$LF/A" "$O93H" branch/c1c merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && _o93note "$LF/A" "$O93H" | grep -qxF "order: recorded-after-merge $O93T (change present)" \
+      && printf '%s' "$LOUT" | grep -qF 'by merge-tree'
+  }
+  _f_o93_c2a() {   # the approved sha IS origin's tip: labelled by ancestry, naming itself
+    mkledger "$1"
+    _o93rec "$LF/A" "$ASHA" branch/c2a merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && _o93note "$LF/A" "$ASHA" | grep -qxF "order: recorded-after-merge $ASHA" \
+      && printf '%s' "$LOUT" | grep -qF 'by ancestry'
+  }
+  _f_o93_c2b() {   # a --no-ff merge of the head, then trunk moved on: labelled by ancestry, naming the merge commit
+    _o93nf "$1" || return 1
+    _o93rec "$LF/A" "$O93H" branch/c2b merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && _o93note "$LF/A" "$O93H" | grep -qxF "order: recorded-after-merge $O93M" \
+      && printf '%s' "$LOUT" | grep -qF 'by ancestry'
+  }
+  _f_o93_c2c() {   # the head was FAST-FORWARDED onto origin's main, then trunk moved on: labelled by ancestry, naming the head itself
+    mkledger "$1"; O93K="$(git -C "$LF/A" rev-parse --abbrev-ref HEAD)"
+    ( set -e; cd "$LF/A"
+      git checkout -q -b ofeat; printf 'feat change\n' > feat.txt; git add feat.txt; git commit -q -m feat
+      git checkout -q "$O93K"
+      git merge -q --ff-only ofeat >/dev/null 2>&1
+      printf 'other\n' > other.txt; git add other.txt; git commit -q -m other
+      git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
+    O93H="$(git -C "$LF/A" rev-parse ofeat)"; O93T="$(git -C "$LF/A" rev-parse HEAD)"
+    [ "$(git --git-dir="$LF/remote.git" rev-parse refs/heads/main)" = "$O93T" ] && [ "$O93H" != "$O93T" ] || return 1   # the fixture is not vacuous: trunk is past the head
+    _o93rec "$LF/A" "$O93H" branch/c2c merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && _o93note "$LF/A" "$O93H" | grep -qxF "order: recorded-after-merge $O93H" \
+      && printf '%s' "$LOUT" | grep -qF 'by ancestry'
+  }
+  _f_o93_c3() {   # before the merge: B's head is not on origin, so no label, no WARN, and the plain 13-line note
+    mkledger "$1"
+    _o93rec "$LF/B" "$BSHA" branch/c3 merge
+    if _o93ran; then _op323=0; fi
+    _c3n="$(_o93note "$LF/B" "$BSHA")"
+    [ "$LRC" = 0 ] && [ "$(printf '%s\n' "$_c3n" | wc -l | tr -d ' ')" = 13 ] && ! printf '%s\n' "$_c3n" | grep -q '^order:' \
+      && ! printf '%s' "$LOUT" | grep -qF 'already on origin' && ! printf '%s' "$LOUT" | grep -qF 'order not checked' \
+      && ! printf '%s' "$LOUT" | grep -qF 'RECORDED AFTER MERGE' && ! printf '%s' "$LOUT" | grep -qF 'last fetch'
+  }
+  _f_o93_c4() {   # an unlabelled merge record, the head is merged, a re-record is refused (rc 2): the first record stands, nothing is written
+    mkledger "$1"
+    _o93rec "$LF/B" "$BSHA" branch/c4 merge; _c4a="$LRC"   # before any merge: unlabelled
+    git -C "$LF/B" push -q origin HEAD:refs/heads/main >/dev/null 2>&1   # BSHA is now merged (origin's main fast-forwards to it)
+    _c4l="$(lrev "$LF/B")"; _c4r="$(rrev "$LF")"; _c4n="$(_o93note "$LF/B" "$BSHA")"
+    _o93rec "$LF/B" "$BSHA" branch/c4 merge
+    if [ "$_c4a" = 0 ] && _o93ran; then _op323=0; fi
+    [ "$_c4a" = 0 ] && [ "$LRC" = 2 ] && printf '%s' "$LOUT" | grep -qF 'already holds an unlabelled merge GO for branch/c4' \
+      && [ "$(lrev "$LF/B")" = "$_c4l" ] && [ "$(rrev "$LF")" = "$_c4r" ] && [ "$(_o93note "$LF/B" "$BSHA")" = "$_c4n" ]
+  }
+  _f_o93_c5() {   # a record already labelled may be replaced: rc 0, still one record for the scope, still labelled, the new token kept
+    mkledger "$1"
+    _o93rec "$LF/A" "$ASHA" branch/c5 merge; _c5a="$LRC"   # ASHA is origin's tip: labelled
+    _o93rec "$LF/A" "$ASHA" branch/c5 merge --token "GO: c5 again"
+    if [ "$_c5a" = 0 ] && _o93ran; then _op323=0; fi
+    _c5n="$(_o93note "$LF/A" "$ASHA")"
+    [ "$_c5a" = 0 ] && [ "$LRC" = 0 ] && [ "$(printf '%s\n' "$_c5n" | grep -c '^record: promotion')" = 1 ] \
+      && printf '%s\n' "$_c5n" | grep -qxF 'approval-token: "GO: c5 again"' && printf '%s\n' "$_c5n" | grep -qxF "order: recorded-after-merge $ASHA" \
+      && printf '%s' "$LOUT" | grep -qF 'RECORDED AFTER MERGE'
+  }
+  _f_o93_c6() {   # the other gates (design, governance, release-candidate) on origin's tip: no line, no WARN
+    mkledger "$1"; _c6ok=1
+    _o93rec "$LF/A" "$ASHA" branch/c6d design --basis docs/architecture/x-design.md; _c6a="$LRC"; _c6oa="$LOUT"
+    _o93rec "$LF/A" "$ASHA" branch/c6g governance; _c6b="$LRC"; _c6ob="$LOUT"
+    _o93rec "$LF/A" "$ASHA" branch/c6r release-candidate; _c6c="$LRC"; _c6oc="$LOUT"
+    if _opok; then _op323=0; fi
+    [ "$_c6a" = 0 ] && [ "$_c6b" = 0 ] && [ "$_c6c" = 0 ] || _c6ok=0
+    _c6n="$(_o93note "$LF/A" "$ASHA")"
+    [ "$_c6ok" = 1 ] && [ "$(printf '%s\n' "$_c6n" | grep -c '^record: promotion')" = 3 ] && ! printf '%s\n' "$_c6n" | grep -q '^order:' \
+      && ! printf '%s' "$_c6oa$_c6ob$_c6oc" | grep -qF 'already on origin' && ! printf '%s' "$_c6oa$_c6ob$_c6oc" | grep -qF 'RECORDED AFTER MERGE'
+  }
+  # C6b (the kit-tree half; the Owed list's half is scripts/new.sh's cell N1): the owner-facing words name the gate. vc-hosts.md and the solo bar's
+  # refusal both say `--gate merge --rung integration`. Latched on docs/ROADMAP-KIT.md like the ci.yml trace-step lock above, so an adopter tree
+  # (which has neither the kit's doc set nor its mutant) sees N/A and a kit tree never skips.
+  _f_o93_c6b() {
+    _op323=0
+    grep -qF -e '--gate merge --rung integration' "$SCRIPT_DIR/../docs/adoption/vc-hosts.md" \
+      && grep -qF -e 'merge GO at its own gate: --gate merge --rung integration' "$VERIFY"
+  }
+  _f_o93_c7() {   # origin has moved (A lacks its tip) and A has no tracking ref: "order not checked", no label, the record goes on
+    mkledger "$1"
+    git -C "$LF/B" push -q origin HEAD:refs/heads/main >/dev/null 2>&1
+    git -C "$LF/A" update-ref -d refs/remotes/origin/main
+    if git -C "$LF/A" cat-file -e "${BSHA}^{commit}" 2>/dev/null; then return 1; fi   # the fixture is not vacuous: A does not hold origin's tip
+    _o93rec "$LF/A" "$ASHA" branch/c7 merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && printf '%s' "$LOUT" | grep -qF 'order not checked: no fetched copy of origin/main' \
+      && ! _o93note "$LF/A" "$ASHA" | grep -q '^order:' && ! printf '%s' "$LOUT" | grep -qF 'RECORDED AFTER MERGE'
+  }
+  _f_o93_c7b() {   # origin has moved, A holds the last fetch (ASHA, merged): "origin has moved", labelled from the tracking ref
+    mkledger "$1"
+    git -C "$LF/B" push -q origin HEAD:refs/heads/main >/dev/null 2>&1
+    if git -C "$LF/A" cat-file -e "${BSHA}^{commit}" 2>/dev/null; then return 1; fi
+    _o93rec "$LF/A" "$ASHA" branch/c7b merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && printf '%s' "$LOUT" | grep -qF 'origin has moved' && printf '%s' "$LOUT" | grep -qF "origin's main per the last fetch" \
+      && printf '%s' "$LOUT" | grep -qF 'by ancestry' \
+      && _o93note "$LF/A" "$ASHA" | grep -qxF "order: recorded-after-merge $ASHA"
+  }
+  _f_o93_c7c() {   # --no-push, origin unreachable, every git call logged: no ls-remote runs, the tracking ref is read, the record is labelled
+    mkledger "$1"
+    _c7l="$D/o93-c7c-$1.log"; : > "$_c7l"; _c7s="$D/o93-c7c-shim-$1"; mkdir -p "$_c7s"; _c7g="$(command -v git)"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' "$_c7l" "$_c7g" > "$_c7s/git"; chmod +x "$_c7s/git"
+    git -C "$LF/A" remote set-url origin "$LF/no-such-remote.git"
+    OSHIM_DIR="$_c7s"; _o93rec "$LF/A" "$ASHA" branch/c7c merge --no-push; OSHIM_DIR=""
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && [ -s "$_c7l" ] && ! grep -q 'ls-remote' "$_c7l" && printf '%s' "$LOUT" | grep -qF 'by ancestry' \
+      && _o93note "$LF/A" "$ASHA" | grep -qxF "order: recorded-after-merge $ASHA"
+  }
+  _f_o93_c7d() {   # origin has moved, the last fetch does not hold the head: the "checked against the last fetch" line, no label
+    mkledger "$1"
+    git -C "$LF/B" push -q origin HEAD:refs/heads/main >/dev/null 2>&1
+    printf 'a-local\n' >> "$LF/A/f.txt"; git -C "$LF/A" add f.txt; git -C "$LF/A" commit -q -m a-local
+    _c7da="$(git -C "$LF/A" rev-parse HEAD)"
+    _o93rec "$LF/A" "$_c7da" branch/c7d merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && printf '%s' "$LOUT" | grep -qF 'order checked against the last fetch of origin/main' && printf '%s' "$LOUT" | grep -qF 'no merge seen' \
+      && ! _o93note "$LF/A" "$_c7da" | grep -q '^order:'
+  }
+  _f_o93_c8() {   # trace: --ref prints the suffix; --recent counts the late record in an OK window and in a FAIL window, with the exit codes unchanged
+    _o93sq "$1" 0 || return 1
+    _o93rec "$LF/A" "$O93H" branch/c8 merge
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] || return 1
+    _c8r="$( cd "$LF/A" && PROMOTION_NOTES_REF="$LR" $VSH "$VERIFY" trace --ref "$O93T" 2>&1 )" && _c8rc=0 || _c8rc=$?
+    _c8o="$( cd "$LF/A" && PROMOTION_NOTES_REF="$LR" $VSH "$VERIFY" trace --recent 2 --from "$O93K" 2>&1 )" && _c8oc=0 || _c8oc=$?
+    printf 'x\n' >> "$LF/A/f.txt"; git -C "$LF/A" commit -q -am extra   # a recordless trunk commit: the window now FAILS
+    _c8f="$( cd "$LF/A" && PROMOTION_NOTES_REF="$LR" $VSH "$VERIFY" trace --recent 3 --from "$O93K" 2>&1 )" && _c8fc=0 || _c8fc=$?
+    LRC="$_c8rc/$_c8oc/$_c8fc"; LOUT="$_c8r | $_c8o | $_c8f"
+    [ "$_c8rc" = 0 ] && [ "$_c8oc" = 0 ] && [ "$_c8fc" = 1 ] \
+      && printf '%s' "$_c8r" | grep -qF 'go-by: (none recorded)  order: recorded-after-merge' \
+      && printf '%s' "$_c8o" | grep -qF 'of those, 1 were recorded after their merge' && printf '%s' "$_c8f" | grep -qF 'of those, 1 were recorded after their merge'
+  }
+  # sync (V1): the labelled shape (13 lines plus the order line = 14) is accepted and published byte-identical; a malformed order value is refused
+  # naming it; a one-act note that carries an order line is still refused as a grammar break (13(d)).
+  _f_o93_c9() {
+    lfix "$1"; lgo "$LF/B" "$BSHA" 's/^zzz//' "order: recorded-after-merge $ASHA"
+    _c9n="$(git -C "$LF/B" notes --ref="$LR" show "$BSHA" | wc -l | tr -d ' ')"
+    if ldiverged "$LF/B"; then _anc=0; else _anc=1; fi
+    lsync "$LF/B"
+    if _o93ran; then _op323=0; fi
+    [ "$_anc" = 0 ] && [ "$_c9n" = 14 ] && [ "$LRC" = 0 ] && printf '%s' "$LOUT" | grep -q "published $BSHA" \
+      && [ "$(git --git-dir="$LF/remote.git" notes --ref="$LR" show "$BSHA" | sed -n '14p')" = "order: recorded-after-merge $ASHA" ]
+  }
+  _f_o93_c9d() {   # the merge-tree spelling: the order line carries ` (change present)`; sync accepts it and publishes it byte-identical
+    lfix "$1"; lgo "$LF/B" "$BSHA" 's/^zzz//' "order: recorded-after-merge $ASHA (change present)"
+    _c9dn="$(git -C "$LF/B" notes --ref="$LR" show "$BSHA" | wc -l | tr -d ' ')"
+    if ldiverged "$LF/B"; then _anc=0; else _anc=1; fi
+    lsync "$LF/B"
+    if _o93ran; then _op323=0; fi
+    [ "$_anc" = 0 ] && [ "$_c9dn" = 14 ] && [ "$LRC" = 0 ] && printf '%s' "$LOUT" | grep -q "published $BSHA" \
+      && [ "$(git --git-dir="$LF/remote.git" notes --ref="$LR" show "$BSHA" | sed -n '14p')" = "order: recorded-after-merge $ASHA (change present)" ]
+  }
+  _f_o93_c9b() {
+    lfix "$1"; lgo "$LF/B" "$BSHA" 's/^zzz//' "order: recorded-after-merge not-a-sha"
+    if ldiverged "$LF/B"; then _anc=0; else _anc=1; fi
+    lsnap; lsync "$LF/B"
+    if _o93ran; then _op323=0; fi
+    [ "$_anc" = 0 ] && lvrefused "order: not 'recorded-after-merge <40 hex>'"
+  }
+  _f_o93_c9c() {
+    lfix "$1"; printf '%s\n' "$BSHA" > "$_GH727/sha"; lgo "$LF/B" "$BSHA" "$_RVSED" 'go-act: review' "order: recorded-after-merge $ASHA"
+    if ldiverged "$LF/B"; then _anc=0; else _anc=1; fi
+    _ppath="$PATH"; PATH="$_GH727:$PATH"; lsnap; lsync "$LF/B"; PATH="$_ppath"
+    if _o93ran; then _op323=0; fi
+    [ "$_anc" = 0 ] && lvrefused 'grammar'
+  }
+  _f_o93_c10() {   # land never runs the order test: a squash-merged head is refused by 0f (no note); a head equal to the tip lands with no order line
+    mkorigin "$1"; rm -f "$LAND_MARK"
+    ( set -e; cd "$LOA"; git checkout -q -b c10feat; printf 'feat\n' > feat.txt; git add feat.txt; git commit -q -m feat
+      _c10h="$(git rev-parse HEAD)"; printf '%s\n' "$_c10h" > "$LO/c10h"
+      git checkout -q "$LOTRUNK"; git merge --squash c10feat >/dev/null 2>&1; git commit -q -m squash; git push -q origin HEAD:refs/heads/main ) >/dev/null 2>&1
+    _c10h="$(cat "$LO/c10h" 2>/dev/null || true)"; [ -n "$_c10h" ] || return 1
+    lland "$LAND_STUB" "$_c10h" control-plane "branch/$1" --gate merge --rung integration
+    _c10a="$_ldc"; _c10ao="$_ld_out"; _c10am=no; [ ! -f "$LAND_MARK" ] || _c10am=yes
+    if onote "$_c10h"; then _c10an=yes; else _c10an=no; fi
+    mkorigin "$1-tip"; rm -f "$LAND_MARK"
+    lland "$LAND_STUB" "$LOSHA" control-plane "branch/$1" --gate merge --rung integration
+    _c10bn="$(git --git-dir="$LO/remote.git" notes --ref="$LR2" show "$LOSHA" 2>/dev/null || true)"
+    LRC="$_c10a/$_ldc"; LOUT="$_c10ao | $_ld_out"
+    if _opok; then _op323=0; fi
+    [ "$_c10a" = 1 ] && [ "$_c10am" = no ] && [ "$_c10an" = no ] && printf '%s' "$_c10ao" | grep -qF 'serial land needs an up-to-date head' \
+      && [ "$_ldc" = 0 ] && [ -f "$LAND_MARK" ] && onote "$LOSHA" && printf '%s\n' "$_c10bn" | grep -qxF 'gate: merge' && ! printf '%s\n' "$_c10bn" | grep -q '^order:'
+  }
+  _f_o93_c12() {   # no origin remote at all: no check, no line, no WARN (the offline fixture shape)
+    _c12="$LROOT/$1"; rm -rf "$_c12"; mkdir -p "$_c12"
+    ( set -e; cd "$_c12"; git init -q; git config user.email t@e; git config user.name t; git config commit.gpgsign false
+      printf 'a\n' > f.txt; git add f.txt; git commit -qm base ) >/dev/null 2>&1
+    _c12s="$(git -C "$_c12" rev-parse HEAD)"
+    _o93rec "$_c12" "$_c12s" branch/c12 merge --no-push
+    if _o93ran; then _op323=0; fi
+    [ "$LRC" = 0 ] && ! printf '%s' "$LOUT" | grep -qF 'order not checked' && ! printf '%s' "$LOUT" | grep -qF 'already on origin' \
+      && ! printf '%s' "$LOUT" | grep -qF 'RECORDED AFTER MERGE' && ! _o93note "$_c12" "$_c12s" | grep -q '^order:'
+  }
+  _j323 1093-C1 _f_o93_c1 - "a squash of a head that was not behind trunk is labelled by the merge-tree leg: the note names the squash commit with (change present), the WARN says by merge-tree, the OK line says RECORDED AFTER MERGE"
+  _j323 1093-C1m _f_o93_c1 's/if \[ -n "\$_od_mt" \] && \[ "\$_od_mt" = "\$_od_tt" \]; then _od_leg=merge-tree/if false; then _od_leg=merge-tree/' "dropping the merge-tree leg labels it by the tree leg instead"
+  _j323 1093-C1b _f_o93_c1b - "on a git whose merge-tree --write-tree fails (exit 129) the tree leg labels the squash: by tree, no (change present)"
+  _j323 1093-C1bm _f_o93_c1b 's/then _od_leg=tree; fi/then :; fi/' "dropping the tree leg leaves the squash unlabelled on an old git"
+  _j323 1093-C1c _f_o93_c1c - "a head that was behind trunk when squashed (its tree differs from the squash's) is still labelled by the merge-tree leg"
+  _j323 1093-C1cm _f_o93_c1c 's/if \[ -n "\$_od_mt" \] && \[ "\$_od_mt" = "\$_od_tt" \]; then _od_leg=merge-tree/if false; then _od_leg=merge-tree/' "with the merge-tree leg gone only the tree leg is left, and it misses a head that was behind"
+  _j323 1093-C2a _f_o93_c2a - "a merge GO on origin's tip itself is labelled by ancestry, naming that sha"
+  _j323 1093-C2am _f_o93_c2a 's/0) _od_leg=ancestry/9) _od_leg=ancestry/' "dropping the ancestry leg turns the tip itself into 'order not checked', unlabelled"
+  _j323 1093-C2b _f_o93_c2b - "a --no-ff merge of the head, with trunk moved on, is labelled by ancestry, naming the merge commit"
+  _j323 1093-C2bm _f_o93_c2b 's|git -C "\$ROOT" merge-base --is-ancestor "\$_od_a" "\$_od_tip" >/dev/null 2>&1|[ "$_od_a" = "$_od_tip" ]|' "an ancestry leg that reads only 'asha equals the tip' hands the merge to the merge-tree leg (by merge-tree, not by ancestry)"
+  _j323 1093-C2c _f_o93_c2c - "a head fast-forwarded onto origin's main, then trunk moved on, is labelled by ancestry, naming the head itself"
+  _j323 1093-C2cm _f_o93_c2c '/\${_od_trunk}^1/ s/|| _od_trunk="\$_od_a"$/|| :/' "without the fast-forward check the note names the trunk commit after the head, not the head"
+  _j323 1093-C3 _f_o93_c3 - "a head that is not on origin gets no order line, no WARN and the plain 13-line note"
+  _j323 1093-C3m _f_o93_c3 's/if \[ -z "\$_od_leg" \]; then/if false; then/' "labelling every record adds an order line to a head that is not merged"
+  _j323 1093-C4 _f_o93_c4 - "a re-record over an unlabelled merge record, once the head is merged, is refused rc 2 and writes nothing"
+  _j323 1093-C4m _f_o93_c4 's/if \[ "\$PV_ORD_AFTER" = 1 \] && _pv_ordpk=/if false \&\& _pv_ordpk=/' "deleting the refusal lets the late record replace the earlier one"
+  _j323 1093-C5 _f_o93_c5 - "a record that is already labelled may be replaced by another late one: rc 0, one record for the scope, still labelled"
+  _j323 1093-C5m _f_o93_c5 's/\[ -z "\$(_pv_rec_field "\$_pv_ordpk" order)" \]/true/' "refusing every re-record refuses the replacement of a labelled record"
+  _j323 1093-C6 _f_o93_c6 - "design, governance and release-candidate GOs on origin's tip carry no order line and no WARN"
+  _j323 1093-C6m _f_o93_c6 's/if \[ "\$gate" = merge \] && \[ "\$PV_REC_LAND" != 1 \]; then _pv_order_test/if [ "$PV_REC_LAND" != 1 ]; then _pv_order_test/' "running the test for every gate labels a design, governance or release-candidate GO"
+  if [ ! -f "$SCRIPT_DIR/../docs/ROADMAP-KIT.md" ]; then
+    echo "N/A: 1093-C6b: the gate named in vc-hosts.md and in the solo-bar refusal — not a kit tree (no docs/ROADMAP-KIT.md)"
+  else
+    _j323 1093-C6b _f_o93_c6b - "vc-hosts.md and the solo bar's refusal both name the gate: --gate merge --rung integration"
+    _j323 1093-C6bm _f_o93_c6b 's/at its own gate: --gate merge --rung integration/at its own gate/' "dropping the gate from the solo bar's refusal leaves an owner reading no gate to record at"
+  fi
+  _j323 1093-C7 _f_o93_c7 - "origin has moved and A has no tracking ref: 'order not checked: no fetched copy', no label, the record still succeeds"
+  _j323 1093-C7m _f_o93_c7 '/no fetched copy of/ s/echo /: /' "an unreadable tip that warns nothing reads as 'before the merge' silently"
+  _j323 1093-C7b _f_o93_c7b - "origin has moved and A holds the last fetch: 'origin has moved', and the record is labelled from the tracking ref"
+  _j323 1093-C7bm _f_o93_c7b '/cat-file -e "\${_od_tip}/ s/elif ! /elif false \&\& ! /' "trusting a tip that is not local (no fall back to the tracking ref) cannot compare, so it does not label"
+  _j323 1093-C7c _f_o93_c7c - "--no-push with origin unreachable and every git call logged: no ls-remote, the tracking ref is read, labelled by ancestry"
+  _j323 1093-C7cm _f_o93_c7c '/^_pv_order_tip() {/,/^}/ s/if \[ "\$nopush" = 0 \]; then/if true; then/' "running ls-remote under --no-push puts an ls-remote in the git log"
+  _j323 1093-C7d _f_o93_c7d - "origin has moved and the last fetch does not hold the head: the 'checked against the last fetch ... no merge seen' line, no label"
+  _j323 1093-C7dm _f_o93_c7d '/order checked against the last fetch/ s/echo /: /' "dropping the 'checked against the last fetch' line hides that the answer came from a stale tracking ref"
+  _j323 1093-C8 _f_o93_c8 - "trace --ref prints the order suffix; --recent counts the late record in an OK window and in a FAIL window; the exit codes are 0, 0 and 1"
+  _j323 1093-C8m _f_o93_c8 's/_tgx="\$_tgx  order: recorded-after-merge"/_tgx="$_tgx"/' "dropping the suffix leaves trace --ref silent about a late record"
+  _j323 1093-C9 _f_o93_c9 - "sync accepts a labelled local-only note (13 lines plus the order line) and publishes it byte-identical"
+  _j323 1093-C9m _f_o93_c9 's/"order: recorded-after-merge "\*) _vc_fmt=15 ;;/"order: recorded-after-merge "*) _vc_fmt=13 ;;/' "not recognising the order line as a shape refuses a labelled note as a 14th line of a 13-line shape"
+  _j323 1093-C9d _f_o93_c9d - "sync accepts a labelled local-only note whose order line ends (change present) and publishes it byte-identical"
+  _j323 1093-C9dm _f_o93_c9d '/^_pv_vc_order() {/,/^}/ s/^  _vc_ov="\${_vc_ov%.*$/  :/' "not stripping (change present) before the hex check refuses the merge-tree spelling that record writes"
+  _j323 1093-C9b _f_o93_c9b - "sync refuses a malformed order value, naming order, with both remedies and nothing moved"
+  _j323 1093-C9bm _f_o93_c9b '/^_pv_vc_order() {/,/^}/ s/_pv_ord_hex40 "\$_vc_ov" ||/true ||/' "an unvalidated order value publishes a note record could never write"
+  _j323 1093-C9c _f_o93_c9c - "a one-act note that carries an order line is still refused as a grammar break (13(d) unchanged)"
+  _j323 1093-C9cm _f_o93_c9c 's/echo go-words; fi ;;/echo go-words; elif [ "$_vc_fmt" = 14 ]; then echo order; fi ;;/; s/if \[ "\$_vc_fmt" = 15 \]; then _vc_want=14; fi/if [ "$_vc_fmt" = 14 ]; then _vc_want=15; fi/' "letting a one-act note take a 15th order line accepts a shape record never writes"
+  _j323 1093-C10 _f_o93_c10 - "land never runs the order test: a squash-merged head is refused by 0f with no note; a head equal to origin's tip lands with no order line"
+  J323_COPY=1
+  _j323 1093-C10m _f_o93_c10 's/ && \[ "\$PV_REC_LAND" != 1 \]; then _pv_order_test/; then _pv_order_test/' "running the check on the land path labels the head that equals origin's tip"
+  J323_COPY=0
+  _j323 1093-C12 _f_o93_c12 - "a repository with no origin remote: no check, no line, no WARN"
+  _j323 1093-C12m _f_o93_c12 '/^_pv_order_test() {/,/^}/ s#git -C "\$ROOT" config --get remote.origin.url >/dev/null 2>&1 || return 0#:#' "checking with no origin remote prints an 'order not checked' WARN"
 
   # FXS: the skip count is load-bearing. A skip call raises it by exactly one, and the note carries the number (0 prints as "0 SKIPPED").
   _fxs0="$FX_SKIPS"; fx_skip "FXS-probe" >/dev/null; _fxs1="$FX_SKIPS"; FX_SKIPS="$_fxs0"

@@ -17,7 +17,8 @@ Only a person does these. Each is one line.
 
 - `sh scripts/preflight.sh`, `sh scripts/sparkwright doctor`: full 25-50 min [estimate, 2026-10-14,
   may be low]. `--quick`: status lines in 3 s [measured 2026-11-15, v3.247.0, n = 1], plus up to
-  about 20 s of tracker reads [timeout limit]; skips conformance. See `docs/operations/doctor.md`.
+  about 100 s when a network read does not answer [timeout limits]; skips conformance.
+  See `docs/operations/doctor.md`.
 - `/hooks` and `/status`, once per session: the guard hook is listed, Project settings is on.
 - The egress merge that preflight prints, into `~/.claude/settings.json` (or
   `$CLAUDE_CONFIG_DIR/settings.json` when that is set), once per machine.

@@ -88,7 +88,9 @@
 #   board-claim.sh's `claim-ref`/`release-ref` (the git ref IS the lock, on every backend, S-5)
 #   with a tracker-side write via tracker-jira.sh's assign-self/transition, run as claim-ref's/
 #   release-ref's `--then` step so a tracker-side failure is COMPENSATED (the ref is undone) —
-#   this file never pushes a claim ref itself. `create` writes ONLY to a tracker
+#   this file never pushes a claim ref itself. `claim <ROW> --branch <b>` when you already hold the row's claim goes straight to
+#   claim-ref, with no tracker call: claim-ref re-points a claim recorded on the default branch (SWAS-1146) and refuses every
+#   other case. The claim's sha as read here rides along, so a claim deleted in between is never re-created. `create` writes ONLY to a tracker
 #   backend (no md equivalent exists — an md row is added by hand); `move` writes to a tracker or to a declared md board. Every verb's
 #   effect is PROVEN by a post-read (get-issue) before it reports success; a verb that cannot
 #   prove its own effect exits non-zero.
@@ -239,6 +241,33 @@ bd_tracker_ctx() {
 }
 
 # ── claim ──────────────────────────────────────────────────────────────────────────────────────
+# bd_repoint_route <row> — SWAS-1146. Picks the ROUTE only; board-claim.sh's claim-ref DECIDES (its conditions 1-4).
+# Returns 0 when the claim ref for <row> exists on the remote and its holder is the caller (git identity, in the
+# claim's own "name <email>" form); sets _rpsha (the claim's sha as `check` read it) and _rpold (its recorded branch).
+# Reads `check`'s machine lines by name (they are not TAB-separated, so not bd_field).
+# An optional second argument (--default) is passed on to `check`; the refusal path in do_claim uses it to read claim-default.
+bd_repoint_route() {
+  if _rpx=$(sh "$BD_CLAIM_SH" check "$@" 2>/dev/null); then :; else return 1; fi
+  _rpholder=$(printf '%s\n' "$_rpx" | sed -n 's/^claim-holder: //p' | head -n 1)
+  _rpold=$(printf '%s\n' "$_rpx" | sed -n 's/^claim-branch: //p' | head -n 1)
+  _rpsha=$(printf '%s\n' "$_rpx" | sed -n 's/^claim-sha: //p' | head -n 1)
+  _rpme="$(git config user.name 2>/dev/null || true) <$(git config user.email 2>/dev/null || true)>"
+  [ -n "$_rpsha" ] || return 1
+  [ "$_rpholder" = "$_rpme" ] || return 1
+  return 0
+}
+
+# bd_claim_repoint — SWAS-1146: the re-point route's one call. Reads do_claim's _row, _branch, _ltok and
+# bd_repoint_route's _rpsha, _rpold. No --then and no tracker call (the card is already In Progress and assigned);
+# the claim's sha as read rides along as --expect-claim, so a claim deleted or moved since is never re-created.
+bd_claim_repoint() {
+  set -- claim-ref "$_row" --branch "$_branch" --expect-claim "$_rpsha"
+  [ -z "$_ltok" ] || set -- "$@" --lease-token "$_ltok"
+  sh "$BD_CLAIM_SH" "$@" || return $?
+  echo "board claim: OK — $_row re-pointed from $_rpold to $_branch (proven by the lease push)"
+  return 0
+}
+
 do_claim() {
   _row=""; _branch=""; _ltok=""
   while [ $# -gt 0 ]; do
@@ -265,6 +294,9 @@ do_claim() {
       bd_tracker_ctx || return 1
       _target=$(bd_tc_get state.in-progress)
       [ -n "$_target" ] || { echo "board claim: .kit/tracker.conf has no state.in-progress mapping." >&2; return 2; }
+      # SWAS-1146: your own claim + an explicit --branch goes straight to claim-ref's re-point (no tracker call, no pre-read);
+      # this test only picks the route, claim-ref's conditions decide, and it refuses every case that is not a re-point.
+      if [ -n "$_branch" ] && bd_repoint_route "$_row"; then bd_claim_repoint; return $?; fi
       # pre-read: refuse if the tracker already shows this row in the target state (a cheap proxy
       # for "a human already holds it" — the ref lock below is the real, race-safe guard). LOW-3,
       # STATED CEILING: this pre-read is deliberately FAIL-OPEN (`|| _pre=""` — an unreadable
@@ -274,6 +306,13 @@ do_claim() {
       _pre=$(sh "$BD_JIRA_SH" get-issue "$_btbase" "$_btflavour" "$_btproject" "$_row" 2>&1) || _pre=""
       if [ "$(bd_field "$_pre" status-name)" = "$_target" ]; then
         echo "board claim: REFUSED — \`$_row\` already shows status '$_target' in the tracker." >&2
+        # SWAS-1146 E5: your own claim recorded on the default branch? Name the re-point (one `check --default` read, this path only).
+        if bd_repoint_route "$_row" --default; then
+          _rpdef=$(printf '%s\n' "$_rpx" | sed -n 's/^claim-default: //p' | head -n 1)
+          if [ -n "$_rpdef" ] && [ "$_rpold" = "$_rpdef" ]; then
+            echo "To point this claim at the branch whose PR finishes the row: sh scripts/board.sh claim $_row --branch <that branch>" >&2
+          fi
+        fi
         return 3
       fi
       # MEDIUM-2: every interpolated value is single-quote-escaped (bd_sq) before it is embedded
@@ -2444,6 +2483,95 @@ GH_EOF
   if [ "$bd_rc" -eq 1 ] && [ "$(cat "$bd_rl_sf")" = 'In Progress' ] && bd_refpresent AB-16 && ! grep -q '^transition ' "$bd_rl_log"; then
     bd_pass "leg jira/release-stale-unproven: a held claim without a merged PR is refused before any transition (the card is not closed on no proof)"
   else bd_fail_ "leg jira/release-stale-unproven: rc=$bd_rc state=[$(cat "$bd_rl_sf")] out=[$bd_out]"; fi
+
+  # ── SWAS-1146 legs: a claim recorded on the default branch is re-pointed by its holder with `claim <ROW> --branch <b>`,
+  # through claim-ref (the real board-claim.sh), with NO tracker call. This fixture remote's HEAD is not pinned (a bare
+  # `git init`), so these legs point it at main and RESTORE it after, so the later legs' fresh clones check out what they did.
+  bd_head0=$(git --git-dir="$bd_remote" symbolic-ref HEAD 2>/dev/null || echo refs/heads/master)
+  git --git-dir="$bd_remote" symbolic-ref HEAD refs/heads/main
+  bd_rp_sf="$bd_base/.rpsf"; bd_rp_log="$bd_base/.rplog"
+  # bd_rp_claim <ROW> <branch>: a fresh claim in-process (the stub card ends In Progress); output in bd_out, rc in bd_rc
+  bd_rp_claim() {
+    printf 'Selected for Development' > "$bd_rp_sf"
+    bd_out=$(cd "$bd_jclone" && STUB_STATE_FILE="$bd_rp_sf" do_claim "$1" --branch "$2" 2>&1); bd_rc=$?
+  }
+
+  # C1146-JR-1: re-point your own default-branch claim; no tracker call reaches the stub
+  bd_rp_claim AB-20 main
+  if [ "$bd_rc" -eq 0 ] && printf '%s' "$bd_out" | grep -qF 'claim-ref: WARN'; then
+    bd_pass "leg C1146-JR-1/warn: a claim recorded on the default branch prints claim-ref's WARN through board.sh"
+  else bd_fail_ "leg C1146-JR-1/warn: rc=$bd_rc out=[$bd_out]"; fi
+  bd_rp_sha0=$(git --git-dir="$bd_remote" rev-parse refs/claims/AB-20 2>/dev/null || echo none)
+  : > "$bd_rp_log"
+  bd_out=$(cd "$bd_jclone" && STUB_LOG="$bd_rp_log" STUB_STATE_FILE="$bd_rp_sf" do_claim AB-20 --branch feat/ab-20-x 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && printf '%s\n' "$bd_out" | grep -qxF 'board claim: OK — AB-20 re-pointed from main to feat/ab-20-x (proven by the lease push)'; then
+    bd_pass "leg C1146-JR-1/ok: the holder's claim --branch re-points and prints the OK line (rc 0)"
+  else bd_fail_ "leg C1146-JR-1/ok: rc=$bd_rc out=[$bd_out]"; fi
+  if [ ! -s "$bd_rp_log" ]; then bd_pass "leg C1146-JR-1/no-tracker-call: the re-point made no tracker call"
+  else bd_fail_ "leg C1146-JR-1/no-tracker-call: the stub was called: [$(cat "$bd_rp_log")]"; fi
+  bd_rp_blob=$(git --git-dir="$bd_remote" show refs/claims/AB-20:CLAIM 2>/dev/null || true)
+  if printf '%s\n' "$bd_rp_blob" | grep -qxF 'branch: feat/ab-20-x' && printf '%s\n' "$bd_rp_blob" | grep -qxF 'rebound-from: main' \
+     && [ "$(git --git-dir="$bd_remote" rev-parse refs/claims/AB-20^ 2>/dev/null || echo none)" = "$bd_rp_sha0" ]; then
+    bd_pass "leg C1146-JR-1/record: the claim now records branch feat/ab-20-x, rebound-from main, as a child of the old claim"
+  else bd_fail_ "leg C1146-JR-1/record: blob=[$bd_rp_blob] sha0=[$bd_rp_sha0]"; fi
+
+  # C1146-JR-2: the ref is deleted after board.sh's check and before claim-ref's probe -> rc 2, nothing re-created
+  bd_rp_claim AB-21 main
+  bd_rp_real=$BD_CLAIM_SH
+  cat > "$bd_base/rp-wrap.sh" <<RPWRAP_EOF
+#!/bin/sh
+[ "\$1" != claim-ref ] || git --git-dir="$bd_remote" update-ref -d "refs/claims/\$2"
+exec sh "$bd_rp_real" "\$@"
+RPWRAP_EOF
+  : > "$bd_rp_log"
+  BD_CLAIM_SH="$bd_base/rp-wrap.sh"
+  bd_out=$(cd "$bd_jclone" && STUB_LOG="$bd_rp_log" STUB_STATE_FILE="$bd_rp_sf" do_claim AB-21 --branch feat/ab-21-x 2>&1); bd_rc=$?
+  BD_CLAIM_SH=$bd_rp_real
+  if [ "$bd_rc" -eq 2 ] && ! bd_refpresent AB-21 && [ ! -s "$bd_rp_log" ]; then
+    bd_pass "leg C1146-JR-2/gone: a claim deleted after board.sh's check is not re-created (rc 2, no ref, no tracker call)"
+  else bd_fail_ "leg C1146-JR-2/gone: rc=$bd_rc ref=$(bd_refpresent AB-21 && echo present || echo absent) log=[$(cat "$bd_rp_log")] out=[$bd_out]"; fi
+
+  # C1146-JR-2b: the ref MOVES (a racing child) after board.sh's check and before claim-ref's probe -> rc 2, the racer's commit is kept
+  bd_rp_claim AB-25 main
+  bd_rpk_sha0=$(git --git-dir="$bd_remote" rev-parse refs/claims/AB-25 2>/dev/null || echo none)
+  bd_rpk_tree=$(git --git-dir="$bd_remote" rev-parse "$bd_rpk_sha0^{tree}" 2>/dev/null || echo none)
+  bd_rpk_kid=$(printf 'racing child\n' | GIT_AUTHOR_NAME=Racer GIT_AUTHOR_EMAIL=race@example.com GIT_COMMITTER_NAME=Racer GIT_COMMITTER_EMAIL=race@example.com git --git-dir="$bd_remote" commit-tree "$bd_rpk_tree" -p "$bd_rpk_sha0" 2>/dev/null || echo none)
+  cat > "$bd_base/rp-wrap-move.sh" <<RPWRAPMOVE_EOF
+#!/bin/sh
+[ "\$1" != claim-ref ] || git --git-dir="$bd_remote" update-ref "refs/claims/\$2" "$bd_rpk_kid"
+exec sh "$bd_rp_real" "\$@"
+RPWRAPMOVE_EOF
+  : > "$bd_rp_log"
+  BD_CLAIM_SH="$bd_base/rp-wrap-move.sh"
+  bd_out=$(cd "$bd_jclone" && STUB_LOG="$bd_rp_log" STUB_STATE_FILE="$bd_rp_sf" do_claim AB-25 --branch feat/ab-25-x 2>&1); bd_rc=$?
+  BD_CLAIM_SH=$bd_rp_real
+  if [ "$bd_rc" -eq 2 ] && [ "$bd_rpk_kid" != none ] && [ "$(git --git-dir="$bd_remote" rev-parse refs/claims/AB-25 2>/dev/null || echo absent)" = "$bd_rpk_kid" ] && [ ! -s "$bd_rp_log" ]; then
+    bd_pass "leg C1146-JR-2b/moved: a claim moved after board.sh's check is not overwritten (rc 2, ref still the racer's child, no tracker call)"
+  else bd_fail_ "leg C1146-JR-2b/moved: rc=$bd_rc kid=[$bd_rpk_kid] ref=[$(git --git-dir="$bd_remote" rev-parse refs/claims/AB-25 2>/dev/null || echo absent)] log=[$(cat "$bd_rp_log")] out=[$bd_out]"; fi
+
+  # C1146-BR-1 (regression pin): --branch still passes through on a fresh claim
+  bd_rp_claim AB-22 fix/y
+  if [ "$bd_rc" -eq 0 ] && git --git-dir="$bd_remote" show refs/claims/AB-22:CLAIM 2>/dev/null | grep -qxF 'branch: fix/y'; then
+    bd_pass "leg C1146-BR-1/pass-through: a fresh claim --branch fix/y records branch fix/y"
+  else bd_fail_ "leg C1146-BR-1/pass-through: rc=$bd_rc out=[$bd_out]"; fi
+
+  # C1146-E5: a plain `claim <ROW>` on a card the stub shows In Progress is refused rc 3; the refusal names the re-point
+  # command only when the claim is the caller's AND records the default branch (a) — never for a feature-branch claim (b)
+  bd_rp_claim AB-23 main
+  printf 'In Progress' > "$bd_rp_sf"
+  bd_out=$(cd "$bd_jclone" && STUB_STATE_FILE="$bd_rp_sf" do_claim AB-23 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 3 ] && printf '%s\n' "$bd_out" | grep -qxF 'To point this claim at the branch whose PR finishes the row: sh scripts/board.sh claim AB-23 --branch <that branch>'; then
+    bd_pass "leg C1146-E5/default: a plain claim refused for In Progress, on your own default-branch claim, names the --branch re-point (rc 3)"
+  else bd_fail_ "leg C1146-E5/default: rc=$bd_rc out=[$bd_out]"; fi
+  bd_rp_claim AB-24 feat/ab-24-x
+  printf 'In Progress' > "$bd_rp_sf"
+  bd_out=$(cd "$bd_jclone" && STUB_STATE_FILE="$bd_rp_sf" do_claim AB-24 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 3 ] && ! printf '%s' "$bd_out" | grep -qF 'To point this claim at the branch'; then
+    bd_pass "leg C1146-E5/feature-branch: a refusal on a claim recorded on a feature branch does not name the re-point (rc 3)"
+  else bd_fail_ "leg C1146-E5/feature-branch: rc=$bd_rc out=[$bd_out]"; fi
+
+  for _rp_r in AB-20 AB-21 AB-22 AB-23 AB-24 AB-25; do git --git-dir="$bd_remote" update-ref -d "refs/claims/$_rp_r" 2>/dev/null || true; done
+  git --git-dir="$bd_remote" symbolic-ref HEAD "$bd_head0"
 
   # ── create legs (BOARD-CREATE-HONOURS-FIELD-MAP): per-type recorded meta files + a scriptable
   # post-read; every "refused" leg asserts ZERO `create` calls reached the stub (the POST). ─────────

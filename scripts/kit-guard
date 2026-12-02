@@ -259,8 +259,8 @@ mdeny() { if sh "$0" mcp "$2" >/dev/null 2>&1; then echo "FAIL (wanted deny):  $
 mallow(){ if sh "$0" mcp "$2" >/dev/null 2>&1; then echo "PASS allow: $1"; else echo "FAIL (wanted allow): $1"; fi; }
 # guard_check_read has no CLI verb (Read-tool-only, wired via guard.sh) — call the sourced function
 # directly, in a subshell so its working-variable assignments never leak into the selftest's own.
-rdeny()  { if (guard_check_read "$2" >/dev/null 2>&1); then echo "FAIL (wanted deny):  $1"; fail=1; else echo "PASS deny:  $1"; fi; }
-rallow() { if (guard_check_read "$2" >/dev/null 2>&1); then echo "PASS allow: $1"; else echo "FAIL (wanted allow): $1"; fail=1; fi; }
+rdeny()  { if (guard_check_read "$2" '' read --caller cli >/dev/null 2>&1); then echo "FAIL (wanted deny):  $1"; fail=1; else echo "PASS deny:  $1"; fi; }   # 1175-MS8c
+rallow() { if (guard_check_read "$2" '' read --caller cli >/dev/null 2>&1); then echo "PASS allow: $1"; else echo "FAIL (wanted allow): $1"; fail=1; fi; }   # 1175-MS8d
 
 deny  "recursive rm"      "rm -rf /tmp/x"
 deny  "force push"        "git push --force origin feature/x"

@@ -28,7 +28,7 @@ Start each draft from its ratified template's headings, and keep them. decision-
 
 - `ADR-000-stack.md`: `## Fit rationale`
 - `RUNBOOK.md`: `#### Deploy-target fit rationale`
-- `CHARTER.md`: `## 1. Overview`, and the fields it becomes (`inception-done` checks it in strict mode, and only WARNs until SWAS-1019)
+- `CHARTER.md`: `## 1. Overview`, and the fields it becomes (`inception-done` checks it in strict mode, and fails when it is absent)
 
 ## Example
 

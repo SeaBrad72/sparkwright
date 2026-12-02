@@ -379,6 +379,11 @@ _judge() {
 # plus a WEEKLY `schedule:` cron. The verify.sh line stays ONE line on purpose: _ep_github/_ep_gitlab above read a
 # single-line `run:`/script item. Comment lines are ignored. Each helper prints one reason per violation.
 # The listing is GITHUB's. The GitLab variant builds none (SWAS-650), so its helper below is a negative check.
+# SWAS-1050 S5, D5 option (ii) (the opt-in shape): a SECOND shipped block exists, the manifest block (--kit-selftests-by-manifest, one `--event` line, a two-line
+# clear, and the push-only first-push writer inside the all-zero arm; _KST_MAN_BLOCK below). K5-MAN pins it as one constant but NOT on --fleet: the ten profiles keep
+# the on-change block above, so _kst_wiring_github defaults to that mode. K5-ADOPT: on an adopter's own tree either block conforms (mode `either`; adopting the
+# manifest block stays optional, D-241122-2 item 7). FP-COUNT: a tree carrying the manifest block names KIT_FIRST_PUSH on exactly three non-comment lines and has no
+# KIT_FIRST_PUSH: mapping key at any level. NOTE: nothing in this file calls `either` on a live adopter tree yet (the single-tree dispatch never runs K5); it is read by the selftest.
 _KST_GH_LINE='run: sh conformance/verify.sh --require --kit-selftests-on-change ${KIT_CHANGED:+--changed "$KIT_CHANGED" --summary-file "$GITHUB_STEP_SUMMARY"}'
 # SWAS-720 (errata E2, E-C6): every GitHub profile passes --kit-selftests-on-change and installs the pinned shellcheck first (the two exact
 # installer lines of ci.yml / drift-watch.yml, before the verify line); the GitLab variant passes no such flag (it builds no listing).
@@ -402,8 +407,53 @@ _KST_GH_ZERO="case \"\$base\" in *[!0]*|'') : ;; *) exit 0 ;; esac"
 # BEFORE the listing step, so nothing an earlier step wrote can survive; the installer steps cannot carry continue-on-error or an if:.
 _KST_GH_REFUSE="refuse() { printf '%s\\n' '.github/kit-listing-refused' > \"\$RUNNER_TEMP/kit-changed.txt\" && echo \"KIT_CHANGED=\$RUNNER_TEMP/kit-changed.txt\" >> \"\$GITHUB_ENV\" && exit 0; exit 1; }"
 _KST_GH_CLEAR='run: echo "KIT_CHANGED=" >> "$GITHUB_ENV"'
-_kst_wiring_github() {  # <file> -> 0 conforming; else 1 with reasons
+# SWAS-1050 S5 (design §5 S5 items 1 to 3, D5 option (ii): the manifest block is an OPT-IN shape; the ten profiles and --fleet keep the on-change block above).
+# _KST_MAN_BLOCK is the manifest block's pinned lines in file order, as ONE constant that the fixtures and the adopter docs copy: the `run: |` opener of
+# the clear step and its two lines (K5-MAN), the writer inside the all-zero arm of the listing step (push only, the one writer), and the one verify line.
+# The pins below are read back out of it by line number, so there is no second copy to drift.
+_kst_man_z="case \"\$base\" in *[!0]*|'') : ;; *) [ \"\$GITHUB_EVENT_NAME\" != push ] || echo \"KIT_FIRST_PUSH=1\" >> \"\$GITHUB_ENV\"; exit 0 ;; esac"   # a plain assignment: no case arm sits inside a $( ), which bash 3.2 cannot parse
+_KST_MAN_BLOCK=$(printf '%s\n' \
+  'run: |' \
+  'echo "KIT_CHANGED=" >> "$GITHUB_ENV"' \
+  'echo "KIT_FIRST_PUSH=" >> "$GITHUB_ENV"' \
+  "$_kst_man_z" \
+  'run: sh conformance/verify.sh --require --kit-selftests-by-manifest --event "$GITHUB_EVENT_NAME" ${KIT_FIRST_PUSH:+--first-push} ${KIT_CHANGED:+--changed "$KIT_CHANGED" --summary-file "$GITHUB_STEP_SUMMARY"}')
+_KST_MAN_CLR0=$(printf '%s\n' "$_KST_MAN_BLOCK" | sed -n 1p)
+_KST_MAN_CLR1=$(printf '%s\n' "$_KST_MAN_BLOCK" | sed -n 2p)
+_KST_MAN_CLR2=$(printf '%s\n' "$_KST_MAN_BLOCK" | sed -n 3p)
+_KST_MAN_ZERO=$(printf '%s\n' "$_KST_MAN_BLOCK" | sed -n 4p)
+_KST_MAN_LINE=$(printf '%s\n' "$_KST_MAN_BLOCK" | sed -n 5p)
+# _kst_kind <file> -> manifest when a non-comment line carries the manifest flag, else old (the on-change block). The ONE decision K5-ADOPT turns on.
+_kst_kind() {
+  if grep -v '^[[:space:]]*#' "$1" | grep -qF -e '--kit-selftests-by-manifest'; then echo manifest; else echo old; fi
+}
+# _kst_man_extra <file> -> 0 conforming; else 1 with reasons. What the manifest block adds to K5 (K5-MAN's two-line clear, FP-COUNT). The whole-line pins
+# of the verify line, the zero arm and the first clear line, and the step-order locks, are read by _kst_wiring_github with the manifest constants.
+# FP-COUNT is a text count, not a parser: a writer that never spells the name KIT_FIRST_PUSH on one line (a name built from parts) is outside it.
+_kst_man_extra() {
+  _km_t=$(grep -v '^[[:space:]]*#' "$1") || _km_t=""; _km_x=0
+  _km_s=$(printf '%s\n' "$_km_t" | sed 's/^[[:space:]]*//')
+  printf '%s\n' "$_km_s" | awk -v a="$_KST_MAN_CLR0" -v b="$_KST_MAN_CLR1" -v c="$_KST_MAN_CLR2" '
+    $0 == b { nb++; if (prev == a) pa = 1 }
+    $0 == c { nc++; if (prev == b) pc = 1 }
+    { prev = $0 }
+    END { exit (nb == 1 && nc == 1 && pa && pc) ? 0 : 1 }' || { echo "K5: $1 lacks the pinned KIT_FIRST_PUSH clear directly after the KIT_CHANGED clear (the clear step is '$_KST_MAN_CLR0' then '$_KST_MAN_CLR1' then '$_KST_MAN_CLR2', each once): nothing an earlier step wrote may survive to the verify step"; _km_x=1; }
+  _km_n=$(printf '%s\n' "$_km_t" | grep -cF -e 'KIT_FIRST_PUSH') || true
+  _km_ok=1
+  for _km_p in "$_KST_MAN_CLR2" "$_KST_MAN_ZERO" "$_KST_MAN_LINE"; do
+    [ "$(printf '%s\n' "$_km_s" | grep -cxF -e "$_km_p" || true)" = 1 ] || _km_ok=0
+  done
+  { [ "$_km_n" = 3 ] && [ "$_km_ok" = 1 ]; } || { echo "FP-COUNT: $1 names KIT_FIRST_PUSH on $_km_n non-comment line(s), want exactly the three pinned lines, each once: the clear, the writer inside the all-zero arm of the listing step, and the verify line's \${KIT_FIRST_PUSH:+--first-push} (a second writer, or a writer outside the all-zero arm, can set it on a pull request)"; _km_x=1; }
+  ! printf '%s\n' "$_km_t" | grep -Eq "(^|[^A-Za-z0-9_])[\"']?KIT_FIRST_PUSH[\"']?[[:space:]]*:([[:space:]]|\$)" || { echo "FP-COUNT: $1 carries a 'KIT_FIRST_PUSH:' mapping key (an env: entry at any level would set it for every step)"; _km_x=1; }
+  return "$_km_x"
+}
+# _kst_wiring_github <file> [old|manifest|either] -> 0 conforming; else 1 with reasons. The mode defaults to old, the block the ten profiles carry (--fleet
+# calls it so). `manifest` pins the S5 block (K5-MAN). `either` is the adopter reading (K5-ADOPT): the file's own block is judged as it is, by _kst_kind.
+_kst_wiring_github() {
   _kw_t=$(grep -v '^[[:space:]]*#' "$1") || _kw_t=""; _kw_rc=0
+  _kw_m=${2:-old}; [ "$_kw_m" != either ] || _kw_m=$(_kst_kind "$1")
+  _kw_L=$_KST_GH_LINE; _kw_Z=$_KST_GH_ZERO; _kw_C=$_KST_GH_CLEAR
+  if [ "$_kw_m" = manifest ]; then _kw_L=$_KST_MAN_LINE; _kw_Z=$_KST_MAN_ZERO; _kw_C=$_KST_MAN_CLR1; fi
   printf '%s\n' "$_kw_t" | grep -Eq '^  schedule:' || { echo "K5: $1 has no 'schedule:' trigger"; _kw_rc=1; }
   printf '%s\n' "$_kw_t" | grep -Eq "^[[:space:]]*-[[:space:]]*cron:[[:space:]]*['\"][0-9*/,-]+ [0-9*/,-]+ \* \* [0-6]['\"]" || { echo "K5: $1 has no WEEKLY cron (want 'm h * * <0-6>')"; _kw_rc=1; }
   _kw_n=$(printf '%s\n' "$_kw_t" | grep -c 'github\.event\.pull_request\.base\.sha') || true
@@ -429,7 +479,7 @@ _kst_wiring_github() {  # <file> -> 0 conforming; else 1 with reasons
   [ "$_kw_c" = "$_KST_GH_CASE" ] || { echo "K5: $1 lacks the pinned three-arm case (pull_request, push, *) exit 0) exactly as:"; printf '%s\n' "$_KST_GH_CASE"; _kw_rc=1; }
   printf '%s\n' "$_kw_s" | grep -qxF -e "$_KST_GH_HEX" || { echo "K5: $1 does not refuse a non-hex sha: want the line: $_KST_GH_HEX"; _kw_rc=1; }
   printf '%s\n' "$_kw_s" | grep -qxF -e "$_KST_GH_LEN" || { echo "K5: $1 does not refuse a sha that is not 40 or 64 hex: want the line: $_KST_GH_LEN"; _kw_rc=1; }
-  printf '%s\n' "$_kw_s" | grep -qxF -e "$_KST_GH_ZERO" || { echo "K5: $1 does not refuse an all-zero before sha: want the line: $_KST_GH_ZERO"; _kw_rc=1; }
+  printf '%s\n' "$_kw_s" | grep -qxF -e "$_kw_Z" || { echo "K5: $1 does not refuse an all-zero before sha: want the line: $_kw_Z"; _kw_rc=1; }
   # M1: the diff is the condition of an `if`, so a failed diff takes the else branch (the refusal listing) rather than aborting the step.
   printf '%s\n' "$_kw_t" | grep -qE '^[[:space:]]*if git diff ' || { echo "K5: $1's listing must use the 'if git diff … then … else refuse … fi' form (a bare git diff aborts the step under bash -e instead of writing the refusal listing)"; _kw_rc=1; }
   # SWAS-720 errata 2 (R1): the refusal helper is pinned whole, and the `if git diff` carries an else branch that calls it.
@@ -445,19 +495,21 @@ _kst_wiring_github() {  # <file> -> 0 conforming; else 1 with reasons
     /tr -cd .\\n./ { nl = 1 }
     END { flush(); exit(good && !bad ? 0 : 1) }' || { echo "K5: $1 has no 'git diff -z --no-renames' listing step gated by ONE if: line allowing only (github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) (S2), never a schedule, that refuses a newline-bearing path set (tr -cd '\\n', R6)"; _kw_rc=1; }
   printf '%s\n' "$_kw_t" | grep -q 'GITHUB_ENV' || { echo "K5: $1's listing step never exports KIT_CHANGED via GITHUB_ENV"; _kw_rc=1; }
-  printf '%s\n' "$_kw_t" | grep -qF -- "$_KST_GH_LINE" || { echo "K5: $1 lacks the single verify line: $_KST_GH_LINE"; _kw_rc=1; }
+  printf '%s\n' "$_kw_t" | grep -qF -- "$_kw_L" || { echo "K5: $1 lacks the single verify line: $_kw_L"; _kw_rc=1; }
   # SWAS-720 errata 2 (R2, R3): installer, check, the KIT_CHANGED clear, the gating if: of the listing step, then the verify line — in that order.
-  printf '%s\n' "$_kw_s" | awk -v a="$_KST_GH_INST" -v b="$_KST_GH_CHK" -v d="$_KST_GH_CLEAR" -v g="$_KST_GH_IF" -v c="$_KST_GH_LINE" '$0 == a { s = 1 } $0 == b && s == 1 { s = 2 } $0 == d && s == 2 { s = 3 } $0 == g && s == 3 { s = 4 } $0 == c && s == 4 { s = 5 } END { exit s == 5 ? 0 : 1 }' || { echo "K5: $1 lacks the pinned shellcheck install ('$_KST_GH_INST', then '$_KST_GH_CHK') before the KIT_CHANGED clear, the listing step and the verify line"; _kw_rc=1; }
-  printf '%s\n' "$_kw_s" | grep -qxF -e "$_KST_GH_CLEAR" || { echo "K5: $1 lacks the pinned KIT_CHANGED clear: $_KST_GH_CLEAR (nothing an earlier step wrote may survive to the verify step)"; _kw_rc=1; }
+  printf '%s\n' "$_kw_s" | awk -v a="$_KST_GH_INST" -v b="$_KST_GH_CHK" -v d="$_kw_C" -v g="$_KST_GH_IF" -v c="$_kw_L" '$0 == a { s = 1 } $0 == b && s == 1 { s = 2 } $0 == d && s == 2 { s = 3 } $0 == g && s == 3 { s = 4 } $0 == c && s == 4 { s = 5 } END { exit s == 5 ? 0 : 1 }' || { echo "K5: $1 lacks the pinned shellcheck install ('$_KST_GH_INST', then '$_KST_GH_CHK') before the KIT_CHANGED clear, the listing step and the verify line"; _kw_rc=1; }
+  printf '%s\n' "$_kw_s" | grep -qxF -e "$_kw_C" || { echo "K5: $1 lacks the pinned KIT_CHANGED clear: $_kw_C (nothing an earlier step wrote may survive to the verify step)"; _kw_rc=1; }
+  # SWAS-1050 S5 (K5-MAN, FP-COUNT): the manifest block adds the second clear line and the KIT_FIRST_PUSH count; the on-change block has neither.
+  if [ "$_kw_m" = manifest ]; then _kst_man_extra "$1" || _kw_rc=1; fi
   # SWAS-1008 (E42): inside the kit:owned changed-listing block the clear step sits DIRECTLY before the listing step and the listing step DIRECTLY before
   # the verify step, each once (a step number is the count of lines opening with a dash, `- x` or a dash alone, up to it; comment lines are dropped first).
   _kw_b=$(_drift_block changed-listing "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | sed 's/^[[:space:]]*//') || _kw_b=""
-  printf '%s\n' "$_kw_b" | awk -v c="$_KST_GH_CLEAR" -v g="$_KST_GH_IF" '
+  printf '%s\n' "$_kw_b" | awk -v c="$_kw_C" -v g="$_KST_GH_IF" '
     /^-([[:space:]]|$)/ { n++ }
     $0 == c { nc++; pc = n }
     $0 == g { ng++; pg = n }
     END { exit (nc == 1 && ng == 1 && pg == pc + 1) ? 0 : 1 }' || { echo "K5: $1's kit:owned changed-listing block must run the KIT_CHANGED clear step directly before the listing step, each once (step order lock)"; _kw_rc=1; }
-  printf '%s\n' "$_kw_b" | awk -v g="$_KST_GH_IF" -v v="$_KST_GH_LINE" '
+  printf '%s\n' "$_kw_b" | awk -v g="$_KST_GH_IF" -v v="$_kw_L" '
     /^-([[:space:]]|$)/ { n++ }
     $0 == g { ng++; pg = n }
     $0 == v { nv++; pv = n }
@@ -880,6 +932,17 @@ jobs:
 KSTGHEOF
     printf '        %s\n      # <<< kit:owned changed-listing\n' "$_KST_GH_LINE" >> "$1"
   }
+  # SWAS-1050 S5 (K5-MAN): the same fixture carrying the manifest block. It is the on-change fixture with its three differing lines replaced, each matched whole
+  # (the clear step's line, the all-zero arm, the verify line) and each replaced by the pinned constant, so the two fixtures cannot drift apart.
+  _kst_fx_gh_man() {  # <file>
+    _kst_fx_gh "$1.old"
+    awk -v oc="$_KST_GH_CLEAR" -v oz="$_KST_GH_ZERO" -v ov="$_KST_GH_LINE" -v c0="$_KST_MAN_CLR0" -v c1="$_KST_MAN_CLR1" -v c2="$_KST_MAN_CLR2" -v z="$_KST_MAN_ZERO" -v v="$_KST_MAN_LINE" '
+      { t = $0; sub(/^ +/, "", t); ind = substr($0, 1, length($0) - length(t)) }
+      t == oc { print ind c0; print ind "  " c1; print ind "  " c2; next }
+      t == oz { print ind z; next }
+      t == ov { print ind v; next }
+      { print }' "$1.old" > "$1" && rm -f "$1.old"
+  }
   # SWAS-650: the GitLab fixture is the plain conforming file, no listing. The block an adopter on an older
   # release still carries is its own fixture below, used only where the drift leg meets such an adopter.
   _kst_fx_gl() {  # <file>
@@ -1008,6 +1071,44 @@ d
   # M1: the shipped listing is `if git diff … && [ -s ] && [ … -eq 0 ]; then … fi`, so a failed diff falls back to the
   # full battery; a bare `git diff` would abort the step under bash -e instead.
   _kst_mut no-if-fallback        's/^\( *\)if git diff/\1git diff/' "'if git diff"
+  # ── SWAS-1050 S5, D5 option (ii): K5-MAN (the manifest block, pinned as one constant, NOT on --fleet), K5-ADOPT (an adopter's own tree may carry either block),
+  # FP-COUNT (any tree carrying the manifest block names KIT_FIRST_PUSH on exactly three lines). POSITIVE legs first: a checker broken shut satisfies every mutant.
+  mkdir -p "$_fd/man"; _kst_fx_gh_man "$_fd/man/ci.yml"
+  _kst_wiring_github "$_fd/man/ci.yml" manifest >/dev/null || { echo "FAIL: K5-MAN — the conforming manifest fixture was REJECTED (checker broken shut)"; st=1; }
+  _kst_wiring_github "$_fd/man/ci.yml" either >/dev/null || { echo "FAIL: K5-ADOPT — the manifest block was REJECTED on an adopter tree (either must accept it)"; st=1; }
+  _kst_wiring_github "$_fd/good/profiles/a/ci.yml" either >/dev/null || { echo "FAIL: K5-ADOPT — the old on-change block was REJECTED on an adopter tree (either must accept it)"; st=1; }
+  # the block each mode pins: the manifest block is not the fleet's (D5 option (ii)), and the on-change block is not the manifest pin
+  _kst_wiring_github "$_fd/man/ci.yml" >/dev/null && { echo "FAIL: K5-MAN — the manifest block was ACCEPTED by the default (fleet) mode; under option (ii) the profiles keep the on-change block"; st=1; }
+  _kst_wiring_github "$_fd/good/profiles/a/ci.yml" manifest >/dev/null && { echo "FAIL: K5-MAN — the on-change block was ACCEPTED by the manifest pin"; st=1; }
+  # K5-ADOPT is not "anything goes": a file carrying neither block, or an on-change block with its flag gone, is still refused
+  sed 's/ --kit-selftests-on-change//' "$_fd/good/profiles/a/ci.yml" > "$_fd/mut.yml"
+  _kst_wiring_github "$_fd/mut.yml" either >/dev/null && { echo "FAIL: K5-ADOPT — a file carrying neither block was ACCEPTED"; st=1; }
+  # M36: the adopter reading accepts only the new line. The one decision (_kst_kind) is forced to manifest in a subshell and the REAL checker runs on the old-block fixture: it must red.
+  ( _kst_kind() { echo manifest; }; _kst_wiring_github "$_fd/good/profiles/a/ci.yml" either >/dev/null ) && { echo "FAIL: K5-ADOPT — mutant M36 (accept only the manifest line) ACCEPTED the old-block fixture"; st=1; }
+  # _kst_mutm <label> <sed-script> [<reason>] — mutate the MANIFEST fixture; the manifest-mode checker must now FAIL, carrying <reason> (the M2 rule, as _kst_mut).
+  _kst_mutm() {
+    sed "$2" "$_fd/man/ci.yml" > "$_fd/mutm.yml"
+    if cmp -s "$_fd/mutm.yml" "$_fd/man/ci.yml"; then echo "FAIL: K5-MAN mutant '$1' changed nothing (vacuous)"; st=1; return 0; fi
+    # an optional 4th argument is a whole line (indentation ignored) that the mutation must have REMOVED: a mutant that only adds text cannot stand in for one that moves it
+    if [ -n "${4:-}" ] && sed 's/^[[:space:]]*//' "$_fd/mutm.yml" | grep -qxF -e "$4"; then echo "FAIL: K5-MAN mutant '$1' left the line it must remove ('$4'): its s/// stopped matching, so it is not the mutant it claims to be"; st=1; return 0; fi
+    _km_rc=0; _km_out=$(_kst_wiring_github "$_fd/mutm.yml" manifest) || _km_rc=$?
+    [ "$_km_rc" != 0 ] || { echo "FAIL: K5-MAN — mutant '$1' was ACCEPTED (that property is not checked)"; st=1; return 0; }
+    [ -z "${3:-}" ] || printf '%s\n' "$_km_out" | grep -qF -e "$3" || { echo "FAIL: K5-MAN — mutant '$1' went red but NOT for its own reason ('$3')"; st=1; }
+  }
+  _kst_mutm M30-no-event          's/ --event "\$GITHUB_EVENT_NAME"//' 'lacks the single verify line'
+  _kst_mutm M31-no-first-push-clear '/echo "KIT_FIRST_PUSH=" >>/d' 'lacks the pinned KIT_FIRST_PUSH clear'
+  # FP-COUNT: M32 a second writer in another step, M33 a job-level env: key, M34 a tee -a writer in the listing step, M35 the writer moved out of the all-zero arm
+  _kst_mutm M32-second-writer     "\$a\\
+      - name: A second writer\\
+        run: printf 'KIT_FIRST_PUSH=1' >> \"\$GITHUB_ENV\"" 'names KIT_FIRST_PUSH on'
+  _kst_mutm M33-env-mapping-key   "/^  ci:\$/a\\
+    env:\\
+      KIT_FIRST_PUSH: '1'" 'mapping key'
+  _kst_mutm M34-tee-writer        "/^ *z=\"\$RUNNER_TEMP\/kit-changed.z\"\$/a\\
+          printf 'KIT_FIRST_PUSH=1' | tee -a \"\$GITHUB_ENV\"" 'names KIT_FIRST_PUSH on'
+  _kst_mutm M35-writer-outside-zero-arm "s/\*) \[ \"\$GITHUB_EVENT_NAME\" != push \] || echo \"KIT_FIRST_PUSH=1\" >> \"\$GITHUB_ENV\"; exit 0/*) exit 0/
+/^ *case \"\$base\" in \*\[!0\]\*/i\\
+          [ \"\$GITHUB_EVENT_NAME\" != push ] || echo \"KIT_FIRST_PUSH=1\" >> \"\$GITHUB_ENV\"" 'names KIT_FIRST_PUSH on' "$_KST_MAN_ZERO"
   # _kst_mutgl <label> <sed-script> [<reason>] — the same, against the GitLab fixture.
   _kst_mutgl() {
     sed "$2" "$_fd/good/profiles/b/ci.gitlab-ci.yml" > "$_fd/mutgl.yml"
@@ -1036,7 +1137,7 @@ $a\
   # SWAS-670: the clear of KIT_GUARD_BATTERY_REF, deleted (battery-ref-not-cleared). Its ORDER (moved below the verify
   # line) was proven by hand at the build on a throwaway mutant: the same refusal, not a second shipped mutant.
   _kst_mutgl battery-ref-not-cleared '/^    - unset KIT_GUARD_BATTERY_REF$/d' 'lacks the pinned clear of KIT_GUARD_BATTERY_REF directly above the verify line'
-  rm -f "$_fd/mut.yml" "$_fd/mutgl.yml"
+  rm -f "$_fd/mut.yml" "$_fd/mutgl.yml" "$_fd/mutm.yml"
   _fleet_run "$_fd/good" 1 1 >/dev/null || { echo "FAIL: fleet — a fully-enforcing fixture must PASS"; st=1; }
 
   mkdir -p "$_fd/bad/profiles/a" "$_fd/bad/profiles/b"; _fx_meta "$_fd/bad"

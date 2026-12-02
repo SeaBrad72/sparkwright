@@ -22,7 +22,7 @@
 #                                              [--board-already-moved]
 #   sh scripts/board-claim.sh release <ROW-ID> [--stale]
 #   sh scripts/board-claim.sh move    <ROW-ID> <in-review|done|blocked> [--cell-text <one line>] [--branch <name>]
-#   sh scripts/board-claim.sh check   [<ROW-ID> | --all]
+#   sh scripts/board-claim.sh check   [<ROW-ID> [--default] | --all]
 #   sh scripts/board-claim.sh status
 #   sh scripts/board-claim.sh claim-ref   <ROW-ID> [--branch <name>] [--then <shell-command>]
 #   sh scripts/board-claim.sh release-ref <ROW-ID> [--stale] [--then <shell-command>]
@@ -65,10 +65,11 @@
 #             release record that could not be written
 #   check   : 0 a claim exists · 1 no claim · 2 usage / REMOTE UNREACHABLE
 #   status  : 0 rendered · 1 no claims · 2 usage / REMOTE UNREACHABLE
-#   claim-ref   : 0 claimed (and, with --then, the following step succeeded) · 1 --then failed and
+#   claim-ref   : 0 claimed or re-pointed (and, with --then, the following step succeeded) · 1 --then failed and
 #                 was compensated (ref deleted), OR --then failed AND the compensation itself failed
-#                 (named, non-zero) · 2 usage / bad row id / bad branch / REMOTE UNREACHABLE ·
-#                 3 ALREADY CLAIMED
+#                 (named, non-zero) · 2 usage / bad row id / bad branch / REMOTE UNREACHABLE /
+#                 a re-point whose lease did not hold, or whose claim is gone or moved since board.sh read it ·
+#                 3 ALREADY CLAIMED (every refused re-point included)
 #   release-ref : 0 released (and, with --then, the following step succeeded first) · 1 --then failed
 #                 (ref untouched) / no claim to release / not the holder (without --stale) / --stale
 #                 with no proof · 2 usage / REMOTE UNREACHABLE / a short force reason / a release
@@ -299,7 +300,7 @@ bc_usage() {
   echo "  board-claim.sh claim   <ROW-ID> [--branch <name>] [--links <text>] [--dry-run] [--board-already-moved] [--lease-token <sha>]" >&2
   echo "  board-claim.sh release <ROW-ID> [--stale] [--lease-token <sha>]" >&2
   echo "  board-claim.sh move    <ROW-ID> <in-review|done|blocked> [--cell-text <one line>] [--pr <number>] [--branch <name>] [--lease-token <sha>]   (md: board.sh move is the front door; in-review needs --pr)" >&2
-  echo "  board-claim.sh check   [<ROW-ID> | --all]" >&2
+  echo "  board-claim.sh check   [<ROW-ID> [--default] | --all]" >&2
   echo "  board-claim.sh status" >&2
   echo "  board-claim.sh claim-ref   <ROW-ID> [--branch <name>] [--then <shell-command>] [--lease-token <sha>]" >&2
   echo "  board-claim.sh release-ref <ROW-ID> [--stale] [--then <shell-command>] [--lease-token <sha>]" >&2
@@ -2379,14 +2380,18 @@ do_release() {
 
 # ── check ───────────────────────────────────────────────────────────────────────────────────────
 do_check() {
-  _all=0; _row=""
+  _all=0; _row=""; _def=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) _all=1; shift ;;
+      --default) _def=1; shift ;;
       -*)    echo "check: unknown option '$1'" >&2; bc_usage; return 2 ;;
       *)     [ -z "$_row" ] || { echo "check: one row id, not two" >&2; return 2; }; _row=$1; shift ;;
     esac
   done
+  if [ "$_all" = 1 ] && [ "$_def" = 1 ]; then
+    echo "check: --default is for one row id, not --all" >&2; bc_usage; return 2
+  fi
   if [ "$_all" = 1 ]; then
     if _bcst=$(bc_remote_state); then :; else return 2; fi
     if [ "$_bcst" = none ]; then bc_check_local_all; return $?; fi
@@ -2437,6 +2442,10 @@ do_check() {
       # existed reads `unknown`, and `backlog-presence.sh --claims` reads `^claim-branch: ` only, so
       # the extra line is inert to it (proven by running that arm, not by reading it).
       printf 'claim-session: %s\n' "$(bc_claim_session "$_txt")"
+      # `claim-sha:` is read by board.sh's re-point route (SWAS-1146); like `claim-session:` it is additive.
+      printf 'claim-sha: %s\n' "$_sha"
+      # `claim-default:` is opt-in (`--default`): one network read, paid only by board.sh's In-Progress refusal.
+      if [ "$_def" = 1 ]; then printf 'claim-default: %s\n' "$(bc_default_branch || true)"; fi
     else
       echo "check: $_ref exists at $_sha (CLAIM unreadable)"
     fi
@@ -2571,16 +2580,109 @@ do_status() {
 # writes a board — no BC_BOARD check, no row-section precondition, no board-move. The non-fast-
 # forward rejection on the push IS the atomic lock, on every backend, because a git ref is the one
 # thing every backend equally has none of an opinion about. Deliberately SIMPLER than `claim`'s own
-# probe: it does not distinguish a self-resume from a foreign hold — ANY existing ref refuses here
-# (rc 3), even one this identity already holds. A resume is `claim`'s concern (the board-bound verb,
-# which a human/agent still uses directly on `md`); `claim-ref`'s contract is "the ref is the lock,
-# full stop" and re-claiming is `release-ref` then `claim-ref` again.
+# probe: it has no resume. An existing ref refuses (rc 3), even one this identity already holds, with
+# ONE exception (SWAS-1146): the holder of a claim recorded on the remote's default branch may re-point
+# it to another branch with an explicit `--branch` that names the row. That writes a CHILD commit (new
+# `branch:`, a `rebound-from:` line, `claimed-at` kept) under `--force-with-lease` on the sha it read, so
+# a claim deleted or moved in between is never re-created or overwritten (rc 2). `--expect-claim <sha>`
+# is internal: `board.sh` passes the sha it read, and a claim that is gone or has moved refuses rc 2.
+# Otherwise the ref is the lock, and re-claiming is `release-ref` then `claim-ref` again.
+
+# bc_rp_refuse <sentence> — a re-point refusal's text (SWAS-1146). Reads do_claim_ref's _txt, _held,
+# _ref, _row. Prints the holder line (or today's unreadable line), the sentence when non-empty, then
+# today's ALREADY CLAIMED line, all to stderr, and returns 0; the caller returns 3.
+bc_rp_refuse() {
+  if [ -n "$_txt" ]; then
+    echo "claim-ref: $(bc_holder_line "$_txt")" >&2
+  else
+    echo "claim-ref: $_ref exists on $BC_REMOTE at $_held but its CLAIM could not be read." >&2
+  fi
+  [ -z "$1" ] || echo "$1" >&2
+  echo "           Row \`$_row\` is ALREADY CLAIMED (ref-only). Release it (\`release-ref $_row --stale\`) or take another row." >&2
+  return 0
+}
+
+# bc_rp_names_row <branch> <row> — 0 when the branch name holds the row id, case-folded, followed by a
+# non-digit or the end of the name (so SWAS-114 does not match swas-1146-...). SWAS-1146 Q2.
+bc_rp_names_row() {
+  _rnb=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  _rnr=$(printf '%s' "$2" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  case "$_rnb" in
+    *"$_rnr")
+      return 0 ;;
+    *"$_rnr"[!0-9]*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# bc_claim_ref_held — claim-ref's answer when the ref EXISTS (SWAS-1146). Reads do_claim_ref's _row,
+# _ref, _branch, _bgiven, _expect, _held, _txt, _me. Returns 3 (refused, today's code), 2 (the claim
+# moved) or the re-point's own rc. Each refusal is one line so a mutant that deletes it stays valid sh.
+bc_claim_ref_held() {
+  [ -z "$_expect" ] || [ "$_held" = "$_expect" ] || { echo "claim-ref: REFUSED — $_ref moved on $BC_REMOTE since board.sh read it ($_expect, now $_held); nothing was re-pointed." >&2; return 2; }
+  [ -n "$_txt" ] || { bc_rp_refuse ''; return 3; }
+  [ "$(bc_field "$_txt" claimant)" = "$_me" ] || { bc_rp_refuse ''; return 3; }   # MUT-RP1
+  [ -z "$_then" ] || { bc_rp_refuse ''; return 3; }
+  [ "$_bgiven" = 1 ] || { bc_rp_refuse "           If this claim records the default branch, re-point it to the branch whose PR finishes the row: sh scripts/board.sh claim $_row --branch <that PR's branch>"; return 3; }
+  _rpdflt=$(bc_default_branch) || _rpdflt=""
+  [ -n "$_rpdflt" ] || { bc_rp_refuse "claim-ref: REFUSED — the remote's default branch could not be read, so the claim is not re-pointed (fail closed)."; return 3; }   # MUT-RPDB
+  _rpold=$(bc_field "$_txt" branch)
+  [ "$_rpold" = "$_rpdflt" ] || { bc_rp_refuse "claim-ref: REFUSED — this claim records '$_rpold', not the default branch '$_rpdflt'; only a claim recorded on the default branch is re-pointed."; return 3; }   # MUT-RP2
+  [ "$_branch" != "$_rpdflt" ] || { bc_rp_refuse "claim-ref: REFUSED — --branch '$_branch' is the default branch; re-point to the branch whose PR finishes the row."; return 3; }
+  _rplow=$(printf '%s' "$_row" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  bc_rp_names_row "$_branch" "$_row" || { bc_rp_refuse "claim-ref: REFUSED — --branch '$_branch' does not name the row: it must hold '$_rplow' followed by a non-digit or the end of the name."; return 3; }
+  bc_rp_push
+  return $?
+}
+
+# bc_rp_push — the re-point write: condition 4 (the lease) and the child commit, copied from the
+# resume's shape (SWAS-1146). Reads do_claim_ref's _row, _ref, _branch, _held, _txt, _me, _session and
+# bc_claim_ref_held's _rpold. The blob is built from FIXED fields only, so no unknown line of an
+# untrusted blob is copied forward. Returns 0 (re-pointed) or 2 (nothing written).
+bc_rp_push() {
+  _rp_gd=$(bc_iso_dir) || { echo "claim-ref: could not create a scratch area to re-point the claim." >&2; return 2; }
+  if ! git -C "$_rp_gd" fetch --no-tags --depth=1 "$(bc_remote_url)" "$_ref:refs/scratch" >/dev/null 2>&1; then
+    rm -rf "$_rp_gd"
+    echo "claim-ref: could not fetch the claim at $_ref to re-point it; the existing claim is left untouched." >&2
+    return 2
+  fi
+  _rpres=$(bc_field "$_txt" resumed-at)
+  _rpblob=$({
+    printf 'row: %s\nclaimant: %s\nbranch: %s\nclaimed-at: %s\nsession: %s (declared)\n' \
+      "$_row" "$_me" "$_branch" "$(bc_field "$_txt" claimed-at)" "$_session"
+    [ -z "$_rpres" ] || printf 'resumed-at: %s\n' "$_rpres"
+    printf 'rebound-from: %s\n' "$_rpold"
+  } | git -C "$_rp_gd" hash-object -w --stdin)
+  _rptree=$(printf '100644 blob %s\tCLAIM\n' "$_rpblob" | git -C "$_rp_gd" mktree)
+  _rpc=$(printf 'claim-ref %s re-pointed from %s to %s by session %s\n' "$_row" "$_rpold" "$_branch" "$_session" | git -C "$_rp_gd" commit-tree "$_rptree" -p "$_held")
+  [ -n "$_rpc" ] || { rm -rf "$_rp_gd"; echo "claim-ref: REFUSED — the re-point commit for $_ref could not be built (the claim may have moved since it was read); nothing was re-pointed." >&2; return 2; }
+  if KIT_CLAIM_FRONT_DOOR=1 git -C "$_rp_gd" push "$(bc_remote_url)" --force-with-lease="$_ref:$_held" "$_rpc:$_ref" >/dev/null 2>&1; then   # MUT-RPLEASE
+    rm -rf "$_rp_gd"
+    echo "claim-ref: OK — \`$_row\` re-pointed on $BC_REMOTE from '$_rpold' to '$_branch' ($_rpc)"
+    echo "           claimed-at kept · session '$_session' · rebound-from: $_rpold"
+    return 0
+  fi
+  rm -rf "$_rp_gd"
+  echo "claim-ref: REFUSED — the re-point push on $_ref was rejected: the lease on $_held did not hold (the claim was deleted or moved since it was read) or the forge refused the update. Nothing was re-created or overwritten." >&2
+  return 2
+}
+
+# bc_rp_warn <row> <branch> — SWAS-1146: one WARN line when a freshly written claim records the remote's
+# default branch (land's P2 can never prove such a claim). Silent when the default branch cannot be read.
+bc_rp_warn() {
+  _rwd=$(bc_default_branch 2>/dev/null) || _rwd=""
+  [ -z "$_rwd" ] || [ "$2" != "$_rwd" ] || echo "claim-ref: WARN — this claim records the default branch ($_rwd); land proves a tracker claim done only by a merged PR from its branch. Before the PR that finishes this row lands, re-point it: sh scripts/board.sh claim $1 --branch <that PR's branch>" >&2   # MUT-RPWARN
+  return 0
+}
+
 do_claim_ref() {
-  _row=""; _branch=""; _then=""; _ltok=""
+  _row=""; _branch=""; _then=""; _ltok=""; _bgiven=0; _expect=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --lease-token) [ $# -ge 2 ] || { echo "claim-ref: --lease-token needs a value" >&2; return 2; }; _ltok=$2; shift 2 ;;
-      --branch) [ $# -ge 2 ] || { echo "claim-ref: --branch needs a value" >&2; return 2; }; _branch=$2; shift 2 ;;
+      --branch) [ $# -ge 2 ] || { echo "claim-ref: --branch needs a value" >&2; return 2; }; _branch=$2; _bgiven=1; shift 2 ;;
+      --expect-claim) [ $# -ge 2 ] || { echo "claim-ref: --expect-claim needs a value" >&2; return 2; }; _expect=$2; shift 2 ;;
       --then)   [ $# -ge 2 ] || { echo "claim-ref: --then needs a value" >&2; return 2; }; _then=$2; shift 2 ;;
       -*)       echo "claim-ref: unknown option '$1'" >&2; bc_usage; return 2 ;;
       *)        [ -z "$_row" ] || { echo "claim-ref: one row id, not two" >&2; return 2; }; _row=$1; shift ;;
@@ -2592,6 +2694,23 @@ do_claim_ref() {
   [ -n "$_branch" ] || _branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "(detached)")
   bc_require_branch "$_branch" "claim-ref --branch" || return 2
 
+  # --expect-claim <sha> is internal (board.sh's re-point route): offline shape check, and it never rides with --then.
+  if [ -n "$_expect" ]; then
+    case "${#_expect}" in
+      40|64)
+        ;;
+      *)
+        echo "claim-ref: --expect-claim needs a 40- or 64-character hex sha" >&2
+        return 2 ;;
+    esac
+    case "$_expect" in
+      *[!0-9a-f]*)
+        echo "claim-ref: --expect-claim needs a lower-case hex sha" >&2
+        return 2 ;;
+    esac
+    [ -z "$_then" ] || { echo "claim-ref: --expect-claim is the re-point route's argument and takes no --then" >&2; return 2; }
+  fi
+
   bc_lease_gate claim-ref "$_ltok" || return $?
 
   if _session=$(bc_session_id --mint); then :; else return 2; fi
@@ -2602,6 +2721,7 @@ do_claim_ref() {
     echo "claim-ref: no git identity (user.name / user.email) — the claim's committer IS the claimant." >&2
     return 2
   fi
+  _me="$_name <$_email>"
   _when=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
   # THE REMOTE'S STATE (SWAS-783). A tracker-backed claim (`--then`) writes the tracker too, so it gets no local
@@ -2619,16 +2739,12 @@ do_claim_ref() {
   # THE FORGE PROBE (same else-branch rc capture as bc_probe's own R-1 note — see that function).
   if _held=$(bc_probe "$_ref"); then
     _txt=$(bc_read_claim "$_ref" || true)
-    if [ -n "$_txt" ]; then
-      echo "claim-ref: $(bc_holder_line "$_txt")" >&2
-    else
-      echo "claim-ref: $_ref exists on $BC_REMOTE at $_held but its CLAIM could not be read." >&2
-    fi
-    echo "           Row \`$_row\` is ALREADY CLAIMED (ref-only). Release it (\`release-ref $_row --stale\`) or take another row." >&2
-    return 3
+    bc_claim_ref_held
+    return $?
   else
     _prc=$?
     if [ "$_prc" != 2 ]; then bc_unreachable "$_ref"; return 2; fi
+    [ -z "$_expect" ] || { echo "claim-ref: REFUSED — $_ref is gone from $BC_REMOTE since board.sh read it at $_expect; nothing was created." >&2; return 2; }
   fi
 
   _blob=$(printf 'row: %s\nclaimant: %s <%s>\nbranch: %s\nclaimed-at: %s\nsession: %s (declared)\n' \
@@ -2650,7 +2766,7 @@ do_claim_ref() {
   echo "claim-ref: OK — \`$_row\` claimed on $BC_REMOTE as $_ref ($_commit)"
   echo "           claimant '$_name <$_email>' · branch '$_branch' · at $_when"
 
-  [ -n "$_then" ] || return 0
+  [ -n "$_then" ] || { bc_rp_warn "$_row" "$_branch"; return 0; }
 
   # ── ORDER + COMPENSATION (§6a S-5): the ref is taken FIRST; a FAILURE of the FOLLOWING step
   # (the tracker-side write lane 2's `board.sh` runs) is compensated by deleting the ref we just
@@ -2661,6 +2777,7 @@ do_claim_ref() {
   # `board.sh`, a script, not board/PR-sourced text), never from repo/PR input.
   if sh -c "$_then"; then
     echo "claim-ref: OK — the following step succeeded; \`$_row\` stays claimed."
+    bc_rp_warn "$_row" "$_branch"
     return 0
   else
     _then_rc=$?
@@ -4053,6 +4170,301 @@ RACE_EOF
   bc_run "$bc_base/R" release-ref ROW-CR7
   bc_expect_rc 0 "leg z3/cleanup: R releases ROW-CR7"
 
+  # ---- legs C1146-* (SWAS-1146): claim-ref RE-POINTS a claim recorded on the default branch, for its holder only ----
+  # What they prove: the holder alone re-points a default-branch claim, only to an explicit, non-default branch that names the
+  # row, as a CHILD commit under a lease on the sha it read (RB-1..RB-4, RB-8, RB-9); land's P2 then proves the re-pointed claim
+  # (RB-5); a claim deleted or moved in the window is never re-created or overwritten (RB-6, by a git shim that acts at the push);
+  # an unreadable default branch refuses (RB-7); a claim written on the default branch warns, and nothing else does (WN-1, WN-2).
+  # Five mutants (each a marked line deleted or rewritten in a temp copy) must each red the cell that grades it. Every ref this
+  # block makes is deleted at its end, and the bare remote's HEAD (RB-7 breaks it) is restored, so the WIP-counting legs below see
+  # none of it. Re-point targets name their row (erratum E1): Q2 refuses a branch that does not.
+  bc_rb_sha() { # <row> -> the sha refs/claims/<row> holds on the bare remote, or the word absent
+    git --git-dir="$bc_remote_dir" rev-parse --verify -q "refs/claims/$1" 2>/dev/null || echo absent
+  }
+  bc_rb_keep() { # <label> <row> <sha> -> a refused re-point wrote nothing: the ref still holds <sha>
+    if [ "$(bc_rb_sha "$2")" = "$3" ]; then bc_pass "$1"; else bc_fail "$1 (the ref is now $(bc_rb_sha "$2"), was $3)"; fi
+  }
+  bc_rb_blob() { # <row> -> the CLAIM blob the bare remote holds for the row
+    git --git-dir="$bc_remote_dir" show "refs/claims/$1:CLAIM" 2>/dev/null || echo ''
+  }
+  # RB-6's git shim: acts only on a push whose argv names $SHIM_REF, deleting that ref (SHIM_TO empty) or moving it to SHIM_TO
+  # just before the real push runs; every other git call (probe, read, fetch) passes straight through.
+  bc_realgit=$(command -v git)
+  mkdir -p "$bc_base/rbgit"
+  cat > "$bc_base/rbgit/git" <<RBGIT_EOF
+#!/bin/sh
+case " \$* " in
+  *" push "*"\$SHIM_REF"*)
+    if [ -n "\${SHIM_TO:-}" ]; then
+      "$bc_realgit" --git-dir="$bc_remote_dir" update-ref "\$SHIM_REF" "\$SHIM_TO"
+    else
+      "$bc_realgit" --git-dir="$bc_remote_dir" update-ref -d "\$SHIM_REF"
+    fi
+    ;;
+esac
+exec "$bc_realgit" "\$@"
+RBGIT_EOF
+  chmod +x "$bc_base/rbgit/git"
+  bc_run_rbgit() { # <ref> <to-sha-or-empty> <script> <args...> — clone R runs <script> with the shim first on PATH
+    _rbref=$1; _rbto=$2; _rbscript=$3; shift 3
+    if bc_out=$( cd "$bc_base/R" && SHIM_REF="$_rbref" SHIM_TO="$_rbto" PATH="$bc_base/rbgit:$PATH" sh "$_rbscript" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  }
+
+  # C1146-RB-1: the holder re-points its default-branch claim; a CHILD commit; claimed-at kept; rebound-from names the old branch.
+  bc_run "$bc_base/R" claim-ref RB-1 --branch main
+  bc_expect_rc 0 "leg C1146-RB-1/setup: R claims RB-1 on the default branch -> rc 0"
+  bc_rb1_sha0=$(bc_rb_sha RB-1)
+  bc_rb1_ca=$(bc_rb_blob RB-1 | grep '^claimed-at: ' || true)
+  bc_rb1_sid=$(cat "$bc_base/R/.kit-run/session.id" 2>/dev/null || echo none)
+  bc_run "$bc_base/R" claim-ref RB-1 --branch fix/rb-1-x
+  bc_expect_rc 0 "leg C1146-RB-1/repoint: the holder re-points its default-branch claim -> rc 0"
+  bc_has "leg C1146-RB-1/repoint: the OK line says re-pointed" "re-pointed"
+  bc_rb1_blob=$(bc_rb_blob RB-1)
+  if printf '%s\n' "$bc_rb1_blob" | grep -qxF 'branch: fix/rb-1-x'; then
+    bc_pass "leg C1146-RB-1/branch: the CLAIM now reads branch: fix/rb-1-x"
+  else
+    bc_fail "leg C1146-RB-1/branch: the CLAIM does not read branch: fix/rb-1-x; got [$bc_rb1_blob]"
+  fi
+  if printf '%s\n' "$bc_rb1_blob" | grep -qxF 'rebound-from: main'; then
+    bc_pass "leg C1146-RB-1/rebound-from: the CLAIM carries rebound-from: main"
+  else
+    bc_fail "leg C1146-RB-1/rebound-from: the CLAIM has no rebound-from: main line; got [$bc_rb1_blob]"
+  fi
+  if [ -n "$bc_rb1_ca" ] && printf '%s\n' "$bc_rb1_blob" | grep -qxF "$bc_rb1_ca"; then
+    bc_pass "leg C1146-RB-1/claimed-at: claimed-at is unchanged ($bc_rb1_ca)"
+  else
+    bc_fail "leg C1146-RB-1/claimed-at: claimed-at changed or was not read (was [$bc_rb1_ca]); got [$bc_rb1_blob]"
+  fi
+  if [ "$bc_rb1_sid" != none ] && printf '%s\n' "$bc_rb1_blob" | grep -qxF "session: $bc_rb1_sid (declared)"; then
+    bc_pass "leg C1146-RB-1/session: the CLAIM carries the caller's current session ($bc_rb1_sid)"
+  else
+    bc_fail "leg C1146-RB-1/session: the CLAIM does not carry session $bc_rb1_sid; got [$bc_rb1_blob]"
+  fi
+  if [ "$(git --git-dir="$bc_remote_dir" rev-parse "refs/claims/RB-1^" 2>/dev/null || echo none)" = "$bc_rb1_sha0" ]; then
+    bc_pass "leg C1146-RB-1/child: the new claim commit is a CHILD of the one that was read"
+  else
+    bc_fail "leg C1146-RB-1/child: the new claim commit is not a child of $bc_rb1_sha0"
+  fi
+
+  # C1146-RB-2: another identity is refused, and the refusal names the claimant. Mutant C1146M1 drops that test.
+  bc_run "$bc_base/R" claim-ref RB-2 --branch main
+  bc_expect_rc 0 "leg C1146-RB-2/setup: R claims RB-2 on the default branch -> rc 0"
+  bc_rb2_sha0=$(bc_rb_sha RB-2)
+  bc_run "$bc_base/S" claim-ref RB-2 --branch fix/rb-2-x
+  bc_expect_rc 3 "leg C1146-RB-2/other-identity: S re-pointing R's claim -> rc 3"
+  bc_has "leg C1146-RB-2/other-identity: the refusal names the claimant" "Session R <r@example.com>"
+  bc_rb_keep "leg C1146-RB-2/ref-unchanged: the refused re-point wrote nothing" RB-2 "$bc_rb2_sha0"
+  if bc_mutant C1146M1 RP1 d; then
+    bc_run "$bc_base/R" claim-ref RB-2M --branch main
+    bc_expect_rc 0 "leg C1146-RB-2/mutant-setup: R claims RB-2M on the default branch -> rc 0"
+    bc_rb2m_sha0=$(bc_rb_sha RB-2M)
+    bc_run_mut "$bc_base/S" claim-ref RB-2M --branch fix/rb-2m-x
+    if [ "$bc_rc" -eq 0 ] || [ "$(bc_rb_sha RB-2M)" != "$bc_rb2m_sha0" ]; then
+      bc_pass "leg C1146-RB-2/mutant: claimant-test-dropped is KILLED (another identity re-pointed the claim: rc $bc_rc, ref moved)"
+    else
+      bc_fail "leg C1146-RB-2/mutant: claimant-test-dropped SURVIVED or the mutant run crashed (rc $bc_rc, ref unchanged); out=[$bc_out]"
+    fi
+  fi
+
+  # C1146-RB-3: a claim already on a feature branch is not re-pointed. Mutant C1146M2 drops the default-branch test.
+  bc_run "$bc_base/R" claim-ref RB-3 --branch feat/rb-3-a
+  bc_expect_rc 0 "leg C1146-RB-3/setup: R claims RB-3 on a feature branch -> rc 0"
+  bc_rb3_sha0=$(bc_rb_sha RB-3)
+  bc_run "$bc_base/R" claim-ref RB-3 --branch fix/rb-3-x
+  bc_expect_rc 3 "leg C1146-RB-3/feature-branch: re-pointing a feature-branch claim -> rc 3"
+  bc_has "leg C1146-RB-3/feature-branch: the refusal names the case" "not the default branch"
+  bc_rb_keep "leg C1146-RB-3/ref-unchanged: the refused re-point wrote nothing" RB-3 "$bc_rb3_sha0"
+  if bc_mutant C1146M2 RP2 d; then
+    bc_run "$bc_base/R" claim-ref RB-3M --branch feat/rb-3m-a
+    bc_expect_rc 0 "leg C1146-RB-3/mutant-setup: R claims RB-3M on a feature branch -> rc 0"
+    bc_run_mut "$bc_base/R" claim-ref RB-3M --branch fix/rb-3m-x
+    if [ "$bc_rc" -eq 0 ] && bc_rb_blob RB-3M | grep -qxF 'branch: fix/rb-3m-x'; then
+      bc_pass "leg C1146-RB-3/mutant: default-branch-test-dropped is KILLED (a feature-branch claim was re-pointed: rc 0, branch: fix/rb-3m-x)"
+    else
+      bc_fail "leg C1146-RB-3/mutant: default-branch-test-dropped SURVIVED or the mutant run crashed (rc $bc_rc); out=[$bc_out]"
+    fi
+  fi
+
+  # C1146-RB-4: --branch naming the default branch is refused.
+  bc_run "$bc_base/R" claim-ref RB-4 --branch main
+  bc_expect_rc 0 "leg C1146-RB-4/setup: R claims RB-4 on the default branch -> rc 0"
+  bc_rb4_sha0=$(bc_rb_sha RB-4)
+  bc_run "$bc_base/R" claim-ref RB-4 --branch main
+  bc_expect_rc 3 "leg C1146-RB-4/to-default: re-pointing onto the default branch -> rc 3"
+  bc_has "leg C1146-RB-4/to-default: the refusal names the case" "is the default branch"
+  bc_rb_keep "leg C1146-RB-4/ref-unchanged: the refused re-point wrote nothing" RB-4 "$bc_rb4_sha0"
+
+  # C1146-RB-5: after RB-1, land's P2 (a merged PR from the re-pointed branch, by the gh stub) proves and releases the claim.
+  bc_ghstub 'MERGED false'
+  bc_run_gh "$bc_base/R" release-ref RB-1 --stale
+  bc_expect_rc 0 "leg C1146-RB-5/p2: release-ref --stale on the re-pointed claim, a merged PR from its branch -> rc 0"
+  bc_has "leg C1146-RB-5/p2: the release names the proof it acted on" "proof P2"
+  case "$(cat "$bc_base/ghstub/argv" 2>/dev/null || echo '')" in
+    *"--head=fix/rb-1-x"*) bc_pass "leg C1146-RB-5/head: the PR query names the re-pointed branch (--head=fix/rb-1-x)" ;;
+    *) bc_fail "leg C1146-RB-5/head: gh was not asked about fix/rb-1-x; argv=[$(cat "$bc_base/ghstub/argv" 2>/dev/null)]" ;;
+  esac
+  if [ "$(bc_rb_sha RB-1)" = absent ]; then
+    bc_pass "leg C1146-RB-5/released: refs/claims/RB-1 is gone"
+  else
+    bc_fail "leg C1146-RB-5/released: refs/claims/RB-1 survived the proven release"
+  fi
+
+  # C1146-RB-6: the claim deleted or moved between the read and the push is never re-created or overwritten (rc 2).
+  # Mutant C1146M3 drops the lease from the push.
+  bc_run "$bc_base/R" claim-ref RB-6 --branch main
+  bc_expect_rc 0 "leg C1146-RB-6/setup-deleted: R claims RB-6 on the default branch -> rc 0"
+  # The keeper ref keeps the old claim reachable on the remote, so git's shallow-push refusal cannot stand in for the lease: only the lease can refuse.
+  git --git-dir="$bc_remote_dir" update-ref refs/fixture/keep-RB-6 "$(bc_rb_sha RB-6)"
+  bc_run_rbgit refs/claims/RB-6 '' "$BC_SELF" claim-ref RB-6 --branch fix/rb-6-x
+  bc_expect_rc 2 "leg C1146-RB-6/deleted: the claim deleted just before the push -> rc 2"
+  bc_has "leg C1146-RB-6/deleted: the refusal names the lease" "lease"
+  if [ "$(bc_rb_sha RB-6)" = absent ]; then
+    bc_pass "leg C1146-RB-6/deleted-not-recreated: refs/claims/RB-6 is still absent (nothing re-created)"
+  else
+    bc_fail "leg C1146-RB-6/deleted-not-recreated: refs/claims/RB-6 was re-created: $(bc_rb_sha RB-6)"
+  fi
+  bc_run "$bc_base/R" claim-ref RB-6M --branch main
+  bc_expect_rc 0 "leg C1146-RB-6/setup-moved: R claims RB-6M on the default branch -> rc 0"
+  bc_rb6_parent=$(bc_rb_sha RB-6M)
+  bc_origin_claim "$bc_remote_dir" RB-6R 'Racer <race@example.com>' feat/race "$bc_rb6_parent"
+  bc_rb6_racing=$(bc_rb_sha RB-6R)
+  git --git-dir="$bc_remote_dir" update-ref -d refs/claims/RB-6R >/dev/null 2>&1 || true
+  bc_run_rbgit refs/claims/RB-6M "$bc_rb6_racing" "$BC_SELF" claim-ref RB-6M --branch fix/rb-6m-x
+  bc_expect_rc 2 "leg C1146-RB-6/moved: the claim moved by another writer just before the push -> rc 2"
+  bc_rb_keep "leg C1146-RB-6/moved-not-overwritten: refs/claims/RB-6M still holds the racing child" RB-6M "$bc_rb6_racing"
+  if bc_mutant C1146M3 RPLEASE 's/--force-with-lease=[^ ]* //'; then
+    bc_run "$bc_base/R" claim-ref RB-6L --branch main
+    bc_expect_rc 0 "leg C1146-RB-6/mutant-setup: R claims RB-6L on the default branch -> rc 0"
+    # Same keeper as RB-6: the old claim stays reachable, so the unleased push is not refused as a shallow update and only the lease can stop it.
+    git --git-dir="$bc_remote_dir" update-ref refs/fixture/keep-RB-6L "$(bc_rb_sha RB-6L)"
+    bc_run_rbgit refs/claims/RB-6L '' "$bc_mut_script" claim-ref RB-6L --branch fix/rb-6l-x
+    if [ "$bc_rc" -eq 0 ] && bc_rb_blob RB-6L | grep -qxF 'branch: fix/rb-6l-x'; then
+      bc_pass "leg C1146-RB-6/mutant: lease-dropped is KILLED (the unleased push re-created the deleted claim: rc $bc_rc)"
+    else
+      bc_fail "leg C1146-RB-6/mutant: lease-dropped SURVIVED or the mutant run crashed (rc $bc_rc, ref still absent); out=[$bc_out]"
+    fi
+  fi
+  # The keeper refs live outside refs/claims/; delete them here so nothing of RB-6 outlives its cell.
+  git --git-dir="$bc_remote_dir" update-ref -d refs/fixture/keep-RB-6 2>/dev/null || true
+  git --git-dir="$bc_remote_dir" update-ref -d refs/fixture/keep-RB-6L 2>/dev/null || true
+
+  # C1146-RB-8: a plain claim-ref (no --branch) from a feature branch does not re-point, and the refusal names --branch.
+  bc_mkclone R8 "Session R" r@example.com
+  git -C "$bc_base/R8" checkout -q -b feat/rb-8-work >/dev/null 2>&1 || true
+  if [ "$(git -C "$bc_base/R8" rev-parse --abbrev-ref HEAD 2>/dev/null || echo none)" = feat/rb-8-work ]; then
+    bc_pass "leg C1146-RB-8/non-vacuity: clone R8 is on feat/rb-8-work"
+  else
+    bc_fail "leg C1146-RB-8/non-vacuity: clone R8 is not on feat/rb-8-work, so the fixture measures nothing"
+  fi
+  bc_run "$bc_base/R8" claim-ref RB-8 --branch main
+  bc_expect_rc 0 "leg C1146-RB-8/setup: R8 claims RB-8 on the default branch -> rc 0"
+  bc_rb8_sha0=$(bc_rb_sha RB-8)
+  bc_run "$bc_base/R8" claim-ref RB-8
+  bc_expect_rc 3 "leg C1146-RB-8/plain: a plain claim-ref from a feature branch -> rc 3, no re-point"
+  bc_has "leg C1146-RB-8/plain: the refusal names --branch" "--branch"
+  bc_rb_keep "leg C1146-RB-8/ref-unchanged: the refused re-point wrote nothing" RB-8 "$bc_rb8_sha0"
+  if bc_rb_blob RB-8 | grep -qxF 'branch: main'; then
+    bc_pass "leg C1146-RB-8/still-default: the claim still reads branch: main"
+  else
+    bc_fail "leg C1146-RB-8/still-default: the claim no longer reads branch: main; got [$(bc_rb_blob RB-8)]"
+  fi
+
+  # C1146-RB-9: the row id must be followed by a non-digit, so a branch for SWAS-1146 does not re-point row SWAS-114.
+  bc_run "$bc_base/R" claim-ref SWAS-114 --branch main
+  bc_expect_rc 0 "leg C1146-RB-9/setup: R claims SWAS-114 on the default branch -> rc 0"
+  bc_rb9_sha0=$(bc_rb_sha SWAS-114)
+  bc_run "$bc_base/R" claim-ref SWAS-114 --branch docs/swas-1146-x
+  bc_expect_rc 3 "leg C1146-RB-9/digit-follows: a branch naming swas-1146 for row SWAS-114 -> rc 3"
+  bc_has "leg C1146-RB-9/digit-follows: the refusal names the rule" "does not name the row"
+  bc_rb_keep "leg C1146-RB-9/ref-unchanged: the refused re-point wrote nothing" SWAS-114 "$bc_rb9_sha0"
+  bc_run "$bc_base/R" claim-ref SWAS-114 --branch docs/swas-114-x
+  bc_expect_rc 0 "leg C1146-RB-9/control: a branch naming swas-114 then a non-digit -> rc 0 (the boundary does not over-refuse)"
+
+  # C1146-RB-10: a re-point never carries --then; a --then caller on a held ref keeps today's rc 3, the ref unchanged, the step never run.
+  bc_run "$bc_base/R" claim-ref RB-10 --branch main
+  bc_expect_rc 0 "leg C1146-RB-10/setup: R claims RB-10 on the default branch -> rc 0"
+  bc_rb10_sha0=$(bc_rb_sha RB-10)
+  rm -f "$bc_base/rb10.marker"
+  bc_run "$bc_base/R" claim-ref RB-10 --branch fix/rb-10-x --then "touch $bc_base/rb10.marker"
+  bc_expect_rc 3 "leg C1146-RB-10/then: a held ref with --then is refused, not re-pointed -> rc 3"
+  bc_rb_keep "leg C1146-RB-10/ref-unchanged: the refused --then call wrote nothing" RB-10 "$bc_rb10_sha0"
+  if [ -e "$bc_base/rb10.marker" ]; then
+    bc_fail "leg C1146-RB-10/step-not-run: the --then step ran ($bc_base/rb10.marker exists)"
+  else
+    bc_pass "leg C1146-RB-10/step-not-run: the --then step did not run (marker absent)"
+  fi
+
+  # C1146-WN-1 / C1146-WN-2: a claim written on the default branch warns, once, after its --then step succeeded; no other claim warns.
+  bc_wn1_warn="claim-ref: WARN — this claim records the default branch (main); land proves a tracker claim done only by a merged PR from its branch. Before the PR that finishes this row lands, re-point it: sh scripts/board.sh claim WN-1 --branch <that PR's branch>"
+  bc_run "$bc_base/R" claim-ref WN-1 --branch main
+  bc_expect_rc 0 "leg C1146-WN-1/default-branch: a claim on the default branch -> rc 0"
+  bc_has "leg C1146-WN-1/default-branch: the whole WARN line, naming the default branch and the re-point command" "$bc_wn1_warn"
+  bc_run "$bc_base/R" claim-ref WN-1T --branch main --then true
+  bc_expect_rc 0 "leg C1146-WN-1/then-ok: a default-branch claim whose --then step succeeds -> rc 0"
+  case "$bc_out" in
+    *"following step succeeded"*"claim-ref: WARN"*) bc_pass "leg C1146-WN-1/then-ok: the WARN comes AFTER the following step succeeded" ;;
+    *) bc_fail "leg C1146-WN-1/then-ok: no WARN after the succeeded step; out=[$bc_out]" ;;
+  esac
+  bc_run "$bc_base/R" claim-ref WN-1F --branch main --then false
+  bc_expect_rc 1 "leg C1146-WN-1/then-fail: a default-branch claim whose --then step fails -> rc 1 (compensated)"
+  bc_hasnt "leg C1146-WN-1/then-fail: no WARN for a claim that was deleted again" "claim-ref: WARN"
+  bc_run "$bc_base/R" claim-ref WN-2 --branch fix/x
+  bc_expect_rc 0 "leg C1146-WN-2/feature-branch: a claim on a feature branch -> rc 0"
+  bc_hasnt "leg C1146-WN-2/feature-branch: no WARN" "claim-ref: WARN"
+  if bc_mutant C1146M5 RPWARN d; then
+    bc_run_mut "$bc_base/R" claim-ref WN-1M --branch main
+    case "$bc_out" in
+      *"claim-ref: WARN"*) bc_fail "leg C1146-WN-1/mutant: warn-dropped SURVIVED (the WARN still printed)" ;;
+      *) if [ "$bc_rc" -eq 0 ]; then bc_pass "leg C1146-WN-1/mutant: warn-dropped is KILLED (rc 0 and no WARN line)"; else bc_fail "leg C1146-WN-1/mutant: warn-dropped gave no WARN but rc $bc_rc, so the mutant run may have crashed; out=[$bc_out]"; fi ;;
+    esac
+  fi
+
+  # C1146-RB-7: the remote's default branch cannot be read (its HEAD names a branch that does not exist): the re-point refuses,
+  # fail closed, and no WARN prints. Mutant C1146M4 drops the gate; fixture (a), a claim with NO branch: line, is what lets it
+  # show, because with the gate gone an empty old branch equals an empty default branch. HEAD is restored at the end of the window.
+  git --git-dir="$bc_remote_dir" symbolic-ref HEAD refs/heads/nonesuch-swas
+  if git ls-remote --symref "$bc_remote_dir" HEAD 2>/dev/null | grep -q '^ref:'; then
+    bc_fail "leg C1146-RB-7/non-vacuity: the remote's HEAD still resolves, so the fixture measures nothing"
+  else
+    bc_pass "leg C1146-RB-7/non-vacuity: the remote's HEAD resolves to no branch (no ref: line)"
+  fi
+  bc_mkclaimref RB-7 CLAIM "row: RB-7
+claimant: Session R <r@example.com>
+claimed-at: 2026-11-29T00:00:00Z
+session: s-20261129-aaaabbbb (declared)"
+  bc_rb7_sha0=$(bc_rb_sha RB-7)
+  bc_run "$bc_base/R" claim-ref RB-7 --branch fix/rb-7-x
+  bc_expect_rc 3 "leg C1146-RB-7/no-branch-line: a branchless claim, the default branch unreadable -> rc 3 (fail closed)"
+  bc_has "leg C1146-RB-7/no-branch-line: the refusal says the default branch could not be read" "default branch could not be read"
+  bc_rb_keep "leg C1146-RB-7/no-branch-line-unchanged: the refused re-point wrote nothing" RB-7 "$bc_rb7_sha0"
+  bc_run "$bc_base/R" claim-ref RB-7B --branch main
+  bc_expect_rc 0 "leg C1146-RB-7/setup-claim: R claims RB-7B while the default branch is unreadable -> rc 0"
+  bc_hasnt "leg C1146-WN-1/unreadable: no WARN when the default branch cannot be read" "claim-ref: WARN"
+  bc_rb7b_sha0=$(bc_rb_sha RB-7B)
+  bc_run "$bc_base/R" claim-ref RB-7B --branch fix/rb-7b-x
+  bc_expect_rc 3 "leg C1146-RB-7/claim-on-main: a claim on main, the default branch unreadable -> rc 3 (fail closed)"
+  bc_has "leg C1146-RB-7/claim-on-main: the refusal says the default branch could not be read" "default branch could not be read"
+  bc_rb_keep "leg C1146-RB-7/claim-on-main-unchanged: the refused re-point wrote nothing" RB-7B "$bc_rb7b_sha0"
+  bc_mkclaimref RB-7M CLAIM "row: RB-7M
+claimant: Session R <r@example.com>
+claimed-at: 2026-11-29T00:00:00Z
+session: s-20261129-aaaabbbb (declared)"
+  if bc_mutant C1146M4 RPDB d; then
+    bc_run_mut "$bc_base/R" claim-ref RB-7M --branch fix/rb-7m-x
+    if [ "$bc_rc" -eq 0 ]; then
+      bc_pass "leg C1146-RB-7/mutant: fail-closed-dropped is KILLED (an unreadable default branch re-pointed the claim: rc 0)"
+    else
+      bc_fail "leg C1146-RB-7/mutant: fail-closed-dropped SURVIVED or the mutant run crashed (rc $bc_rc); out=[$bc_out]"
+    fi
+  fi
+  git --git-dir="$bc_remote_dir" symbolic-ref HEAD refs/heads/main
+
+  # Clean-up: every ref the block made, so the WIP-counting legs below see none of them. Clones R and S keep their .kit-run.
+  for bc_rb_row in RB-1 RB-2 RB-3 RB-4 RB-6 RB-6M RB-6L RB-6R RB-7 RB-7B RB-10 RB-7M RB-8 SWAS-114 WN-1 WN-1T WN-1F WN-2 RB-2M RB-3M WN-1M; do
+    git --git-dir="$bc_remote_dir" update-ref -d "refs/claims/$bc_rb_row" >/dev/null 2>&1 || true
+  done
+  git --git-dir="$bc_remote_dir" update-ref -d refs/claims-log/RB-1 >/dev/null 2>&1 || true
+
   # ---- legs LC1-LC22 (SWAS-783): a repository with NO remote can claim, and hands its claims to origin later ----
   # Every cell asserts an rc AND a sentence or a ref state, on a fixture that is `git init`, one commit holding the
   # board, and no remote at all (bc_mklocal). Each named mutant is a temp COPY of this script with one marked line
@@ -5364,6 +5776,78 @@ RACE_EOF
   if [ "$bc_got" = '| `X-1` — t | a\|b |' ]; then bc_pass "leg MV/carry-escaped-cell: an escaped-pipe cell in a carried column is kept raw"
   else bc_fail "leg MV/carry-escaped-cell: got [$bc_got]"; fi
 
+  # ---- legs (SWAS-1096): TWO TREES — the board and the backend are the CWD's repository's, not the script's tree's ----
+  # An md claim on a control-plane slice is run as the root's script with the dev clone as cwd (G4). It must read and
+  # rewrite the CLONE's board, push the claim ref through the clone's origin, and leave the script's own tree untouched.
+  # two-tree/claim-reads-cwd: row TT-1 is Ready on B only; A's board must stay byte-identical and A's status empty.
+  bc_mktree_a TA1 TT-1
+  bc_mkclone TB1 "Session TB" tb@example.com
+  bc_fixture_board_tt "$bc_base/TB1/BACKLOG.md" TT-1
+  printf '.kit-run/\n' > "$bc_base/TB1/.gitignore"
+  cp "$bc_base/TA1/BACKLOG.md" "$bc_base/TA1.snap"
+  bc_run_tree "$bc_base/TB1" "$bc_base/TA1" claim TT-1 --branch feat/tt-b
+  bc_expect_rc 0 "leg two-tree/claim-reads-cwd: tree A's board.sh claim, run with cwd = tree B -> rc 0"
+  if bc_tt_claim=$(git --git-dir="$bc_remote_dir" show refs/claims/TT-1:CLAIM 2>/dev/null) \
+     && case "$bc_tt_claim" in *"branch: feat/tt-b"*) true ;; *) false ;; esac; then
+    bc_pass "leg two-tree/claim-reads-cwd: the remote holds refs/claims/TT-1 naming B's branch"
+  else
+    bc_fail "leg two-tree/claim-reads-cwd: refs/claims/TT-1 is absent from the remote or does not name B's branch; claim=[${bc_tt_claim:-none}]"
+  fi
+  bc_tt_ip=$(awk '/^## In Progress/{s=1;next} s&&/^## /{exit} s&&/`TT-1`/{print}' "$bc_base/TB1/BACKLOG.md")
+  case "$bc_tt_ip" in
+    *'branch `feat/tt-b`'*) bc_pass "leg two-tree/claim-reads-cwd: B's board shows TT-1 In Progress, its Links cell naming B's branch" ;;
+    *) bc_fail "leg two-tree/claim-reads-cwd: B's board does not show TT-1 In Progress naming feat/tt-b; row=[$bc_tt_ip]" ;;
+  esac
+  if cmp -s "$bc_base/TA1/BACKLOG.md" "$bc_base/TA1.snap"; then
+    bc_pass "leg two-tree/claim-reads-cwd: A's BACKLOG.md is byte-identical to before"
+  else
+    bc_fail "leg two-tree/claim-reads-cwd: A's BACKLOG.md changed (the claim rewrote the script's own tree)"
+  fi
+  if [ -z "$(git -C "$bc_base/TA1" status --porcelain 2>/dev/null)" ]; then
+    bc_pass "leg two-tree/claim-reads-cwd: A's git status is empty"
+  else
+    bc_fail "leg two-tree/claim-reads-cwd: A's git status is not empty: [$(git -C "$bc_base/TA1" status --porcelain 2>&1)]"
+  fi
+
+  # two-tree/backend-from-cwd: tree A DECLARES an unsupported backend and tree B declares none, so only a backend read from the
+  # cwd's repository admits the claim. `seam_backend` passes an unknown name through (`unrecognized:<name>`), so A's own
+  # declaration is the unsupported-backend refusal; a backend read from the script's tree would refuse B's claim with it.
+  bc_mktree_a TA2 TT-3 zzz-unknown
+  bc_mkclone TB2 "Session TB" tb@example.com
+  bc_fixture_board_tt "$bc_base/TB2/BACKLOG.md" TT-3
+  printf '.kit-run/\n' > "$bc_base/TB2/.gitignore"
+  bc_run_tree "$bc_base/TA2" "$bc_base/TA2" claim TT-3 --branch feat/tt-b
+  bc_expect_rc 2 "leg two-tree/backend-from-cwd: control, run with cwd = tree A, tree A's declaration is refused -> rc 2"
+  bc_has "leg two-tree/backend-from-cwd: control, the refusal names the unsupported backend" "undeclared or unsupported backend"
+  bc_run_tree "$bc_base/TB2" "$bc_base/TA2" claim TT-3 --branch feat/tt-b
+  bc_expect_rc 0 "leg two-tree/backend-from-cwd: tree A's board.sh claim, run with cwd = tree B, reads B's backend (none) -> rc 0"
+  if [ "$(bc_in_sec "$bc_base/TB2/BACKLOG.md" 'In Progress' TT-3)" = 1 ] && [ "$(bc_in_sec "$bc_base/TB2/BACKLOG.md" Ready TT-3)" = 0 ]; then
+    bc_pass "leg two-tree/backend-from-cwd: B's board moved TT-3 from Ready to In Progress"
+  else
+    bc_fail "leg two-tree/backend-from-cwd: B's board did not move TT-3 from Ready to In Progress"
+  fi
+
+  # two-tree/no-row-in-cwd: row TT-2 is Ready in A and absent from B. The claim must refuse on B's board, not fall back to A's.
+  bc_mktree_a TA3 TT-2
+  bc_mkclone TB3 "Session TB" tb@example.com
+  printf '.kit-run/\n' > "$bc_base/TB3/.gitignore"
+  cp "$bc_base/TA3/BACKLOG.md" "$bc_base/TA3.snap"
+  cp "$bc_base/TB3/BACKLOG.md" "$bc_base/TB3.snap"
+  bc_run_tree "$bc_base/TB3" "$bc_base/TA3" claim TT-2 --branch feat/tt-b
+  bc_expect_rc 2 "leg two-tree/no-row-in-cwd: a row Ready only in tree A, claimed with cwd = tree B -> rc 2"
+  bc_has "leg two-tree/no-row-in-cwd: the refusal says there is no row" "claim: no row"
+  if [ -z "$(git --git-dir="$bc_remote_dir" for-each-ref refs/claims/TT-2)" ]; then
+    bc_pass "leg two-tree/no-row-in-cwd: no claim ref was pushed"
+  else
+    bc_fail "leg two-tree/no-row-in-cwd: a claim ref for TT-2 exists on the remote"
+  fi
+  if cmp -s "$bc_base/TA3/BACKLOG.md" "$bc_base/TA3.snap" && cmp -s "$bc_base/TB3/BACKLOG.md" "$bc_base/TB3.snap" \
+     && [ -z "$(git -C "$bc_base/TA3" status --porcelain 2>/dev/null)" ]; then
+    bc_pass "leg two-tree/no-row-in-cwd: both boards are byte-identical and A's git status is empty"
+  else
+    bc_fail "leg two-tree/no-row-in-cwd: a board changed or A's git status is not empty"
+  fi
+
   if [ "$bc_st_fail" -ne 0 ]; then
     echo "board-claim --selftest: FAIL" >&2
     return 1
@@ -5730,6 +6214,63 @@ bc_run_wipcfg_mut() {
 bc_run_badremote_mut() {
   _bd=$1; shift
   if bc_out=$( cd "$_bd" && BOARD_CLAIM_REMOTE="$bc_base/no-such-remote.git" sh "$bc_mut_script" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+}
+
+# ── SWAS-1096 fixtures: TWO TREES. Tree A holds the scripts (copied from the tree under test at leg time, never from a
+# stored fixture); tree B is a clone of the fixture remote that holds the board the claim must read. The verb is A's
+# `scripts/board.sh` run with cwd = B, which is the G4 form (the root's script, the clone as cwd).
+# bc_fixture_board_tt <path> <ROW-ID> — a board whose only Ready row is <ROW-ID>.
+bc_fixture_board_tt() {
+  cat > "$1" <<BOARDTT_EOF
+# Fixture — Backlog
+
+## Ready
+
+| Item | Intent (why) | Acceptance criteria | Size | Risk | Type | Owner | Links | Success metric / hypothesis |
+|------|--------------|---------------------|------|------|------|-------|-------|-----------------------------|
+| \`$2\` — the claimable row | because | it is claimed | S | low | feature | agent | — | a claim serializes |
+
+## In Progress
+
+| Item | Owner | Started | Links |
+|------|-------|---------|-------|
+
+## Done
+
+| Item | Closed | Retro/outcome |
+|------|--------|---------------|
+| \`ROW-DONE\` — already shipped | 2026-09-03 | L1 retro. Disposition: none — fixture. |
+BOARDTT_EOF
+}
+
+# bc_mktree_a <name> <ROW-ID> [<backend-declaration>] — tree A: its own git repository (so its status can be read), the
+# claim and board scripts and the backlog library copied from the tree under test, a board holding <ROW-ID> in Ready, and
+# `.kit-run/` ignored. A declaration, when given, is written to CLAUDE.md as the `Backlog backend:` field.
+bc_mktree_a() {
+  _ta="$bc_base/$1"
+  _tsrc=$(dirname -- "$BC_SELF")
+  mkdir -p "$_ta/scripts" "$_ta/conformance"
+  cp "$_tsrc/board.sh" "$_tsrc/board-claim.sh" "$_ta/scripts/"
+  cp "$_tsrc/../conformance/backlog-lib.sh" "$_ta/conformance/"
+  printf '.kit-run/\n' > "$_ta/.gitignore"
+  if [ -n "${3:-}" ]; then printf 'Backlog backend: %s\n' "$3" > "$_ta/CLAUDE.md"; fi
+  bc_fixture_board_tt "$_ta/BACKLOG.md" "$2"
+  (
+    cd "$_ta"
+    git init -q .
+    git config user.name "Tree A"
+    git config user.email "ta@example.com"
+    git config commit.gpgsign false
+    git add -A
+    git commit -q -m 'fixture tree A'
+  ) >/dev/null 2>&1
+}
+
+# bc_run_tree <cwd> <script-tree> <args…> — the verb is <script-tree>'s `scripts/board.sh`, run with cwd = <cwd>, with
+# BOARD_CLAIM_BOARD and BOARD_CLAIM_REMOTE unset so an inherited value cannot point the claim at another board or remote.
+bc_run_tree() {
+  _bd=$1; _bt=$2; shift 2
+  if bc_out=$( cd "$_bd" && unset BOARD_CLAIM_BOARD BOARD_CLAIM_REMOTE && sh "$_bt/scripts/board.sh" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
 }
 
 BC_SELF=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")

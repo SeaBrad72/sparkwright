@@ -341,13 +341,308 @@ _tj_block_tainted() {
   done | grep -q TAINT
 }
 
+# ── SWAS-1050 E14 item B (D-241128-1): ONE NAMED, PINNED EXCEPTION to the pairing leg below, for exactly
+# two jobs, `shape-c-proof` and `aa-undef-proof`, in `.github/workflows/ci.yml`. An EXCEPTION, NOT A PATTERN:
+# a third job needs its own owner ruling. Both jobs pair by FALSE POSITIVE: the cross-job over-flag (the
+# env-key rule above) reads `A1_FULL: ${{ needs.changes.outputs.a1_full }}` (HP-SCOPE's mandated binding), and
+# the head side reads their artifact downloads and the `git checkout "$x"` run on their own extracted tree.
+# The leg skips the pair only when _tjx_exempt checks ALL SEVEN tests itself, and prints a NOTE when it does:
+#   1 file+id together; 2 no secret/token spelling; 3 no env:/defaults: key, workflow or job level;
+#   4 no job-level permissions:, the workflow's block exactly `contents: read`; 5 containment by exact pin
+#   (5a step `id: scope`, 5b its body, 5c every `needs` use); 6 source provenance of the `changes` job;
+#   7 persist-credentials: false on every checkout.
+# STATED LIMITS (not closed here, in the leg's own ceiling beside the one at the head-checkout reader): a local or
+# third-party action; a YAML double-quoted escape that spells a word; an artifact from a `needs` job; a spelling of
+# the `github` context that test 2's two patterns do not match. Test 6 binds only where a value comes from, and
+# only on non-PR runs (on a PR `changes` runs the PR's own classifier); there test 5 alone is the control.
+# GITHUB_TOKEN IN `changes`: accepted. It is the only secret in reach, this run's read-scoped token, which head
+# code in `changes` already holds; it is revoked when `changes` ends [E]; a fork PR gets no repository secrets [E].
+# Test 2 refuses any token in the exempt jobs themselves. REVISIT: either job gains a `secrets.` reference, a
+# `permissions:`/`env:`/`defaults:` key or a new `needs.*.outputs` use; step one changes; `changes` gains a secret,
+# a write grant or a new kind of output write; a third job asks.
+_tjx_e1='          A1_FULL: ${{ needs.changes.outputs.a1_full }}'
+_tjx_jr_pre='          JOIN_RESULT: ${{ needs.'
+_tjx_jr_suf='.result }}'
+_tjx_if_line="    if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' }}"
+
+# _tjx_scope_literal -> step one's `run: |` body, line for line (ci.yml's shape-c-proof and aa-undef-proof carry it
+# byte-identical at the same indent). The quoted `[ "$A1_FULL" = false ]` is pinned WITH its quotes.
+_tjx_scope_literal() {
+  cat <<'TJX_LITERAL'
+          if [ "$A1_FULL" = false ]; then
+            echo "S1B-PROOF: out of scope (no release cut and no schedule)"
+            echo "in_scope=false" >> "$GITHUB_OUTPUT"
+          elif [ "$JOIN_RESULT" = success ]; then
+            echo "S1B-PROOF: in scope"
+            echo "in_scope=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "S1B-PROOF: FAIL (brownfield family $JOIN_RESULT on a release or schedule run)"
+            exit 1
+          fi
+TJX_LITERAL
+}
+
+# Step readers. Every one reads the job block's `steps:` list only (6-space `- ` items under the 4-space `steps:` key),
+# so the job's `needs:` list items (also `- `) are never taken for steps.
+_tjx_steps_ids() {  # <block> -> the ordinal of every step carrying `id: scope`, one per line
+  printf '%s\n' "$1" | awk '
+    /^    steps:[[:space:]]*$/ { s = 1; n = 0; next }
+    /^    [^[:space:]]/ { s = 0; n = 0; next }
+    s && /^      - / { n++ }
+    n > 0 && (/^      - id:[[:space:]]*scope[[:space:]]*$/ || /^        id:[[:space:]]*scope[[:space:]]*$/) { print n }'
+}
+_tjx_step_text() {  # <block> <ordinal> -> that step's lines
+  printf '%s\n' "$1" | awk -v o="$2" '
+    /^    steps:[[:space:]]*$/ { s = 1; n = 0; next }
+    /^    [^[:space:]]/ { s = 0; n = 0; next }
+    s && /^      - / { n++ }
+    n > 0 && n == o { print }'
+}
+_tjx_scope_step() {  # <block> -> the FIRST step that carries `id: scope` (the pins read this one), or rc 1
+  _tjx_ss_o=$(_tjx_steps_ids "$1" | head -1)
+  [ -n "$_tjx_ss_o" ] || return 1
+  _tjx_step_text "$1" "$_tjx_ss_o"
+}
+_tjx_step_keys() {  # <step-text> -> the step's keys, sorted, one trailing space each
+  printf '%s\n' "$1" | awk '
+    NR == 1 { sub(/^      - /, "        ") }
+    /^        [A-Za-z_][A-Za-z0-9_-]*[[:space:]]*:/ { k = $0; sub(/^ +/, "", k); sub(/[[:space:]]*:.*$/, "", k); print k }' | sort | tr '\n' ' '
+}
+_tjx_step_env() {  # <step-text> -> the lines under the step's `env:` key
+  printf '%s\n' "$1" | awk '
+    NR == 1 { sub(/^      - /, "        ") }
+    f && /^        [^[:space:]]/ { f = 0 }
+    f { print }
+    /^        env:[[:space:]]*$/ { f = 1 }'
+}
+_tjx_step_run_body() {  # <step-text> -> the lines of its `run: |` block (the first one)
+  printf '%s\n' "$1" | awk '
+    NR == 1 { sub(/^      - /, "        ") }
+    f && match($0, /[^ ]/) && RSTART <= 9 { f = 0 }
+    f { print }
+    /^        run:[[:space:]]*\|[[:space:]]*$/ && !seen { f = 1; seen = 1 }'
+}
+_tjx_needs_items() {  # <block> -> the job-level `needs:` list items
+  printf '%s\n' "$1" | awk '
+    /^    needs:[[:space:]]*$/ { f = 1; next }
+    f && /^      - / { sub(/^      - /, ""); sub(/[[:space:]]*$/, ""); print; next }
+    { f = 0 }'
+}
+# _tjx_indent_ok <text> <width> -> 0 iff every non-blank code line at exactly <width> leading spaces starts with a bare key
+# character `[A-Za-z_]` (E16). The key readers above match only bare keys, so a quoted key (`"shell":`), a `?` complex key, a `{` flow
+# mapping, an anchor `&` or an alias `*` at a key indent would be read as no key at all. Any such line reds, whatever its first character.
+_tjx_indent_ok() {
+  printf '%s\n' "$1" | awk -v w="$2" '
+    match($0, /[^ ]/) && RSTART == w + 1 && $0 !~ /^ *[A-Za-z_]/ { bad = 1 }
+    END { exit bad ? 1 : 0 }'
+}
+# _tjx_wf_perm_ok <file> -> 0 iff the workflow's `permissions:` is ONE block, its header exactly `permissions:` and its
+# body exactly `  contents: read` (the block read as a block, as _t4_perm_exact2 does: `read-all`/`write-all` red).
+_tjx_wf_perm_ok() {
+  code_only "$1" | awk '
+    /^permissions[[:space:]]*:/ { n++; if ($0 != "permissions:") bad = 1; inb = 1; next }
+    inb && /^[^[:space:]]/ { inb = 0 }
+    inb && /^[[:space:]]*$/ { next }
+    inb { body++; if ($0 != "  contents: read") bad = 1 }
+    END { exit (n == 1 && body == 1 && !bad) ? 0 : 1 }'
+}
+
+# Test 1 (M118, M138): the file AND the id together. The fleet also covers profiles/*.yml and profiles/*/ci.yml.
+_tjx_t1() {  # <file> <job>
+  [ "$1" = ".github/workflows/ci.yml" ] || return 1
+  case "$2" in
+    shape-c-proof|aa-undef-proof) return 0 ;;
+  esac
+  return 1
+}
+# Test 2 (M119, M120, M137, M145, M146, M147, M150, M151, M152): no secret or token spelling in the job. `secrets` and
+# `github` matches are case-insensitive (context names are, [E]); GITHUB_TOKEN is NOT carved out here, unlike the leg's
+# own rule. A hit on the word `secrets` in a step name or an echo is a STOP for the owner, never a widened pattern.
+_tjx_t2() {  # <block>
+  printf '%s\n' "$1" | grep -qiE 'secrets[.]' && return 1
+  printf '%s\n' "$1" | grep -qiE 'secrets\[' && return 1
+  printf '%s\n' "$1" | grep -qiE 'toJSON\([[:space:]]*secrets[[:space:]]*\)' && return 1
+  printf '%s\n' "$1" | grep -qiE '(^|[^[:alnum:]_])secrets([^[:alnum:]_]|$)' && return 1
+  printf '%s\n' "$1" | grep -qiE 'github[.]token' && return 1
+  printf '%s\n' "$1" | grep -qE '(KIT_TRACKER_(USER|TOKEN)|JIRA_(TOKEN|EMAIL))[[:space:]]*:' && return 1
+  printf '%s\n' "$1" | grep -qiE 'github[[:space:]]*(\[|\.\*)' && return 1
+  printf '%s\n' "$1" | grep -qiE 'toJSON\([[:space:]]*github' && return 1
+  return 0
+}
+# Test 3 (M123, M131, M135, M143): no env:/defaults: key at WORKFLOW level (column 0) or JOB level (a direct child of the
+# job key, a 4-space indent in ci.yml). A step-level env: (deeper) is allowed; both live jobs carry one.
+_tjx_t3() {  # <file> <block>
+  code_only "$1" | grep -qE '^(env|defaults)[[:space:]]*:' && return 1
+  printf '%s\n' "$2" | grep -qE '^    (env|defaults)[[:space:]]*:' && return 1
+  _tjx_indent_ok "$2" 4 || return 1   # E16 (M156): a quoted, `?`, `{`, `&` or `*` key at the job key indent is refused too
+  return 0
+}
+# Test 4 (M121, M122, M141, M143): no job-level permissions: key in ANY form (one-line included); the workflow's block exact.
+_tjx_t4() {  # <file> <block>
+  printf '%s\n' "$2" | grep -qE '^    permissions[[:space:]]*:' && return 1
+  _tjx_indent_ok "$(code_only "$1")" 0 || return 1   # E16 (M157): the same refusal at the workflow key indent, column 0
+  _tjx_wf_perm_ok "$1"
+}
+# Test 5(a): the step is found by `id: scope`. Three separate checks, so each mutant has a cell that only it can miss.
+_tjx_t5a_one() {  # exactly ONE step carries the id (M148)
+  [ "$(_tjx_steps_ids "$1" | grep -c .)" = 1 ]
+}
+_tjx_t5a_first() {  # the step is the job's FIRST step (M126)
+  [ "$(_tjx_steps_ids "$1" | head -1)" = 1 ]
+}
+_tjx_t5a_pins() {  # keys, env and the needs sources; read from the first step that carries the id (M124, M133)
+  _tjx_p_st=$(_tjx_scope_step "$1") || return 1
+  _tjx_indent_ok "$(printf '%s\n' "$_tjx_p_st" | sed '1s/^      - /        /')" 8 || return 1   # E16 (M155): no non-bare key at the step key indent
+  [ "$(_tjx_step_keys "$_tjx_p_st")" = "env id name run " ] || return 1
+  _tjx_p_env=$(_tjx_step_env "$_tjx_p_st")
+  [ "$(printf '%s\n' "$_tjx_p_env" | grep -c .)" = 2 ] || return 1
+  [ "$(printf '%s\n' "$_tjx_p_env" | sed -n 1p)" = "$_tjx_e1" ] || return 1
+  _tjx_p_e2=$(printf '%s\n' "$_tjx_p_env" | sed -n 2p)
+  case "$_tjx_p_e2" in
+    "$_tjx_jr_pre"*"$_tjx_jr_suf") ;;
+    *) return 1 ;;
+  esac
+  _tjx_p_jr=${_tjx_p_e2#"$_tjx_jr_pre"}
+  _tjx_p_jr=${_tjx_p_jr%"$_tjx_jr_suf"}
+  case "$_tjx_p_jr" in
+    ''|*[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  _tjx_p_items=$(_tjx_needs_items "$1")
+  printf '%s\n' "$_tjx_p_items" | grep -qxF changes || return 1
+  printf '%s\n' "$_tjx_p_items" | grep -qxF -- "$_tjx_p_jr"
+}
+# Test 5(b): a `run: |` block, or fail closed (the RB-3 precedent); its body equals the pinned literal, line for line (M127, M132, M134).
+_tjx_t5b() {  # <block>
+  _tjx_b_st=$(_tjx_scope_step "$1") || return 1
+  printf '%s\n' "$_tjx_b_st" | grep -qE '^(      - |        )run:[[:space:]]*\|[[:space:]]*$' || return 1
+  [ "$(_tjx_step_run_body "$_tjx_b_st")" = "$(_tjx_scope_literal)" ]
+}
+# Test 5(c) (M136, M142, M144, M149): every code line naming `needs` (case-insensitive) must be one of: the job's `needs:` key
+# or one of its list items, the exact job-level `if:` line, step one's A1_FULL line, step one's JOIN_RESULT line; each once.
+_tjx_t5c() {  # <block>
+  printf '%s\n' "$1" | awk -v ifl="$_tjx_if_line" -v e1="$_tjx_e1" '
+    /^    needs:[[:space:]]*$/ { inneeds = 1; next }
+    inneeds && /^      - [A-Za-z0-9_-]+[[:space:]]*$/ { next }
+    { inneeds = 0 }
+    tolower($0) ~ /needs/ {
+      if ($0 == ifl && !u1) { u1 = 1; next }
+      if ($0 == e1 && !u2) { u2 = 1; next }
+      if ($0 ~ /^          JOIN_RESULT: [$][{][{] needs[.][A-Za-z0-9_-]+[.]result [}][}]$/ && !u3) { u3 = 1; next }
+      bad = 1
+    }
+    END { exit bad ? 1 : 0 }'
+}
+# Test 6 (M128, M129, M130, M139, M140): source provenance of the `changes` job. Defence in depth, non-PR runs only.
+_tjx_t6_perms() {  # the job's `permissions:` read as a block: header exactly `    permissions:`, every body line `<scope>: read` (M129, M140)
+  printf '%s\n' "$1" | awk '
+    /^    permissions[[:space:]]*:/ { n++; if ($0 != "    permissions:") bad = 1; inb = 1; next }
+    inb && /^    [^[:space:]]/ { inb = 0 }
+    inb && /^[[:space:]]*$/ { next }
+    inb { body++; if ($0 !~ /^      [A-Za-z-]+: read$/) bad = 1 }
+    END { exit (n == 1 && body > 0 && !bad) ? 0 : 1 }'
+}
+# The fourth admitted form (E15): ONE exact pinned line, ci.yml's a1_full write, compared byte for byte after leading whitespace.
+_tjx_w4='if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ]; then echo "a1_full=true" >> "$GITHUB_OUTPUT"; else echo "a1_full=false" >> "$GITHUB_OUTPUT"; fi'
+# _tjx_write_form <line naming GITHUB_OUTPUT> -> rc 0 iff it takes one of the four admitted forms, printing the variable for
+# forms 2 and 3: (1) the WHOLE line `echo "<key>=true|false" >> "$GITHUB_OUTPUT"`; (2) `echo "$v" >> "$GITHUB_OUTPUT"`;
+# (3) `echo "$v" | tr ' ' '\n' | grep -E '<pattern>' >> "$GITHUB_OUTPUT" || true`; (4) the exact line _tjx_w4 (M153, M154).
+_tjx_write_form() {
+  _tjx_L0=$(printf '%s\n' "$1" | sed 's/^[[:space:]]*//')
+  [ "$_tjx_L0" = "$_tjx_w4" ] && return 0
+  _tjx_L=$(printf '%s\n' "$_tjx_L0" | sed 's/[[:space:]]*$//')
+  printf '%s\n' "$_tjx_L" | grep -qxE 'echo "[A-Za-z0-9_]+=(true|false)" >> "\$GITHUB_OUTPUT"' && return 0
+  _tjx_V=$(printf '%s\n' "$_tjx_L" | sed -n 's/^echo "\$\([A-Za-z_][A-Za-z0-9_]*\)".*$/\1/p')
+  [ -n "$_tjx_V" ] || return 1
+  [ "$_tjx_L" = "echo \"\$$_tjx_V\" >> \"\$GITHUB_OUTPUT\"" ] && { printf '%s\n' "$_tjx_V"; return 0; }
+  _tjx_wpre="echo \"\$$_tjx_V\" | tr ' ' '\\n' | grep -E '"
+  _tjx_wsuf="' >> \"\$GITHUB_OUTPUT\" || true"
+  case "$_tjx_L" in
+    "$_tjx_wpre"*"$_tjx_wsuf") ;;
+    *) return 1 ;;
+  esac
+  _tjx_wmid=${_tjx_L#"$_tjx_wpre"}
+  _tjx_wmid=${_tjx_wmid%"$_tjx_wsuf"}
+  case "$_tjx_wmid" in
+    *"'"*) return 1 ;;
+  esac
+  printf '%s\n' "$_tjx_V"
+}
+# _tjx_t6_assigns <block> <var> -> 0 iff the job assigns the variable at least once and EVERY assignment of it is
+# `$(sh conformance/ci-classify-changes.sh ...)` (M128).
+_tjx_t6_assigns() {
+  _tjx_as=$(printf '%s\n' "$1" | grep -E "(^|[^A-Za-z0-9_])$2=" || true)
+  [ -n "$_tjx_as" ] || return 1
+  printf '%s\n' "$_tjx_as" | while IFS= read -r _tjx_al; do
+    _tjx_ar=${_tjx_al#*"$2="}
+    case "$_tjx_ar" in
+      '$(sh conformance/ci-classify-changes.sh '*) ;;
+      *) echo BAD ;;
+    esac
+  done | grep -q BAD && return 1
+  return 0
+}
+_tjx_t6_writes() {  # <changes-block>
+  _tjx_wl=$(printf '%s\n' "$1" | grep 'GITHUB_OUTPUT' || true)
+  _tjx_wvars=""
+  while IFS= read -r _tjx_ln; do
+    [ -n "$_tjx_ln" ] || continue
+    _tjx_wv=$(_tjx_write_form "$_tjx_ln") || return 1
+    _tjx_wvars="$_tjx_wvars $_tjx_wv"
+  done <<TJX_WRITES
+$_tjx_wl
+TJX_WRITES
+  for _tjx_wv in $(printf '%s\n' $_tjx_wvars | sort -u); do
+    _tjx_t6_assigns "$1" "$_tjx_wv" || return 1
+  done
+  return 0
+}
+_tjx_t6() {  # <file>
+  _tjx_cb=$(_tj_job_block "$1" changes || true)
+  [ -n "$_tjx_cb" ] || return 1
+  _tj_has_tracker_secret_text "$_tjx_cb" && return 1
+  _tjx_t6_perms "$_tjx_cb" || return 1
+  _tjx_t6_writes "$_tjx_cb"
+}
+# Test 7 (M125): every `actions/checkout` step carries `persist-credentials: false`.
+_tjx_t7() {  # <block>
+  printf '%s\n' "$1" | awk '
+    function flush() { if (co && !pc) bad = 1; co = 0; pc = 0 }
+    /^    steps:[[:space:]]*$/ { flush(); s = 1; next }
+    /^    [^[:space:]]/ { flush(); s = 0; next }
+    s && /^      - / { flush() }
+    s && /uses:[[:space:]]*.?actions\/checkout/ { co = 1 }
+    s && /^[[:space:]]+persist-credentials:[[:space:]]*false[[:space:]]*$/ { pc = 1 }
+    END { flush(); exit bad ? 1 : 0 }'
+}
+# _tjx_exempt <file> <job> -> 0 iff the pair is the pinned exception: all seven tests pass.
+_tjx_exempt() {
+  _tjx_t1 "$1" "$2" || return 1
+  _tjx_xb=$(_tj_job_block "$1" "$2" || true)
+  [ -n "$_tjx_xb" ] || return 1
+  _tjx_t2 "$_tjx_xb" || return 1
+  _tjx_t3 "$1" "$_tjx_xb" || return 1
+  _tjx_t4 "$1" "$_tjx_xb" || return 1
+  _tjx_t5a_one "$_tjx_xb" || return 1
+  _tjx_t5a_first "$_tjx_xb" || return 1
+  _tjx_t5a_pins "$_tjx_xb" || return 1
+  _tjx_t5b "$_tjx_xb" || return 1
+  _tjx_t5c "$_tjx_xb" || return 1
+  _tjx_t6 "$1" || return 1
+  _tjx_t7 "$_tjx_xb"
+}
+
 # tj_pairing_leg -> 0 iff no job in the whole fleet pairs a tracker secret with a head checkout.
+# The one exception (_tjx_exempt, E14 item B) is checked only where the pair would otherwise red, and is never silent.
 tj_pairing_leg() {
   _tjp_bad=0
   for _tjp_f in $(_tj_fleet); do
     for _tjp_j in $(_tj_job_names "$_tjp_f"); do
       _tjp_blk=$(_tj_job_block "$_tjp_f" "$_tjp_j" || true)
       if _tj_block_has_tracker_secret "$_tjp_f" "$_tjp_blk" && _tj_block_has_head_checkout "$_tjp_blk"; then
+        if _tjx_exempt "$_tjp_f" "$_tjp_j"; then
+          echo "NOTE: $_tjp_f job '$_tjp_j' is exempt from the S-1 pair (SWAS-1050 E14)"
+          continue
+        fi
         echo "FAIL: $_tjp_f job '$_tjp_j' pairs a tracker secret (secrets.*/env-key KIT_TRACKER_*/JIRA_*/toJSON(secrets)) with a PR-head checkout/ref — exactly the pull_request_target credential-theft shape (S-1, D-240919-2(3)). The job must check out BASE only and fetch the head as objects, never checkout/ref/switch/show it"
         _tjp_bad=1
       fi
@@ -606,6 +901,11 @@ _job_if() { _job_block "$1" "$2" | grep -E '^    if[[:space:]]*:'; }
 # comment is stripped, never read: it cannot make a wrong clause compare equal.
 _job_if_canon() { _job_if "$1" "$2" | sed 's/[[:space:]]*#.*$//' | tr -d '[:space:]'; }
 
+# _pg_if_pr_guarded <file> <job-key> -> 0 iff the job's `if:` equals CI_IF_PR_GUARDED_CANONICAL (the
+# two-clause form, SWAS-1050 E2 layer 3 / E14 item A) once whitespace is removed. Anchor (5) rule, kept:
+# NO comment strip, so a trailing comment reds, exactly as the inline compare it replaces did.
+_pg_if_pr_guarded() { [ "$(_job_if "$1" "$2" | tr -d '[:space:]')" = "$CI_IF_PR_GUARDED_CANONICAL" ]; }
+
 # _pg_docs_lock <file> -> 0 iff every `conformance-docs-<n>` LEG carries exactly the push-graded-only `if:` and the `conformance-docs` JOIN carries
 # exactly `!cancelled()` plus that clause (SWAS-409). Each break is printed as a FAIL line naming the job. No legs at all is a break too: the join
 # would grade nothing, and the docs-only/push-graded skips would keep standing on a job that no longer exists.
@@ -633,8 +933,10 @@ _pg_docs_lock() {
 # condition itself on, which that file does not record. Both drift directions are asserted below, so
 # the table cannot silently disagree with the declaration: every name here must be declared there, and
 # every declared context that is a job key in ci.yml must appear here.
-#   PR_GUARDED  — `if: github.event_name == 'pull_request'` and NOTHING else. These gates adjudicate a
-#                 PR head; on a push to main there is no PR to adjudicate, so the guard is legitimate.
+#   PR_GUARDED  — exactly `if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'`
+#                 (SWAS-1050 E2 layer 3, E14). It runs on every PR event, and on a non-PR run off main,
+#                 where the job's first step reds. These gates adjudicate a PR head; on a push to main
+#                 there is no PR to adjudicate, so the guard is legitimate.
 #                 Any OTHER condition can skip the job on a PR event, and a skipped job reports
 #                 `skipped` under the required name (fail-open, or a permanent "Expected").
 #   ALWAYS      — `conformance` is the shard AGGREGATOR and MUST be `if: always()`; a plain `needs:`
@@ -644,7 +946,8 @@ _pg_docs_lock() {
 CI_IF_PR_GUARDED="backlog-presence threat-obligation uat-obligation a11y-obligation ceremony-binding loop-state review-lane"
 CI_IF_ALWAYS="conformance"
 CI_IF_NONE="bootstrap secret-scan docs-links"
-CI_IF_CANONICAL="if:github.event_name=='pull_request'"
+CI_IF_CANONICAL="if:github.event_name=='pull_request'"   # the adopter mirror's one-clause form (profiles/adopter-gates.yml)
+CI_IF_PR_GUARDED_CANONICAL="if:github.event_name=='pull_request'||github.ref!='refs/heads/main'"   # ci.yml's seven PR_GUARDED jobs (E14 item A)
 #   PUSH_GRADED_ONLY — `conformance-docs`, the ALWAYS-RUN doc job (CONFORMANCE-DOCS-SKIPS-ON-PUSH-
 #                 GRADED, D-240903-3). It is NOT a required status context, so it is absent from
 #                 REQUIRED-CHECKS.md and from both drift loops below on purpose; what it needs is the
@@ -1106,8 +1409,8 @@ selftest() {
     # deserves the same scrutiny the two gates got. Three allowed shapes, declared above.
     for _ctx in $CI_IF_PR_GUARDED; do
       _cif=$(_job_if "$CI_WF" "$_ctx" | tr -d '[:space:]')
-      [ "$_cif" = "$CI_IF_CANONICAL" ] || {
-        echo "FAIL: $CI_WF's $_ctx job-level \`if:\` is '$_cif', not exactly \`if: github.event_name == 'pull_request'\`. Its key IS a required status context: any OTHER condition can skip the job on a PR event, and GitHub reports 'skipped' under the required name (fail-open, or a permanent 'Expected'). The pull_request guard is allowed only because a push-to-main run has no PR head to adjudicate"; st=1; }
+      _pg_if_pr_guarded "$CI_WF" "$_ctx" || {
+        echo "FAIL: $CI_WF's $_ctx job-level \`if:\` is '$_cif', not exactly \`if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'\`. Its key IS a required status context: any OTHER condition can skip the job on a PR event, and GitHub reports 'skipped' under the required name (fail-open, or a permanent 'Expected'). The first clause runs it on every PR event; the second only adds non-PR runs off main, which its Dispatch refusal step reds (SWAS-1050 E2 layer 3)"; st=1; }
     done
     for _ctx in $CI_IF_ALWAYS; do
       [ "$(_job_if "$CI_WF" "$_ctx" | tr -d '[:space:]')" = "if:always()" ] || {
@@ -1509,6 +1812,199 @@ selftest() {
   # what was retired and why (the same rule mutant 4 pins for the poster anchor).
   printf 'jobs:\n  x:\n    # the retired --seat-bodies mode required a seat sentence in the body\n    steps:\n      - run: echo ok\n' > "$_mx/seatprose.yml"
   _reads_no_seat_body "$_mx/seatprose.yml" || { echo "FAIL: mutant — the no-seat-body anchor fired on a COMMENT; it must read code only"; st=1; }
+
+  # ── SWAS-1050 E14 item A: anchor (5)'s PR-guarded `if:` is the TWO-clause form (E2 layer 3), still an exact match; the adopter
+  # mirror keeps the one-clause CI_IF_CANONICAL. Cells call the helper the anchor calls (_pg_if_pr_guarded). Planted on
+  # a11y-obligation, as mutant 7 does. Mutants are applied by hand to the check, never switched on here (this file's style):
+  # M114 anchor (5) compares to CI_IF_CANONICAL again; M115 the helper also admits the old constant, or matches a prefix;
+  # M116 the new constant's second clause is edited.
+  _pgi_q="'"
+  _pgi_two="github.event_name == ${_pgi_q}pull_request${_pgi_q} || github.ref != ${_pgi_q}refs/heads/main${_pgi_q}"
+  _pgi_try() {  # <cell> <want rc: 0|1> <if-text>
+    printf 'jobs:\n  a11y-obligation:\n    if: %s\n    steps:\n      - run: echo x\n' "$3" > "$_mx/pgi.yml"
+    if _pg_if_pr_guarded "$_mx/pgi.yml" a11y-obligation; then _pgi_rc=0; else _pgi_rc=1; fi
+    if [ "$_pgi_rc" = "$2" ]; then echo "PASS: cell $1 — _pg_if_pr_guarded reads $_pgi_rc, as wanted"
+    else echo "FAIL: cell $1 — _pg_if_pr_guarded read $_pgi_rc, wanted $2 (if: $3)"; st=1; fi
+  }
+  _pgi_try PGI-1 0 "$_pgi_two"                                                                                  # kills M116
+  _pgi_try PGI-2 1 "github.event_name == ${_pgi_q}pull_request${_pgi_q}"                                         # kills M115 (the old form)
+  _pgi_try PGI-3 1 "$_pgi_two && github.actor != ${_pgi_q}dependabot[bot]${_pgi_q}"                              # kills M115 (a prefix match)
+  _pgi_try PGI-4 1 "\${{ $_pgi_two }}"                                                                           # kills M115 (a prefix match)
+  _pgi_try PGI-5 1 "github.event_name == ${_pgi_q}pull_request${_pgi_q} || github.ref != ${_pgi_q}refs/heads/dev${_pgi_q}"   # kills M115 (a prefix match)
+  # PGI-live (kills M114): the real ci.yml, the seven jobs, each read by the same helper. Kit tree only, as anchor (5) is.
+  if [ -f "docs/ROADMAP-KIT.md" ] && [ -f "$CI_WF" ]; then
+    for _pgi_c in $CI_IF_PR_GUARDED; do
+      _pg_if_pr_guarded "$CI_WF" "$_pgi_c" || { echo "FAIL: cell PGI-live — $CI_WF's $_pgi_c job-level if: is not exactly the two-clause PR guard"; st=1; }
+    done
+  fi
+
+  # ── SWAS-1050 E14 item B: the TJX cells. Each builds ONE fixture `ci.yml` (the file the exception is pinned to) under a temp
+  # root and runs tj_pairing_leg ITSELF over it, as the p, q and r corpus does. The base copies the secret-relevant shape of the two
+  # jobs and of their source: a workflow `permissions: contents: read`; a `changes` job with three `read` grants,
+  # `GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`, a literal `a1_full=` write and an `echo "$a1"` write whose `a1` comes from
+  # `$(sh conformance/ci-classify-changes.sh --a1-trigger ...)`; and the exempt job's step one equal to today's, one checkout with
+  # `persist-credentials: false`, then a download. The base `changes` job carries NO head-side marker (no `refs/pull`, no
+  # `download-artifact`, no `git checkout` with `$`): otherwise TJX-SRCSEC would red through the plain S-1 pair on `changes` itself
+  # and would not kill M130. A cell sets FX_* variables in a subshell after _tjx_defaults, so one cell changes one thing.
+  # Mutants M117 to M152 are applied by hand to the check (this file's style); each cell names the one it kills.
+  _tjx_defaults() {
+    FX_JOB=shape-c-proof
+    FX_WPERM='permissions:
+  contents: read'
+    FX_WENV=''
+    FX_CH_PERM='    permissions:
+      contents: read
+      pull-requests: read
+      actions: read'
+    FX_CH_ENV=''
+    FX_CH_RUN='          if [ "$EVENT" != "pull_request" ]; then
+            echo "a1_full=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          a1=$(sh conformance/ci-classify-changes.sh --a1-trigger /tmp/changed.txt)
+          echo "$a1" >> "$GITHUB_OUTPUT"'
+    FX_NEEDS='      - changes
+      - artifact-gate-brownfield'
+    FX_IF=$_tjx_if_line
+    FX_JOBX=''
+    FX_PRE=''
+    FX_S1=$(_tjx_s1 pinned)
+    FX_CHK='      - uses: actions/checkout@x
+        with:
+          persist-credentials: false'
+    FX_DL='      - name: Download the planted brownfield tree
+        uses: actions/download-artifact@x
+        with:
+          name: plant-proof-bf-tree'
+    FX_POST=''
+  }
+  _tjx_s1() {  # <pinned|shell|uses|norun> -> step one: today's, or one deliberate deviation from it
+    printf '%s\n' '      - name: S1B proof scope' '        id: scope' '        env:' '          A1_FULL: ${{ needs.changes.outputs.a1_full }}' '          JOIN_RESULT: ${{ needs.artifact-gate-brownfield.result }}'
+    case "$1" in
+      shell) printf '%s\n' '        shell: python' ;;
+    esac
+    case "$1" in
+      uses) printf '%s\n' '        uses: ./x' ;;
+      norun) ;;
+      *) printf '%s\n' '        run: |'; _tjx_scope_literal ;;
+    esac
+  }
+  _tjx_post() { printf '%s\n' '      - name: x' "        run: $1"; }     # a step after the checkout that runs one line
+  _tjx_dl_env() { printf '%s\n' "$FX_DL" '        env:' "          $1"; }   # the download step plus a step-level env line
+  _tjx_fixture() {
+    printf '%s\n' 'name: CI' 'on:' '  pull_request:' "$FX_WPERM"
+    [ -z "$FX_WENV" ] || printf '%s\n' "$FX_WENV"
+    printf '%s\n' 'jobs:' '  changes:' '    needs: gate' '    runs-on: ubuntu-24.04' "$FX_CH_PERM" '    steps:' '      - uses: actions/checkout@x' '        with:' '          persist-credentials: false' '      - name: Classify' '        id: classify' '        env:' '          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' '          EVENT: ${{ github.event_name }}'
+    [ -z "$FX_CH_ENV" ] || printf '%s\n' "$FX_CH_ENV"
+    printf '%s\n' '        run: |' "$FX_CH_RUN" "  $FX_JOB:" '    runs-on: ubuntu-24.04' '    needs:' "$FX_NEEDS" "$FX_IF"
+    [ -z "$FX_JOBX" ] || printf '%s\n' "$FX_JOBX"
+    printf '%s\n' '    steps:'
+    [ -z "$FX_PRE" ] || printf '%s\n' "$FX_PRE"
+    printf '%s\n' "$FX_S1"
+    [ -z "$FX_CHK" ] || printf '%s\n' "$FX_CHK"
+    printf '%s\n' "$FX_DL"
+    [ -z "$FX_POST" ] || printf '%s\n' "$FX_POST"
+  }
+  _tjx_run() {  # <cell> <pass|red> [path] -> runs tj_pairing_leg from the fixture's own root; a pass must print the NOTE, a red must name the pair
+    _tjx_rp=${3:-.github/workflows/ci.yml}
+    _tjx_rr="$_tjx_base/tjx-$1"
+    mkdir -p "$_tjx_rr/$(dirname "$_tjx_rp")"
+    _tjx_fixture > "$_tjx_rr/$_tjx_rp"
+    if _tjx_ro=$(cd "$_tjx_rr" && TJ_FLEET_GLOBS="$_tjx_rp" tj_pairing_leg 2>&1); then _tjx_rc=0; else _tjx_rc=1; fi
+    _tjx_note="NOTE: $_tjx_rp job '$FX_JOB' is exempt from the S-1 pair (SWAS-1050 E14)"
+    _tjx_fail="FAIL: $_tjx_rp job '$FX_JOB' pairs"
+    case "$2:$_tjx_rc" in
+      pass:0)
+        case "$_tjx_ro" in
+          *"$_tjx_note"*) echo "PASS: cell $1 — the exempt pair passes, and prints its NOTE"; return 0 ;;
+        esac
+        echo "FAIL: cell $1 — passed without the exemption NOTE, so the pair never reached the exception: $_tjx_ro"; return 1 ;;
+      red:1)
+        case "$_tjx_ro" in
+          *"$_tjx_note"*) echo "FAIL: cell $1 — the exemption NOTE printed for a fixture the exception must refuse: $_tjx_ro"; return 1 ;;
+          *"$_tjx_fail"*) echo "PASS: cell $1 — the exception is refused and the pair reds"; return 0 ;;
+        esac ;;
+    esac
+    echo "FAIL: cell $1 — wanted $2, got rc=$_tjx_rc: $_tjx_ro"; return 1
+  }
+  _tjx_base=$_mx
+  ( _tjx_defaults; _tjx_run TJX-OK pass ) || st=1                                                                   # positive anchor
+  ( _tjx_defaults; FX_JOB=aa-undef-proof; _tjx_run TJX-AA pass ) || st=1                                            # kills M117
+  ( _tjx_defaults; FX_JOB=other-proof; _tjx_run TJX-JOB red ) || st=1                                               # kills M118
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env 'T: ${{ secrets.KIT_TRACKER_TOKEN }}'); _tjx_run TJX-SEC red ) || st=1       # kills M119
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}'); _tjx_run TJX-GHT red ) || st=1     # kills M120
+  ( _tjx_defaults; FX_JOBX='    permissions:
+      contents: write'; _tjx_run TJX-PERM red ) || st=1                                                           # kills M121
+  ( _tjx_defaults; FX_WPERM='permissions:
+  contents: write'; _tjx_run TJX-WPERM red ) || st=1                                                              # kills M122
+  ( _tjx_defaults; FX_WENV='env:
+  X: y'; _tjx_run TJX-WENV red ) || st=1                                                                          # kills M123
+  ( _tjx_defaults; FX_NEEDS='      - artifact-gate-brownfield'; _tjx_run TJX-SRC red ) || st=1                      # kills M124 (step one pinned, `changes` not in needs:)
+  ( _tjx_defaults; FX_S1=$(printf '%s\n' "$FX_S1" | sed 's/needs\.changes\.outputs\.a1_full/needs.a.outputs.t/'); _tjx_run TJX-Q6 red ) || st=1   # regression cell: 5(a)'s env pin and 5(c) both red it
+  ( _tjx_defaults; FX_CHK='      - uses: actions/checkout@x'; _tjx_run TJX-PC red ) || st=1                       # kills M125
+  ( _tjx_defaults; FX_PRE=$FX_CHK; FX_CHK=''; _tjx_run TJX-LATE red ) || st=1                                       # kills M126 (step one, unchanged, after the checkout)
+  ( _tjx_defaults; FX_S1=$(printf '%s\n%s' "$FX_S1" '          echo "$A1_FULL"'); _tjx_run TJX-USE red ) || st=1      # kills M127
+  ( _tjx_defaults; FX_CH_RUN="$FX_CH_RUN
+          echo \"a1_full=\$V\" >> \"\$GITHUB_OUTPUT\""; _tjx_run TJX-SRCVAR red ) || st=1                         # kills M128
+  ( _tjx_defaults; FX_CH_RUN='          a1=$(sh conformance/ci-classify-changes.sh --a1-trigger /tmp/changed.txt)
+          a1=$(cat /tmp/x)
+          echo "$a1" >> "$GITHUB_OUTPUT"
+          echo "a1_full=true" >> "$GITHUB_OUTPUT"'; _tjx_run TJX-SRCSUB red ) || st=1                                # kills M128
+  ( _tjx_defaults; FX_CH_PERM='    permissions:
+      contents: write
+      pull-requests: read
+      actions: read'; _tjx_run TJX-SRCPERM red ) || st=1                                                          # kills M129
+  ( _tjx_defaults; FX_CH_ENV='          KIT_TRACKER_TOKEN: ${{ secrets.KIT_TRACKER_TOKEN }}'; _tjx_run TJX-SRCSEC red ) || st=1   # kills M130
+  ( _tjx_defaults; FX_JOBX='    env:
+      X: y'; _tjx_run TJX-JENV red ) || st=1                                                                      # kills M131
+  ( _tjx_defaults; FX_POST='      - name: kit merge
+        env:
+          KIT_AA: ${{ steps.kitmerge.outputs.kit_aa }}
+        run: echo ok'; _tjx_run TJX-STEPENV pass ) || st=1                                                        # kills M143 (a step-level env: stays allowed)
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo '\${{ toJSON(needs) }}' > f"); _tjx_run TJX-JSON red ) || st=1         # kills M142
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo \${{ needs['changes'].outputs.a1_full }}"); _tjx_run TJX-BRACK red ) || st=1   # kills M142
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo \${{ needs.changes.outputs }}"); _tjx_run TJX-OBJ red ) || st=1         # kills M142
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo \${{ NEEDS.changes.outputs.a1_full }}"); _tjx_run TJX-CASE red ) || st=1   # kills M144
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo '\${{ toJSON(Needs) }}' > f"); _tjx_run TJX-CASE2 red ) || st=1         # kills M144
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env 'T: ${{ SECRETS.KIT_TRACKER_TOKEN }}'); _tjx_run TJX-SECCASE red ) || st=1    # kills M145
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env 'GH_TOKEN: ${{ GitHub.Token }}'); _tjx_run TJX-TOKCASE red ) || st=1         # kills M145
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo '\${{ toJSON(github) }}' > f"); _tjx_run TJX-GHJSON red ) || st=1       # kills M146
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env "T: \${{ github['token'] }}"); _tjx_run TJX-GHBRACK red ) || st=1            # kills M146
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo '\${{ join(github.*, ',') }}' > f"); _tjx_run TJX-GHSTAR red ) || st=1   # kills M150
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo '\${{ toJSON( github ) }}' > f"); _tjx_run TJX-GHJSONSP red ) || st=1   # kills M151
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env "T: \${{ github ['token'] }}"); _tjx_run TJX-GHBRACKSP red ) || st=1         # kills M152
+  ( _tjx_defaults; FX_POST=$(_tjx_post "echo '\${{ secrets }}' > f"); _tjx_run TJX-SECOBJ red ) || st=1             # kills M147
+  ( _tjx_defaults; FX_POST='      - name: two
+        id: scope
+        run: true'; _tjx_run TJX-TWOID red ) || st=1                                                              # kills M148 (the pins read the first step with the id; only the one-per-id check reds it)
+  ( _tjx_defaults; FX_IF="    if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' && needs.changes.outputs.a1_full != 'x' }}"; _tjx_run TJX-IF red ) || st=1   # kills M149
+  ( _tjx_defaults; FX_S1=$(printf '%s\n%s' "$FX_S1" '          env >> "$GITHUB_ENV"'); _tjx_run TJX-DUMP red ) || st=1   # kills M132
+  ( _tjx_defaults; FX_S1=$(printf '%s\n' "$FX_S1" | sed 's/\[ "[$]A1_FULL" = false \]/[ $A1_FULL = false ]/'); _tjx_run TJX-UNQ red ) || st=1   # kills M132
+  ( _tjx_defaults; FX_S1=$(_tjx_s1 uses); _tjx_run TJX-USES red ) || st=1                                           # kills M133
+  ( _tjx_defaults; FX_S1=$(_tjx_s1 shell); _tjx_run TJX-SHELL red ) || st=1                                         # kills M133
+  ( _tjx_defaults; FX_S1=$(_tjx_s1 norun); _tjx_run TJX-NORUN red ) || st=1                                         # kills M134
+  ( _tjx_defaults; FX_JOBX='    defaults:
+      run:
+        shell: bash -x {0}'; _tjx_run TJX-DEF red ) || st=1                                                       # kills M135
+  ( _tjx_defaults; FX_POST=$(_tjx_post "./x \"\${{ needs.changes.outputs.a1_full }}\""); _tjx_run TJX-INLINE red ) || st=1   # kills M136
+  ( _tjx_defaults; FX_DL=$(_tjx_dl_env 'GH_TOKEN: ${{ github.token }}'); _tjx_run TJX-GHT2 red ) || st=1            # kills M137
+  ( _tjx_defaults; _tjx_run TJX-PATH red profiles/x/ci.yml ) || st=1                                                # kills M138 (the exempt id, at a profiles/ path)
+  ( _tjx_defaults; FX_CH_RUN='          echo "a1_full=true" | tee -a "$GITHUB_OUTPUT"
+          a1=$(sh conformance/ci-classify-changes.sh --a1-trigger /tmp/changed.txt)
+          echo "$a1" >> "$GITHUB_OUTPUT"'; _tjx_run TJX-TEE red ) || st=1                                          # kills M139
+  ( _tjx_defaults; FX_CH_RUN='          cat /tmp/o >> "$GITHUB_OUTPUT"
+          a1=$(sh conformance/ci-classify-changes.sh --a1-trigger /tmp/changed.txt)
+          echo "$a1" >> "$GITHUB_OUTPUT"'; _tjx_run TJX-CAT red ) || st=1                                          # kills M139
+  ( _tjx_defaults; FX_CH_PERM='    permissions: write-all'; _tjx_run TJX-WALL red ) || st=1                         # kills M140
+  ( _tjx_defaults; FX_WPERM='permissions: read-all'; _tjx_run TJX-WRALL red ) || st=1                               # kills M141
+  ( _tjx_defaults; FX_CH_RUN=$(printf '%s\n          %s' "$FX_CH_RUN" "$_tjx_w4"); _tjx_run TJX-W4 pass ) || st=1                       # kills M153
+  ( _tjx_defaults; FX_CH_RUN=$(printf '%s\n          %s' "$FX_CH_RUN" "${_tjx_w4}; echo \"x=1\" >> \"\$GITHUB_OUTPUT\""); _tjx_run TJX-W4X red ) || st=1   # kills M154 (the pin is a prefix of this line; the extra write follows the final fi)
+  ( _tjx_defaults; FX_CH_RUN=$(printf '%s\n          %s' "$FX_CH_RUN" "${_tjx_w4%; fi}; echo \"x=1\" >> \"\$GITHUB_OUTPUT\"; fi"); _tjx_run TJX-W4Y red ) || st=1   # regression cell, no mutant (the extra write sits before the final fi)
+  ( _tjx_defaults; FX_S1=$(printf '%s\n%s' "$FX_S1" '        "shell": python'); _tjx_run TJX-QSTEP red ) || st=1   # kills M155 (a quoted key after the run block; the bare-key readers skip it)
+  ( _tjx_defaults; FX_JOBX='    "permissions": write-all'; _tjx_run TJX-QJOB red ) || st=1                       # kills M156
+  ( _tjx_defaults; FX_WENV='"env":
+  X: y'; _tjx_run TJX-QWF red ) || st=1                                                                           # kills M157
+  # TJX-live: the real fleet passes (log :617, :618 and :695 clear) — the real-fleet leg and T4's cell run tj_pairing_leg on this tree.
   rm -rf "$_mx" 2>/dev/null || true
 
   # LEGIBILITY ANCHORS — AND THEY CARRY THE WHOLE COMPENSATION NOW. With the yellow retired, this

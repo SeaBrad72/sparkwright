@@ -1138,6 +1138,12 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
     echo "      A defective note binds NOTHING, and a broken record for this change is an anomaly, not a wait: re-record the GO." >&2
     return 2
   fi
+  # The ref name is environment-borne (PROMOTION_NOTES_REF), so it gets the same plain-byte filter; a separate
+  # variable, so what the gate reads is unchanged. Empty or any byte outside [A-Za-z0-9._/-] prints '<ref>' (quoted).
+  _cb_ref="$NOTES_REF"
+  case "$_cb_ref" in
+    ''|*[!A-Za-z0-9._/-]*) _cb_ref="'<ref>'" ;;
+  esac
   # THE NEAR-MISS VOCABULARY, derived once for both modes' diagnostics (C8). An operator whose ledger
   # holds only GOVERNANCE records must not be told to record a DESIGN GO — that instruction is how a
   # correct governance-lane change gets "cured" back into the design-basis workaround this arm exists
@@ -1156,7 +1162,7 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
       echo "      record went PERMANENTLY GREEN after its own first use (measured); it was withdrawn." >&2
     else
       echo "FAIL: ceremony-binding --pre-push — change-class '$_cls' requires a recorded DESIGN GATE approval," >&2
-      echo "      and no '--gate design' record was found in refs/notes/$NOTES_REF." >&2
+      echo "      and no '--gate design' record was found in refs/notes/$_cb_ref." >&2
       echo "      (A PURE governance-record change — a meta-control sitting and its bookkeeping — records" >&2
       echo "      '--gate governance' with a '$CB_GOV_GLOB' basis instead; see docs/enterprise/meta-control.md.)" >&2
     fi
@@ -1166,8 +1172,20 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
     echo "      THAT ONE RECORD IS ENOUGH: CI matches the SAME branch key (BRANCH-SCOPE-END-TO-END)," >&2
     echo "      so there is NO re-record at PR creation any more — the [S4]#7 interim protocol is" >&2
     echo "      RETIRED (2026-08-11), and with it the record->poster race it caused." >&2
-    echo "      STALENESS: this reader never fetches (offline discipline); a stale or partial local" >&2
-    echo "      ledger can FALSE-REFUSE — remedy: git fetch origin '+refs/notes/*:refs/notes/*'." >&2
+    # <top> for the remedy lines: a local read only (no fetch, no ls-remote run). Any byte outside the plain set
+    # prints the literal '<repo>' (single quotes included, so a pasted line cannot redirect); the path is a printf ARGUMENT.
+    _cb_top=$(git rev-parse --show-toplevel 2>/dev/null)
+    case "$_cb_top" in
+      ''|*[!A-Za-z0-9._/@:+=,-]*) _cb_top="'<repo>'" ;;
+    esac
+    printf '%s\n' "      STALENESS: this reader never fetches (offline discipline); a stale or partial local" >&2
+    printf '      ledger can FALSE-REFUSE. Remedy: first compare \042git -C %s rev-parse refs/notes/%s\042\n' "$_cb_top" "$_cb_ref" >&2
+    printf '      with \042git -C %s ls-remote origin refs/notes/%s\042 (equal: the ledger is current;\n' "$_cb_top" "$_cb_ref" >&2
+    printf '%s\n' "      record the GO above). If they differ, or the local ref is absent:" >&2
+    printf '        git -C %s fetch origin refs/notes/%s:refs/notes/%s\n' "$_cb_top" "$_cb_ref" "$_cb_ref" >&2
+    printf '%s\n' "      No '+': git rejects that fetch if this repository holds records origin lacks, unless your config" >&2
+    printf '%s\n' "      fetches notes with a '+' refspec (check: git config --get-all remote.origin.fetch); reconcile" >&2
+    printf '%s\n' "      such records with 'sh scripts/promotion-verify.sh sync' from the repository root." >&2
     echo "      It can never weaken CI, which fetches the fresh ledger." >&2
     return 1
   fi
@@ -1180,7 +1198,7 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
       echo "      that is what let an unrelated prior design vouch for every later change-set." >&2
     else
       echo "FAIL: ceremony-binding — change-class '$_cls' requires a recorded DESIGN GATE approval," >&2
-      echo "      and no '--gate design' record was found in refs/notes/$NOTES_REF." >&2
+      echo "      and no '--gate design' record was found in refs/notes/$_cb_ref." >&2
       echo "      (A PURE governance-record change — a meta-control sitting and its bookkeeping — records" >&2
       echo "      '--gate governance' with a '$CB_GOV_GLOB' basis instead; see docs/enterprise/meta-control.md.)" >&2
     fi
@@ -2393,6 +2411,94 @@ selftest() {
        _fails=$((_fails+1)) ;;
   esac
 
+  # LEG P2r (SWAS-1026) — the WAITING text names the single-ref fetch (no '+', no glob), its ls-remote
+  # pre-check, and `git -C <top>` where <top> is the symlink-RESOLVED toplevel (macOS resolves a temp dir
+  # through a symlink, so the raw $_tmp path is not what the gate prints). If that resolved path holds a
+  # byte outside the plain set the gate prints '<repo>', and this cell expects that instead.
+  _legs=$((_legs+1))   # legP2r
+  _topP2r="$( cd "$_tmp/fpp2" && git rev-parse --show-toplevel )"
+  _topP2rN="$_topP2r"; _topP2rM="the resolved path"
+  case "$_topP2r" in ''|*[!A-Za-z0-9._/@:+=,-]*) _topP2rN="'<repo>'"; _topP2rM="'<repo>' (the resolved path holds an unsafe byte)" ;; esac
+  # The two pre-check lines wrap their commands in double quotes (E1(a)), safe path or not.
+  _wrapP2r=0
+  case "$_outP2" in
+    *'compare "git -C '*'with "git -C '*) _wrapP2r=1 ;;
+  esac
+  case "$_rcP2:$_outP2" in
+    1:*"+refs/notes/*"*)
+      echo "FAIL legP2r: the WAITING text still carries the forced '+refs/notes/*' glob remedy"
+      _fails=$((_fails+1)) ;;
+    1:*"fetch origin refs/notes/promotions:refs/notes/promotions"*"ls-remote origin refs/notes/promotions"* | \
+    1:*"ls-remote origin refs/notes/promotions"*"fetch origin refs/notes/promotions:refs/notes/promotions"*)
+      case "$_outP2" in
+        *"git -C $_topP2rN fetch origin refs/notes/promotions:refs/notes/promotions"*)
+          if [ "$_wrapP2r" = 1 ]; then
+            echo "PASS legP2r: the WAITING text names the single-ref fetch and its double-quoted ls-remote pre-check under git -C $_topP2rM, no '+' glob"
+          else
+            echo "FAIL legP2r: the pre-check lines lack the double-quote wrapper 'compare \"git -C ' / 'with \"git -C ': $_outP2"
+            _fails=$((_fails+1))
+          fi ;;
+        *) echo "FAIL legP2r: the WAITING text does not carry 'git -C $_topP2rN fetch origin refs/notes/promotions:refs/notes/promotions': $_outP2"
+           _fails=$((_fails+1)) ;;
+      esac ;;
+    *) echo "FAIL legP2r: expected rc 1 holding the single-ref fetch and the ls-remote pre-check, got rc=$_rcP2: $_outP2"
+       _fails=$((_fails+1)) ;;
+  esac
+
+  # LEG P2p (SWAS-1026) — the path rule: a repository whose path holds a space prints '<repo>', never the path.
+  _legs=$((_legs+1))   # legP2p
+  _mkbare "$_tmp/fp p2"
+  ( cd "$_tmp/fp p2" && git checkout -q -b b2-pp )
+  _outP2p="$( cd "$_tmp/fp p2" && run_ceremony_binding "$_tmp/changed-cp" --pre-push 2>&1 )" \
+    && _rcP2p=0 || _rcP2p=$?
+  case "$_rcP2p:$_outP2p" in
+    1:*"$_tmp/fp p2"*)
+      echo "FAIL legP2p: the WAITING text printed the unsafe path: $_outP2p"
+      _fails=$((_fails+1)) ;;
+    1:*"git -C '<repo>' fetch origin refs/notes/promotions:refs/notes/promotions"*)
+      echo "PASS legP2p: a path with a space prints '<repo>', never the path" ;;
+    *) echo "FAIL legP2p: expected rc 1 holding \"git -C '<repo>' fetch origin refs/notes/promotions:refs/notes/promotions\", got rc=$_rcP2p: $_outP2p"
+       _fails=$((_fails+1)) ;;
+  esac
+
+  # LEG P2n (SWAS-1026) — the ref rule: a notes ref name holding a byte outside [A-Za-z0-9._/-] prints '<ref>',
+  # never the name. The ref is set inside the subshell only, so nothing outside this cell sees it.
+  _legs=$((_legs+1))   # legP2n
+  _outP2n="$( cd "$_tmp/fpp2" && NOTES_REF='pro+motions' && run_ceremony_binding "$_tmp/changed-cp" --pre-push 2>&1 )" \
+    && _rcP2n=0 || _rcP2n=$?
+  case "$_rcP2n:$_outP2n" in
+    1:*"pro+motions"*)
+      echo "FAIL legP2n: the WAITING text printed the unsafe notes ref name: $_outP2n"
+      _fails=$((_fails+1)) ;;
+    1:*"fetch origin refs/notes/'<ref>':refs/notes/'<ref>'"*)
+      echo "PASS legP2n: an unsafe notes ref name prints '<ref>', never the name" ;;
+    *) echo "FAIL legP2n: expected rc 1 holding \"fetch origin refs/notes/'<ref>':refs/notes/'<ref>'\", got rc=$_rcP2n: $_outP2n"
+       _fails=$((_fails+1)) ;;
+  esac
+  # legP2n, case 2 — an EMPTY ref also prints '<ref>' (the empty value must still reach the WAITING text).
+  _legs=$((_legs+1))   # legP2n-empty
+  _outP2e="$( cd "$_tmp/fpp2" && NOTES_REF='' && run_ceremony_binding "$_tmp/changed-cp" --pre-push 2>&1 )" \
+    && _rcP2e=0 || _rcP2e=$?
+  case "$_rcP2e:$_outP2e" in
+    1:*"fetch origin refs/notes/'<ref>':refs/notes/'<ref>'"*)
+      echo "PASS legP2n: an empty notes ref name prints '<ref>'" ;;
+    *) echo "FAIL legP2n: empty ref: expected rc 1 holding \"fetch origin refs/notes/'<ref>':refs/notes/'<ref>'\", got rc=$_rcP2e: $_outP2e"
+       _fails=$((_fails+1)) ;;
+  esac
+  # legP2n, case 3 — a valid non-default ref prints bare, never '<ref>'.
+  _legs=$((_legs+1))   # legP2n-valid
+  _outP2a="$( cd "$_tmp/fpp2" && NOTES_REF='promotions-alt' && run_ceremony_binding "$_tmp/changed-cp" --pre-push 2>&1 )" \
+    && _rcP2a=0 || _rcP2a=$?
+  case "$_rcP2a:$_outP2a" in
+    1:*"'<ref>'"*)
+      echo "FAIL legP2n: a valid notes ref name printed '<ref>': $_outP2a"
+      _fails=$((_fails+1)) ;;
+    1:*"fetch origin refs/notes/promotions-alt:refs/notes/promotions-alt"*)
+      echo "PASS legP2n: a valid non-default notes ref name prints bare" ;;
+    *) echo "FAIL legP2n: valid ref: expected rc 1 holding 'fetch origin refs/notes/promotions-alt:refs/notes/promotions-alt', got rc=$_rcP2a: $_outP2a"
+       _fails=$((_fails+1)) ;;
+  esac
+
   # LEG P3 (the downstream legs still bite, and the verdict PARTITION holds) — a record scoped to
   # THIS branch that is DEFECTIVE (no approver line) is the rc-2 ANOMALY, exactly as in CI mode
   # (leg14 pins the CI half of the same property).
@@ -3536,6 +3642,12 @@ selftest() {
     "C1: the second record binds its own key (the mutant reads record 1 for every index)" --scope PR-2 --head-branch feat
   _mut323 C2m "$_tmp/mp2" 's/_body="\$(printf .%s\\n. "\$_note" | kit_note_records body "\$_ri")"/_body="$_note"/;s/_body="\$(printf .%s\\n. "\$_un" | kit_note_records body "\$_ri")"/_body="$_un"/' 1 "NONE is scoped to this change" \
     "C2: a merge record's scope never combines with another record's design gate (the mutant judges the whole note)" --scope PR-9
+  # SWAS-1026 legP2m: restore-old-remedy-gate. The fixture's notes ref is deleted (the legG10 idiom), so the pre-push gate is WAITING (rc 1)
+  # and prints the remedy; the mutant puts the forced '+refs/notes/*' glob back on the built fetch line and the cell's needle must go.
+  _mk323p "$_tmp/mpP2m" design PR-1 design branch/x
+  ( cd "$_tmp/mpP2m" && git update-ref -d refs/notes/promotions 2>/dev/null || true )
+  _mut323 legP2m "$_tmp/mpP2m" 's#fetch origin refs/notes/%s:refs/notes/%s#fetch origin +refs/notes/*:refs/notes/*#' 1 'fetch origin refs/notes/promotions:refs/notes/promotions' \
+    "SWAS-1026: the WAITING text names the single-ref fetch, not the forced glob (the mutant restores the old remedy)" --pre-push
   # S4: two design records at P that both satisfy the child's basis, go-by and token are ambiguous and bind nothing; two that differ in token
   # bind by the token the child quotes.
   _mkinh "$_tmp/i324"

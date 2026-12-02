@@ -2,7 +2,7 @@
 # ci-classify-changes.sh — decide whether a change-set is DOCS-ONLY, i.e. whether it can possibly affect
 # the expensive conformance proofs. CI uses the verdict to skip the heavy shards on a docs-only PR.
 #
-# What it changes: nothing. Reads a newline-delimited changed-file listing; prints `docs_only=true|false`.
+# What it changes: nothing. Reads a newline-delimited changed-file listing; prints `docs_only=true|false`. The --release-pending and --drift-green arms (SWAS-628) read files the same way and print their own two key=value lines.
 # Guardrails: fail-safe by construction (see below). Never writes, never network.
 #
 # THE PREDICATE IS DELIBERATELY NARROW: *every* changed path must end in `.md`. Anything else — a `.sh`,
@@ -44,6 +44,8 @@
 #
 # Usage:
 #   sh scripts/ci-classify-changes.sh <listing-file>   # prints docs_only=true|false ; exit 0
+#   sh scripts/ci-classify-changes.sh --release-pending <event> <listing-file> <tags-file> <version-file>   # prints release_pending=true|false then release_pending_reason=<token>
+#   sh scripts/ci-classify-changes.sh --drift-green <runs.json> <jobs.json>   # prints drift_green=true|false then drift_green_reason=<token>[ run=<id>]
 #   sh scripts/ci-classify-changes.sh --selftest
 set -eu
 
@@ -113,7 +115,9 @@ classify() {
 # aggregator needs conformance-docs, so R1 subsumes it without breaking on pre-slice runs.
 # SWAS-864: h2-hermetic (the join over the h2-face legs, which graded the H2 lane inside conformance-core before) joins the list, last before the aggregator, so the order of the first-failing reason for the older
 # shards is unchanged. PG_NEEDED also feeds head_evidence for the merge verbs (promotion-verify land, actuate, trace), so a CI run from before SWAS-864 reads needed-job-missing:h2-hermetic and the push runs the full suite (fail-closed). It is not in PG_HEAVY: a pre-SWAS-864 docs-only run has no such job, and the induction path asks only that the heavy shards skipped.
-PG_NEEDED='changes conformance-core conformance-selftests cf-doctor cf-export cf-export-claims cf-verify-enforced cf-claims cf-green-on-clone guard-battery guard-delta boundary-redteam h2-hermetic a1-premise a1-premise-full conformance'
+PG_NEEDED='changes conformance-core conformance-selftests cf-doctor cf-export cf-export-claims cf-verify-enforced cf-claims cf-green-on-clone guard-battery guard-delta boundary-redteam h2-hermetic plant-proof shape-c-proof aa-undef-proof a1-premise a1-premise-full conformance'
+# SWAS-1050 S1b (E57's route, as S1a's plant-proof): the two release-and-schedule proof jobs join PG_NEEDED right after plant-proof. They run on every graded run (out of scope each ends green by a fast exit: on anything but a release cut or a schedule or dispatch run), so a skip or a miss is refused here; a run from before this change reads needed-job-missing:shape-c-proof and the push runs the full suite (fail closed). Not in PG_HEAVY.
+# SWAS-1050 S1a (E57's route): plant-proof joins PG_NEEDED just before the A1 jobs, so the two A1 jobs stay adjacent to the aggregator name (the A1d2 and A1d4b mutants of conformance/ci-gates.sh edit that run). It runs on every graded code run (out of scope it ends green by a fast exit), so a skip or a miss is refused here; a run from before this change reads needed-job-missing:plant-proof and the push runs the full suite (fail closed). Not in PG_HEAVY, so the docs-only induction is unchanged.
 # SWAS-1008 slice 3a (E57): the two A1 jobs join PG_NEEDED after h2-hermetic (SWAS-864's precedent: every earlier first-failing reason keeps its order). They run on every graded code run and end green by a fast exit when no A1 input changed, so a skip or a miss is refused here. Neither is in PG_HEAVY, so the docs-only induction is unchanged.
 PG_HEAVY='conformance-core conformance-selftests cf-doctor cf-export cf-export-claims cf-verify-enforced cf-claims cf-green-on-clone'
 
@@ -345,6 +349,82 @@ a1_trigger() {
   return 0
 }
 
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# release_pending — the FIFTH predicate (SWAS-628, design 2026-11-10-checks-to-release-time-628 item 2). It decides whether cf-claims runs
+# the live claims-registry.sh, and whether the changes job reads drift-watch. `false` is EARNED: a pull_request event, a readable non-empty listing
+# that does not name VERSION, a readable non-empty tag listing (`git ls-remote --tags` output) and a semver VERSION whose exact tag
+# refs/tags/v<VERSION> (or its peeled ^{} line) is in it. Everything else is `true`: an event that is not pull_request (a push, a schedule,
+# a dispatch: no listing; the Architect's E11 ruling), an empty or unreadable listing, tag file or VERSION file, a non-semver VERSION, a
+# listing that names VERSION (the cut PR), or a VERSION with no exact tag (a PR merged between the cut and the tag). The tag match is exact,
+# as release-tag.sh's on_remote (SWAS-245): a decoy refs/tags/x/v<V>, a branch v<V> or a longer tag never counts. Same doctrine as classify():
+# a wrong `true` costs one registry run, a wrong `false` skips it while a release is pending. Prints TWO lines, release_pending=true|false
+# then release_pending_reason=<token>, so the value ci.yml reads is exactly `true` or `false`. Always rc 0.
+#   $1 event  $2 listing  $3 tags  $4 VERSION file
+_rp_yes() { echo "release_pending=true"; echo "release_pending_reason=$1"; }
+release_pending() {
+  _rpe=${1:-}; _rpl=${2:-}; _rpt=${3:-}; _rpf=${4:-}
+  [ "$_rpe" = pull_request ] || { _rp_yes not-a-pull-request; return 0; }
+  { [ -n "$_rpl" ] && [ -r "$_rpl" ] && [ -s "$_rpl" ]; } || { _rp_yes unreadable-listing; return 0; }
+  { [ -n "$_rpt" ] && [ -r "$_rpt" ] && [ -s "$_rpt" ]; } || { _rp_yes unreadable-tags; return 0; }
+  { [ -n "$_rpf" ] && [ -r "$_rpf" ] && [ -s "$_rpf" ]; } || { _rp_yes no-version; return 0; }
+  if grep -qxF 'VERSION' "$_rpl"; then _rp_yes listing-names-version; return 0; fi
+  _rpv=$(tr -d '[:space:]' < "$_rpf")
+  printf '%s\n' "$_rpv" | grep -qxE '[0-9]+[.][0-9]+[.][0-9]+' || { _rp_yes version-not-semver; return 0; }
+  if awk -F '\t' -v t="refs/tags/v$_rpv" '$2 == t || $2 == t "^{}" { f = 1 } END { exit !f }' "$_rpt"; then
+    echo "release_pending=false"; echo "release_pending_reason=version-tagged"
+    return 0
+  fi
+  _rp_yes version-untagged
+  return 0
+}
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════
+# drift_green — the SIXTH predicate (SWAS-628 item 3: the drift gate, D3 and D5; read in the hosted changes job, the Architect's E20 ruling).
+# While a release is pending, cf-claims's live registry step reds unless this answers true. The run graded is the LATEST COMPLETED run (highest
+# run_number, run_attempt) of the workflow FILE .github/workflows/drift-watch.yml (selected by path: the D3 anti-decoy rule of the push lane),
+# on head_branch main, from a schedule or a workflow_dispatch event. Its job named exactly drift-watch, bound to that run's id, must have
+# concluded success (E22: cancelled, skipped or anything else reds), and the run's created_at must be at most 8 days ago (E21: created_at, not
+# run_started_at, so a re-run of an old run does not make its tree fresh). `true` is EARNED: no jq, an unreadable or unparseable input, no
+# such run, a bad id or time, an older run, or no such job is `false`. Inputs are FILES; nothing is fetched here, and the JSON is untrusted data:
+#   $1 runs.json  actions/workflows/drift-watch.yml/runs ({"workflow_runs":[...]} or an array)
+#   $2 jobs.json  actions/runs/<id>/jobs ({"jobs":[...]} or an array)
+# Prints TWO lines, drift_green=true|false then drift_green_reason=<token>[ run=<id>], so the value ci.yml reads is exactly `true` or `false`.
+# Always rc 0.
+DG_WF=.github/workflows/drift-watch.yml
+DG_MAX_AGE_S=691200   # 8 days
+_dg_no() { echo "drift_green=false"; echo "drift_green_reason=$1${2:+ run=$2}"; }
+drift_green() {
+  _dgr=${1:-}; _dgj=${2:-}
+  command -v jq >/dev/null 2>&1 || { _dg_no no-jq; return 0; }
+  for _dgf in "$_dgr" "$_dgj"; do
+    { [ -n "$_dgf" ] && [ -r "$_dgf" ] && [ -s "$_dgf" ]; } || { _dg_no unreadable-input; return 0; }
+  done
+  _dgrun=$(jq -c --arg p "$DG_WF" 'if type == "array" then . else (.workflow_runs // []) end
+              | [.[] | select(.path == $p and .head_branch == "main" and .status == "completed"
+                              and (.event == "schedule" or .event == "workflow_dispatch"))]
+              | sort_by(.run_number, .run_attempt) | last' "$_dgr" 2>/dev/null) || { _dg_no unreadable-input; return 0; }
+  { [ -n "$_dgrun" ] && [ "$_dgrun" != null ]; } || { _dg_no no-drift-run; return 0; }
+  _dgid=$(_pg_jq "$_dgrun" '.id')
+  case "$_dgid" in
+    ''|*[!0-9]*) _dg_no bad-run-id; return 0 ;;
+  esac
+  _dgage=$(_pg_jq "$_dgrun" '(now - (.created_at | fromdateiso8601)) | floor') || _dgage=''
+  case "$_dgage" in
+    ''|*[!0-9]*) _dg_no bad-created-at "$_dgid"; return 0 ;;
+  esac
+  [ "$_dgage" -le "$DG_MAX_AGE_S" ] || { _dg_no run-older-than-8-days "$_dgid"; return 0; }
+  _dgc=$(jq -r --argjson r "$_dgid" 'if type == "array" then . else (.jobs // []) end
+              | [.[] | select(.name == "drift-watch" and .run_id == $r)]
+              | if length == 1 then (.[0].conclusion // "none") else "" end' "$_dgj" 2>/dev/null) || { _dg_no unreadable-input "$_dgid"; return 0; }
+  [ -n "$_dgc" ] || { _dg_no no-drift-watch-job "$_dgid"; return 0; }
+  case "$_dgc" in
+    *[!a-z_]*) _dgc=off-shape ;;
+  esac
+  [ "$_dgc" = success ] || { _dg_no "drift-watch-job-$_dgc" "$_dgid"; return 0; }
+  echo "drift_green=true"; echo "drift_green_reason=drift-watch-success run=$_dgid"
+  return 0
+}
+
 # ── selftest : the classifier's teeth. Every fixture below is a real mis-classification we must not make.
 #    The `false` cases matter far more than the `true` case: a wrong `false` costs CI minutes; a wrong
 #    `true` SKIPS THE GATES.
@@ -410,6 +490,8 @@ selftest() {
   selftest_he || st=1
   selftest_eio || st=1
   selftest_a1 || st=1
+  selftest_rp || st=1
+  selftest_dg || st=1
   [ "$st" = 0 ] && echo "ci-classify-changes --selftest: OK" || { echo "ci-classify-changes --selftest: FAIL" >&2; return 1; }
   return "$st"
 }
@@ -445,11 +527,11 @@ selftest_pg() {
   # the three canonical job listings
   J_ALL='changes=success conformance-core=success conformance-selftests=success cf-doctor=success
     cf-export=success cf-export-claims=success cf-verify-enforced=success
-    cf-claims=success cf-green-on-clone=success guard-battery=success guard-delta=success boundary-redteam=success h2-hermetic=success a1-premise=success a1-premise-full=success conformance-docs=success docs-links=success
+    cf-claims=success cf-green-on-clone=success guard-battery=success guard-delta=success boundary-redteam=success h2-hermetic=success a1-premise=success a1-premise-full=success plant-proof=success shape-c-proof=success aa-undef-proof=success conformance-docs=success docs-links=success
     conformance=success non-vacuity~(1)=success non-vacuity~(2)=success'
   J_DOCS='changes=success conformance-core=skipped conformance-selftests=skipped cf-doctor=skipped
     cf-export=skipped cf-export-claims=skipped cf-verify-enforced=skipped
-    cf-claims=skipped cf-green-on-clone=skipped guard-battery=skipped guard-delta=skipped boundary-redteam=skipped h2-hermetic=skipped a1-premise=success a1-premise-full=success conformance-docs=success docs-links=success
+    cf-claims=skipped cf-green-on-clone=skipped guard-battery=skipped guard-delta=skipped boundary-redteam=skipped h2-hermetic=skipped a1-premise=success a1-premise-full=success plant-proof=success shape-c-proof=success aa-undef-proof=success conformance-docs=success docs-links=success
     conformance=success non-vacuity~(1)=skipped non-vacuity~(2)=skipped'
 
   # shellcheck disable=SC2086   # the J_* listings are deliberately word-split into name=conclusion args
@@ -524,7 +606,8 @@ selftest_pg() {
   _case h2-hermetic-missing-refuses         "push_graded=false reason=needed-job-missing:h2-hermetic"
   # SWAS-1008 slice 3a (E57): the two A1 jobs always run on a graded code run and end green by a fast exit when no A1 input changed. A green pair earns the all-shards path; a skip, a red or an absence (a run from before E57) is refused.
   _reset; _case a1-green-by-fast-exit-earns-all-shards "$OK_ALL"
-  for _a1j in a1-premise a1-premise-full; do
+  # SWAS-1050 S1a (E57's route, R6): plant-proof is refused the same three ways, so its name joins the loop
+  for _a1j in a1-premise a1-premise-full plant-proof shape-c-proof aa-undef-proof; do
     # shellcheck disable=SC2046,SC2086   # word-splitting the name=conclusion listing IS the fixture builder
     _reset; _j=$(printf '%s' "$J_ALL" | sed "s/$_a1j=success/$_a1j=skipped/"); _mkjobs "$p/jobs" $_j
     _case "$_a1j-skipped-on-a-code-run"    "push_graded=false reason=needed-job-not-success:$_a1j"
@@ -621,9 +704,9 @@ selftest_he() {
     for _hp in "$@"; do _ho="$_ho${_ho:+,}{\"name\":\"$(printf '%s' "${_hp%%=*}" | tr '~' ' ')\",\"conclusion\":\"${_hp#*=}\"}"; done
     printf '{"jobs":[%s]}\n' "$_ho" > "$_hd"
   }
-  HJ_LIGHT='changes=success conformance-core=success conformance-selftests=success cf-doctor=success cf-export=success cf-export-claims=success cf-verify-enforced=success cf-claims=success cf-green-on-clone=success guard-battery=success guard-delta=success boundary-redteam=success h2-hermetic=success a1-premise=success a1-premise-full=success conformance-docs=success docs-links=success conformance=success non-vacuity~(1)=success'
-  HJ_DOCS='changes=success conformance-core=skipped conformance-selftests=skipped cf-doctor=skipped cf-export=skipped cf-export-claims=skipped cf-verify-enforced=skipped cf-claims=skipped cf-green-on-clone=skipped guard-battery=skipped guard-delta=skipped boundary-redteam=skipped h2-hermetic=skipped a1-premise=success a1-premise-full=success conformance-docs=success docs-links=success conformance=success non-vacuity~(1)=skipped'
-  HJ_CHEAP='changes=skipped conformance-core=skipped conformance-selftests=skipped cf-doctor=skipped cf-export=skipped cf-export-claims=skipped cf-verify-enforced=skipped cf-claims=skipped cf-green-on-clone=skipped guard-battery=skipped guard-delta=skipped boundary-redteam=skipped h2-hermetic=skipped a1-premise=skipped a1-premise-full=skipped conformance-docs=skipped docs-links=skipped conformance=success non-vacuity~(1)=skipped'
+  HJ_LIGHT='changes=success conformance-core=success conformance-selftests=success cf-doctor=success cf-export=success cf-export-claims=success cf-verify-enforced=success cf-claims=success cf-green-on-clone=success guard-battery=success guard-delta=success boundary-redteam=success h2-hermetic=success a1-premise=success a1-premise-full=success plant-proof=success shape-c-proof=success aa-undef-proof=success conformance-docs=success docs-links=success conformance=success non-vacuity~(1)=success'
+  HJ_DOCS='changes=success conformance-core=skipped conformance-selftests=skipped cf-doctor=skipped cf-export=skipped cf-export-claims=skipped cf-verify-enforced=skipped cf-claims=skipped cf-green-on-clone=skipped guard-battery=skipped guard-delta=skipped boundary-redteam=skipped h2-hermetic=skipped a1-premise=success a1-premise-full=success plant-proof=success shape-c-proof=success aa-undef-proof=success conformance-docs=success docs-links=success conformance=success non-vacuity~(1)=skipped'
+  HJ_CHEAP='changes=skipped conformance-core=skipped conformance-selftests=skipped cf-doctor=skipped cf-export=skipped cf-export-claims=skipped cf-verify-enforced=skipped cf-claims=skipped cf-green-on-clone=skipped guard-battery=skipped guard-delta=skipped boundary-redteam=skipped h2-hermetic=skipped a1-premise=skipped a1-premise-full=skipped plant-proof=skipped shape-c-proof=skipped aa-undef-proof=skipped conformance-docs=skipped docs-links=skipped conformance=success non-vacuity~(1)=skipped'
   _hcase() { # _hcase <name> <runs-json-body> <jobs-listing> <expected-line> [head] [branch] [repo]
     printf '{"workflow_runs":[%s]}\n' "$2" > "$h/runs"
     # shellcheck disable=SC2086   # the HJ_* listings are deliberately word-split into name=conclusion args
@@ -790,6 +873,136 @@ selftest_a1() {
   return "$ast"
 }
 
+# ── selftest_rp : release_pending()'s teeth (SWAS-628, cells C1-C7b). A wrong `true` costs one registry run; a wrong `false` skips the
+#    registry while a release is pending. Every cell asserts the FIRST line exactly, so a one-line `release_pending=false reason=...`
+#    (which ci.yml would read as the value `false reason=...`, never `false`) reds too.
+selftest_rp() {
+  rst=0; r=$(mktemp -d); _rt=$(printf '\t')
+  _rtag() { # _rtag <file> <ref...> : a git ls-remote --tags listing, one fake sha per ref
+    _rtf=$1; shift; : > "$_rtf"
+    for _rtr in "$@"; do printf '1111111111111111111111111111111111111111%s%s\n' "$_rt" "$_rtr" >> "$_rtf"; done
+  }
+  _rwant() { # _rwant <cell> <true|false> <event> <listing> <tags> <version-file>
+    _rgot=$(release_pending "$3" "$4" "$5" "$6" | sed -n 1p)
+    if [ "$_rgot" = "release_pending=$2" ]; then printf 'PASS: rp %-38s -> %s\n' "$1" "$_rgot"
+    else printf 'FAIL: rp %-38s -> %s (want release_pending=%s)\n' "$1" "$_rgot" "$2"; rst=1; fi
+  }
+  printf '3.200.0\n' > "$r/version"
+  printf '3.200\n' > "$r/version-bad"
+  printf '%s\n' 'VERSION' 'CHANGELOG.md' > "$r/l-cut"
+  printf '%s\n' 'README.md' 'VERSION.md' 'docs/VERSION' 'scripts/x.sh' > "$r/l-code"
+  : > "$r/l-empty"; : > "$r/t-empty"
+  _rtag "$r/t-ok" refs/tags/v3.199.0 refs/tags/v3.200.0 'refs/tags/v3.200.0^{}'
+  _rtag "$r/t-peeled" 'refs/tags/v3.200.0^{}'
+  _rtag "$r/t-old" refs/tags/v3.199.0 'refs/tags/v3.199.0^{}'
+  _rtag "$r/t-decoy" refs/tags/x/v3.200.0 refs/heads/v3.200.0 refs/tags/x/refs/tags/v3.200.0 refs/tags/v3.200.0.1 refs/tags/v3x200x0 refs/tags/v3.200.0-rc1
+  _rtag "$r/t-bad" refs/tags/v3.200
+  # --- C1, C2: the cut PR is pending; a code PR on a tagged VERSION is not (a peeled line alone is the tag) ---
+  _rwant C1-cut-pr-names-version        true  pull_request      "$r/l-cut"   "$r/t-ok"     "$r/version"
+  _rwant C2-code-pr-version-tagged      false pull_request      "$r/l-code"  "$r/t-ok"     "$r/version"
+  _rwant C2-peeled-line-alone           false pull_request      "$r/l-code"  "$r/t-peeled" "$r/version"
+  # --- C3: the cut merged, the tag not made yet ---
+  _rwant C3-version-untagged            true  pull_request      "$r/l-code"  "$r/t-old"    "$r/version"
+  # --- C4-C6: the unknowns ---
+  _rwant C4-empty-listing               true  pull_request      "$r/l-empty" "$r/t-ok"     "$r/version"
+  _rwant C5-unreadable-listing          true  pull_request      "$r/nope"    "$r/t-ok"     "$r/version"
+  _rwant C6-unreadable-tags             true  pull_request      "$r/l-code"  "$r/nope"     "$r/version"
+  _rwant C6-empty-tags                  true  pull_request      "$r/l-code"  "$r/t-empty"  "$r/version"
+  # --- C7: no listing on an event that is not a pull_request (E11 (A): a schedule and a dispatch count as pending) ---
+  _rwant C7-push                        true  push              "$r/l-code"  "$r/t-ok"     "$r/version"
+  _rwant C7-schedule                    true  schedule          "$r/l-code"  "$r/t-ok"     "$r/version"
+  _rwant C7-dispatch                    true  workflow_dispatch "$r/l-code"  "$r/t-ok"     "$r/version"
+  _rwant C7-no-event                    true  ''                "$r/l-code"  "$r/t-ok"     "$r/version"
+  # --- C7a: only an exact refs/tags/v<V>, or its ^{} line, is the tag ---
+  _rwant C7a-decoys-only                true  pull_request      "$r/l-code"  "$r/t-decoy"  "$r/version"
+  # --- C7b: a missing or non-semver VERSION is pending, even beside a tag of that name ---
+  _rwant C7b-version-missing            true  pull_request      "$r/l-code"  "$r/t-ok"     "$r/nope"
+  _rwant C7b-version-not-semver         true  pull_request      "$r/l-code"  "$r/t-bad"    "$r/version-bad"
+  # --- the second line names the reason ---
+  _rrs=$(release_pending pull_request "$r/l-code" "$r/t-ok" "$r/version" | sed -n 2p)
+  if [ "$_rrs" = "release_pending_reason=version-tagged" ]; then echo "PASS: rp the second line                         -> $_rrs"
+  else echo "FAIL: rp the second line is [$_rrs], want release_pending_reason=version-tagged"; rst=1; fi
+  # --- THE LOAD-BEARING NEGATIVE: a PR that changes VERSION can never read false. The sweep mutates this assertion.
+  if [ "$(release_pending pull_request "$r/l-cut" "$r/t-ok" "$r/version" | sed -n 1p)" = "release_pending=false" ]; then
+    echo "FAIL: a PR that changes VERSION read release_pending=false — the cut would skip the claims registry"; rst=1
+  else
+    echo "PASS: a PR that changes VERSION can never skip the claims registry (the one direction that must never happen)"
+  fi
+  rm -rf "$r"
+  [ "$rst" = 0 ] && echo "ci-classify-changes --release-pending selftest: OK" || echo "ci-classify-changes --release-pending selftest: FAIL" >&2
+  return "$rst"
+}
+
+# ── selftest_dg : drift_green()'s teeth (SWAS-628, cells C8 and C9). A wrong `false` blocks a release-pending PR until drift-watch
+#    is re-run; a wrong `true` lets a release ship over a red or stale drift-watch. The arm prints two lines; each cell compares both,
+#    joined by one space, so a one-line regression reds. The fixture times are made from jq's clock.
+selftest_dg() {
+  gst=0; g=$(mktemp -d)
+  if ! command -v jq >/dev/null 2>&1; then echo "FAIL: dg jq is not on PATH, so the drift gate cannot be graded"; rm -rf "$g"; return 1; fi
+  _gago() { jq -nr --argjson s "$1" '(now | floor) - $s | todate'; }   # an ISO-8601 UTC time $1 seconds ago
+  D1=$(_gago 86400); D2=$(_gago 172800); D7=$(_gago 604800); D9=$(_gago 777600)
+  _grun() { # _grun <id> <run_number> <event> <head_branch> <created_at> [path] [status]
+    printf '{"id":%s,"run_number":%s,"run_attempt":1,"event":"%s","head_branch":"%s","created_at":"%s","path":"%s","status":"%s","conclusion":"success"}' \
+      "$1" "$2" "$3" "$4" "$5" "${6:-.github/workflows/drift-watch.yml}" "${7:-completed}"
+  }
+  _gjobs() { # _gjobs <file> <run_id=conclusion ...> : each run's drift-watch job, beside a red secret-scan-sweep job (only drift-watch is graded)
+    _gjo=''; _gjd=$1; shift
+    for _gjp in "$@"; do
+      _gjo="$_gjo${_gjo:+,}{\"name\":\"drift-watch\",\"run_id\":${_gjp%%=*},\"conclusion\":\"${_gjp#*=}\"},{\"name\":\"secret-scan-sweep\",\"run_id\":${_gjp%%=*},\"conclusion\":\"failure\"}"
+    done
+    printf '{"jobs":[%s]}\n' "$_gjo" > "$_gjd"
+  }
+  _gdg() { drift_green "$g/runs" "$g/jobs" | tr '\n' ' ' | sed 's/ $//'; }   # both lines, joined
+  _gcase() { # _gcase <cell> <runs-json-body> <expected-joined> <run_id=conclusion ...>
+    _gcn=$1; _gce=$3
+    printf '{"workflow_runs":[%s]}\n' "$2" > "$g/runs"
+    shift 3; _gjobs "$g/jobs" "$@"
+    _ggot=$(_gdg)
+    if [ "$_ggot" = "$_gce" ]; then printf 'PASS: dg %-38s -> %s\n' "$_gcn" "$_ggot"
+    else printf 'FAIL: dg %-38s -> %s\n           (want %s)\n' "$_gcn" "$_ggot" "$_gce"; gst=1; fi
+  }
+  _gfile() { # _gfile <cell> <expected-joined> : grade the runs and jobs files as they stand
+    _ggot=$(_gdg)
+    if [ "$_ggot" = "$2" ]; then printf 'PASS: dg %-38s -> %s\n' "$1" "$_ggot"
+    else printf 'FAIL: dg %-38s -> %s\n           (want %s)\n' "$1" "$_ggot" "$2"; gst=1; fi
+  }
+  OK='drift_green=true drift_green_reason=drift-watch-success'
+  NO='drift_green=false drift_green_reason='
+  # --- C9: green is earned (a schedule or a dispatch on main, completed, its drift-watch job success, within 8 days of created_at) ---
+  _gcase C9a-schedule-on-main-1-day     "$(_grun 501 40 schedule main "$D1")"          "$OK run=501" 501=success
+  _gcase C9b-dispatch-on-main-2-days    "$(_grun 502 41 workflow_dispatch main "$D2")" "$OK run=502" 502=success
+  _gcase C9c-newest-still-running       "$(_grun 503 42 schedule main "$D2"),$(_grun 504 43 schedule main "$D1" .github/workflows/drift-watch.yml in_progress)" "$OK run=503" 503=success 504=none
+  _gcase C9d-descending-order           "$(_grun 522 62 schedule main "$D1"),$(_grun 521 61 schedule main "$D2")" "$OK run=522" 521=success 522=success
+  # --- C8: everything else is red (E22: only success is green) ---
+  _gcase C8a-latest-failed-over-green   "$(_grun 505 44 schedule main "$D7"),$(_grun 506 45 schedule main "$D1")" "${NO}drift-watch-job-failure run=506" 505=success 506=failure
+  _gcase C8b-older-than-8-days          "$(_grun 507 46 schedule main "$D9")"          "${NO}run-older-than-8-days run=507" 507=success
+  _gcase C8d-dispatch-other-branch      "$(_grun 508 47 schedule main "$D2"),$(_grun 509 48 workflow_dispatch feat/x "$D1")" "${NO}drift-watch-job-failure run=508" 508=failure 509=success
+  _gcase C8e-other-workflow-path        "$(_grun 510 49 schedule main "$D2"),$(_grun 511 50 schedule main "$D1" .github/workflows/other.yml)" "${NO}drift-watch-job-failure run=510" 510=failure 511=success
+  _gcase C8f-jobs-of-another-run        "$(_grun 512 51 schedule main "$D1")"          "${NO}no-drift-watch-job run=512" 999=success
+  _gcase C8g-cancelled-job              "$(_grun 513 52 workflow_dispatch main "$D1")" "${NO}drift-watch-job-cancelled run=513" 513=cancelled
+  _gcase C8g-skipped-job                "$(_grun 516 55 schedule main "$D1")"          "${NO}drift-watch-job-skipped run=516" 516=skipped
+  _gcase C8h-no-run-at-all              ''                                             "${NO}no-drift-run" 501=success
+  _gcase C8i-bad-created-at             '{"id":517,"run_number":56,"run_attempt":1,"event":"schedule","head_branch":"main","created_at":null,"path":".github/workflows/drift-watch.yml","status":"completed","conclusion":"success"}' "${NO}bad-created-at run=517" 517=success
+  _gcase C8j-push-event-ignored         "$(_grun 519 59 schedule main "$D2"),$(_grun 520 60 push main "$D1")" "$OK run=519" 519=success 520=failure
+  # --- C8c: malformed and empty inputs (the API errored, or the read left an empty file) ---
+  printf 'not json\n' > "$g/runs"; _gjobs "$g/jobs" 501=success
+  _gfile C8c-malformed-runs             "${NO}unreadable-input"
+  : > "$g/runs"
+  _gfile C8c-empty-runs                 "${NO}unreadable-input"
+  printf '{"workflow_runs":[%s]}\n' "$(_grun 514 53 schedule main "$D1")" > "$g/runs"; : > "$g/jobs"
+  _gfile C8c-empty-jobs                 "${NO}unreadable-input"
+  # --- THE LOAD-BEARING NEGATIVE: a failed drift-watch job can never read green. The sweep mutates this assertion.
+  printf '{"workflow_runs":[%s]}\n' "$(_grun 515 54 schedule main "$D1")" > "$g/runs"; _gjobs "$g/jobs" 515=failure
+  if [ "$(drift_green "$g/runs" "$g/jobs" | sed -n 1p)" = "drift_green=true" ]; then
+    echo "FAIL: a failed drift-watch job read green — a release would ship over a red drift-watch"; gst=1
+  else
+    echo "PASS: a failed drift-watch job can never read green (the one direction that must never happen)"
+  fi
+  rm -rf "$g"
+  [ "$gst" = 0 ] && echo "ci-classify-changes --drift-green selftest: OK" || echo "ci-classify-changes --drift-green selftest: FAIL" >&2
+  return "$gst"
+}
+
 # DISPATCH. The BARE `<listing-file>` invocation prints EXACTLY `docs_only=true|false` — a
 # single-line contract consumers depend on (conformance/review-lane.sh:211 reads it via `tail -1`).
 # The third predicate is reached ONLY through its own flag, never bolted onto the bare output, so
@@ -801,6 +1014,8 @@ case "${1:-}" in
   --export-ignored-only) shift; export_ignored_only "${1:-}"; exit 0 ;;
   --a1-trigger)          shift; a1_trigger "${1:-}"; exit 0 ;;
   --head-evidence)       shift; head_evidence "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"; exit 0 ;;
-  "")                    echo "usage: ci-classify-changes.sh <listing-file> | --export-ignored-only <listing-file> | --a1-trigger <listing-file> | --head-evidence <runs.json> <jobs.json> <head-sha> <head-branch> <repo> [workflow-path] | --push-graded <pulls.json> <run.json> <jobs.json> <push_tree> <head_tree> <github_sha> <repo> [workflow-path] | --selftest" >&2; exit 2 ;;
+  --release-pending)     shift; release_pending "${1:-}" "${2:-}" "${3:-}" "${4:-}"; exit 0 ;;
+  --drift-green)         shift; drift_green "${1:-}" "${2:-}"; exit 0 ;;
+  "")                    echo "usage: ci-classify-changes.sh <listing-file> | --export-ignored-only <listing-file> | --a1-trigger <listing-file> | --head-evidence <runs.json> <jobs.json> <head-sha> <head-branch> <repo> [workflow-path] | --push-graded <pulls.json> <run.json> <jobs.json> <push_tree> <head_tree> <github_sha> <repo> [workflow-path] | --release-pending <event> <listing-file> <tags-file> <version-file> | --drift-green <runs.json> <jobs.json> | --selftest" >&2; exit 2 ;;
   *)                     classify "$1"; exit 0 ;;
 esac

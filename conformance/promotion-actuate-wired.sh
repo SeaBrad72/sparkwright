@@ -204,6 +204,25 @@ selftest() {
   fi
 
   # ---------------------------------------------------------------------------------------
+  # actuate-owner-session-refused (SWAS-1084 V1, design C0b): the repository's owner, read from the forge API, IS the session (in another
+  # case) on an undeclared (team) base -> refused before the merge, with V1's own line; the LIVENESS fixture above, with a non-owner
+  # session, is its discriminant partner. Land's V1 cells live in promotion-verify-wired.sh.
+  # ---------------------------------------------------------------------------------------
+  D="$(mkrepo)" || { fail "fixture build (actuate-owner-session)"; return 1; }
+  X="$(cat "$D/.X")"
+  write_note "$D" "$X" "Reviewer B [authenticated: github-review]"
+  MC="$(_act_stub "$D" "$X")"
+  printf 'session' > "$EVD/v1"
+  run_actuate "$VERIFY" "$D" feat "$X" "$MC"
+  rm -f "$EVD/v1"
+  if [ "$RC" = 1 ] && [ ! -f "$D/.invoked" ] \
+     && _has "$OUT" "ACTUATE REFUSED: 'V1-Session' owns this repository"; then
+    pass "actuate-owner-session-refused: the API owner is the session -> ACTUATE REFUSED before the merge, merge stub never ran (rc=$RC)"
+  else
+    fail "actuate-owner-session-refused: rc=$RC invoked=$(invoked "$D") OUT=[$OUT]"
+  fi
+
+  # ---------------------------------------------------------------------------------------
   # NEGATIVE 1: no note on X -> refuse (fail closed), merge NOT invoked.
   # ---------------------------------------------------------------------------------------
   D="$(mkrepo)" || { fail "fixture build (neg1)"; return 1; }
@@ -713,8 +732,10 @@ selftest() {
   rm -rf "$SD" 2>/dev/null || true
 
   # ---------------------------------------------------------------------------------------
-  # GUARD fixtures: the --admin bypass stays DENIED; the gate is immutable-but-runnable; normal merge
-  # allowed. Control-plane path strings live in a DATA FILE (never on a command line) so the real
+  # GUARD fixtures: the --admin bypass stays DENIED; the gate is immutable-but-runnable; a raw agent
+  # `gh pr merge` is refused by the merge-route arm (escape card R41, SWAS-1151 PR 2, D-241129-3) and the
+  # sanctioned merge is the kit's verb, which stays allowed (the actuate line below).
+  # Control-plane path strings live in a DATA FILE (never on a command line) so the real
   # PreToolUse guard cannot block us. Source the guard in a subshell WITHOUT set -e (its functions
   # return 1 on deny by design).
   # ---------------------------------------------------------------------------------------
@@ -722,7 +743,7 @@ selftest() {
   {
     printf '%s\n' 'DENY|cmd|gh pr merge 260 --admin --squash'
     printf '%s\n' 'DENY|cmd|gh pr merge 260 --administrator'
-    printf '%s\n' 'ALLOW|cmd|gh pr merge 260 --squash'
+    printf '%s\n' 'DENY|cmd|gh pr merge 260 --squash'
     printf '%s\n' 'DENY|cmd|sed -i s/x/y/ scripts/promotion-verify.sh'
     printf '%s\n' 'DENY|cmd|printf x > scripts/promotion-verify.sh'
     printf '%s\n' 'DENY|path|scripts/promotion-verify.sh'
@@ -868,7 +889,7 @@ selftest() {
          fi
        done < "$CASES"
        exit $_gf ); then
-    pass "GUARD fixtures: --admin/--administrator denied, normal merge allowed, gate immutable-but-runnable"
+    pass "GUARD fixtures: --admin/--administrator denied, a raw agent merge refused (R41), the verb line allowed, gate immutable-but-runnable"
   else
     fail "GUARD fixtures: a guard verdict did not match (see GUARDFAIL above)"
   fi
@@ -1232,7 +1253,7 @@ AWK
   _lg="$(_mkgh "$(_L_json "$_L_REV")" '"SeaBrad72"')"
   rm -f "$LDMARK"
   if OUT="$( cd "$LDR/c" && PATH="$_lg:$PATH" PROMOTION_NOTES_REF=promotions sh "$VERIFY" land --ref 260 \
-       --merge-cmd "$LDR/stub" --approved-sha "$LDX" --approved-by reviewer-login --token --go-by --gate release-candidate \
+       --merge-cmd "$LDR/stub --match-head-commit $LDX" --approved-sha "$LDX" --approved-by reviewer-login --token --go-by --gate release-candidate \
        --rung rc --class control-plane --scope "PR #260" 2>&1 )"; then RC=0; else RC=$?; fi
   if [ "$RC" = 2 ] && [ ! -f "$LDMARK" ] && [ -z "$(_land_note)" ] && [ -z "$(_land_onote)" ] \
      && _has "$OUT" '--go-by'; then
@@ -2446,6 +2467,13 @@ GO_GIVERS=owner-rev second-rev'
   _hot_cell HO3-actuate-undeclared-with-a-Governance-solo-line-never-prints-it - NONE '- **Governance** (§ solo/team): solo — x'
   _hot_cell HO3m-mutant-a-Governance-solo-line-grants-solo 's@^  if \[ "\$_mrval" = undeclared \]; then$@  if [ "$_mrval" = undeclared ] \&\& [ "$_mrgov" != solo ]; then@' NONE '- **Governance** (§ solo/team): solo — x'
 
+  # L1151-ACT-MCMD-OTHERPR (SWAS-1153): a pinned caller --merge-cmd that merges ANOTHER pull request (6, not --ref feat) is refused before any merge.
+  _mcmd_cell "L1151-ACT-MCMD-OTHERPR: a pinned caller --merge-cmd that merges 6, not --ref feat -> refused ending 'nothing was merged.', gh never ran" -
+  _mcmd_cell "M1151-ACTMCMDPR: actuate's route check removed, so a pinned merge of PR 6 for --ref feat would run (the killer must then fail)" '/MUT-1153-ACTROUTE/d'
+  # SWAS-1084 V1: the actuate call site's mutant, here with the other copy-and-mutate cells (the _le_* helpers exist from here). It deletes the
+  # `pv_owner_session_ok actuate || return 1` line; the owner-session cell (`actuate-owner-session-refused`, earlier) must then fail.
+  _v1act_cell actuate-owner-session-refused-MUT-V1ACTCALL '/MUT-V1ACTCALL$/d'
+
   _unv_end || st=1
   rm -f "$_unv_f"
   if [ "$st" = 0 ]; then
@@ -2596,8 +2624,13 @@ case "$*" in
   */actions/runs/*)
     c=success; [ "$mode" != cheap ] || c=skipped
     for n in changes conformance-core conformance-selftests cf-doctor cf-export cf-export-claims cf-verify-enforced cf-claims cf-green-on-clone guard-battery guard-delta boundary-redteam h2-hermetic conformance-docs docs-links; do [ "$mode" = noh2 ] && [ "$n" = h2-hermetic ] && continue; job "$n" "$c"; done
-    job conformance success; job a1-premise success; job a1-premise-full success; job 'non-vacuity (1)' "$c"; [ "$mode" = nogate ] || job gate success
+    job conformance success; job a1-premise success; job a1-premise-full success; job plant-proof success; job shape-c-proof success; job aa-undef-proof success; job 'non-vacuity (1)' "$c"; [ "$mode" = nogate ] || job gate success
     [ "$mode" != jobspartial ] || exit 1 ;;
+  # SWAS-1084 V1: the session-login and repository-owner reads. The DEFAULT is a session that is not the owner (a non-owner User); the file
+  # `v1` beside this shim set to `session` makes the owner the session's own login (in another case).
+  "api user"*) echo "v1-session" ;;
+  "api repos/{owner}/{repo} "*)
+    if [ "$(cat "$d/v1" 2>/dev/null)" = session ]; then printf 'V1-Session\nUser\n'; else printf 'v1-human\nUser\n'; fi ;;
   *) exit 1 ;;
 esac
 EVSHIM
@@ -2657,6 +2690,9 @@ case "$_p" in
   */reviews/*) [ ! -f "$(dirname "$0")/bodyerr-${_p##*/}" ] || exit 1
                jq -r --arg id "${_p##*/}" ".[] | select((.id | tostring) == \$id) | $_f" < "$(dirname "$0")/reviews.json"
                exit $? ;;
+  # SWAS-1084 V1: the session-login and repository-owner reads answer a non-owner User, so the verbs' owner check passes (an unknown type refuses).
+  user)      echo "v1-session"; exit 0 ;;
+  'repos/{owner}/{repo}') printf 'v1-human\nUser\n'; exit 0 ;;
   *)         _src="$(dirname "$0")/pr.json" ;;
 esac
 [ -f "$_src" ] || exit 1
@@ -2899,11 +2935,57 @@ _hot_cell() {
   rm -rf "$_ho_d" 2>/dev/null || true
 }
 
+# _mcmd_cell <label> <sed|-> — SWAS-1153: one actuate with a caller --merge-cmd that is pinned to the approved sha but merges ANOTHER pull request
+#    (gh pr merge 6, while --ref is feat). It must be refused as merging 6, not --ref feat, ending "nothing was merged.", and the gh PATH shim (which
+#    records its argv in $D/.gh-argv, as ACT-PIN-DEFAULT's does) must never have been called. A sed script makes it a MUTANT over a kit-layout COPY of
+#    the gate; it passes only when the assertion then FAILS.
+_mcmd_cell() {
+  _mm_l="$1"; _mm_m="$2"
+  _mm_d="$(mkrepo)" || { fail "$_mm_l: fixture build"; return 0; }
+  _mm_x="$(cat "$_mm_d/.X")"
+  write_note "$_mm_d" "$_mm_x" "Reviewer B [authenticated: github-review]"
+  _act_origin "$_mm_d"
+  _mm_s="$(mktemp -d)"
+  printf '#!/bin/sh\ncase "$1" in api) exec "%s/gh" "$@" ;; esac\nprintf "%%s\\n" "$*" > "%s/.gh-argv"\n' "$EVD" "$_mm_d" > "$_mm_s/gh"; chmod +x "$_mm_s/gh"
+  _mm_g="$VERIFY"; _mm_mut=0
+  if [ "$_mm_m" != - ]; then
+    _mm_mut=1; _le_pvcopy "$_mm_d/pv" 1 1; _fxlay "$_mm_d" 1 1
+    if ! _le_mutate "$_mm_d/pv/scripts/promotion-verify.sh" "$_mm_m"; then fail "$_mm_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_mm_d" "$_mm_s" 2>/dev/null || true; return 0; fi
+    _mm_g="$_mm_d/pv/scripts/promotion-verify.sh"
+  fi
+  if OUT="$( cd "$_mm_d" && PATH="$_mm_s:$PATH" sh "$_mm_g" actuate --ref feat --approved-sha "$_mm_x" \
+         --merge-cmd "gh pr merge 6 --squash --match-head-commit $_mm_x" 2>&1 )"; then RC=0; else RC=$?; fi
+  if [ "$RC" = 1 ] && [ ! -f "$_mm_d/.gh-argv" ] && _has "$OUT" 'merges 6, not --ref feat' && _has "$OUT" 'nothing was merged.'; then _mm_r=0; else _mm_r=1; fi
+  _le_judge "$_mm_l" "$_mm_mut" "$_mm_r"
+  rm -rf "$_mm_d" "$_mm_s" 2>/dev/null || true
+}
+
+# _v1act_cell <label> <sed|-> — SWAS-1084 V1: one TEAM-bar `actuate` whose repository owner (read from the forge) IS the session; it must be REFUSED by
+#    V1's own line with the merge stub never run. A sed script makes it a MUTANT over a kit-layout COPY of the gate; it passes only when the assertion then FAILS.
+_v1act_cell() {
+  _va_l="$1"; _va_m="$2"
+  _va_d="$(mkrepo)" || { fail "$_va_l: fixture build"; return 0; }
+  _va_x="$(cat "$_va_d/.X")"
+  write_note "$_va_d" "$_va_x" "Reviewer B [authenticated: github-review]"
+  _va_g="$VERIFY"; _va_mut=0
+  if [ "$_va_m" != - ]; then
+    _va_mut=1; _le_pvcopy "$_va_d/pv" 1 1; _fxlay "$_va_d" 1 1
+    if ! _le_mutate "$_va_d/pv/scripts/promotion-verify.sh" "$_va_m"; then fail "$_va_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_va_d" 2>/dev/null || true; return 0; fi
+    _va_g="$_va_d/pv/scripts/promotion-verify.sh"
+  fi
+  printf 'session' > "$EVD/v1"
+  run_actuate "$_va_g" "$_va_d" feat "$_va_x" "$(_act_stub "$_va_d" "$_va_x")"
+  rm -f "$EVD/v1"
+  if [ "$RC" = 1 ] && [ ! -f "$_va_d/.invoked" ] && _has "$OUT" "ACTUATE REFUSED: 'V1-Session' owns this repository"; then _va_r=0; else _va_r=1; fi
+  _le_judge "$_va_l" "$_va_mut" "$_va_r"
+  rm -rf "$_va_d" 2>/dev/null || true
+}
+
 # ── GO-IDENTITY-AND-LAND-SOD land fixtures. `land` records THROUGH origin and refuses --no-push, so these
 #    legs need a real bare origin (a throwaway under mktemp; PROMOTION_NOTES_REF names the fixture ledger,
 #    so nothing here can touch the real one). The approved commit X is authored by `Author A`, which is
 #    neither reviewer nor PR author, so land's own commit-author SoD passes and the FORGE derivation is the
-#    only thing under test. The merge-cmd is ONE word (a stub touching $LDMARK): land refuses every shell
+#    only thing under test. The merge-cmd is the stub's path plus the pin token (`--match-head-commit $LDX`), with no shell metacharacter: land refuses every shell
 #    metacharacter in a merge-cmd, and "marker absent" is what proves no merge ran.
 _mkland_fx() {
   LDR="$(mktemp -d)"
@@ -2964,7 +3046,7 @@ _land_run() {
   if [ "$_lrgo" = NONE ]; then :; else set -- --go-by "$_lrgo" "$@"; fi
   rm -f "$LDMARK"
   if OUT="$( cd "$LDR/c" && PATH="$_lrg:$PATH" PROMOTION_NOTES_REF=promotions sh "$VERIFY" land --ref "${_LREF:-260}" \
-       --merge-cmd "$LDR/stub" --approved-sha "$LDX" --approved-by "$_lrb" --gate release-candidate \
+       --merge-cmd "$LDR/stub --match-head-commit $LDX" --approved-sha "$LDX" --approved-by "$_lrb" --gate release-candidate \
        --rung rc --class control-plane --scope "PR #260" --token "GO: land #260" "$@" 2>&1 )"; then RC=0; else RC=$?; fi
 }
 # SWAS-323b: a landed note is the GO record and then the LAND record (a blank line between), so these two read the GO record, the lines the cells
@@ -3005,7 +3087,7 @@ _rv_run() {
   _rvg="$1"; _rvb="$2"; shift 2
   rm -f "$LDMARK"
   if OUT="$( cd "$LDR/c" && PATH="$_rvg:$PATH" PROMOTION_NOTES_REF=promotions sh "${_RVV:-$VERIFY}" land --ref "${_LREF:-260}" \
-       --merge-cmd "$LDR/stub" --approved-sha "$LDX" --approved-by "$_rvb" --gate "${_RVGATE:-release-candidate}" \
+       --merge-cmd "$LDR/stub --match-head-commit $LDX" --approved-sha "$LDX" --approved-by "$_rvb" --gate "${_RVGATE:-release-candidate}" \
        --rung "${_RVRUNG:-rc}" --class "${_RVCLS:-control-plane}" --scope "PR #260" "$@" 2>&1 )"; then RC=0; else RC=$?; fi
 }
 _rv_none() { [ ! -f "$LDMARK" ] && [ -z "$(_land_note)" ] && [ -z "$(_land_onote)" ]; }

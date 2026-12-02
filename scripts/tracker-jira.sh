@@ -2773,6 +2773,7 @@ _tj_cm_body() {
     return 4
   fi
   _cm_all=""
+  # The heredoc's lone \ first line is dropped by the shell (unquoted heredoc), so the body is unchanged; shell-parse-lint rule (g) requires it (semgrep mis-parsed the same shape in promotion-verify.sh, SWAS-1153).
   while IFS="	" read -r _cm_id _cm_name; do
     _cm_fbody=$(jira_curl_authed GET "$_cm_root/$_cm_id?maxResults=100") || return $(($? == 6 ? 6 : 2))
     _cm_lines=$("$_cm_proj" "$_cm_fbody" "$_cm_name") || return $?
@@ -2782,6 +2783,7 @@ _tj_cm_body() {
     [ -z "$_cm_lines" ] || _cm_all="${_cm_all}${_cm_lines}
 "
   done <<EOF_CM
+\
 $_cm_list
 EOF_CM
   printf '%s' "$_cm_all"

@@ -44,7 +44,7 @@ install_to() {  # <dest-dir>
   need sha256sum
   _tmp=$(mktemp -d); trap 'rm -rf "$_tmp"' EXIT
   _dl="$_tmp/shellcheck.tar.xz"
-  curl -sSfL -o "$_dl" "$SC_URL_BASE/shellcheck-v$SC_VERSION.linux.$_arch.tar.xz" || die "download failed ($SC_URL_BASE)"
+  curl -sSfL -o "$_dl" --retry 3 --retry-delay 5 "$SC_URL_BASE/shellcheck-v$SC_VERSION.linux.$_arch.tar.xz" || die "download failed ($SC_URL_BASE)"
   printf '%s  %s\n' "$_sum" "$_dl" | sha256sum -c - >/dev/null 2>&1 || die "sha256 mismatch on the downloaded archive (wanted $_sum): refusing to install"
   tar -xJf "$_dl" -C "$_tmp" || die "cannot extract the archive"
   mkdir -p "$_dest"
@@ -61,8 +61,8 @@ check() {
   echo "install-shellcheck: OK ($_ck is shellcheck $SC_VERSION)"
 }
 
-# --- --selftest: every cell runs a SED COPY of this file (no knob changes what the shipped script runs), and each has a mutant
-# that must change its verdict. Every `return 1` is inside these functions.
+# --- --selftest: every mutant is a SED COPY of this file; I3 and I7 run this file itself, with stubs first on PATH (no knob changes what the
+# shipped script runs), and each cell has a mutant that must change its verdict. Every `return 1` is inside these functions.
 _st_copy() {  # <dst> <sed-expr…> — a copy of this file with the edits; an edit that changed nothing fails the selftest
   _stc_dst=$1; shift
   : > "$_st_d/ed.sed"
@@ -86,6 +86,27 @@ _st_i5() {  # <script> — 0 only when a wrong-checksum run exited 1, said "sha2
   rm -f "$_st_d/sentinel"
   if _st_i5o=$(PATH="$_st_d/tbin:$_st_d/bin:$PATH" sh "$1" "$_st_d/dest5" 2>&1); then _st_i5rc=0; else _st_i5rc=$?; fi
   [ ! -e "$_st_d/sentinel" ] && [ "$_st_i5rc" = 1 ] && case $_st_i5o in *"sha256 mismatch"*) true ;; *) false ;; esac
+}
+
+_st_i7() {  # <script> <args-file> — 0 only when a failed download exited 1, said "download failed" and curl was passed --retry 3 --retry-delay 5
+  rm -f "$2"
+  if _st_i7o=$(PATH="$_st_d/rbin:$_st_d/bin:$PATH" STUB_ARGS="$2" sh "$1" "$_st_d/dest7" 2>&1); then _st_i7rc=0; else _st_i7rc=$?; fi
+  [ "$_st_i7rc" = 1 ] || return 1
+  case $_st_i7o in
+    *"download failed"*) ;;
+    *) return 1 ;;
+  esac
+  [ -f "$2" ] || return 1
+  _st_i7a=$(cat "$2")
+  case " $_st_i7a " in
+    *" --retry 3 "*) ;;
+    *) return 1 ;;
+  esac
+  case " $_st_i7a " in
+    *" --retry-delay 5 "*) ;;
+    *) return 1 ;;
+  esac
+  return 0
 }
 
 selftest() {
@@ -159,7 +180,21 @@ selftest() {
   _st_copy "$_st_d/os-m.sh" "$_st_fetch" "$_st_pos" '/unsupported OS/d' || return 1
   _st_a=$(PATH="$_st_d/bin:$PATH" STUB_OS=Darwin sh "$_st_d/os-m.sh" "$_st_d/dest6" 2>&1) && _st_arc=0 || _st_arc=$?
   if [ "$_st_arc" = 1 ]; then echo "selftest FAIL: I6 mutant survived (the OS check is not load-bearing)"; return 1; fi
-  echo "install-shellcheck --selftest: OK (checksum-before-extract, architecture, OS, --check and the tool pre-check each have a mutant that goes red)"
+  # I7: the download passes the retry flags. A stub `curl` (its own bin dir, first on PATH; the stub `uname` stays on PATH) records its whole
+  # argument list on one line and exits 22, so the shipped script must exit 1 with "download failed". Each run has its own args file. The
+  # mutant drops the flags from the curl line and must fail the argument assertion. This proves the flags are passed, not that curl retries.
+  mkdir -p "$_st_d/rbin"
+  cat > "$_st_d/rbin/curl" <<'STUBCURL'
+#!/bin/sh
+printf '%s\n' "$*" > "$STUB_ARGS"
+exit 22
+STUBCURL
+  chmod +x "$_st_d/rbin/curl"
+  _st_i7 "$_st_self" "$_st_d/i7-args" || { echo "selftest FAIL: I7 a failed download was not an exit 1 'download failed' with --retry 3 --retry-delay 5 passed: $_st_i7o ($(cat "$_st_d/i7-args" 2>/dev/null))"; return 1; }
+  _st_copy "$_st_d/retry-m.sh" 's| --retry 3 --retry-delay 5||' || return 1
+  if _st_i7 "$_st_d/retry-m.sh" "$_st_d/i7m-args"; then echo "selftest FAIL: I7 mutant survived (the retry flags are not load-bearing)"; return 1; fi
+  [ "$_st_i7rc" = 1 ] && [ -f "$_st_d/i7m-args" ] || { echo "selftest FAIL: I7 mutant died before curl (a vacuous kill)"; return 1; }
+  echo "install-shellcheck --selftest: OK (checksum-before-extract, architecture, OS, --check, the tool pre-check and the retry flags each have a mutant that goes red)"
   return 0
 }
 

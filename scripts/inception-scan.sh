@@ -5,9 +5,9 @@
 # It reads the root Makefile (GNUmakefile, makefile, Makefile) and package.json "scripts" AS TEXT, never calls make, npm or any tool the repository defines,
 # and asks the guard of the tree it runs from, copied into a temp directory, about each recipe line. Exit: 0 ok · 1 every line came back "not judged" (the cause
 # is named on stderr) · 2 usage or a missing tool. POSIX sh; dash-clean.
-# It also reads a .kit-digests (this kit's, else the target's) and hashes the target's scripts/*.sh, so a script that is byte-identical to one the kit ships is counted and left unlisted.
+# It also reads a .kit-digests and hashes the target's scripts/*.sh. A script whose path and sha256 match the .kit-digests of a kit tree the scan judges, by its paths, disjoint from the target (the tree this scanner runs from, neither holding the other) is counted and left unlisted; a match against a .kit-digests that shares a tree with the target (its own; the scanner tree's when that tree is the target, inside it, or holds it by its physical path) is listed and marked unverified. No .kit-digests is checked against .kit-source or a release.
 # What it changes: Nothing in the target repository, the guard, settings or conformance/. It writes a temp directory (mktemp -d) holding a copy of the guard and its working files, removed on exit, and prints the proposals to stdout.
-# Guardrails: Static text parse only (awk for the Makefile, jq for package.json); make, npm and the target's own code are never run and nothing from the target is sourced or eval'd; the guard is the single source of "denied" (the scanner holds no pattern list); each guard call's JSON is built with jq --arg, never by printf; the verdict is read from the guard's exit code and output together (exit 2 is "not judged", never a deny); every line printed has control, bidi and zero-width characters stripped; a proposal is text and is never applied; the .kit-digests read is an exact compare of one path field and one sha256, and no path is opened from it.
+# Guardrails: Static text parse only (awk for the Makefile, jq for package.json); make, npm and the target's own code are never run and nothing from the target is sourced or eval'd; the guard is the single source of "denied" (the scanner holds no pattern list); each guard call's JSON is built with jq --arg, never by printf; the verdict is read from the guard's exit code and output together (exit 2 is "not judged", never a deny); every line printed has control, bidi and zero-width characters stripped; a proposal is text and is never applied; the .kit-digests read is an exact compare of one path field and one sha256, and no path is opened from it; a script is hidden only on a .kit-digests in a tree the scan judges disjoint from the target by its paths, and every script past the cap of 20 is counted.
 set -eu
 
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
@@ -189,28 +189,76 @@ collect_unscanned() {
   for _cu_n in justfile Justfile .justfile Taskfile.yml Taskfile.yaml Taskfile.dist.yml Taskfile.dist.yaml; do
     if [ -e "$TARGET/$_cu_n" ]; then printf 'N%s%s\n' "$US" "$_cu_n" >> "$RECS"; fi
   done
-  _cu_kd=''; _cu_kn=''
-  if [ -f "$ROOT/.kit-digests" ]; then _cu_kd="$ROOT/.kit-digests"; _cu_kn="this kit's"
-  elif [ -f "$TARGET/.kit-digests" ]; then _cu_kd="$TARGET/.kit-digests"; _cu_kn="the target's"   # MUT-KITNOFALLBACK
-  fi
-  if [ -n "$_cu_kd" ] && ! have_hasher; then _cu_kd=''; fi
+  kd_pick
+  _cu_uv="$TMP/kd-unverified"; : > "$_cu_uv"
   _cu_c=0; _cu_k=0; _cu_s=0
   for _cu_f in "$TARGET"/scripts/*.sh; do
     [ -f "$_cu_f" ] || continue
     _cu_s=$((_cu_s + 1))
-    if [ -n "$_cu_kd" ] && kit_script_match "$_cu_kd" "$_cu_f"; then _cu_k=$((_cu_k + 1)); continue; fi   # MUT-KITSKIP
+    if [ -n "$_cu_kd" ] && kit_script_match "$_cu_kd" "$_cu_f"; then kit_matched "$_cu_f"; continue; fi   # MUT-KITSKIP
     _cu_c=$((_cu_c + 1)); [ "$_cu_c" -le 20 ] || continue   # MUT-KITCAP
     printf 'N%s%s\n' "$US" "scripts/${_cu_f##*/}" >> "$RECS"
   done
-  if [ -n "$_cu_kd" ]; then
-    printf 'K%s%s\n' "$US" "scripts/: $_cu_k kit script(s) match $_cu_kn .kit-digests and are not listed" >> "$RECS"
+  if [ "$_cu_c" -gt 20 ]; then
+    printf 'K%s%s\n' "$US" "scripts/: $((_cu_c - 20)) more script(s) not listed (the list stops at 20); none of them was scanned" >> "$RECS"   # MUT-KITCAPCOUNT
   fi
+  kd_lines
   if [ -z "$_cu_kd" ] && [ "$_cu_s" -gt 0 ]; then
-    printf 'K%s%s\n' "$US" "scripts/: the kit's own scripts were not filtered (no .kit-digests in this kit or the target, or no sha256 hasher), so every script is listed" >> "$RECS"   # MUT-KITNOLINE
+    printf 'K%s%s\n' "$US" "scripts/: the kit's own scripts were not filtered (no .kit-digests in this kit or the target, or no sha256 hasher), so no script was left out by a match (past the cap of 20 they are counted, not listed)" >> "$RECS"   # MUT-KITNOLINE
   fi
 }
-# The filter reads the .kit-digests the kit's export ships (one "<sha256>  <path>" line per file). It hides a target script only when the file holds that exact
-# path and the script's own sha256 equals the recorded one; no path is ever opened from the file, and an adopter-edited script is listed.
+kd_lines() {  # the count line for a match file, then (when it shares a tree with the target) the marked records
+  [ -n "$_cu_kd" ] || return 0
+  if [ "$_cu_kt" = target ]; then
+    _kl_w=''
+    case "$_cu_kw" in
+      ''|.kit-digests) ;;
+      *) _kl_w=" ($_cu_kw)" ;;
+    esac
+    printf 'K%s%s\n' "$US" "scripts/: $_cu_k script(s) match $_cu_kn$_kl_w; that file was not checked against a kit release, so each one is listed below" >> "$RECS"
+    cat "$_cu_uv" >> "$RECS"
+    return 0
+  fi
+  printf 'K%s%s\n' "$US" "scripts/: $_cu_k script(s) match the .kit-digests of the kit tree this scanner runs from (judged outside the target by its path) and are not listed; that file was not checked against a kit release" >> "$RECS"
+}
+kit_matched() {  # <script>: count one match; a match against a .kit-digests that shares a tree with the target is listed, never hidden
+  _cu_k=$((_cu_k + 1))
+  [ "$_cu_kt" = target ] || return 0
+  printf 'X%s%s%s%s\n' "$US" "scripts/${1##*/}" "$US" "matches $_cu_kn, unverified" >> "$_cu_uv"   # MUT-KITREHIDE
+}
+kd_rel() {  # <root/> <target/>: the file shares a tree with the target when one path holds the other
+  case $2 in
+    "$1"*)
+      _cu_kt=target; _cu_kn="the .kit-digests of the tree that holds the target"; _cu_kw=''   # MUT-KITANCESTOR
+      ;;
+  esac
+  case $1 in
+    "$2"*)
+      _cu_kt=target; _cu_kn="the target's .kit-digests"; _cu_kw=$(printf '%s' "${1#"$2"}.kit-digests" | LC_ALL=C tr -d '\012\037')   # MUT-KITINSIDE
+      ;;
+  esac
+}
+kd_walk() {  # the file shares a tree with the target when the logical ROOT, or one of its logical ancestors, is the target directory
+  _kw_r=${ROOT%/}
+  while [ -n "$_kw_r" ]; do
+    if [ "$_kw_r" -ef "$TARGET" ]; then _kw_s=${ROOT#"$_kw_r"}; _kw_s=${_kw_s#/}; _cu_kt=target; _cu_kn="the target's .kit-digests"; _cu_kw=$(printf '%s' "${_kw_s:+$_kw_s/}.kit-digests" | LC_ALL=C tr -d '\012\037'); return 0; fi   # MUT-KITLOGICAL
+    _kw_r=${_kw_r%/*}
+  done
+}
+kd_pick() {  # sets _cu_kd (the file read), _cu_kt (own | target | empty), _cu_kn and _cu_kw (its wording)
+  _cu_kd=''; _cu_kt=''; _cu_kn=''; _cu_kw=''
+  if [ -f "$ROOT/.kit-digests" ]; then _cu_kd="$ROOT/.kit-digests"; _cu_kt=own
+  elif [ -f "$TARGET/.kit-digests" ]; then _cu_kd="$TARGET/.kit-digests"; _cu_kt=target; _cu_kn="the target's .kit-digests"; _cu_kw=.kit-digests   # MUT-KITNOFALLBACK
+  fi
+  if [ "$_cu_kt" = own ]; then
+    kd_walk
+    _cu_rp=$(CDPATH='' cd -P "$ROOT" 2>/dev/null && pwd -P) || _cu_rp=$TARGET   # MUT-KITPHYS
+    kd_rel "${_cu_rp%/}/" "${TARGET%/}/"
+  fi
+  if [ -n "$_cu_kd" ] && ! have_hasher; then _cu_kd=''; _cu_kt=''; fi
+}
+# The filter reads a .kit-digests in the exporter's format (one "<sha256>  <path>" line per file). A match is that exact path with the script's own sha256 equal to the recorded one:
+# it proves the script equals what the file records, not what a release shipped. No path is ever opened from the file, an adopter-edited script is listed, and a match against a file that shares a tree with the target is listed too, marked unverified.
 have_hasher() { command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1; }
 unscanned_hash() {  # <file> -> its sha256, by the exporter's own choice of hasher (shasum -a 256, else sha256sum)
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" 2>/dev/null | cut -d ' ' -f 1
@@ -371,7 +419,7 @@ scan() {
   return 0
 }
 
-# --- the selftest: cells S1-S10 (S1-S7 of the design, S8 the skill marker check, S9 unreadable, S10 symlink), S11 (invalid UTF-8), S12-S18 (SWAS-1012: the kit's own scripts are not listed) and their mutants. Each cell builds a fixture tree holding a COPY of this script and the guard it runs from
+# --- the selftest: cells S1-S10 (S1-S7 of the design, S8 the skill marker check, S9 unreadable, S10 symlink), S11 (invalid UTF-8), S12-S18 (SWAS-1012; S12, S14 and S18 re-ruled by SWAS-1047), S19-S24 (SWAS-1047: a match against a .kit-digests that shares a tree with the target is listed, marked unverified; past-cap scripts are counted) and their mutants. Each cell builds a fixture tree holding a COPY of this script and the guard it runs from
 #     (the real one, or a stub written here), so the guard in use is never chosen by an environment variable or an argument.
 SELFTEST_BAD=0; SELFTEST_QUIET=0; SEQ=0
 chk() {  # <0 ok | 1 bad> <message>
@@ -631,8 +679,8 @@ cell_s12() {  # SWAS-1012: a target script whose bytes match the scanner's own k
   run_scan "$TREE" "$_s12_d"
   rc_is 0 "S12 a scan with a kit .kit-digests, rc 0"
   has "scripts/deploy.sh: not scanned" "S12 the adopter's own script is listed"
-  hasnt "scripts/adopt.sh" "S12 the byte-identical kit script is not listed"
-  has "1 kit script(s) match" "S12 the count line says 1"
+  hasnt "scripts/adopt.sh" "S12 the kit script matching the scanner tree's .kit-digests is not listed"
+  has "1 script(s) match the .kit-digests of the kit tree this scanner runs from" "S12 the count line says 1"
 }
 
 cell_s13() {  # a kit script the adopter edited (one byte) is listed: it is now their code
@@ -650,8 +698,10 @@ cell_s14() {  # run C's shape: the scanner runs from inside the target, which ho
   run_scan "$_s14_t" "$_s14_t"
   rc_is 0 "S14 a scan run from inside the target, rc 0"
   has "scripts/deploy.sh: not scanned" "S14 the adopter's own script is listed"
-  hasnt "scripts/adopt.sh" "S14 the kit's adopt.sh is not listed"
-  hasnt "scripts/inception-scan.sh" "S14 the kit's own scanner is not listed"
+  has "scripts/adopt.sh: not scanned (matches the target's .kit-digests, unverified)" "S14 the kit's adopt.sh is listed, marked unverified"
+  has "scripts/inception-scan.sh: not scanned (matches the target's .kit-digests, unverified)" "S14 the kit's own scanner is listed, marked unverified"
+  has "2 script(s) match the target's .kit-digests" "S14 the lead line says 2"
+  hasnt "kit tree this scanner runs from" "S14 the file is not read as a disjoint kit tree's"
 }
 
 cell_s15() {  # no .kit-digests in either place: every script is listed, and one line says why the kit's scripts were not filtered
@@ -695,8 +745,85 @@ cell_s18() {  # the vendor-clone shape: no .kit-digests in the scanner tree; the
   mk_tree allow; run_scan "$TREE" "$_s18_d"
   rc_is 0 "S18 a scan from a tree with no .kit-digests, rc 0"
   has "scripts/deploy.sh: not scanned" "S18 the adopter's own script is listed"
-  hasnt "scripts/adopt.sh" "S18 the kit script named by the target's .kit-digests is not listed"
+  has "scripts/adopt.sh: not scanned (matches the target's .kit-digests, unverified)" "S18 the kit script named by the target's .kit-digests is listed, marked unverified"
   has "target's .kit-digests" "S18 the filter line names the target's .kit-digests"
+}
+
+cell_s19() {  # SWAS-1047: the scanner tree sits inside the target, so its .kit-digests shares a tree with the target and hides nothing
+  mk_dir; _s19_d=$MKD; kd_target "$_s19_d"
+  mk_tree allow; mv "$TREE" "$_s19_d/vendor-kit"
+  kd_line "$_s19_d/scripts/adopt.sh" scripts/adopt.sh > "$_s19_d/vendor-kit/.kit-digests"
+  run_scan "$_s19_d/vendor-kit" "$_s19_d"
+  rc_is 0 "S19 a scan from a tree inside the target, rc 0"
+  has "scripts/adopt.sh: not scanned (matches the target's .kit-digests, unverified)" "S19 the matching script is listed, marked unverified"
+  has "scripts/deploy.sh: not scanned (listed by name only)" "S19 the adopter's own script is listed by name only"
+  hasnt "kit tree this scanner runs from" "S19 the file is not read as a disjoint kit tree's"
+}
+
+cell_s20() {  # SWAS-1047: scripts past the cap of 20 are counted, and no line says every script is listed
+  mk_dir; _s20_d=$MKD; mkdir -p "$_s20_d/scripts"
+  printf 'all: ; echo ok\n' > "$_s20_d/Makefile"
+  _s20_i=1
+  while [ "$_s20_i" -le 23 ]; do
+    printf 'echo own\n' > "$_s20_d/scripts/$(printf 's%02d' "$_s20_i").sh"
+    _s20_i=$((_s20_i + 1))
+  done
+  mk_tree allow; run_scan "$TREE" "$_s20_d"
+  rc_is 0 "S20 a scan past the cap, rc 0"
+  has "scripts/s20.sh: not scanned" "S20 the twentieth script is listed"
+  hasnt "scripts/s21.sh" "S20 the twenty-first script is not listed"
+  has "scripts/: 3 more script(s) not listed (the list stops at 20); none of them was scanned" "S20 the three past the cap are counted"
+  hasnt "every script is listed" "S20 no line says every script is listed"
+}
+
+cell_s21() {  # SWAS-1047: the marked group is never capped: 25 scripts recorded in the target's own .kit-digests are all listed
+  mk_dir; _s21_d=$MKD; mkdir -p "$_s21_d/scripts"
+  printf 'all: ; echo ok\n' > "$_s21_d/Makefile"
+  _s21_i=1
+  while [ "$_s21_i" -le 25 ]; do
+    _s21_n=$(printf 'a%02d' "$_s21_i")
+    printf 'echo %s\n' "$_s21_n" > "$_s21_d/scripts/$_s21_n.sh"
+    kd_line "$_s21_d/scripts/$_s21_n.sh" "scripts/$_s21_n.sh" >> "$_s21_d/.kit-digests"
+    _s21_i=$((_s21_i + 1))
+  done
+  mk_tree allow; run_scan "$TREE" "$_s21_d"
+  rc_is 0 "S21 a scan of 25 matching scripts, rc 0"
+  has "scripts/a25.sh: not scanned (matches the target's .kit-digests, unverified)" "S21 the twenty-fifth is listed, marked unverified"
+  has "25 script(s) match the target's .kit-digests" "S21 the lead line says 25"
+  hasnt "more script(s) not listed" "S21 no script is dropped by the cap"
+}
+
+cell_s22() {  # SWAS-1047: the target sits inside the scanner tree (a monorepo run), so the root's .kit-digests shares a tree with it
+  mk_tree allow; _s22_t=$TREE; kd_target "$_s22_t/packages/foo"
+  kd_line "$_s22_t/packages/foo/scripts/adopt.sh" scripts/adopt.sh > "$_s22_t/.kit-digests"
+  run_scan "$_s22_t" "$_s22_t/packages/foo"
+  rc_is 0 "S22 a scan of a folder inside the scanner tree, rc 0"
+  has "scripts/adopt.sh: not scanned (matches the .kit-digests of the tree that holds the target, unverified)" "S22 the matching script is listed, marked unverified"
+  has "scripts/deploy.sh: not scanned (listed by name only)" "S22 the adopter's own script is listed by name only"
+  hasnt "kit tree this scanner runs from" "S22 the file is not read as a disjoint kit tree's"
+}
+
+cell_s23() {  # SWAS-1047: a scanner tree inside the target, reached through a symlink outside it: only the physical compare sees it
+  mk_dir; _s23_d=$MKD; kd_target "$_s23_d"
+  mk_tree allow; mv "$TREE" "$_s23_d/vendor-kit"
+  kd_line "$_s23_d/scripts/adopt.sh" scripts/adopt.sh > "$_s23_d/vendor-kit/.kit-digests"
+  mk_dir; ln -s "$_s23_d/vendor-kit" "$MKD/lnk"
+  run_scan "$MKD/lnk" "$_s23_d"
+  rc_is 0 "S23 a scan from a symlinked tree that points into the target, rc 0"
+  has "scripts/adopt.sh: not scanned (matches the target's .kit-digests, unverified)" "S23 the matching script is listed, marked unverified"
+  has "(vendor-kit/.kit-digests)" "S23 the lead line names the file relative to the target"
+}
+
+cell_s24() {  # SWAS-1047: a vendored kit reached through a symlink inside the target: only the walk up the scanner path sees it
+  mk_tree allow; _s24_k=$TREE
+  mk_dir; _s24_d=$MKD; kd_target "$_s24_d"
+  ln -s "$_s24_k" "$_s24_d/vendor-kit"
+  kd_line "$_s24_d/scripts/adopt.sh" scripts/adopt.sh > "$_s24_k/.kit-digests"
+  run_scan "$_s24_d/vendor-kit" "$_s24_d"
+  rc_is 0 "S24 a scan from a vendored kit reached through a symlink in the target, rc 0"
+  has "scripts/adopt.sh: not scanned (matches the target's .kit-digests, unverified)" "S24 the matching script is listed, marked unverified"
+  has "(vendor-kit/.kit-digests)" "S24 the lead line names the file relative to the target"
+  hasnt "kit tree this scanner runs from" "S24 the file is not read as a disjoint kit tree's"
 }
 
 skill_mutant() {  # <label> <sed script> <cell>: the script is applied to a COPY of the skill; the named cell must go red
@@ -738,7 +865,7 @@ selftest() {
   mkdir -p "$W/home" "$W/tmp"
   SRC=$SELF
   SKILL_REAL="$ROOT/skills/inception-from-code/SKILL.md"; SKILL_FILE=$SKILL_REAL
-  for _c in cell_s1 cell_s2 cell_s3 cell_s4 cell_s5 cell_s6 cell_s7 cell_s8 cell_s9 cell_s10 cell_s11 cell_s12 cell_s13 cell_s14 cell_s15 cell_s16 cell_s17 cell_s18; do
+  for _c in cell_s1 cell_s2 cell_s3 cell_s4 cell_s5 cell_s6 cell_s7 cell_s8 cell_s9 cell_s10 cell_s11 cell_s12 cell_s13 cell_s14 cell_s15 cell_s16 cell_s17 cell_s18 cell_s19 cell_s20 cell_s21 cell_s22 cell_s23 cell_s24; do
     "$_c"
     rm -rf "$W"/d[0-9]* "$W"/t[0-9]*
   done
@@ -758,6 +885,13 @@ selftest() {
   mutant "MUT-KITCAP" '/# MUT-KITCAP$/s#.*#    _cu_c=$_cu_s; [ "$_cu_c" -le 20 ] || continue#' cell_s16
   mutant "MUT-KITNOLINE" '/# MUT-KITNOLINE$/s#.*#    :#' cell_s15
   mutant "MUT-KITNOFALLBACK" '/# MUT-KITNOFALLBACK$/s#.*#  elif false; then :#' cell_s18
+  # SWAS-1047: a match against a .kit-digests that shares a tree with the target is listed; past-cap scripts are counted.
+  mutant "MUT-KITREHIDE" '/# MUT-KITREHIDE$/s#.*#  :#' cell_s14 cell_s18 cell_s19 cell_s21 cell_s22 cell_s23 cell_s24
+  mutant "MUT-KITCAPCOUNT" '/# MUT-KITCAPCOUNT$/s#.*#    :#' cell_s20
+  mutant "MUT-KITINSIDE" '/# MUT-KITINSIDE$/s#.*#      :#' cell_s14 cell_s23
+  mutant "MUT-KITANCESTOR" '/# MUT-KITANCESTOR$/s#.*#      :#' cell_s22
+  mutant "MUT-KITPHYS" '/# MUT-KITPHYS$/s#.*#    _cu_rp=$ROOT#' cell_s23
+  mutant "MUT-KITLOGICAL" '/# MUT-KITLOGICAL$/s#.*#      :#' cell_s24
   skill_mutant "no-run-rule-deleted" '/no `make`, no `make -n`/d' cell_s8
   if [ "$SELFTEST_BAD" -eq 0 ]; then echo "inception-scan --selftest: OK"; return 0; fi
   echo "inception-scan --selftest: FAIL ($SELFTEST_BAD)" >&2; return 1

@@ -6,6 +6,12 @@
 # REFERENCE ADAPTER, not a conformance gate: it makes the trace exist, it does not
 # judge behavior (that is MP-3b). sh + jq + gh, mirroring scripts/dora.sh.
 #
+# HUMAN-RUN ONLY (D-241129-8; owner ruling "GO 1175 STOP 2 (a)", SWAS-1175).
+# This script reads the harness session store (transcripts). A person runs it
+# and hands the agent its output file, written outside the store (--out DIR,
+# default traces/). An agent never runs it, and the guard refuses an agent's
+# Bash command that names it (trigger=session-store).
+#
 # Usage:
 #   scripts/agent-trace.sh <transcript.jsonl> [--agent-id ID] [--work-item ID] \
 #       [--parent RUN_ID] [--price "IN,OUT"] [--out DIR] [--stdout] [--no-correlate]

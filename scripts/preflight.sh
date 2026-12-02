@@ -129,6 +129,48 @@ check_run_env() {
   done
 }
 
+# SWAS-1089: the first-push info lines. The guard's first-push admission declines when any of 14 names is set in its environment, even empty, so a session that carries one has the agent's first push of main
+# declined and a person makes it. This only INFORMS: it never sets miss, rec, bfail, bunv, bwarn or RUNENV_FAILED and never calls run_env_report. Names only, never values (RULE 3). preflight's own shell is the
+# Bash tool's shell, not the hook's environment, so a line here warns and does not predict the verdict, and silence is no all-clear. The list is preflight's own copy of the guard's 883-ENV names, in the guard's order,
+# held equal to that line as text by the selftest.
+FP_NAMES_ALL="KIT_GUARD_CORE GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_EXEC_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS"   # MUT-1089-PARITY
+first_push_info() {
+  # once the first push is done (a local tracking ref for origin/main exists) the admission no longer applies; a local read, no network
+  if git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then return 0; fi
+  _fp_file=""
+  if [ -z "$_rev_why" ]; then   # MUT-1089-RAWREAD (the validated copy only: a malformed or unreadable names file gives nothing)
+    for _fp_l in $_rev_body; do
+      case "$_fp_l" in GIT_CONFIG_GLOBAL|GIT_CONFIG_NOSYSTEM) _fp_file="${_fp_file:+$_fp_file }$_fp_l" ;; esac
+    done
+  fi
+  if [ -n "$_fp_file" ]; then
+    printf '%s\n' "  info first-push: $_fp_file was recorded at inception, so the guard will not admit the agent's first push of main (it declines: the environment check failed). A person pushes it from their own terminal, from a shell without these variables: git push origin main (START-HERE.md section 3)."   # MUT-1089-INFO
+  fi
+  _fp_sh=""
+  for _fp_n in $FP_NAMES_ALL; do
+    case "$_fp_n" in
+      KIT_GUARD_CORE) [ -z "${KIT_GUARD_CORE+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_DIR) [ -z "${GIT_DIR+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_WORK_TREE) [ -z "${GIT_WORK_TREE+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_COMMON_DIR) [ -z "${GIT_COMMON_DIR+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_EXEC_PATH) [ -z "${GIT_EXEC_PATH+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_CONFIG_PARAMETERS) [ -z "${GIT_CONFIG_PARAMETERS+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_CONFIG_COUNT) [ -z "${GIT_CONFIG_COUNT+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_CONFIG_GLOBAL) [ -z "${GIT_CONFIG_GLOBAL+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_CONFIG_SYSTEM) [ -z "${GIT_CONFIG_SYSTEM+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_CONFIG_NOSYSTEM) [ -z "${GIT_CONFIG_NOSYSTEM+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_SSH) [ -z "${GIT_SSH+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_SSH_COMMAND) [ -z "${GIT_SSH_COMMAND+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      GIT_ASKPASS) [ -z "${GIT_ASKPASS+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+      SSH_ASKPASS) [ -z "${SSH_ASKPASS+x}" ] || _fp_sh="${_fp_sh:+$_fp_sh }$_fp_n" ;;
+    esac
+  done
+  if [ -n "$_fp_sh" ]; then
+    printf '%s\n' "  info first-push: $_fp_sh is set in this shell; if the agent's session carries it too, the guard will not admit the agent's first push of main and a person pushes it from their own terminal, from a shell without these variables: git push origin main (START-HERE.md section 3)."
+  fi
+  return 0
+}
+
 # SWAS-775: the one line a run that ends in FAIL closes with, so a person who sees red finds the one-page operator card. Called only on the boundary FAIL exit, after the closing summary
 # (so after the egress block, never inside it); no exit code moves. conformance/agents-brief.sh pins the card to the texts this script prints.
 operator_card_pointer() {
@@ -338,7 +380,7 @@ boundary_read_scope() {  # <file> -> "absent", "unreadable", or one JSON line of
        END { exit bad }' "$1" 2>/dev/null || { echo unreadable; return 0; }
   # Captured, never streamed: a jq that prints a value and then fails on trailing bytes (some Linux builds, on a NUL) would otherwise leave a JSON line
   # AND "unreadable" on stdout, and the caller's second jq would abort the whole run under set -e.
-  _brs=$(jq -c '{
+  _brs=$(jq -c --arg c "${_bccd:-}" --arg h "${HOME:-}" '{
       e: (try (.sandbox.enabled | if . == true then "true" elif . == false then "false" else "unset" end) catch "unset"),
       rt: (try (any(.sandbox.filesystem.denyRead[]?; . == "**/.env")) catch false),
       rh: (try (any(.sandbox.filesystem.denyRead[]?; . == "~/.ssh")) catch false),
@@ -348,7 +390,9 @@ boundary_read_scope() {  # <file> -> "absent", "unreadable", or one JSON line of
       wf: (try (any(.permissions.deny[]?; . == "WebFetch")) catch false),
       ax: (try (.sandbox.filesystem | if type == "object" and has("allowRead") then (.allowRead | if type == "array" then any(.[]; . != "**/.env.example" and . != "**/.env.sample") else true end) else false end) catch false),
       au: (try (.sandbox.allowUnsandboxedCommands | (. != null and . != false)) catch false),
-      lb: (try (.sandbox.network.allowLocalBinding | if . == true then "true" elif . == false then "false" else "unset" end) catch "unset")
+      lb: (try (.sandbox.network.allowLocalBinding | if . == true then "true" elif . == false then "false" else "unset" end) catch "unset"),
+      wc: (try (($c | sub("/settings\\.json$"; "")) as $d | ($c != "" and any(.sandbox.filesystem.denyWrite[]?; . == $c or . == $d))) catch false),   # MUT-CCD-WC
+      wce: (try (($c | sub("/settings\\.json$"; "")) as $d | ($c != "" and any(.permissions.deny[]?; . == "Edit(/" + $c + ")" or . == "Edit(/" + $d + "/**)" or ($h != "" and $c == $h + "/.claude/settings.json" and . == "Edit(~/.claude/settings.json)")))) catch false)   # MUT-CCD-WCE
     }' "$1" 2>/dev/null) || { echo unreadable; return 0; }
   # Exactly ONE non-empty line: `jq -c` prints one line per JSON document (rc 0), so a two-document file would be read as its first document, and an empty or
   # whitespace-only file prints nothing. Claude Code rejects both, so both are unreadable.
@@ -362,7 +406,7 @@ boundary_read_scope() {  # <file> -> "absent", "unreadable", or one JSON line of
 # Never the working tree: an uncommitted agent edit declares nothing. Sets BD_STATE (absent | ok | malformed | unreadable | untrusted: an integrity refusal, D-241026-2, which fails like UNDECLARED), BD_REMEDY, BD_WHY (the reason; for a malformed
 # file "line <n>: <rule>", never the text) and BD_RECS (one "<part> <since> <lost>" line per record). A malformed file declares NOTHING (fail closed).
 # KEEP boundary_rel_blob IN STEP with scripts/doctor.sh _fg_rel_blob and scripts/promotion-verify.sh pv_rel_blob; a selftest cell asserts the load-bearing lines.
-BD_STATE=""; BD_WHY=""; BD_RECS=""; _bcs=""; _bcl=""
+BD_STATE=""; BD_WHY=""; BD_RECS=""; _bcs=""; _bcl=""; _bccd=""   # _bccd (SWAS-1088): the redirected user settings file, trailing slashes stripped; set in check_boundary only when CLAUDE_CONFIG_DIR chose the file; never printed
 _bd_nl='
 '
 boundary_rel_blob() {  # <tip> <path>: the blob (regular files only); rc 0 printed | 1 absent | 2 present but not a regular file
@@ -974,6 +1018,13 @@ check_boundary() {
     if [ -n "${PREFLIGHT_SANDBOX_USER:-}" ]; then _burel=0; _bucfg=0; _bulabel="~/.claude/settings.json"; fi
     _buser="${PREFLIGHT_SANDBOX_USER:-$_buser}"; _bmgd="${PREFLIGHT_SANDBOX_MANAGED:-$_bmgd}"
   fi
+  # SWAS-1088: the redirected settings file, as the matcher compares it: every trailing slash stripped, then /settings.json. A value of only slashes leaves nothing: _bccd stays empty and nothing matches.
+  _bccd=""
+  if [ "$_bucfg" -eq 1 ]; then
+    _bccv=${CLAUDE_CONFIG_DIR:-}
+    while [ "${_bccv%/}" != "$_bccv" ]; do _bccv=${_bccv%/}; done   # MUT-CCD-SLASH
+    [ -z "$_bccv" ] || _bccd="$_bccv/settings.json"
+  fi
   command -v jq >/dev/null 2>&1 || { echo "  skip boundary — jq absent"; bunv=1; return 0; }
   # The leg label says what was read. Under CI (CI or GITHUB_ACTIONS set AND no TTY attached, S25) only the committed project block is read: [declared].
   # CI set WITH a TTY is a human terminal (an rc export or an editor's terminal env must not switch the whole gate off): judged in full, with one WARN naming the condition.
@@ -988,7 +1039,7 @@ check_boundary() {
   if [ "$_bci" -eq 1 ]; then _bleg=declared; _bcin="CI set: local and user scopes not read"; _bcip=" ($_bcin)"; fi
   [ -z "${SANDBOX_RUNTIME:-}" ] || _bleg="$_bleg, agent-reported"   # MUT-AGENTMARK
   _bleg="[$_bleg]"
-  _beff=""; _bblock=""; _brt=0; _brh=0; _bwp=0; _bwu=0; _bst=0; _bstrepo=0; _bwf=0; _buserunv=0; _bax=0; _bau=0
+  _beff=""; _bblock=""; _brt=0; _brh=0; _bwp=0; _bwu=0; _bst=0; _bstrepo=0; _bwf=0; _buserunv=0; _bax=0; _bau=0; _bwc=0; _bwcd=0; _bwpccd=0
   _blbv=""; _blbblock=""; _blbs=OFF   # SWAS-945: the effective allowLocalBinding (first scope that sets it, like enabled), the scope that blocked the read, and the state OFF | ON | UNV
   for _bn in managed local project user; do
     if [ "$_bci" -eq 1 ] && [ "$_bn" = local ]; then continue; fi   # MUT-CILOCAL
@@ -1006,18 +1057,31 @@ check_boundary() {
         continue ;;
     esac
     [ "$_bn" != project ] || _bpread=1
-    _bv=$(printf '%s' "$_bs" | jq -r '[.e, .rt, .rh, .wp, .wu, .st, .wf, .ax, .au, .lb] | join(" ")')
-    # shellcheck disable=SC2086  # deliberate word-split: ten plain words (a state word, eight booleans and the local-bind word)
+    _bv=$(printf '%s' "$_bs" | jq -r '[.e, .rt, .rh, .wp, .wu, .st, .wf, .ax, .au, .lb, .wc, .wce] | join(" ")')
+    # shellcheck disable=SC2086  # deliberate word-split: twelve plain words (a state word, eight booleans, the local-bind word, the redirected-config match and its Edit twin)
     set -- $_bv
     if [ -z "$_blbv" ] && [ -z "$_blbblock" ] && [ "${10:-unset}" != unset ]; then _blbv=${10}; fi
     if [ -z "$_beff" ] && [ -z "$_bblock" ] && [ "$1" != unset ]; then _beff=$1; fi
     [ "$2" != true ] || _brt=1
     [ "$3" != true ] || _brh=1
     [ "$4" != true ] || _bwp=1
+    # SWAS-1088 E1(a): the ./.claude protection that vouches for the redirected line never comes from the user scope (it is the redirected file itself).
+    [ "$4" != true ] || [ "$_bn" = user ] || _bwpccd=1   # MUT-CCD-CARRIER
     [ "$5" != true ] || _bwu=1
     [ "$7" != true ] || _bwf=1
     [ "$8" != true ] || _bax=1
     [ "$9" != true ] || _bau=1
+    # SWAS-1088 E1: only an entry the agent could not have written counts. The user scope never does under a redirect (it IS the redirected file, so it would vouch for itself);
+    # the absolute match counts from managed and local only (a committed absolute path is per machine); the shipped ~/.claude entry, when it is the redirected file, counts from
+    # managed, local and project. Either needs the Edit twin in the same scope (${12}); _bwcd records "an entry was seen" so the info line can say what is missing.
+    if [ "$_bn" != user ]; then   # MUT-CCD-USER
+      if [ "$_bn" != project ] && [ "${11}" = true ]; then   # MUT-CCD-SCOPE
+        _bwcd=1; [ "${12}" != true ] || _bwc=1   # MUT-CCD-EDIT
+      fi
+      if [ "$5" = true ] && [ -n "${HOME:-}" ] && [ "$_bccd" = "${HOME}/.claude/settings.json" ]; then   # MUT-CCD-HOME
+        _bwcd=1; [ "${12}" != true ] || _bwc=1   # MUT-CCD-HOMEEDIT
+      fi
+    fi
     if [ "$6" = true ]; then
       case "$_bn" in managed|user) _bst=1 ;; *) _bstrepo=1 ;; esac   # MUT-STRICT-SCOPE: a repo-file copy is ignored by Claude Code
     fi
@@ -1052,6 +1116,18 @@ check_boundary() {
   # The declaration is read only when some part is not ON (an all-ON session makes no network call for it), by `--boundary-only` (the doctor leg,
   # which also judges STALE), and never under CI: a shallow CI checkout lacks the default branch tip, so the declared tier never gates on it.
   _bds=unread
+  _bgc=""
+  _bgc_add() { _bgc="${_bgc:+$_bgc; }$1"; }   # MUT-1089-MULTI
+  boundary_gate_clauses() {  # SWAS-1089: the text that follows an UNTRUSTED FAIL's ruled form: WHY the declaration was read, one clause per value boundary_decl_gates holds on, in the gate's own variables (never a second condition), with the act that clears it
+    _bgc=""
+    case " $_boff " in *" read-deny "*) _bgc_add "read-deny is OFF: turn it on" ;; esac
+    case " $_boff " in *" write-protect "*) _bgc_add "write-protect is OFF: turn it on" ;; esac
+    if [ "$_begn" -eq 1 ]; then _bgc_add "egress is not enforced: do the user-level egress step printed below"; fi   # MUT-1089-PART
+    if [ "$_bevery" -eq 1 ]; then _bgc_add "the sandbox is off or cannot start: turn it on, or install what it needs"; fi
+    if [ "$_bau" -eq 1 ]; then _bgc_add "allowUnsandboxedCommands is true: set it to false"; fi
+    if [ "$_blbs" = ON ]; then _bgc_add "the local-bind grant is ON: turn the grant off"; fi
+    [ -z "$_bgc" ] || printf '. It is read only because: %s; once every one is cleared, this check is not needed.' "$_bgc"   # MUT-1089-GATE
+  }
   boundary_decl_gates() {  # rc 0 iff some boundary part is OFF and so needs the declaration (the ONE gate for an UNTRUSTED declaration; S20 may widen it here)
     [ -n "$_boff" ] || [ "$_bevery" -eq 1 ] || [ "$_begn" -eq 1 ] || [ "$_bau" -eq 1 ] || [ "$_blbs" = ON ]   # MUT-LBGATE: a grant that is ON needs the declaration too
   }
@@ -1087,7 +1163,7 @@ check_boundary() {
       # D-241026-2: an integrity refusal fails like UNDECLARED (the same bfail: --boundary-advisory and CI never move the exit), with the remedy, but ONLY when
       # some part is OFF and so needs the declaration (I1): a fully ON user is told, not failed. boundary_decl_gates is the ONE gate condition.
       if boundary_decl_gates; then   # MUT-GATES
-        printf '%s\n' "  FAIL boundary: declaration UNTRUSTED ($BD_WHY). Remedy: $BD_REMEDY"   # MUT-REMEDY
+        printf '%s\n' "  FAIL boundary: declaration UNTRUSTED ($BD_WHY). Remedy: $BD_REMEDY$(boundary_gate_clauses)"   # MUT-REMEDY
         bfail=1; _bnd_nonegress=1
       else
         printf '%s\n' "  info boundary: declaration UNTRUSTED ($BD_WHY); not judged (no part is off). Remedy: $BD_REMEDY"
@@ -1117,7 +1193,15 @@ check_boundary() {
         boundary_judge boundary PARTIAL "" "$_bneed" "the sandbox is on but read-deny: $_brd, write-protect: $_bwr$_bunsb (SHADOWED means an allowRead names more than the two env templates). Where the default comes from: docs/operations/runtime-guards.md, \"The agent boundary: on by default\"" "declare it in .kit/boundary-optout.conf (part=$_bfx), $_bfix" "$_bcons"
       fi
       if [ "$_bucfg" -eq 1 ]; then   # MUT-CCD-INFO
-        printf '%s\n' "  info boundary: the shipped write-protect names ~/.claude/settings.json, not $_bulabel, so that file is protected only if it lies outside the sandbox's write roots"
+        if [ "$_bwc" -eq 1 ] && [ "$_bwpccd" -eq 1 ]; then   # MUT-CCD-OK
+          printf '%s\n' "  ok   boundary: the write-protect names $_bulabel $_bleg (settings only; the probe, not this line, proves what the shell can do)"   # MUT-CCD-OKTXT
+        elif [ "$_bwc" -eq 1 ]; then
+          printf '%s\n' "  info boundary: an entry names $_bulabel with its Edit rule, but ./.claude is not write-protected in the managed, local or project settings (the user settings never count), so the settings file that carries the entry could be rewritten and the line is not ok. Protect ./.claude first (docs/operations/runtime-guards.md, section \"A redirected config directory (CLAUDE_CONFIG_DIR)\")"
+        elif [ "$_bwcd" -eq 1 ]; then
+          printf '%s\n' "  info boundary: an entry names $_bulabel but without the matching Edit(...) rule in the same scope (the user scope never counts), so it is not counted. The step that names both: docs/operations/runtime-guards.md, section \"A redirected config directory (CLAUDE_CONFIG_DIR)\""
+        else
+          printf '%s\n' "  info boundary: the shipped write-protect names ~/.claude/settings.json, not $_bulabel, so that file is protected only if it lies outside the sandbox's write roots. The step that names it: docs/operations/runtime-guards.md, section \"A redirected config directory (CLAUDE_CONFIG_DIR)\""
+        fi
       fi
       if [ "$_bci" -eq 1 ]; then
         printf '%s\n' "  ok   egress: N/A $_bleg — CI runs no agent session; the user-level act is per machine"
@@ -1761,6 +1845,115 @@ guard_hookspath_is_tracked_dir() {  # <core.hooksPath value> -> 0 (true) iff it 
     *)  _ht_abs=$(guard_resolve "$_ht_top/$1") || _ht_abs="" ;;
   esac
   [ -n "$_ht_abs" ] && [ -n "$_ht_want" ] && [ "$_ht_abs" = "$_ht_want" ]
+}
+
+# --- SWAS-1042: does the main checkout's live guard lag origin? Reached ONLY through `--hooks-lag-only [--against <commit>]` (never from the main body: its git calls would write to a
+# person's terminal). Read-only, local, no fetch. Both callers (doctor, land) capture its stdout. It prints at most one line, `  warn hooks: ...`, and never moves an exit code: every
+# silent exit is `return 0`, every rc-bearing call has its rc variable initialised and captured, and the mode's call carries a `|| :` belt. Every git call the mode makes directly is
+# git --no-pager; the helpers' rev-parse calls are bare and captured. Each call's output is captured or discarded; the mode exports GIT_NO_LAZY_FETCH=1 and GIT_NO_REPLACE_OBJECTS=1 at entry. Design: docs/architecture/2026-11-24-guard-lag-warn-1042-design.md.
+hooks_lag_hex() {  # <value> -> 0 iff it is a 40- or 64-character lowercase hex commit id
+  case "$1" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  case "${#1}" in
+    40|64) return 0 ;;
+  esac
+  return 1
+}
+hooks_lag_name_ok() {  # <branch name> -> 0 iff non-empty and only [A-Za-z0-9._/-]
+  case "$1" in
+    ''|*[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  return 0
+}
+hooks_lag_plain() {  # <path> -> 0 iff it is printable ASCII (byte-wise) and holds no ';' (which would split doctor's `; `-separated row)
+  ( LC_ALL=C; export LC_ALL
+    case "$1" in
+      *[!\ -~]*|*';'*) exit 1 ;;
+    esac
+    exit 0 )
+}
+hooks_lag_old_partial() {  # -> 0 iff this is a partial clone on a git that ignores GIT_NO_LAZY_FETCH (before 2.44; an empty or unparseable version counts as old)
+  _hl_pc=$(git --no-pager config --get extensions.partialClone 2>/dev/null) || _hl_pc=""
+  _hl_pr=$(git --no-pager config --get-regexp '^remote\..*\.promisor$' 2>/dev/null) || _hl_pr=""
+  _hl_part=0
+  if [ -n "$_hl_pc" ]; then _hl_part=1; fi
+  case "$_hl_pr" in
+    *' true'*) _hl_part=1 ;;
+  esac
+  [ "$_hl_part" -eq 1 ] || return 1
+  _hl_vc="git --no-pager --version"
+  if [ "${SEAMS:-0}" -eq 1 ] && [ -n "${PREFLIGHT_GIT_VERSION_CMD:-}" ]; then _hl_vc=$PREFLIGHT_GIT_VERSION_CMD; fi
+  # shellcheck disable=SC2086  # deliberate word-split: the seam supplies a command line
+  _hl_ver=$($_hl_vc 2>/dev/null) || _hl_ver=""
+  _hl_parts=$(git_version_parts "$_hl_ver") || _hl_parts=""
+  _hl_old=1
+  if [ -n "$_hl_parts" ]; then
+    _hl_gmaj=${_hl_parts% *}; _hl_gmin=${_hl_parts#* }
+    if [ "$_hl_gmaj" -gt 2 ] || { [ "$_hl_gmaj" -eq 2 ] && [ "$_hl_gmin" -ge 44 ]; }; then _hl_old=0; fi
+  fi
+  if [ "$_hl_old" -eq 1 ]; then return 0; fi   # MUT-HLOLDGIT
+  return 1
+}
+hooks_lag_reinstall_sfx() {  # <target> -> sets _hl_sfx: the re-install suffix when hooks/pre-push changed and git runs the installed copy
+  _hl_sfx=""; _hl_pp=0
+  git --no-pager diff --quiet --no-ext-diff --no-textconv --no-renames HEAD "$1" -- hooks/pre-push >/dev/null 2>&1 || _hl_pp=$?   # MUT-HLPPDIFF
+  if [ "$_hl_pp" -eq 1 ]; then
+    _hl_hp=$(git --no-pager config --get core.hooksPath 2>/dev/null) || _hl_hp=""
+    _hl_nop=0
+    if [ -n "$_hl_hp" ] && guard_hookspath_is_noop "$_hl_hp"; then _hl_nop=1; fi   # MUT-HLNOOP
+    if [ -z "$_hl_hp" ] || [ "$_hl_nop" -eq 1 ]; then   # MUT-HLREINSTALL
+      _hl_sfx=" hooks/pre-push changed too, and git runs the copy in .git/hooks/pre-push, so after the pull it must be re-copied there (who may, and how: docs/operations/runtime-guards.md)."
+    fi
+  fi
+  return 0
+}
+hooks_lag_print() {  # <default branch> <N> <M> <basis> -> the one line, with the root only when it is plain
+  _hl_root=$(pwd -P 2>/dev/null) || _hl_root=""
+  if [ -z "$_hl_root" ] || guard_path_hostile "$_hl_root" || ! hooks_lag_plain "$_hl_root"; then _hl_root=""; fi   # MUT-HLHOSTILE
+  _hl_where="this checkout's root"
+  if [ -n "$_hl_root" ]; then _hl_where=$_hl_root; fi
+  _hl_say="(a control-plane update: who may run it, and how under the sandbox, is in docs/operations/runtime-guards.md)"
+  if [ "$3" -gt 0 ]; then   # MUT-HLDIVERGE
+    printf '%s\n' "  warn hooks: the live guard lags origin/$1 by $2 commit(s) that touch .claude/hooks or hooks/pre-push ($4), and $1 here holds $3 commit(s) origin lacks, so git pull --ff-only would refuse. Reconcile $1 in $_hl_where by hand first $_hl_say$_hl_sfx"
+  else
+    printf '%s\n' "  warn hooks: the live guard lags origin/$1 by $2 commit(s) that touch .claude/hooks or hooks/pre-push ($4). Fix: git pull --ff-only in $_hl_where $_hl_say$_hl_sfx"
+  fi
+  return 0
+}
+check_hooks_lag() {
+  _hl_rc=0; _hl_hp=""; _hl_trk=""; _hl_sfx=""
+  if git_env_redirected || ! owns_itself "$PWD" || git_dir_outside "$PWD"; then return 0; fi   # MUT-HLOWN
+  if hooks_lag_old_partial; then return 0; fi
+  _hl_ohd=$(git --no-pager symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || _hl_ohd=""
+  _hl_def=${_hl_ohd#refs/remotes/origin/}
+  if [ -z "$_hl_ohd" ] || [ "$_hl_def" = "$_hl_ohd" ]; then _hl_def=main; fi
+  hooks_lag_name_ok "$_hl_def" || _hl_def=main   # MUT-HLCHARSET
+  _hl_head=$(git --no-pager symbolic-ref -q HEAD 2>/dev/null) || return 0
+  [ "$_hl_head" = "refs/heads/$_hl_def" ] || return 0   # MUT-HLBRANCH
+  if [ -n "$HL_AGAINST" ]; then   # MUT-HLAGAINST
+    _hl_tgt=$HL_AGAINST; _hl_basis="relative to origin's tip after this land"
+  else
+    _hl_trk=$(git --no-pager rev-parse -q --verify "refs/remotes/origin/$_hl_def^{commit}" 2>/dev/null) || _hl_trk=""
+    [ -n "$_hl_trk" ] || return 0
+    _hl_tgt=$_hl_trk; _hl_basis="relative to your last git fetch"
+  fi
+  git --no-pager cat-file -e HEAD:.claude/hooks >/dev/null 2>&1 || return 0   # MUT-HLGUARD
+  _hl_rc=0
+  git --no-pager diff --quiet --no-ext-diff --no-textconv --no-renames HEAD "$_hl_tgt" -- .claude/hooks hooks/pre-push >/dev/null 2>&1 || _hl_rc=$?   # MUT-HLCMP
+  if [ "$_hl_rc" -ne 1 ]; then return 0; fi
+  _hl_n=$(git --no-pager rev-list --count "HEAD..$_hl_tgt" -- .claude/hooks hooks/pre-push 2>/dev/null) || return 0   # MUT-HLPATHS
+  case "$_hl_n" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_hl_n" -gt 0 ] || return 0   # MUT-HLNZERO
+  _hl_m=$(git --no-pager rev-list --count "$_hl_tgt..HEAD" 2>/dev/null) || return 0
+  case "$_hl_m" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  hooks_lag_reinstall_sfx "$_hl_tgt"
+  hooks_lag_print "$_hl_def" "$_hl_n" "$_hl_m" "$_hl_basis"
+  return 0
 }
 
 check_guard_installed() {
@@ -2468,7 +2661,7 @@ prc_refuse_other() {  # exit 1 before any report line, writing nothing
 
 # SEAMS: are the test injection seams (PREFLIGHT_GIT_VERSION_CMD) live? Only an explicit FLAG turns them
 # on — never the ambient environment. Default 0 = a real adopter run reports on the real machine.
-STACK=""; SELFTEST=0; ALLOW_NESTED=0; SEAMS=0; ALLOW_RUNTIME_MISMATCH=0; BOUNDARY_ONLY=0; BOUNDARY_ADVISORY=0; BOUNDARY_OFFLINE=0; SELFTEST_CELL=""; GIT_PLANTS_ONLY=0
+STACK=""; SELFTEST=0; ALLOW_NESTED=0; SEAMS=0; ALLOW_RUNTIME_MISMATCH=0; BOUNDARY_ONLY=0; BOUNDARY_ADVISORY=0; BOUNDARY_OFFLINE=0; SELFTEST_CELL=""; GIT_PLANTS_ONLY=0; HOOKS_LAG_ONLY=0; HL_AGAINST=""; HL_AGAINST_SET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --stack) [ $# -ge 2 ] || { echo "preflight: --stack requires a value" >&2; exit 2; }; STACK=$2; shift 2 ;;
@@ -2482,6 +2675,9 @@ while [ $# -gt 0 ]; do
     --boundary-offline) BOUNDARY_OFFLINE=1; shift ;;
     # --git-plants-only (SWAS-473 C1): print only the checkout-git report (parse-only, never moves the exit) and exit 0; `sparkwright doctor` runs it.
     --git-plants-only) GIT_PLANTS_ONLY=1; shift ;;
+    # --hooks-lag-only [--against <commit>] (SWAS-1042): print only the live-guard lag line (read-only, silent when there is nothing to say) and exit 0. Doctor and land capture it. --against takes a 40- or 64-character lowercase hex commit id and needs this flag.
+    --hooks-lag-only) HOOKS_LAG_ONLY=1; shift ;;
+    --against) [ $# -ge 2 ] || { echo "preflight: --against requires a commit id" >&2; exit 2; }; HL_AGAINST=$2; HL_AGAINST_SET=1; shift 2 ;;
     --selftest)SELFTEST=1; SEAMS=1; shift ;;
     # --selftest-e2e: internal. Runs the REAL body with the injection seams live, so --selftest can prove
     # the git-floor check is WIRED end-to-end (a defined-but-uncalled check is decorative) without an
@@ -2505,7 +2701,7 @@ while [ $# -gt 0 ]; do
     # --allow-runtime-mismatch: the NAMED escape from the stack's runtime floor. It proceeds on an
     # unsupported runtime, loudly, and suppresses the clean green — see the runtime-floor block above.
     --allow-runtime-mismatch) ALLOW_RUNTIME_MISMATCH=1; shift ;;
-    -h|--help) echo "usage: preflight.sh [--stack <name>] [--allow-runtime-mismatch] [--selftest] [--allow-nested] [--boundary-only] [--boundary-advisory] [--boundary-offline] [--git-plants-only] [--url-kind <url>]"; exit 0 ;;
+    -h|--help) echo "usage: preflight.sh [--stack <name>] [--allow-runtime-mismatch] [--selftest] [--allow-nested] [--boundary-only] [--boundary-advisory] [--boundary-offline] [--git-plants-only] [--hooks-lag-only [--against <commit>]] [--url-kind <url>]"; exit 0 ;;
     *) printf '%s\n' "preflight: unknown arg: $1" >&2; exit 2 ;;   # Rule 3 — $1 is raw argv
   esac
 done
@@ -2513,6 +2709,11 @@ done
 if [ -n "$SELFTEST_CELL" ] && [ "$SELFTEST" -eq 0 ]; then
   echo "preflight: --selftest-cell requires --selftest" >&2
   exit 2
+fi
+
+if [ "$HL_AGAINST_SET" -eq 1 ]; then
+  [ "$HOOKS_LAG_ONLY" -eq 1 ] || { echo "preflight: --against requires --hooks-lag-only" >&2; exit 2; }
+  hooks_lag_hex "$HL_AGAINST" || { echo "preflight: --against takes a 40- or 64-character lowercase hex commit id" >&2; exit 2; }   # MUT-HLHEX
 fi
 
 if [ "$SEAMS" -eq 1 ] && [ "$SELFTEST" -eq 0 ]; then
@@ -5610,7 +5811,7 @@ EOF
   printf '{"sandbox":{"network":{"strictAllowlist":true,"allowedDomains":["results-receiver.actions.githubusercontent.com"]}}}\n' > "$_s12/u-rr.json"
   printf '{"sandbox":{"network":{"strictAllowlist":true,"allowedDomains":["private-host.example"]}}}\n' > "$_s12/u-priv.json"
   _s12_reset() {  # the scenario globals the two runners read; every cell starts from these
-    _s12_cwd="$_s12/cwd"; _s12_proj="$_bnd/full.json"; _s12_home="$_s12/homeplain"; _s12_cfg=@unset; _s12_usr=""; _s12_rt=""; _s12_stk=""; _s12_sum=0
+    _s12_cwd="$_s12/cwd"; _s12_proj="$_bnd/full.json"; _s12_home="$_s12/homeplain"; _s12_cfg=@unset; _s12_usr=""; _s12_rt=""; _s12_stk=""; _s12_sum=0; _s12_loc=/nonexistent-local
     _s12_os=Darwin; _s12_tools=sandbox-exec; _s12_ssl=""; _s12_mgd=/nonexistent-managed
   }
   _s12_bc() {  # runs check_boundary (then boundary_summary when _s12_sum is 1) in the scenario; output in $out. CLAUDE_CONFIG_DIR is set only when _s12_cfg is not @unset (an empty value is a set, empty one)
@@ -5621,7 +5822,7 @@ EOF
       if [ -n "$_s12_usr" ]; then PREFLIGHT_SANDBOX_USER="$_s12_usr"; export PREFLIGHT_SANDBOX_USER; fi
       if [ -n "$_s12_rt" ]; then SANDBOX_RUNTIME=1; export SANDBOX_RUNTIME; fi
       if [ -n "$_s12_stk" ]; then STACK="$_s12_stk"; fi
-      PREFLIGHT_SANDBOX_SETTINGS="$_s12_proj"; PREFLIGHT_SANDBOX_LOCAL=/nonexistent-local; PREFLIGHT_SANDBOX_MANAGED="$_s12_mgd"; PREFLIGHT_BOUNDARY_OPTOUT=@absent
+      PREFLIGHT_SANDBOX_SETTINGS="$_s12_proj"; PREFLIGHT_SANDBOX_LOCAL="$_s12_loc"; PREFLIGHT_SANDBOX_MANAGED="$_s12_mgd"; PREFLIGHT_BOUNDARY_OPTOUT=@absent
       PREFLIGHT_SANDBOX_OS=Darwin; PREFLIGHT_SANDBOX_TOOLS=sandbox-exec; PREFLIGHT_SANDBOX_BWRAP_OK=1
       export PREFLIGHT_SANDBOX_SETTINGS PREFLIGHT_SANDBOX_LOCAL PREFLIGHT_SANDBOX_MANAGED PREFLIGHT_BOUNDARY_OPTOUT PREFLIGHT_SANDBOX_OS PREFLIGHT_SANDBOX_TOOLS PREFLIGHT_SANDBOX_BWRAP_OK
       miss=0; rec=0; bfail=0; bunv=0; bwarn=0
@@ -5767,6 +5968,15 @@ EOF
   }
   _s12_cells() { _s12_ccd; _s12_egr; _s12_gh; }   # in order; the mutants below run all three in quiet mode
   _s12_cells
+  # SWAS-1058: the one extraction of a function's text from a script (the mutants below and the cell C-S12-EXTRACT both call it, so the cell proves the harness's own line).
+  _s12_extract() { _s12_sx="/^$1() {/,/^}/p"; sed -n "$_s12_sx" "$2"; }
+  # C-S12-EXTRACT (outside _s12_cells, so the mutants' quiet runs do not repeat it): the extraction returns non-empty text for each of the eight functions from the unmutated script.
+  _s12_xok=1; _s12_xwhy=""
+  for _s12_fn in user_settings_scope check_sandbox check_boundary boundary_egress_block boundary_kit_hosts boundary_kit_group boundary_kit_missing boundary_summary; do
+    _s12_xt=$(_s12_extract "$_s12_fn" "$_self")
+    if [ -z "$_s12_xt" ]; then _s12_xok=0; _s12_xwhy="$_s12_xwhy [empty: $_s12_fn]"; fi
+  done
+  if [ "$_s12_xok" -eq 1 ]; then printf '%s\n' "PASS: C-S12-EXTRACT [extraction-non-empty] the extraction returns text for each of the eight functions under test"; else printf '%s\n' "FAIL: C-S12-EXTRACT [extraction-non-empty] the extraction returned nothing ($_s12_xwhy)"; fail=1; fi
   # The mutants: a sed mutation of a TEMP COPY, whose functions under test replace the originals in a subshell; the cells then run quietly and the labels that FAIL must be exactly the ones named.
   # It must apply and parse, and a mutant that fails no cell is a FAIL (never padded).
   _s12_mut() {  # <name> <sed expr> <the labels that must fail, each with a leading space, in cell order>
@@ -5775,7 +5985,9 @@ EOF
     if cmp -s "$_self" "$_s12_mf"; then printf '%s\n' "FAIL: mutant $1 did not apply (the sed expression matched nothing)"; fail=1; rm -f "$_s12_mf"; return 0; fi
     if ! sh -n "$_s12_mf" 2>/dev/null; then printf '%s\n' "FAIL: mutant $1 does not parse (a mutant that cannot run would read as killed)"; fail=1; rm -f "$_s12_mf"; return 0; fi
     _s12_got=$( for _s12_fn in user_settings_scope check_sandbox check_boundary boundary_egress_block boundary_kit_hosts boundary_kit_group boundary_kit_missing boundary_summary; do
-        eval "$(sed -n "/^$_s12_fn() {/,/^}/p" "$_s12_mf")"
+        _s12_tx=$(_s12_extract "$_s12_fn" "$_s12_mf")
+        if [ -z "$_s12_tx" ]; then printf '%s' " <no-function:$_s12_fn>"; exit 0; fi
+        eval "$_s12_tx"
       done
       _s12_mode=quiet; _s12_failed=""; _s12_cells
       printf '%s' "$_s12_failed" ) || _s12_got="<aborted>"
@@ -5795,6 +6007,133 @@ EOF
   _s12_mut egr-member-always-present '/# MUT-EGR-MEMBER$/s/\[ "\$_km_in" = false \]/false/' ' S1012-EGR-5'
   _s12_mut egr-member-always-absent '/# MUT-EGR-MEMBER$/s/\[ "\$_km_in" = false \]/true/' ' S1012-EGR-6'
   _s12_mut gh-fix-clause-dropped '/# MUT-GH-FIX$/s/ Fix: [^"]* Kit verbs/ Kit verbs/' ' S1012-GH-1'
+  _s12_mut extract-empty-guard 's/^boundary_summary() {$/boundary_summary () {/' ' <no-function:boundary_summary>'   # M-S12-EXTRACT
+  # ---- SWAS-1088: the write-protect for a redirected config's settings file (cells S1088-CCD-1 to -11; -12, the incept step, stands apart). The project file is full.json (read-deny and write-protect ON);
+  # _s12_loc is the local file, the scope the fragment lives in. A function, like _s12_ccd, so _s88_mut can run the same cells against a mutated copy of the functions under test.
+  _s88_ccd() {
+  _s88_d="$_s12/ccd88"; _s88_m="$_s12/ccd88 MARKERQ8Y'q"; _s88_s="$_s12/ccd88s"; _s88_u="$_s12/ccd88u"
+  _s88_ok='ok   boundary: the write-protect names $CLAUDE_CONFIG_DIR/settings.json'; _s88_info='info boundary: the shipped write-protect'
+  mkdir -p "$_s88_d" "$_s88_m" "$_s88_s" "$_s88_u"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["./.claude"]}}}\n' > "$_s88_u/settings.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json"]}},"permissions":{"deny":["Edit(/%s/settings.json)"]}}\n' "$_s88_u" "$_s88_u" > "$_s12/l88-u.json"
+  printf '{"permissions":{}}\n' > "$_s88_d/settings.json"
+  # SWAS-1088 E1: every fixture that is meant to read ok holds BOTH halves in one scope (the denyWrite entry and its Edit(/<abs>) twin; the dir form pairs with Edit(/<abs dir>/**)).
+  # The project file full.json supplies the protected ./.claude (_bwp=1); p88-wp.json is the same with no ~/.claude entry; on.json leaves ./.claude unprotected.
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json"]}},"permissions":{"deny":["Edit(/%s/settings.json)"]}}\n' "$_s88_d" "$_s88_d" > "$_s12/l88-file.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s"]}},"permissions":{"deny":["Edit(/%s/**)"]}}\n' "$_s88_d" "$_s88_d" > "$_s12/l88-dir.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json"]}},"permissions":{"deny":["Edit(/%s/settings.json)"]}}\n' "$_s88_s" "$_s88_s" > "$_s88_s/settings.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json"]}},"permissions":{"deny":["Edit(/%s/settings.json)"]}}\n' "$_s88_s" "$_s88_s" > "$_s12/l88-s.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json.bak","%s-x","%s/*"]}},"permissions":{"deny":["Edit(/%s/settings.json)"]}}\n' "$_s88_d" "$_s88_d" "$_s88_d" "$_s88_d" > "$_s12/l88-decoy.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json"]}},"permissions":{"deny":["Edit(/%s/settings.json)"]}}\n' "$_s88_m" "$_s88_m" > "$_s12/l88-marker.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["cfg/settings.json","cfg"]}},"permissions":{"deny":["Edit(/cfg/settings.json)"]}}\n' > "$_s12/l88-rel.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["/settings.json"]}},"permissions":{"deny":["Edit(//settings.json)"]}}\n' > "$_s12/l88-root.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["%s/settings.json"]}}}\n' "$_s88_d" > "$_s12/l88-notwin.json"
+  printf '{"sandbox":{"enabled":true,"filesystem":{"denyRead":["**/.env","~/.ssh"],"denyWrite":["./.claude","~/.claude/settings.json","%s/settings.json"]}},"permissions":{"deny":["WebFetch","Edit(/%s/settings.json)"]}}\n' "$_s88_d" "$_s88_d" > "$_s12/p88-abs.json"
+  printf '{"sandbox":{"enabled":true,"filesystem":{"denyRead":["**/.env","~/.ssh"],"denyWrite":["./.claude","~/.claude/settings.json"]}},"permissions":{"deny":["WebFetch","Edit(~/.claude/settings.json)"]}}\n' > "$_s12/p88-home.json"
+  printf '{"sandbox":{"enabled":true,"filesystem":{"denyRead":["**/.env","~/.ssh"],"denyWrite":["./.claude"]}},"permissions":{"deny":["WebFetch"]}}\n' > "$_s12/p88-wp.json"
+  printf '{"sandbox":{"enabled":true,"filesystem":{"denyRead":["**/.env","~/.ssh"],"denyWrite":["./.claude","~/.claude/settings.json"]}},"permissions":{"deny":["WebFetch"]}}\n' > "$_s12/p88-home-notwin.json"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["./.claude","/.claude/settings.json"]}},"permissions":{"deny":["Edit(~/.claude/settings.json)"]}}\n' > "$_s12/l88-emptyhome.json"
+  printf '{"sandbox":{"enabled":true,"filesystem":{"denyRead":["**/.env","~/.ssh"],"denyWrite":["./.claude","~/.claude/settings.json"]}},"permissions":{"deny":["WebFetch","Edit(//.claude/settings.json)"]}}\n' > "$_s12/p88-home-abstwin.json"
+  mkdir -p "$_s12/home88/.claude"
+  printf '{"sandbox":{"filesystem":{"denyWrite":["~/.claude/settings.json"]}},"permissions":{"deny":["Edit(~/.claude/settings.json)"]}}\n' > "$_s12/home88/.claude/settings.json"
+  _s12_reset; _s12_bc
+  _s12_beg; _s12_not 'CLAUDE_CONFIG_DIR'; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-1 "[unset-unchanged] CLAUDE_CONFIG_DIR unset: no line names the variable and no write-protect ok line is printed"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_bc
+  _s12_beg; _s12_has "$_s88_info"; _s12_has 'docs/operations/runtime-guards.md, section "A redirected config directory (CLAUDE_CONFIG_DIR)"'; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-2 "[unnamed-info] an absolute CLAUDE_CONFIG_DIR that no scope names: the info line with the doc pointer, no ok line"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_loc="$_s12/l88-file.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_ok"; _s12_not "$_s88_info"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_mgd="$_s12/l88-file.json"; _s12_bc
+  _s12_has "$_s88_ok"; _s12_not "$_s88_info"
+  _s12_end S1088-CCD-3 "[local-file-ok] the local file (and, second half, the managed file) denies <dir>/settings.json with its Edit twin, ./.claude protected: the ok line, no info line"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_loc="$_s12/l88-dir.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_ok"; _s12_not "$_s88_info"
+  _s12_end S1088-CCD-4 "[local-dir-ok] the local file denies <dir> (the directory form): the ok line, no info line"
+  _s12_reset; _s12_cfg="$_s88_s"; _s12_rt=1; _s12_bc
+  _s12_beg; _s12_has "$_s88_info"; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-5 "[user-scope-in-session] the dir's own settings.json names itself but in a session the user scope is not read: no ok line"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_loc="$_s12/l88-decoy.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_info"; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-6 "[decoys] <dir>/settings.json.bak, <dir>-x and <dir>/* are not the file or its directory: no ok line"
+  _s12_reset; _s12_cfg="$_s88_m"; _s12_loc="$_s12/l88-marker.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_ok"; _s12_not 'MARKERQ8Y'
+  _s12_end S1088-CCD-7 "[value-never-printed] a dir name with a marker, a space and a single quote: the ok line is printed and the marker is in no line"
+  _s12_reset; _s12_cfg=cfg; _s12_loc="$_s12/l88-rel.json"; _s12_bc
+  _s12_beg; _s12_has 'CLAUDE_CONFIG_DIR is not an absolute path'; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-8 "[relative-unchanged] a relative CLAUDE_CONFIG_DIR is never matched, even against a local entry spelled the same: no ok line, the not-absolute line stays"
+  _s12_reset; _s12_cfg="$_s88_d//"; _s12_loc="$_s12/l88-file.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_ok"
+  _s12_reset; _s12_cfg=/; _s12_loc="$_s12/l88-root.json"; _s12_bc
+  _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-9 "[trailing-slash] a value ending in // matches <dir>/settings.json once (ok line); the value / matches nothing even against a /settings.json entry with its twin (no ok line)"
+  _s12_reset; _s12_cfg="$_s12/homeplain/.claude"; _s12_proj="$_s12/p88-home.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_ok"
+  _s12_reset; _s12_home="$_s12/home88"; _s12_cfg="$_s12/home88/.claude"; _s12_proj="$_s12/p88-wp.json"; _s12_bc
+  _s12_not "$_s88_ok"
+  _s12_reset; _s12_cfg="$_s12/homeplain/.claude"; _s12_proj="$_s12/p88-home-notwin.json"; _s12_bc
+  _s12_not "$_s88_ok"; _s12_has 'info boundary: an entry names'
+  _s12_end S1088-CCD-10 "[home-claude-is-wu] CLAUDE_CONFIG_DIR is \$HOME/.claude: the shipped ~/.claude/settings.json entry and its Edit twin in the project file count, no local file: the ok line; the same pair in the user scope alone gives no ok line; the entry without its Edit twin gives no ok line and the info line"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_proj="$_s12/p88-abs.json"; _s12_bc
+  _s12_beg; _s12_has "$_s88_info"; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-11 "[project-scope-not-counted] only the project file names <dir>/settings.json (an absolute path in a committed file): no ok line"
+  # E1 (SWAS-1088 erratum): the user scope never counts, the Edit twin is required, the carrying file must be protected, and the ~/.claude equivalence needs a HOME.
+  _s12_reset; _s12_cfg="$_s88_s"; _s12_bc
+  _s12_beg; _s12_has "$_s88_info"; _s12_not "$_s88_ok"
+  _s12_reset; _s12_cfg="$_s88_s"; _s12_loc="$_s12/l88-s.json"; _s12_bc
+  _s12_has "$_s88_ok"
+  _s12_end S1088-CCD-13 "[user-scope-never-counts] from a terminal the redirected settings.json names itself (with its twin): no ok line; the same pair in the local scope reads ok"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_loc="$_s12/l88-notwin.json"; _s12_bc
+  _s12_beg; _s12_has 'info boundary: an entry names'; _s12_has 'matching Edit(...) rule'; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-14 "[denywrite-only] a local denyWrite entry with no Edit twin: the info line names the missing rule, no ok line"
+  _s12_reset; _s12_cfg="$_s88_d"; _s12_proj="$_s12/on.json"; _s12_loc="$_s12/l88-file.json"; _s12_bc
+  _s12_beg; _s12_has 'info boundary: an entry names'; _s12_has 'is not write-protected'; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-15 "[carrier-writable] both halves are present but ./.claude is not write-protected in any scope: the info line says so, no ok line"
+  _s12_reset; _s12_home=""; _s12_cfg=/.claude; _s12_proj="$_s12/p88-home.json"; _s12_bc
+  _s12_beg; _s12_not "$_s88_ok"
+  _s12_reset; _s12_home=""; _s12_cfg=/.claude; _s12_proj="$_s12/p88-wp.json"; _s12_loc="$_s12/l88-emptyhome.json"; _s12_bc
+  _s12_not "$_s88_ok"; _s12_has 'without the matching Edit'
+  _s12_reset; _s12_home=""; _s12_cfg=/.claude; _s12_proj="$_s12/p88-home-abstwin.json"; _s12_bc
+  _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-16 "[home-unset] HOME is empty and the value is /.claude: the ~/.claude equivalence does not apply, no ok line, in the project scope and (second half) in the local scope with an absolute /.claude/settings.json entry and an Edit(~/...) twin; third half: the project file holds ~/.claude/settings.json and the absolute twin Edit(//.claude/settings.json), so only an empty HOME matching the equivalence could make it ok"
+  _s12_reset; _s12_cfg="$_s88_u"; _s12_proj="$_s12/on.json"; _s12_loc="$_s12/l88-u.json"; _s12_bc
+  _s12_beg; _s12_has 'is not write-protected'; _s12_not "$_s88_ok"
+  _s12_end S1088-CCD-17 "[carrier-user-scope] the redirected user file protects ./.claude and no other scope does, while the entry and its Edit twin sit in local: the user scope never vouches for the carrier, so no ok line and the info line says ./.claude is not write-protected"
+  }
+  # The mutants of the SWAS-1088 cells: _s12_mut with two changes. It reruns _s88_ccd, and its function list adds boundary_read_scope (the jq the wc key lives in), which _s12_mut's list lacks.
+  # Kept separate so the 14 _s12_mut calls above keep their label lists byte for byte.
+  _s88_mut() {  # <name> <sed expr> <the labels that must fail, each with a leading space, in cell order>
+    _s12_mf=$(mktemp)
+    sed "$2" "$_self" > "$_s12_mf"
+    if cmp -s "$_self" "$_s12_mf"; then printf '%s\n' "FAIL: mutant $1 did not apply (the sed expression matched nothing)"; fail=1; rm -f "$_s12_mf"; return 0; fi
+    if ! sh -n "$_s12_mf" 2>/dev/null; then printf '%s\n' "FAIL: mutant $1 does not parse (a mutant that cannot run would read as killed)"; fail=1; rm -f "$_s12_mf"; return 0; fi
+    _s12_got=$( for _s12_fn in user_settings_scope check_sandbox check_boundary boundary_read_scope boundary_egress_block boundary_kit_hosts boundary_kit_group boundary_kit_missing boundary_summary; do
+        _s12_tx=$(_s12_extract "$_s12_fn" "$_s12_mf")
+        if [ -z "$_s12_tx" ]; then printf '%s' " <no-function:$_s12_fn>"; exit 0; fi
+        eval "$_s12_tx"
+      done
+      _s12_mode=quiet; _s12_failed=""; _s88_ccd
+      printf '%s' "$_s12_failed" ) || _s12_got="<aborted>"
+    rm -f "$_s12_mf"
+    if [ "$_s12_got" = "$3" ]; then printf '%s\n' "PASS: mutant $1 is killed (it reds exactly:$3)"; else printf '%s\n' "FAIL: mutant $1 reds '$_s12_got', wanted '$3'"; fail=1; fi
+  }
+  _s88_ccd
+  _s88_mut ccd-wc-dropped '/# MUT-CCD-WC$/s/\$c != "" and any/false and any/' ' S1088-CCD-3 S1088-CCD-4 S1088-CCD-7 S1088-CCD-9 S1088-CCD-13 S1088-CCD-14 S1088-CCD-15 S1088-CCD-16 S1088-CCD-17'
+  _s88_mut ccd-ok-never '/# MUT-CCD-OK$/s/if \[ "\$_bwc" -eq 1 \] && \[ "\$_bwpccd" -eq 1 \]; then/if false; then/' ' S1088-CCD-3 S1088-CCD-4 S1088-CCD-7 S1088-CCD-9 S1088-CCD-10 S1088-CCD-13'
+  _s88_mut ccd-exact-to-prefix '/# MUT-CCD-WC$/s/\. == \$c or \. == \$d/startswith($c) or startswith($d)/' ' S1088-CCD-6'
+  _s88_mut ccd-dir-form-dropped '/# MUT-CCD-WC$/s/ or \. == \$d//' ' S1088-CCD-4'
+  _s88_mut ccd-value-printed '/# MUT-CCD-OKTXT$/s/\$_bulabel/$_bccd/' ' S1088-CCD-3 S1088-CCD-4 S1088-CCD-7 S1088-CCD-9 S1088-CCD-10 S1088-CCD-13'
+  _s88_mut ccd-project-counted '/# MUT-CCD-SCOPE$/s/\[ "\$_bn" != project \] && //' ' S1088-CCD-11'
+  _s88_mut ccd-slash-kept '/# MUT-CCD-SLASH$/s/while \[ "\${_bccv%\/}" != "\$_bccv" \]/while false/' ' S1088-CCD-9'
+  # E1: (a) the user scope counted, (b) the Edit twin not required, (c) the carrying file not checked, (e) an empty HOME matching the equivalence.
+  _s88_mut ccd-user-scope-counted '/# MUT-CCD-USER$/s/if \[ "\$_bn" != user \]; then/if true; then/' ' S1088-CCD-10 S1088-CCD-13'
+  _s88_mut ccd-edit-twin-dropped '/# MUT-CCD-EDIT$/s/\[ "\${12}" != true \] || //' ' S1088-CCD-14 S1088-CCD-16'
+  _s88_mut ccd-carrier-unchecked '/# MUT-CCD-OK$/s/ && \[ "\$_bwpccd" -eq 1 \]//' ' S1088-CCD-15 S1088-CCD-17'
+  _s88_mut ccd-home-empty-matches '/# MUT-CCD-HOME$/s/\[ -n "\${HOME:-}" \] && //' ' S1088-CCD-16'
+  _s88_mut ccd-home-edit-twin-dropped '/# MUT-CCD-HOMEEDIT$/s/\[ "\${12}" != true \] || //' ' S1088-CCD-10'
+  _s88_mut ccd-wce-home-unguarded '/# MUT-CCD-WCE$/s/\$h != "" and //' ' S1088-CCD-16'
+  _s88_mut ccd-wce-forced-false '/# MUT-CCD-WCE$/s/\$c != "" and any/false and any/' ' S1088-CCD-3 S1088-CCD-4 S1088-CCD-7 S1088-CCD-9 S1088-CCD-10 S1088-CCD-13 S1088-CCD-15 S1088-CCD-17'
+  _s88_mut ccd-carrier-user-counted '/# MUT-CCD-CARRIER$/s/ || \[ "\$_bn" = user \]//' ' S1088-CCD-17'
   rm -rf "$_s12"
 
   # ---- the real body: does an UNDECLARED opt-out move the EXIT (and only it)? Differential: plain rc versus the same run under --boundary-advisory, so an ambient
@@ -5931,6 +6270,61 @@ EOF
     rm -rf "$_lbm"
   else
     echo "PASS: (skip) lb-i1 cells: no scripts/incept.sh beside this script"
+  fi
+  # S1088-CCD-12 (SWAS-1088): incept prints the redirected-config step by NAME for an absolute value (the command, "$CLAUDE_CONFIG_DIR" as text, the value never), a one-line note for a relative one, and nothing when unset.
+  if [ -f "$_sd/incept.sh" ]; then
+    _cci=$(CLAUDE_CONFIG_DIR=/x/ccd12-MARKERQ8Z sh "$_sd/incept.sh" __emit-ccd-step 2>&1) || _cci="<failed>"
+    case "$_cci" in
+      *MARKERQ8Z*) echo "FAIL: S1088-CCD-12 [ccd-step-absolute] the step printed the variable's value ($_cci)"; fail=1 ;;
+      *'"${CLAUDE_CONFIG_DIR:?}"'*'CDPATH= cd -- "$CLAUDE_CONFIG_DIR"'*'jq -n'*|*'jq -n'*'"${CLAUDE_CONFIG_DIR:?}"'*'CDPATH= cd -- "$CLAUDE_CONFIG_DIR"'*) echo "PASS: S1088-CCD-12 [ccd-step-absolute] an absolute value gets the command (an unset variable stops it, no CDPATH), by name, without the value" ;;
+      *) echo "FAIL: S1088-CCD-12 [ccd-step-absolute] the step is missing the command, the :? guard, the CDPATH-free cd or the variable's name ($_cci)"; fail=1 ;;
+    esac
+    # drift check (reviewer M4): a distinctive piece of the jq program is in what incept prints AND in the docs section, so the two copies cannot drift apart unseen
+    _ccp='unique | map(select(. != ""))) as $b'
+    case "$_cci" in
+      *"$_ccp"*) echo "PASS: S1088-CCD-12 [ccd-step-program] the printed step carries the program text" ;;
+      *) echo "FAIL: S1088-CCD-12 [ccd-step-program] the printed step lacks the program text '$_ccp'"; fail=1 ;;
+    esac
+    if [ -f "$_sd/../docs/operations/runtime-guards.md" ]; then
+      if grep -qF -- "$_ccp" "$_sd/../docs/operations/runtime-guards.md"; then echo "PASS: S1088-CCD-12 [ccd-step-docs-drift] the docs section carries the same program text"; else echo "FAIL: S1088-CCD-12 [ccd-step-docs-drift] the docs section lacks '$_ccp'"; fail=1; fi
+      _ccq='--arg d "${CLAUDE_CONFIG_DIR:?}" --arg r "$(CDPATH= cd -- "$CLAUDE_CONFIG_DIR" && pwd -P)"'
+      if grep -qF -- "$_ccq" "$_sd/../docs/operations/runtime-guards.md"; then echo "PASS: S1088-CCD-12 [ccd-step-docs-drift-guard] the docs command carries the :? guard and the CDPATH-free cd"; else echo "FAIL: S1088-CCD-12 [ccd-step-docs-drift-guard] the docs section lacks '$_ccq'"; fail=1; fi
+    else
+      echo "PASS: (skip) S1088-CCD-12 [ccd-step-docs-drift]: no docs/operations/runtime-guards.md beside this script"
+    fi
+    _cci=$(CLAUDE_CONFIG_DIR=cfg sh "$_sd/incept.sh" __emit-ccd-step 2>&1) || _cci="<failed>"
+    case "$_cci" in
+      *'jq -n'*|"") echo "FAIL: S1088-CCD-12 [ccd-step-relative] a relative value must get a note and no command ($_cci)"; fail=1 ;;
+      *'not an absolute path'*) echo "PASS: S1088-CCD-12 [ccd-step-relative] a relative value gets the one-line note and no command" ;;
+      *) echo "FAIL: S1088-CCD-12 [ccd-step-relative] the note is missing ($_cci)"; fail=1 ;;
+    esac
+    _cci=$(CLAUDE_CONFIG_DIR=//// sh "$_sd/incept.sh" __emit-ccd-step 2>&1) || _cci="<failed>"
+    case "$_cci" in
+      *'jq -n'*|"") echo "FAIL: S1088-CCD-12 [ccd-step-slash] a value of only slashes must get a note and no command ($_cci)"; fail=1 ;;
+      *'only slashes'*) echo "PASS: S1088-CCD-12 [ccd-step-slash] a value of only slashes gets the one-line note and no command" ;;
+      *) echo "FAIL: S1088-CCD-12 [ccd-step-slash] the note is missing ($_cci)"; fail=1 ;;
+    esac
+    _cci=$( unset CLAUDE_CONFIG_DIR; sh "$_sd/incept.sh" __emit-ccd-step 2>&1 ) || _cci="<failed>"
+    if [ -z "$_cci" ]; then echo "PASS: S1088-CCD-12 [ccd-step-unset] an unset variable prints no step"; else echo "FAIL: S1088-CCD-12 [ccd-step-unset] printed ($_cci)"; fail=1; fi
+    _ccm=$(mktemp -d); sed '/MUT-CCDSTEP/s/\[ -n "\${CLAUDE_CONFIG_DIR:-}" \]/false/' "$_sd/incept.sh" > "$_ccm/incept.sh"
+    cp "$_sd/stamp-lib.sh" "$_ccm/stamp-lib.sh"   # incept.sh sources stamp-lib.sh from its own directory (:27-29), so a lone copy would die before its seams; both ccd mutants share this dir
+    if cmp -s "$_sd/incept.sh" "$_ccm/incept.sh"; then echo "FAIL: mutant ccd-step-never did not apply"; fail=1
+    else
+      _cci=$(CLAUDE_CONFIG_DIR=/x/ccd12-MARKERQ8Z sh "$_ccm/incept.sh" __emit-ccd-step 2>&1) || _cci="<failed>"
+      if [ -z "$_cci" ]; then echo "PASS: mutant ccd-step-never is killed"; else echo "FAIL: mutant ccd-step-never survived"; fail=1; fi
+    fi
+    sed '/MUT-CCDSLASH/s/if \[ -z "\$_ccd_t" \]; then/if false; then/' "$_sd/incept.sh" > "$_ccm/incept.sh"
+    if cmp -s "$_sd/incept.sh" "$_ccm/incept.sh"; then echo "FAIL: mutant ccd-step-slash-offered did not apply"; fail=1
+    else
+      _cci=$(CLAUDE_CONFIG_DIR=//// sh "$_ccm/incept.sh" __emit-ccd-step 2>&1) || _cci="<failed>"
+      case "$_cci" in
+        *'jq -n'*) echo "PASS: mutant ccd-step-slash-offered is killed" ;;
+        *) echo "FAIL: mutant ccd-step-slash-offered survived"; fail=1 ;;
+      esac
+    fi
+    rm -rf "$_ccm"
+  else
+    echo "PASS: (skip) ccd-step cells: no scripts/incept.sh beside this script"
   fi
   _g_env=""; _g_proj="$_bnd/off.json"; _g_user=""; _g_decl=@absent
   # Owner ruling (amends D-241023-2 4(c)): the declared opt-out line is WARN, and the kit's consequence sentence is not repeated when the repo's lost= equals it.
@@ -6132,6 +6526,59 @@ EOF
   _g_env=GIT_CONFIG_GLOBAL=/dev/null
   _bnd_kill origin-env-check-deleted '/MUT-ENVSET/d' "--boundary-only --boundary-advisory" has 'GIT_CONFIG_GLOBAL is set'
   _g_env=""
+  # SWAS-1089 (D2): the UNTRUSTED FAIL keeps D-241026-2 item 1's ruled form byte for byte and then says WHY the declaration was read (the gating values, each with its act), so the person
+  # does the act that clears the FAIL, not the costlier one. The line is graded by its text; the gate itself (boundary_decl_gates) is unchanged. A set GIT_CONFIG_GLOBAL carries a sentinel
+  # value that must never print.
+  _pf89_why="the git environment is redirected (GIT_CONFIG_GLOBAL is set), so origin is not this project's"
+  _pf89_rem="unset GIT_CONFIG_GLOBAL (only its name is printed, never its value)"
+  _pf89_pre="  FAIL boundary: declaration UNTRUSTED ($_pf89_why). Remedy: $_pf89_rem"
+  _pf89_end="; once every one is cleared, this check is not needed."
+  _pf89_run() {  # <project settings> <user settings> <local settings or ""> -> _br_out: the env-redirect UNTRUSTED scenario under --boundary-only --boundary-advisory
+    _g_dir="$_og/work"; _g_decl=real; _g_home=""; _g_ci=""; _g_path=""
+    _g_proj=$1; _g_user=$2; _g_local=$3; _g_env=GIT_CONFIG_GLOBAL=SENTINEL1089
+    _bnd_run "$_self" "--boundary-only --boundary-advisory"
+  }
+  _pf89_has() {  # <id> <what> <text>: _br_out holds the text
+    case "$_br_out" in
+      *"$3"*) echo "PASS: $1: $2" ;;
+      *) echo "FAIL: $1: $2 (missing '$3'; got: $_br_out)"; fail=1 ;;
+    esac
+  }
+  _pf89_hasnt() {  # <id> <what> <text>: _br_out does not hold the text
+    case "$_br_out" in
+      *"$3"*) echo "FAIL: $1: $2 (found '$3'; got: $_br_out)"; fail=1 ;;
+      *) echo "PASS: $1: $2" ;;
+    esac
+  }
+  # PF1089-GATE: egress not enforced and nothing else gating. The ruled prefix is unchanged; the appended text names the egress clause and ends "not needed".
+  _pf89_run "$_bnd/full.json" "$_bnd/user-plain.json" ""
+  _pf89_has PF1089-GATE "the ruled prefix through Remedy is byte-identical to main's line" "$_pf89_pre"
+  _pf89_has PF1089-GATE "the appended text names the egress clause and the user-level step, and ends 'not needed'" "$_pf89_pre. It is read only because: egress is not enforced: do the user-level egress step printed below$_pf89_end"
+  _pf89_hasnt PF1089-NOVAL "the sentinel value of GIT_CONFIG_GLOBAL is not in the UNTRUSTED output" "SENTINEL1089"
+  _bnd_run "$_self" "--boundary-only"
+  if [ "$_br_rc" -eq 1 ]; then echo "PASS: PF1089-GATE: --boundary-only still exits 1 on the UNTRUSTED FAIL"; else echo "FAIL: PF1089-GATE: --boundary-only exited $_br_rc, expected 1 ($_br_out)"; fail=1; fi
+  # The mutants (a sed on a COPY, through _bnd_kill; the copy must lose the text the cell above reads): the clauses dropped from the line (reds PF1089-GATE).
+  _bnd_kill gate-clauses-dropped '/# MUT-1089-GATE$/s/.*/    :/' "--boundary-only --boundary-advisory" has 'It is read only because: egress is not enforced'
+  # PF1089-GATE-PART: write-protect OFF, egress enforced: the write-protect clause, and no egress clause.
+  _pf89_run "$_bnd/shortwrite.json" "$_bnd/user-strict.json" ""
+  _pf89_has PF1089-GATE-PART "write-protect OFF is named with its act" "write-protect is OFF: turn it on"
+  _pf89_hasnt PF1089-GATE-PART "no egress clause when egress is enforced" "egress is not enforced: do the user-level egress step printed below"
+  # PF1089-GATE-MULTI: read-deny OFF (noread.json) and egress not enforced: both clauses, in table order, and 'not needed' only after the last.
+  _pf89_run "$_bnd/noread.json" "$_bnd/user-plain.json" ""
+  _pf89_has PF1089-GATE-MULTI "both gating values are named in table order, then 'not needed'" "$_pf89_pre. It is read only because: read-deny is OFF: turn it on; egress is not enforced: do the user-level egress step printed below$_pf89_end"
+  _pf89_hasnt PF1089-GATE-MULTI "write-protect is ON here, so it is not named" "write-protect is OFF: turn it on"
+  # MULTI mutant: only the first gating value is named (reds PF1089-GATE-MULTI).
+  _bnd_kill gate-first-clause-only '/# MUT-1089-MULTI$/s/_bgc="\${_bgc:+\$_bgc; }\$1"/_bgc="${_bgc:-$1}"/' "--boundary-only --boundary-advisory" has 'turn it on; egress is not enforced: do the user-level egress step printed below'
+  # PF1089-GATE-GRANT: every protection ON, the local-bind grant ON: the grant clause, and no protection or egress clause.
+  _pf89_run "$_bnd/full.json" "$_bnd/user-strict.json" "$_bnd/lb-local.json"
+  _pf89_has PF1089-GATE-GRANT "an ON grant is told to turn off" "the local-bind grant is ON: turn the grant off"
+  _pf89_hasnt PF1089-GATE-GRANT "no protection clause when every protection is ON" "is OFF: turn it on"
+  _pf89_hasnt PF1089-GATE-GRANT "no egress clause when egress is enforced" "egress is not enforced: do the user-level egress step printed below"
+  # PF1089-INFO: nothing gating (all ON, no grant): the 'not judged' info line is byte-identical to main's, with no appended text.
+  _pf89_run "$_bnd/full.json" "$_bnd/user-strict.json" ""
+  _pf89_has PF1089-INFO "the info line is byte-identical to main's" "  info boundary: declaration UNTRUSTED ($_pf89_why); not judged (no part is off). Remedy: $_pf89_rem"
+  _pf89_hasnt PF1089-INFO "no appended 'read only because' text on the info line" "It is read only because"
+  _g_proj="$_bnd/off.json"; _g_user=""; _g_local=""; _g_env=""; _g_dir="$_og/work"; _g_decl=real
   # S8: the harness unsets the seven variables, so a CI face that exports them (selftest-hermetic) cannot turn every real-reader cell UNVERIFIED (I1)
   _g_env=""; _g_dir="$_og/work"; _g_decl=real
   _i1=$( GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0; export GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT
@@ -6294,6 +6741,12 @@ EOF
     rm -rf "$_bk"
   }
   _bnd_gain bare-trust-dropped '/MUT-BARE/s/\[ .* \] || return 1 ;;/return 1 ;;/' "--boundary-only --boundary-advisory" 'declaration UNTRUSTED'
+  # SWAS-1089, the PART mutant: the egress clause hard-coded. The copy must GAIN the egress clause where egress is enforced: with write-protect OFF (reds PF1089-GATE-PART) and with the grant ON (reds PF1089-GATE-GRANT).
+  _pf89_run "$_bnd/shortwrite.json" "$_bnd/user-strict.json" ""
+  _bnd_gain egress-clause-hardcoded-part '/# MUT-1089-PART$/s/if \[ "\$_begn" -eq 1 \]; then/if true; then/' "--boundary-only --boundary-advisory" 'egress is not enforced: do the user-level egress step printed below'
+  _pf89_run "$_bnd/full.json" "$_bnd/user-strict.json" "$_bnd/lb-local.json"
+  _bnd_gain egress-clause-hardcoded-grant '/# MUT-1089-PART$/s/if \[ "\$_begn" -eq 1 \]; then/if true; then/' "--boundary-only --boundary-advisory" 'egress is not enforced: do the user-level egress step printed below'
+  _g_proj="$_bnd/off.json"; _g_user=""; _g_local=""; _g_env=""; _g_dir="$_og/work"; _g_decl=real
   git init -q "$_og/sepwork"; git -C "$_og/sepwork" symbolic-ref HEAD refs/heads/main   # a non-bare repository whose git dir is NOT named .git: its worktrees must not be trusted
   printf 'x\n' > "$_og/sepwork/f"; git -C "$_og/sepwork" add f
   # shellcheck disable=SC2086
@@ -6787,7 +7240,7 @@ EOF
     _rt_dir=$1; _rt_fl=$2; shift 2; _re_rc=0
     mkdir -p "$_bnd/emptyhome"
     # shellcheck disable=SC2086  # $_rt_fl is a short flag list
-    _re_out=$( cd "$_rt_dir" && env -u CI -u GITHUB_ACTIONS -u CLAUDE_CONFIG_DIR -u GH_CONFIG_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM HOME="$_bnd/emptyhome" PREFLIGHT_GH_CMD=false "$@" sh "$_self" --boundary-offline $_rt_fl 2>&1 ) || _re_rc=$?
+    _re_out=$( cd "$_rt_dir" && env -u CI -u GITHUB_ACTIONS -u CLAUDE_CONFIG_DIR -u GH_CONFIG_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM -u KIT_GUARD_CORE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_EXEC_PATH -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_CONFIG_SYSTEM -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS -u SSH_ASKPASS HOME="$_bnd/emptyhome" PREFLIGHT_GH_CMD=false "$@" sh "$_self" --boundary-offline $_rt_fl 2>&1 ) || _re_rc=$?
   }
   _re_fix() {  # <names file content, or @none> -> _re_d: a fresh fixture
     _re_d=$(mktemp -d); printf 'Engineering Principles & Definition of Done\n' > "$_re_d/CLAUDE.md"
@@ -6896,6 +7349,121 @@ EOF
     _re_names GIT_CONFIG_NOSYSTEM=1 GH_CONFIG_DIR=/sentinel/g; _re_eq run-env-names "$(printf 'GH_CONFIG_DIR\nGIT_CONFIG_NOSYSTEM')" "GIT_CONFIG_NOSYSTEM rides along when a trigger is set"
   else
     echo "PASS: (skip) run-env names cells: no scripts/incept.sh beside this script"
+  fi
+
+  # SWAS-1089: the first-push info lines. A session that carries a name on the guard's 883-ENV list has its agent first push declined, so preflight says so beside the run-env leg. The lines are display
+  # only (they move no exit), name names only, print nothing when no name applies, and read the names file only through its validated copy.
+  _pf89_n() { printf '%s\n' "$_re_out" | grep -c -F 'info first-push:' || true; }
+  _pf89_names_on() {  # <name> : some `info first-push:` line of _re_out holds the name
+    printf '%s\n' "$_re_out" | grep -F 'info first-push:' | grep -q -F -- "$1"
+  }
+  # PF1089-RUNENV: a recorded GIT_CONFIG_GLOBAL (set to a sentinel in this shell, with GIT_SSH_COMMAND beside it), no origin/main tracking ref, under --boundary-advisory (so the run-env leg itself moves no exit):
+  # exactly one line from the names file, naming it; the exit equals the exit of the same run with no names file; and no value of either variable prints.
+  _re_fix @none
+  _re_run "$_re_d" "--boundary-advisory" GIT_CONFIG_GLOBAL=SENTINEL1089 GIT_SSH_COMMAND=SENTINEL1089; _pf89_base=$_re_rc
+  rm -rf "$_re_d"
+  _re_fix GIT_CONFIG_GLOBAL
+  _re_run "$_re_d" "--boundary-advisory" GIT_CONFIG_GLOBAL=SENTINEL1089 GIT_SSH_COMMAND=SENTINEL1089
+  _pf89_nf=$(printf '%s\n' "$_re_out" | grep -F 'info first-push:' | grep -c -F 'recorded at inception' || true)
+  if [ "$_pf89_nf" -eq 1 ] && _pf89_names_on GIT_CONFIG_GLOBAL; then echo "PASS: PF1089-RUNENV: one info first-push line from the names file names the recorded GIT_CONFIG_GLOBAL"; else echo "FAIL: PF1089-RUNENV: expected exactly one 'info first-push:' line from the names file naming GIT_CONFIG_GLOBAL (got $_pf89_nf): $_re_out"; fail=1; fi
+  if [ "$_re_rc" -eq "$_pf89_base" ]; then echo "PASS: PF1089-RUNENV: the line moves no exit (exit $_re_rc, the same as with no names file)"; else echo "FAIL: PF1089-RUNENV: the exit moved ($_re_rc against $_pf89_base)"; fail=1; fi
+  _re_hasnt PF1089-NOVAL "SENTINEL1089" "no variable's value is in the first-push output (names file, with the variables set)"
+  rm -rf "$_re_d"
+  # PF1089-RUNENV counters (the _rm_cell shape): one subshell calls check_run_env and then first_push_info in the fixture and prints miss, rec, bfail, bunv, bwarn and RUNENV_FAILED after each; they are the same,
+  # and the function did print (so the equality is not vacuous).
+  _pf89_cnt() {  # <fixture dir> -> "<counters after check_run_env>|<counters after first_push_info>|<1 iff first_push_info printed>"
+    ( unset CLAUDE_CONFIG_DIR GH_CONFIG_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM KIT_GUARD_CORE GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_EXEC_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_SYSTEM GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS
+      miss=0; rec=0; bfail=0; bunv=0; bwarn=0; RUNENV_FAILED=0; BOUNDARY_ADVISORY=0
+      cd "$1" || exit 1
+      check_run_env >/dev/null
+      _fc_b="$miss $rec $bfail $bunv $bwarn $RUNENV_FAILED"
+      _fc_o=$(mktemp)
+      first_push_info > "$_fc_o"
+      _fc_a="$miss $rec $bfail $bunv $bwarn $RUNENV_FAILED"
+      _fc_p=0; [ ! -s "$_fc_o" ] || _fc_p=1
+      rm -f "$_fc_o"
+      printf '%s|%s|%s' "$_fc_b" "$_fc_a" "$_fc_p" )
+  }
+  _re_fix GIT_CONFIG_GLOBAL
+  _pf89_c=$(_pf89_cnt "$_re_d") || _pf89_c="<aborted>"
+  rm -rf "$_re_d"
+  _pf89_cb=${_pf89_c%%|*}; _pf89_ca=${_pf89_c#*|}; _pf89_ca=${_pf89_ca%%|*}; _pf89_cp=${_pf89_c##*|}
+  if [ "$_pf89_cp" = 1 ] && [ "$_pf89_cb" = "$_pf89_ca" ]; then echo "PASS: PF1089-RUNENV: first_push_info printed and moved none of miss, rec, bfail, bunv, bwarn, RUNENV_FAILED ($_pf89_cb)"; else echo "FAIL: PF1089-RUNENV: counters before '$_pf89_cb', after '$_pf89_ca', printed '$_pf89_cp' (raw: $_pf89_c)"; fail=1; fi
+  # The mutants of this family run a sed on a COPY of this script (_pr_mut), through the same real-body route (_re_run with _self swapped for the copy); none is applied in place. A mutant that does not apply, does
+  # not parse, or whose unmutated twin does not read the expected presence of an `info first-push:` line first (a vacuous route) is a FAIL.
+  _pf89_mkill() {  # <name> <sed expr> <cell id> <names-file content or @none> <flags> <info line present in the original: 1|0> [NAME=value ...]
+    _mk_n=$1; _mk_e=$2; _mk_i=$3; _mk_f=$4; _mk_fl=$5; _mk_o=$6; shift 6
+    _re_fix "$_mk_f"; _re_run "$_re_d" "$_mk_fl" "$@"
+    case "$_re_out" in *"info first-push:"*) _mk_h=1 ;; *) _mk_h=0 ;; esac
+    if [ "$_mk_h" -ne "$_mk_o" ]; then echo "FAIL: mutant $_mk_n is vacuous (the unmutated script reads $_mk_h for $_mk_i, expected $_mk_o)"; fail=1; rm -rf "$_re_d"; return 0; fi
+    if _pr_mut "$_mk_n" "$_mk_e"; then
+      _mk_sv=$_self; _self=$_pr_mp
+      _re_run "$_re_d" "$_mk_fl" "$@"
+      _self=$_mk_sv
+      case "$_re_out" in *"info first-push:"*) _mk_h=1 ;; *) _mk_h=0 ;; esac
+      if [ "$_mk_h" -eq "$_mk_o" ]; then echo "FAIL: mutant $_mk_n survived ($_mk_i did not red)"; fail=1; else echo "PASS: mutant $_mk_n is killed (it reds $_mk_i)"; fi
+    fi
+    rm -rf "$_re_d"
+  }
+  _pf89_mkill MUT-1089-INFO '/# MUT-1089-INFO$/s/.*/    :/' PF1089-RUNENV GIT_CONFIG_GLOBAL --boundary-advisory 1
+  # PF1089-AFTERPUSH: the same, with refs/remotes/origin/main present (the first push is done): no line.
+  # Every git act on the fixture runs with the git redirect and config-injection names removed (security M1): an ambient GIT_DIR or GIT_CONFIG_* must not send the add, commit or update-ref anywhere else, and the
+  # git directory git reports is checked to be the fixture's own before anything is written.
+  _pf89_gu() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT git "$@"; }
+  _re_fix GIT_CONFIG_GLOBAL
+  _pf89_phys=$(CDPATH='' cd -P "$_re_d" 2>/dev/null && pwd -P) || _pf89_phys=""
+  _pf89_gd=$(_pf89_gu -C "$_re_d" rev-parse --absolute-git-dir 2>/dev/null) || _pf89_gd=""
+  if [ -z "$_pf89_phys" ] || [ "$_pf89_gd" != "$_pf89_phys/.git" ]; then
+    echo "FAIL: PF1089-AFTERPUSH: the fixture's git directory is '$_pf89_gd', not '$_pf89_phys/.git', so nothing was written and the cell proves nothing"; fail=1
+  else
+    _pf89_gu -C "$_re_d" add CLAUDE.md >/dev/null 2>&1 || true
+    _pf89_gu -C "$_re_d" -c user.name=kit -c user.email=kit@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m base >/dev/null 2>&1 || true
+    _pf89_gu -C "$_re_d" update-ref refs/remotes/origin/main HEAD >/dev/null 2>&1 || true
+    if _pf89_gu -C "$_re_d" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      _re_run "$_re_d" "--boundary-advisory"
+      if [ "$(_pf89_n)" -eq 0 ]; then echo "PASS: PF1089-AFTERPUSH: no info first-push line once refs/remotes/origin/main exists"; else echo "FAIL: PF1089-AFTERPUSH: a first-push line printed after the first push: $_re_out"; fail=1; fi
+    else
+      echo "FAIL: PF1089-AFTERPUSH: the fixture could not be given a refs/remotes/origin/main, so the cell proves nothing"; fail=1
+    fi
+  fi
+  rm -rf "$_re_d"
+  # PF1089-RUNENV-MALFORMED: a malformed names file (a valid listed name plus an unknown one) gives no first-push line, and the run-env FAIL is main's. Every one of the 14 names is unset in the run.
+  _re_fix "$(printf 'GIT_CONFIG_GLOBAL\nGH_TOKEN')"
+  _re_run "$_re_d" "" CLAUDE_CONFIG_DIR=/sentinel/c GH_CONFIG_DIR=/sentinel/g
+  if [ "$(_pf89_n)" -eq 0 ]; then echo "PASS: PF1089-RUNENV-MALFORMED: a malformed names file gives no info first-push line"; else echo "FAIL: PF1089-RUNENV-MALFORMED: a first-push line read a malformed file: $_re_out"; fail=1; fi
+  _re_has PF1089-RUNENV-MALFORMED "  FAIL run-env: .kit-run/run-env.names is malformed (an unknown name), so the run environment cannot be checked." "the run-env FAIL for the malformed file is main's"
+  rm -rf "$_re_d"
+  _pf89_mkill MUT-1089-RAWREAD '/# MUT-1089-RAWREAD/s/\[ -z "\$_rev_why" \]/true/' PF1089-RUNENV-MALFORMED "$(printf 'GIT_CONFIG_GLOBAL\nGH_TOKEN')" "" 0
+  # PF1089-SHELL: no names file, GIT_SSH_COMMAND set in this shell: one line names it, and the value never prints.
+  _re_fix @none
+  _re_run "$_re_d" "" GIT_SSH_COMMAND=SENTINEL1089
+  if _pf89_names_on GIT_SSH_COMMAND; then echo "PASS: PF1089-SHELL: an info first-push line names GIT_SSH_COMMAND, set in this shell"; else echo "FAIL: PF1089-SHELL: no 'info first-push:' line names GIT_SSH_COMMAND: $_re_out"; fail=1; fi
+  _re_hasnt PF1089-NOVAL "SENTINEL1089" "no variable's value is in the first-push output (shell)"
+  rm -rf "$_re_d"
+  # PF1089-PARITY: preflight's own copy of the 14 names is exactly the guard's 883-ENV list, as sets. Both are read as TEXT. The guard's line is the one line carrying the 883-ENV marker and ${NAME+x} tests; ours is
+  # the one line carrying the parity marker (its name is built from two pieces here, so this cell's own text never matches itself), which holds the names as one double-quoted, space-separated word list.
+  _pf89_mk='MUT-1089-'"PARITY"
+  _pf89_parity() {  # <preflight script> -> rc 0 iff its parity-marker line holds exactly the guard's 14 names, as sets; the reason on stdout otherwise
+    _pf89_g="$_sd/../.claude/hooks/guard-core.sh"; _pf89_mk='MUT-1089-'"PARITY"
+    if [ -f "$_pf89_g" ]; then _pf89_gl=$(grep -F '883-ENV' "$_pf89_g" | grep -F '+x}' || true); else _pf89_gl=""; fi
+    _pf89_il=$(grep -F "# $_pf89_mk" "$1" || true)
+    _pf89_gn=$(printf '%s\n' "$_pf89_gl" | awk 'NF { n++ } END { print n + 0 }')
+    _pf89_in=$(printf '%s\n' "$_pf89_il" | awk 'NF { n++ } END { print n + 0 }')
+    if [ "$_pf89_gn" -ne 1 ]; then
+      echo "the guard's 883-ENV line is not exactly one line ($_pf89_gn found), so there is nothing to hold preflight's list to"; return 1
+    elif [ "$_pf89_in" -ne 1 ]; then
+      echo "preflight carries no single parity-marker line holding its copy of the 14 names ($_pf89_in found)"; return 1
+    fi
+    _pf89_gs=$(printf '%s\n' "$_pf89_gl" | grep -o '{[A-Z_]*+x}' | tr -d '{}+x' | LC_ALL=C sort -u)
+    _pf89_is=$(printf '%s\n' "$_pf89_il" | sed 's/^[^"]*"\([^"]*\)".*$/\1/' | tr ' ' '\n' | awk 'NF' | LC_ALL=C sort -u)
+    _pf89_gc=$(printf '%s\n' "$_pf89_gs" | awk 'NF { n++ } END { print n + 0 }')
+    if [ "$_pf89_gc" -eq 14 ] && [ "$_pf89_gs" = "$_pf89_is" ]; then return 0; fi
+    echo "preflight's list differs from the guard's (guard $_pf89_gc names; guard '$(printf '%s' "$_pf89_gs" | tr '\n' ' ')' preflight '$(printf '%s' "$_pf89_is" | tr '\n' ' ')')"; return 1
+  }
+  if _pf89_pwhy=$(_pf89_parity "$_self"); then echo "PASS: PF1089-PARITY: preflight's 14 names are exactly the guard's 883-ENV list, as sets"; else echo "FAIL: PF1089-PARITY: $_pf89_pwhy"; fail=1; fi
+  # The parity mutant: one name removed from preflight's copy (a sed on a copy) must red the cell above. Its sed address is built from the marker name held in _pf89_mk, so this file carries the marker only once.
+  if _pr_mut MUT-1089-PARITY "/# $_pf89_mk\$/s/ GIT_SSH / /"; then
+    if _pf89_pwhy=$(_pf89_parity "$_pr_mp"); then echo "FAIL: mutant MUT-1089-PARITY survived (PF1089-PARITY did not red)"; fail=1; else echo "PASS: mutant MUT-1089-PARITY is killed (it reds PF1089-PARITY)"; fi
   fi
 
   # ---- security triage at d0a955ac: exactly one document, a regular file, and a banner on seam runs.
@@ -7469,10 +8037,221 @@ x"; mkdir -p "$_gp_bad"; printf 'ref: refs/heads/main\n' > "$_gp_bad/HEAD"
   rm -rf "$_gk"
   rm -rf "$_gp_t"
 
+  # ---- SWAS-1042 (check_hooks_lag, reached only through `--hooks-lag-only [--against <commit>]`): cells P1-P22 (P10-P10d, P14, P15 unused: the ids are stable across design revisions).
+  # Every cell runs the mode in a throwaway fixture checkout (a tracking ref stands in for origin; no server, no network). "Silent" means empty stdout and exit 0. Each mutant is a sed cut of a
+  # COPY of this script, addressed by its `# MUT-HL...` tag; a mutant whose tag is missing reads "did not apply" and fails.
+  _hlt_t=$(mktemp -d); _hlt_sc=""; _hlt_x=""; _hlt_pp=""; _hlt_o=""; _hlt_rc=0
+  _hlt_g() { env -i PATH="$PATH" HOME="$_hlt_t" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c user.name=k -c user.email=k@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main "$@"; }
+  _hlt_q() { _hlt_g "$@" >/dev/null 2>&1 || :; }
+  _hlt_commits() {  # <dir> <file> <count>: <count> commits that each rewrite <file>
+    _hlt_i=0
+    while [ "$_hlt_i" -lt "$3" ]; do
+      _hlt_i=$((_hlt_i + 1)); mkdir -p "$(dirname -- "$1/$2")"; printf 'c%s\n' "$_hlt_i" > "$1/$2"
+      _hlt_q -C "$1" add -A; _hlt_q -C "$1" commit -q -m "c$_hlt_i $2"
+    done
+  }
+  _hlt_fx() {  # <name> <guard commits> <pre-push commits> <other commits> [noguard]: a checkout on main at its base; origin/main (a tracking ref) is that many commits ahead; sets _hlt_d, _hlt_root
+    _hlt_d="$_hlt_t/$1"; rm -rf "$_hlt_d"; mkdir -p "$_hlt_d/hooks"
+    _hlt_q -C "$_hlt_d" init -q .
+    printf 'p0\n' > "$_hlt_d/hooks/pre-push"; printf 'o0\n' > "$_hlt_d/other"
+    if [ "${5:-}" != noguard ]; then mkdir -p "$_hlt_d/.claude/hooks"; printf 'g0\n' > "$_hlt_d/.claude/hooks/g"; fi
+    _hlt_q -C "$_hlt_d" add -A; _hlt_q -C "$_hlt_d" commit -q -m base
+    _hlt_base=$(_hlt_g -C "$_hlt_d" rev-parse HEAD)
+    _hlt_q -C "$_hlt_d" remote add origin "$_hlt_t/$1-origin.git"
+    _hlt_commits "$_hlt_d" .claude/hooks/g "$2"; _hlt_commits "$_hlt_d" hooks/pre-push "$3"; _hlt_commits "$_hlt_d" other "$4"
+    _hlt_q -C "$_hlt_d" update-ref refs/remotes/origin/main HEAD
+    _hlt_q -C "$_hlt_d" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    _hlt_q -C "$_hlt_d" reset -q --hard "$_hlt_base"
+    _hlt_root=$(cd "$_hlt_d" && pwd -P)
+  }
+  _hlt_run() {  # <dir> <args...> -> _hlt_o (stdout only), _hlt_rc. Script: ${_hlt_sc} or this one; an env word in _hlt_x; a PATH prefix in _hlt_pp
+    _hlt_dir=$1; shift; _hlt_rc=0
+    # shellcheck disable=SC2086  # _hlt_x is one NAME=value word
+    _hlt_o=$( cd "$_hlt_dir" && env -i PATH="${_hlt_pp:+$_hlt_pp:}$PATH" HOME="$_hlt_t" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null ${_hlt_x:-KIT_UNUSED=1} sh "${_hlt_sc:-$_self}" "$@" 2>/dev/null ) || _hlt_rc=$?
+  }
+  _hlt_ok() {  # <id> <message> <0 holds | 1 fails>
+    if [ "$3" -eq 0 ]; then echo "PASS: hooks-lag [$1] $2"; else echo "FAIL: hooks-lag [$1] $2 (rc $_hlt_rc, stdout: $_hlt_o)"; fail=1; fi
+  }
+  _hlt_eq() {  # <id> <message> <the exact stdout>: that stdout and exit 0
+    _hlt_v=1; if [ "$_hlt_o" = "$3" ] && [ "$_hlt_rc" -eq 0 ]; then _hlt_v=0; fi; _hlt_ok "$1" "$2" "$_hlt_v"
+  }
+  _hlt_has() {  # <id> <message> <needle>: stdout holds it, exit 0
+    _hlt_v=1
+    case "$_hlt_o" in
+      *"$3"*) if [ "$_hlt_rc" -eq 0 ]; then _hlt_v=0; fi ;;
+    esac
+    _hlt_ok "$1" "$2" "$_hlt_v"
+  }
+  _hlt_no() {  # <id> <message> <needle>: stdout lacks it, exit 0
+    _hlt_v=0
+    case "$_hlt_o" in
+      *"$3"*) _hlt_v=1 ;;
+    esac
+    if [ "$_hlt_rc" -ne 0 ]; then _hlt_v=1; fi
+    _hlt_ok "$1" "$2" "$_hlt_v"
+  }
+  _hlt_silent() {  # <id> <message>: empty stdout and exit 0
+    _hlt_v=1; if [ -z "$_hlt_o" ] && [ "$_hlt_rc" -eq 0 ]; then _hlt_v=0; fi; _hlt_ok "$1" "$2" "$_hlt_v"
+  }
+  _hlt_kill() {  # <name> <sed expr> <dir> <needle> <lost|appears|rc2> <args...>: the mutated copy, run in <dir>, must lose (or gain) the needle, or exit other than 2
+    _hk_n=$1; _hk_e=$2; _hk_dir=$3; _hk_nd=$4; _hk_w=$5; shift 5
+    _hk_m=$(mktemp -d); sed "$_hk_e" "$_self" > "$_hk_m/preflight.sh"
+    if cmp -s "$_self" "$_hk_m/preflight.sh"; then
+      echo "FAIL: mutant $_hk_n did not apply (the sed expression matched nothing)"; fail=1
+    elif ! sh -n "$_hk_m/preflight.sh" 2>/dev/null; then
+      echo "FAIL: mutant $_hk_n does not parse"; fail=1
+    else
+      _hlt_sc="$_hk_m/preflight.sh"; _hlt_run "$_hk_dir" "$@"; _hlt_sc=""
+      _hk_hit=0
+      case "$_hlt_o" in
+        *"$_hk_nd"*) _hk_hit=1 ;;
+      esac
+      _hk_dead=1
+      if [ "$_hk_w" = lost ] && [ "$_hk_hit" -eq 0 ]; then _hk_dead=0; fi
+      if [ "$_hk_w" = appears ] && [ "$_hk_hit" -eq 1 ]; then _hk_dead=0; fi
+      if [ "$_hk_w" = rc2 ] && [ "$_hlt_rc" -ne 2 ]; then _hk_dead=0; fi
+      if [ "$_hk_dead" -eq 0 ]; then echo "PASS: mutant $_hk_n is killed"; else echo "FAIL: mutant $_hk_n survived (rc $_hlt_rc, stdout: $_hlt_o)"; fail=1; fi
+    fi
+    rm -rf "$_hk_m"
+  }
+  _hlt_want() {  # <N> <basis> <root> [suffix]: the lag line, whole
+    printf '%s' "  warn hooks: the live guard lags origin/main by $1 commit(s) that touch .claude/hooks or hooks/pre-push ($2). Fix: git pull --ff-only in $3 (a control-plane update: who may run it, and how under the sandbox, is in docs/operations/runtime-guards.md)${4:-}"
+  }
+  _hlt_stub() {  # <stub dir> <log file>: a git on PATH that logs "<GIT_NO_LAZY_FETCH>|<arguments>" and runs the real git
+    mkdir -p "$1"; _hlt_real=$(command -v git)
+    printf '#!/bin/sh\nprintf "%%s|%%s\\n" "${GIT_NO_LAZY_FETCH:-unset}" "$*" >> "%s"\nexec "%s" "$@"\n' "$2" "$_hlt_real" > "$1/git"; chmod 755 "$1/git"
+  }
+  _hlt_p20_ok() {  # <log>: 0 iff non-empty, every call carried GIT_NO_LAZY_FETCH=1, and every call but a bare rev-parse starts with --no-pager
+    [ -s "$1" ] && awk -F'|' '$1 != "1" { bad = 1 } { split($2, a, " "); if (a[1] != "rev-parse" && a[1] != "--no-pager") bad = 1 } END { exit bad }' "$1"
+  }
+  _hlt_sfx=' hooks/pre-push changed too, and git runs the copy in .git/hooks/pre-push, so after the pull it must be re-copied there (who may, and how: docs/operations/runtime-guards.md).'
+  _hlt_fetch="relative to your last git fetch"
+  # P1, P2, P4, P3: equal trees are silent; two guard commits behind (plus three others) name N = 2, the root, the basis and the fix, no suffix; the exit stays 0; only hooks/pre-push behind adds the re-install suffix
+  _hlt_fx p1 0 0 0; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_silent P1 "hookslag-equal: equal trees print nothing and exit 0"
+  _hlt_fx p2 2 0 3; _hlt_run "$_hlt_d" --hooks-lag-only; _hlt_p2d=$_hlt_d
+  _hlt_eq P2 "hookslag-claude-behind: .claude/hooks behind by 2 guard commits (plus 3 others) reads N=2 with the basis, the root and the fix, and no suffix" "$(_hlt_want 2 "$_hlt_fetch" "$_hlt_root")"
+  _hlt_has P4 "hookslag-exit-unmoved: a lag run exits 0 and prints its line" "  warn hooks: "
+  _hlt_fx p3 0 1 0; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_eq P3 "hookslag-prepush-behind: only hooks/pre-push behind by 1, core.hooksPath unset, ends with the re-install suffix" "$(_hlt_want 1 "$_hlt_fetch" "$_hlt_root" "$_hlt_sfx")"
+  _hlt_p3d=$_hlt_d
+  _hlt_q -C "$_hlt_p3d" config core.hooksPath hooks; _hlt_run "$_hlt_p3d" --hooks-lag-only
+  _hlt_eq P3b "hookslag-prepush-hookspath: core.hooksPath = the tracked hooks/: the lag line, no re-install suffix" "$(_hlt_want 1 "$_hlt_fetch" "$_hlt_root")"
+  _hlt_q -C "$_hlt_p3d" config core.hooksPath .husky; _hlt_run "$_hlt_p3d" --hooks-lag-only
+  _hlt_eq P3c "hookslag-prepush-foreign-hookspath: core.hooksPath = a foreign directory: the lag line, no re-install suffix" "$(_hlt_want 1 "$_hlt_fetch" "$_hlt_root")"
+  _hlt_q -C "$_hlt_p3d" config core.hooksPath .git/hooks; _hlt_run "$_hlt_p3d" --hooks-lag-only
+  _hlt_eq P3d "hookslag-prepush-noop-hookspath: core.hooksPath = the no-op .git/hooks: the lag line WITH the re-install suffix" "$(_hlt_want 1 "$_hlt_fetch" "$_hlt_root" "$_hlt_sfx")"
+  # P5, P6, P7, P16, P17: silence on a feature branch, with no tracking ref, with no guard at HEAD (while the target holds guard commits), on a detached HEAD, with no origin remote
+  _hlt_fx p5 1 0 0; _hlt_p5d=$_hlt_d; _hlt_q -C "$_hlt_p5d" checkout -q -b feat; _hlt_run "$_hlt_p5d" --hooks-lag-only
+  _hlt_silent P5 "hookslag-feature-branch-silent: HEAD on a feature branch with a lagging guard is silent"
+  _hlt_fx p6 1 0 0; _hlt_q -C "$_hlt_d" symbolic-ref --delete refs/remotes/origin/HEAD; _hlt_q -C "$_hlt_d" update-ref -d refs/remotes/origin/main; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_silent P6 "hookslag-no-origin-silent: no origin/<default> ref is silent"
+  _hlt_fx p7 1 0 0 noguard; _hlt_p7d=$_hlt_d; _hlt_run "$_hlt_p7d" --hooks-lag-only
+  _hlt_silent P7 "hookslag-no-guard-silent: HEAD without .claude/hooks is silent although the tracking ref's tip holds guard commits"
+  _hlt_fx p16 1 0 0; _hlt_q -C "$_hlt_d" checkout -q --detach; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_silent P16 "hookslag-detached-exit: a detached HEAD is silent and exits 0"
+  _hlt_fx p17 1 0 0; _hlt_q -C "$_hlt_d" remote remove origin; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_silent P17 "hookslag-no-remote-exit: no origin remote at all is silent and exits 0"
+  # P8, P8b: a root holding a control byte, or a ';', says "in this checkout's root" and prints no path
+  _hlt_fx "p8$(printf '\001')x" 1 0 0; _hlt_p8d=$_hlt_d; _hlt_run "$_hlt_p8d" --hooks-lag-only
+  _hlt_has P8 "hookslag-hostile-root: a root holding a control byte still gets the lag line, naming no path" "Fix: git pull --ff-only in this checkout's root ("
+  _hlt_no P8b0 "hookslag-hostile-root: and the control byte never reaches the output" "$(printf '\001')"
+  _hlt_fx 'p8c;x' 1 0 0; _hlt_p8cd=$_hlt_d; _hlt_run "$_hlt_p8cd" --hooks-lag-only
+  _hlt_has P8b "hookslag-semicolon-root: a root holding ';' gets the lag line naming no path" "Fix: git pull --ff-only in this checkout's root ("
+  _hlt_fx "p8d$(printf '\342\200\256')x" 1 0 0; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_has P8d "hookslag-bidi-root: a root holding U+202E (a bidi override) gets the lag line naming no path" "Fix: git pull --ff-only in this checkout's root ("
+  _hlt_no P8d0 "hookslag-bidi-root: and the override bytes never reach the output" "$(printf '\342\200\256')"
+  # P9: a bad --against, or --against without the mode, is a usage error (exit 2) before any git call
+  _hlt_stub "$_hlt_t/p9stub" "$_hlt_t/p9log"; _hlt_fx p9 1 0 0; _hlt_pp="$_hlt_t/p9stub"
+  for _hlt_a in '--hooks-lag-only --against zz' '--hooks-lag-only --against 0123456789abcdef0123456789abcdef0123456' '--hooks-lag-only --against 0123456789ABCDEF0123456789ABCDEF01234567' '--against 0123456789abcdef0123456789abcdef01234567'; do
+    rm -f "$_hlt_t/p9log"
+    # shellcheck disable=SC2086  # the case's own words
+    _hlt_run "$_hlt_d" $_hlt_a
+    _hlt_v=1; if [ "$_hlt_rc" -eq 2 ] && [ ! -e "$_hlt_t/p9log" ]; then _hlt_v=0; fi
+    _hlt_ok P9 "hookslag-against-refused: '$_hlt_a' exits 2 and records no git call" "$_hlt_v"
+  done
+  _hlt_pp=""
+  # P11, P11b: --against compares with the given tip and says so; a well-formed id absent from the repository is silent
+  _hlt_fx p11 1 0 0; _hlt_p11tip=$(_hlt_g -C "$_hlt_d" rev-parse refs/remotes/origin/main); _hlt_q -C "$_hlt_d" update-ref refs/remotes/origin/main HEAD; _hlt_p11d=$_hlt_d
+  _hlt_run "$_hlt_p11d" --hooks-lag-only --against "$_hlt_p11tip"
+  _hlt_eq P11 "hookslag-against-honoured: a stale tracking ref (= HEAD) and --against origin's tip: N=1, basis 'after this land'" "$(_hlt_want 1 "relative to origin's tip after this land" "$_hlt_root")"
+  _hlt_run "$_hlt_p11d" --hooks-lag-only --against 0123456789abcdef0123456789abcdef01234567
+  _hlt_silent P11b "hookslag-against-absent: a well-formed id that is not in the repository is silent"
+  # P12: diverged (behind 1 on the guard, 2 local commits ahead) names both numbers and never offers git pull --ff-only
+  _hlt_fx p12 1 0 0; _hlt_commits "$_hlt_d" other 2; _hlt_run "$_hlt_d" --hooks-lag-only; _hlt_p12d=$_hlt_d
+  _hlt_eq P12 "hookslag-diverged: behind 1, ahead 2: the diverged line, which says git pull --ff-only would refuse" "  warn hooks: the live guard lags origin/main by 1 commit(s) that touch .claude/hooks or hooks/pre-push ($_hlt_fetch), and main here holds 2 commit(s) origin lacks, so git pull --ff-only would refuse. Reconcile main in $_hlt_root by hand first (a control-plane update: who may run it, and how under the sandbox, is in docs/operations/runtime-guards.md)"
+  # P13: a linked worktree on the default branch is never judged
+  _hlt_fx p13 1 0 0; _hlt_p13d=$_hlt_d; _hlt_q -C "$_hlt_p13d" checkout -q -b elsewhere; _hlt_q -C "$_hlt_p13d" worktree add -q "$_hlt_t/p13wt" main
+  _hlt_run "$_hlt_t/p13wt" --hooks-lag-only
+  _hlt_silent P13 "hookslag-not-own-root-silent: a linked worktree on main with a lagging guard is silent"
+  # P18, P19: no origin/HEAD, or one naming a branch outside [A-Za-z0-9._/-], falls back to main
+  _hlt_fx p18 1 0 0; _hlt_q -C "$_hlt_d" symbolic-ref --delete refs/remotes/origin/HEAD; _hlt_run "$_hlt_d" --hooks-lag-only
+  _hlt_has P18 "hookslag-no-origin-head: no refs/remotes/origin/HEAD falls back to origin/main and the line names it" "lags origin/main by 1 commit(s)"
+  _hlt_fx p19 1 0 0; _hlt_p19d=$_hlt_d; _hlt_q -C "$_hlt_p19d" symbolic-ref refs/remotes/origin/HEAD 'refs/remotes/origin/m;x'; _hlt_run "$_hlt_p19d" --hooks-lag-only
+  _hlt_has P19 "hookslag-branch-charset: an origin/HEAD naming a branch with a byte outside the charset falls back to origin/main" "lags origin/main by 1 commit(s)"
+  # P20: every git call the mode makes (the helpers' included) carries GIT_NO_LAZY_FETCH=1, and every call but a bare rev-parse starts with --no-pager
+  _hlt_fx p20 1 0 0; _hlt_p20d=$_hlt_d; _hlt_stub "$_hlt_t/p20stub" "$_hlt_t/p20log"; rm -f "$_hlt_t/p20log"; _hlt_pp="$_hlt_t/p20stub"; _hlt_run "$_hlt_p20d" --hooks-lag-only; _hlt_pp=""
+  _hlt_v=1; if _hlt_p20_ok "$_hlt_t/p20log"; then _hlt_v=0; fi
+  _hlt_ok P20 "hookslag-no-lazy-fetch: a lagging fixture's recorded git calls all carry GIT_NO_LAZY_FETCH=1 and (but a bare rev-parse) start with --no-pager" "$_hlt_v"
+  # P21: HEAD ahead of the tracking ref on the guard paths, nothing behind: silent
+  _hlt_fx p21 0 0 0; _hlt_commits "$_hlt_d" .claude/hooks/g 1; _hlt_run "$_hlt_d" --hooks-lag-only; _hlt_p21d=$_hlt_d
+  _hlt_silent P21 "hookslag-ahead-silent: HEAD ahead of the tracking ref on the guard paths is silent"
+  # P22: a partial clone on git before 2.44 (or an unreadable version) is silent; 2.44 reports. Only --selftest-e2e sets the version seam for a mode run
+  _hlt_fx p22 1 0 0; _hlt_p22d=$_hlt_d; _hlt_q -C "$_hlt_p22d" config extensions.partialClone origin
+  printf '#!/bin/sh\necho "git version 2.43.0"\n' > "$_hlt_t/v243"; printf '#!/bin/sh\necho "git version 2.44.0"\n' > "$_hlt_t/v244"; printf '#!/bin/sh\necho "garbage"\n' > "$_hlt_t/vbad"
+  chmod 755 "$_hlt_t/v243" "$_hlt_t/v244" "$_hlt_t/vbad"
+  _hlt_x="PREFLIGHT_GIT_VERSION_CMD=$_hlt_t/v243"; _hlt_run "$_hlt_p22d" --selftest-e2e --hooks-lag-only
+  _hlt_no P22 "hookslag-old-git-partial: git 2.43 in a partial clone: no lag line, exit 0" "  warn hooks:"
+  _hlt_x="PREFLIGHT_GIT_VERSION_CMD=$_hlt_t/vbad"; _hlt_run "$_hlt_p22d" --selftest-e2e --hooks-lag-only
+  _hlt_no P22b "hookslag-old-git-partial: an unparseable version in a partial clone counts as old: no lag line, exit 0" "  warn hooks:"
+  _hlt_x="PREFLIGHT_GIT_VERSION_CMD=$_hlt_t/v244"; _hlt_run "$_hlt_p22d" --selftest-e2e --hooks-lag-only
+  _hlt_has P22c "hookslag-old-git-partial: git 2.44 in the same partial clone reports the lag" "  warn hooks: the live guard lags origin/main by 1 commit(s)"
+  _hlt_fx p22p 1 0 0; _hlt_p22pd=$_hlt_d; _hlt_q -C "$_hlt_p22pd" config remote.origin.promisor true
+  _hlt_x="PREFLIGHT_GIT_VERSION_CMD=$_hlt_t/v243"; _hlt_run "$_hlt_p22pd" --selftest-e2e --hooks-lag-only
+  _hlt_no P22d "hookslag-old-git-partial: git 2.43 with only remote.origin.promisor=true (no extensions.partialClone): no lag line, exit 0" "  warn hooks:"
+  _hlt_x=""
+  # mutants: each cut must change what its named cell asserts
+  # The contract for the build: each tag is the LAST thing on its own line (`# MUT-HL...` and nothing after it), one tag per line; the sed expressions below name the shape each tagged line takes.
+  _hlt_kill MUT-HLCMP '/# MUT-HLCMP$/s/^.*$/  _hl_rc=0/' "$_hlt_p2d" "  warn hooks: " lost --hooks-lag-only
+  _hlt_kill MUT-HLPATHS '/# MUT-HLPATHS$/s/ -- \.claude\/hooks hooks\/pre-push//' "$_hlt_p2d" "by 2 commit(s)" lost --hooks-lag-only
+  _hlt_kill MUT-HLBRANCH '/# MUT-HLBRANCH$/s/^.*$/  :/' "$_hlt_p5d" "lags origin/main" appears --hooks-lag-only
+  _hlt_kill MUT-HLOWN '/# MUT-HLOWN$/s/^.*$/  :/' "$_hlt_t/p13wt" "lags origin/main" appears --hooks-lag-only
+  _hlt_kill MUT-HLAGAINST '/# MUT-HLAGAINST$/s/^.*$/  if false; then   # MUT-HLAGAINST/' "$_hlt_p11d" "after this land" lost --hooks-lag-only --against "$_hlt_p11tip"
+  _hlt_kill MUT-HLDIVERGE '/# MUT-HLDIVERGE$/s/^.*$/  if false; then   # MUT-HLDIVERGE/' "$_hlt_p12d" "would refuse" lost --hooks-lag-only
+  _hlt_kill MUT-HLHEX '/# MUT-HLHEX$/s/^.*$/  :/' "$_hlt_p2d" "" rc2 --hooks-lag-only --against zz
+  _hlt_kill MUT-HLGUARD '/# MUT-HLGUARD$/s/^.*$/  :/' "$_hlt_p7d" "lags origin/main" appears --hooks-lag-only
+  _hlt_kill MUT-HLNZERO '/# MUT-HLNZERO$/s/^.*$/  :/' "$_hlt_p21d" "by 0 commit(s)" appears --hooks-lag-only
+  _hlt_kill MUT-HLPPDIFF '/# MUT-HLPPDIFF$/s/^.*$/  _hl_pp=1/' "$_hlt_p2d" "hooks/pre-push changed too" appears --hooks-lag-only
+  _hlt_kill MUT-HLHOSTILE '/# MUT-HLHOSTILE$/s/^.*$/  :/' "$_hlt_p8d" "in this checkout's root" lost --hooks-lag-only
+  _hlt_kill MUT-HLHOSTILE-semicolon '/# MUT-HLHOSTILE$/s/^.*$/  :/' "$_hlt_p8cd" "in this checkout's root" lost --hooks-lag-only
+  _hlt_kill MUT-HLCHARSET '/# MUT-HLCHARSET$/s/^.*$/  :/' "$_hlt_p19d" "lags origin/main" lost --hooks-lag-only
+  _hlt_q -C "$_hlt_p3d" config core.hooksPath hooks
+  _hlt_kill MUT-HLREINSTALL '/# MUT-HLREINSTALL$/s/^.*$/  if true; then   # MUT-HLREINSTALL/' "$_hlt_p3d" "hooks/pre-push changed too" appears --hooks-lag-only
+  _hlt_q -C "$_hlt_p3d" config core.hooksPath .git/hooks
+  _hlt_kill MUT-HLNOOP '/# MUT-HLNOOP$/s/_hl_nop=1/_hl_nop=0/' "$_hlt_p3d" "hooks/pre-push changed too" lost --hooks-lag-only
+  _hlt_x="PREFLIGHT_GIT_VERSION_CMD=$_hlt_t/v243"
+  _hlt_kill MUT-HLOLDGIT '/# MUT-HLOLDGIT$/s/^.*$/  :/' "$_hlt_p22d" "  warn hooks:" appears --selftest-e2e --hooks-lag-only
+  _hlt_x=""
+  # MUT-HLLAZY: the export line dropped, so the recorded calls no longer all carry the variable
+  _hk_m=$(mktemp -d); sed '/# MUT-HLLAZY$/s/^.*$/  :/' "$_self" > "$_hk_m/preflight.sh"
+  if cmp -s "$_self" "$_hk_m/preflight.sh"; then echo "FAIL: mutant MUT-HLLAZY did not apply (the sed expression matched nothing)"; fail=1
+  elif ! sh -n "$_hk_m/preflight.sh" 2>/dev/null; then echo "FAIL: mutant MUT-HLLAZY does not parse"; fail=1
+  else
+    rm -f "$_hlt_t/p20log"; _hlt_pp="$_hlt_t/p20stub"; _hlt_sc="$_hk_m/preflight.sh"; _hlt_run "$_hlt_p20d" --hooks-lag-only; _hlt_sc=""; _hlt_pp=""
+    if _hlt_p20_ok "$_hlt_t/p20log"; then echo "FAIL: mutant MUT-HLLAZY survived (every recorded call still carries GIT_NO_LAZY_FETCH=1)"; fail=1; else echo "PASS: mutant MUT-HLLAZY is killed"; fi
+  fi
+  rm -rf "$_hk_m" "$_hlt_t"
+
   rm -rf "$_bnd" "$_pr_t" "$_pr_xp"
 
   [ "${_pf_skips:-0}" -eq 0 ] || echo "NOTE: preflight selftest: ${_pf_skips} SKIP (coverage WEAK)"
   [ "$fail" -eq 0 ] && { echo "OK: preflight selftest"; exit 0; } || { echo "FAIL: preflight selftest"; exit 1; }
+fi
+
+if [ "$HOOKS_LAG_ONLY" -eq 1 ]; then
+  export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1   # MUT-HLLAZY
+  check_hooks_lag || :
+  exit 0
 fi
 
 if [ "$GIT_PLANTS_ONLY" -eq 1 ]; then
@@ -7570,6 +8349,8 @@ fi
 
 # SWAS-934: the run-env leg, after the CP-11 and CP-4 refusals (a tree we do not own is never judged) and before K11. N/A (no line) without .kit-run/run-env.names; a plain-run FAIL sets miss, so the closing exit carries it.
 check_run_env
+# SWAS-1089: tells a person which names close the guard's first-push admission (display only; it moves no counter and no exit)
+first_push_info
 
 # K11 (CP7R5) — THE CALL SITE. Deliberately DOWNSTREAM of the CP-11 git-dir refusal and the CP-4
 # ownership refusal above: we must not pass judgment on a repository we do not own, and both of those

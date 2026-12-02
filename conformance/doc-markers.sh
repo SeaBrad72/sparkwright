@@ -29,18 +29,27 @@ TAB=$(printf '\t')
 # used to change only how many mutants the sweep reported — a number nobody reads. Pinned here, it
 # changes the VERDICT instead. A case absent from this list is itself a FAIL, so a new case cannot
 # land without its count.
-DM_EXPECT='artifact-lineage:6 gate-eval-secrets:5 feedback-link-lifecycle:3 validation-terminal-state:8 dod-precedence:1 collected-not-gated:1 adopter-claims-honest:3'
+DM_EXPECT='artifact-lineage:6 gate-eval-secrets:5 feedback-link-lifecycle:3 validation-terminal-state:8 dod-precedence:1 collected-not-gated:1 adopter-claims-honest:3 doctor-advice:24'
 
 # dm_lint: the table is well-formed, or the check FAILS LOUDLY. A parser that skips what it cannot
 # understand turns a malformed row into an unchecked marker and reports nothing — the one place this
 # fold could have traded a real property for tidiness. Exactly 5 fields per row; every `file` cell
 # repo-relative with no `..` (a table cell must not reach outside the tree); every `label` unique
 # WITHIN its case, since the label is the kill identity the selftest asserts on and a duplicate makes
-# two mutants indistinguishable.
+# two mutants indistinguishable. A row may carry an optional SIXTH field, exactly `absent` (a retired
+# phrase that must NOT appear: a fixed string, not a regex); any other sixth value is malformed. No
+# field may be empty (an empty pattern would match every line, a vacuous pass; an empty label or scope
+# would let `read` shift the kind into the scope), and no pattern may start with `-` (it would be read
+# by grep as an option).
 dm_lint() {
   awk -F'\t' -v t="$TSV" -v x="$DM_EXPECT" '
     /^#/ || /^[[:space:]]*$/ { next }
-    NF!=5 { printf "FAIL: doc-markers — malformed row %s:%d (%d fields, expected 5)\n", t, NR, NF; e=1; next }
+    NF!=5 && !(NF==6 && $6=="absent") { printf "FAIL: doc-markers — malformed row %s:%d (%d fields, expected 5)\n", t, NR, NF; e=1; next }
+    { for (k=1; k<=NF; k++) if ($k=="") {
+        if (k==3) printf "FAIL: doc-markers — empty pattern %s:%d\n", t, NR
+        else printf "FAIL: doc-markers — empty field %d %s:%d\n", k, t, NR
+        e=1 } }
+    $3 ~ /^-/ { printf "FAIL: doc-markers — pattern starts with - %s:%d\n", t, NR; e=1 }
     $2 ~ /\.\./ || $2 ~ /^\// { printf "FAIL: doc-markers — unsafe file cell %s:%d (%s)\n", t, NR, $2; e=1 }
     seen[$1 "\t" $4]++ { printf "FAIL: doc-markers — duplicate label %s:%d (case %s, label %s)\n", t, NR, $1, $4; e=1 }
     { n[$1]++ }
@@ -49,15 +58,26 @@ dm_lint() {
           exit e }' "$TSV"
 }
 
-# dm_rows <case>: emit this case's rows as `file<TAB>regex<TAB>label<TAB>scope`.
-dm_rows() { awk -F'\t' -v c="$1" 'BEGIN{OFS="\t"} /^#/{next} NF!=5{next} $1==c {print $2,$3,$4,$5}' "$TSV"; }
+# dm_rows <case>: emit this case's rows as `file<TAB>regex<TAB>label<TAB>scope`, then `<TAB>absent` when
+# the row carries its sixth field (the kind stays the LAST column, so scope stays `cut -f4`).
+dm_rows() { awk -F'\t' -v c="$1" 'BEGIN{OFS="\t"} /^#/{next} NF!=5 && NF!=6{next} $1==c { if (NF==6) print $2,$3,$4,$5,$6; else print $2,$3,$4,$5 }' "$TSV"; }
 
 # dm_cases: emit each case name once, in table order.
-dm_cases() { awk -F'\t' '/^#/{next} NF!=5{next} !seen[$1]++ {print $1}' "$TSV"; }
+dm_cases() { awk -F'\t' '/^#/{next} NF!=5 && NF!=6{next} !seen[$1]++ {print $1}' "$TSV"; }
 
 want() {  # want <file> <regex> <label>
   if grep -Eq "$2" "$1" 2>/dev/null; then echo "PASS: $3"; return 0; fi
   echo "FAIL: $3 (missing in $1)"; return 1
+}
+
+want_absent() {  # want_absent <file> <string> <label> — the retired phrase must NOT be in <file>; fail-closed on every status
+  if [ ! -f "$1" ]; then echo "FAIL: $3 (missing in $1)"; return 1; fi
+  _ar=0; grep -Fq -e "$2" "$1" 2>/dev/null || _ar=$?
+  case $_ar in
+    0) echo "FAIL: $3 (present in $1)"; return 1 ;;
+    1) echo "PASS: $3"; return 0 ;;
+    *) echo "FAIL: $3 (unreadable $1)"; return 1 ;;
+  esac
 }
 
 run() {  # run <case> <root> — assert every row of <case> against the tree at <root>
@@ -78,16 +98,25 @@ run() {  # run <case> <root> — assert every row of <case> against the tree at 
     return 0
   fi
 
-  _f=0; _n=0
-  while IFS="$TAB" read -r _file _rx _lab _scope; do
+  _f=0; _n=0; _a=0
+  while IFS="$TAB" read -r _file _rx _lab _scope _kind; do
     [ -n "$_file" ] || continue
-    _n=$((_n+1))
-    want "$_r/$_file" "$_rx" "$_lab" || _f=1
+    if [ "$_kind" = absent ]; then
+      _a=$((_a+1))
+      want_absent "$_r/$_file" "$_rx" "$_lab" || _f=1
+    else
+      _n=$((_n+1))
+      want "$_r/$_file" "$_rx" "$_lab" || _f=1
+    fi
   done <<DM_RUN_EOF
 $_rows
 DM_RUN_EOF
   if [ "$_f" = 0 ]; then
-    echo "$_c: OK -- $_n load-bearing marker(s) present. NOTE: markers being PRESENT is not the marked fields being FILLED, nor the documented doctrine being obeyed."
+    if [ "$_a" -gt 0 ]; then
+      echo "$_c: OK -- $_n load-bearing marker(s) present, $_a retired phrase(s) absent. NOTE: markers being PRESENT is not the marked fields being FILLED, nor the documented doctrine being obeyed."
+    else
+      echo "$_c: OK -- $_n load-bearing marker(s) present. NOTE: markers being PRESENT is not the marked fields being FILLED, nor the documented doctrine being obeyed."
+    fi
     return 0
   fi
   echo "FAIL: $_c -- a load-bearing marker is missing (see above)."
@@ -141,10 +170,10 @@ selftest() {
     fi
 
     _i=0
-    while IFS="$TAB" read -r _file _rx _lab _scope; do
+    while IFS="$TAB" read -r _file _rx _lab _scope _kind; do
       [ -n "$_file" ] || continue
       _i=$((_i+1)); _total=$((_total+1))
-      _mutate "$_case" "$_i" "$_file" "$_rx" "$_lab" || st=1
+      _mutate "$_case" "$_i" "$_file" "$_rx" "$_lab" "$_kind" || st=1
     done <<DM_SELF_EOF
 $_rows
 DM_SELF_EOF
@@ -173,6 +202,10 @@ DM_SELF_EOF
     _total=$((_total+3))
   fi
 
+  if printf '%s\n' "$_cases" | grep -qx -e doctor-advice; then
+    _adv_arm || st=1
+  fi
+
   if [ "$st" = 0 ]; then
     echo "SELFTEST OK: doc-markers — $_total table-row mutant(s)/latch arm(s) killed, row counts pinned, liveness green on every case"
     return 0
@@ -194,10 +227,25 @@ _stage() {  # <case> <destdir> — copy every distinct file of <case> into <dest
   done
 }
 
-_mutate() {  # <case> <n> <file-rel> <regex> <expected-FAIL-label>
-  _mc=$1; _mn=$2; _mf=$3; _mrx=$4; _mlab=$5
+_mutate() {  # <case> <n> <file-rel> <regex> <expected-FAIL-label> [kind]
+  _mc=$1; _mn=$2; _mf=$3; _mrx=$4; _mlab=$5; _mkind=${6:-}
   _fx="$SELFBASE/$_mc/mut$_mn"
   _stage "$_mc" "$_fx" || { echo "SELFTEST FAIL: $_mc mutant $_mn — could not stage fixture"; return 1; }
+  if [ "$_mkind" = absent ]; then
+    # An `absent` row dies the other way round: APPEND the retired string as a new line (printf, never
+    # echo, which reads backslashes in dash) and require RED with `FAIL: <label> (present in `.
+    printf '%s\n' "$_mrx" >> "$_fx/$_mf"
+    if ! grep -Fq -e "$_mrx" "$_fx/$_mf"; then
+      echo "SELFTEST FAIL: $_mc mutant $_mn setup — retired phrase '$_mrx' not found after append"; return 1
+    fi
+    if _out=$(run "$_mc" "$_fx" 2>&1); then
+      echo "SELFTEST FAIL: $_mc mutant $_mn — check still PASSED after appending '$_mrx' (VACUOUS): $_out"; return 1
+    fi
+    if printf '%s\n' "$_out" | grep -qF "FAIL: $_mlab (present in "; then
+      echo "SELFTEST PASS: $_mc mutant $_mn — appending '$_mrx' -> RED via '$_mlab'"; return 0
+    fi
+    echo "SELFTEST FAIL: $_mc mutant $_mn — went RED but WITHOUT the '$_mlab (present in ' FAIL label: $_out"; return 1
+  fi
   grep -Ev "$_mrx" "$_fx/$_mf" > "$_fx/$_mf.tmp" && mv "$_fx/$_mf.tmp" "$_fx/$_mf"
   if grep -Eq "$_mrx" "$_fx/$_mf"; then
     echo "SELFTEST FAIL: $_mc mutant $_mn setup — marker '$_mrx' still present after strip"; return 1
@@ -249,6 +297,82 @@ _dod_arm() {
     fi
   done
   return $_drc
+}
+
+# _adv_arm — the four hand legs for the `absent` row kind (doctor-advice), for what the generated
+# mutants cannot reach. Each asserts its MESSAGE, not the exit code alone. Each leg that kills adds 1 to
+# _total; a skipped leg adds 0.
+_adv_arm() {
+  _arc=0
+  _adir="$SELFBASE/adv"; mkdir -p "$_adir" || return 1
+  _arow=$(dm_rows doctor-advice | awk -F'\t' '$5=="absent" {print; exit}')
+  IFS="$TAB" read -r _af _arx _alab _asc _akind <<ADV_ROW_EOF
+$_arow
+ADV_ROW_EOF
+  if [ -z "$_af" ] || [ "$_akind" != absent ]; then
+    echo "SELFTEST FAIL: absent legs — doctor-advice carries no absent row to aim at"; return 1
+  fi
+
+  # (1) absent-missing-file: the absent row's file is removed from a staged copy.
+  _stage doctor-advice "$_adir/missing" || { echo "SELFTEST FAIL: absent-missing-file — could not stage fixture"; return 1; }
+  rm -f "$_adir/missing/$_af"
+  if _out=$(run doctor-advice "$_adir/missing" 2>&1); then
+    echo "SELFTEST FAIL: absent-missing-file — check still PASSED with '$_af' removed: $_out"; _arc=1
+  elif printf '%s\n' "$_out" | grep -qF "FAIL: $_alab (missing in "; then
+    echo "SELFTEST PASS: absent-missing-file — '$_af' removed -> RED via '$_alab (missing in '"; _total=$((_total+1))
+  else
+    echo "SELFTEST FAIL: absent-missing-file — went RED but WITHOUT the '$_alab (missing in ' FAIL label: $_out"; _arc=1
+  fi
+
+  # (2) absent-unreadable-file: the staged copy is made chmod 000; skip by name where it stays readable (root).
+  _stage doctor-advice "$_adir/unread" || { echo "SELFTEST FAIL: absent-unreadable-file — could not stage fixture"; return 1; }
+  chmod 000 "$_adir/unread/$_af"
+  if [ -r "$_adir/unread/$_af" ]; then
+    chmod 644 "$_adir/unread/$_af"
+    echo "SELFTEST SKIP: absent-unreadable-file (the copy stays readable to this user)"
+  else
+    if _out=$(run doctor-advice "$_adir/unread" 2>&1); then
+      echo "SELFTEST FAIL: absent-unreadable-file — check still PASSED with '$_af' unreadable: $_out"; _arc=1
+    elif printf '%s\n' "$_out" | grep -qF "FAIL: $_alab (unreadable "; then
+      echo "SELFTEST PASS: absent-unreadable-file — '$_af' chmod 000 -> RED via '$_alab (unreadable '"; _total=$((_total+1))
+    else
+      echo "SELFTEST FAIL: absent-unreadable-file — went RED but WITHOUT the '$_alab (unreadable ' FAIL label: $_out"; _arc=1
+    fi
+    chmod 644 "$_adir/unread/$_af"
+  fi
+
+  # (3) absent-kind-lint: a table copy whose sixth field is `absnt` must fail dm_lint with `malformed row`.
+  _kcp="$_adir/kind.tsv"
+  sed "s/${TAB}absent\$/${TAB}absnt/" "$TSV" > "$_kcp"
+  if cmp -s "$TSV" "$_kcp"; then
+    echo "SELFTEST FAIL: absent-kind-lint — the sed did not apply (no row ends in a tab and absent)"; _arc=1
+  elif _out=$( ( TSV=$_kcp; dm_lint ) 2>&1 ); then
+    echo "SELFTEST FAIL: absent-kind-lint — dm_lint PASSED a sixth field 'absnt': $_out"; _arc=1
+  elif printf '%s\n' "$_out" | grep -qF "malformed row"; then
+    echo "SELFTEST PASS: absent-kind-lint — sixth field 'absnt' -> dm_lint RED via 'malformed row'"; _total=$((_total+1))
+  else
+    echo "SELFTEST FAIL: absent-kind-lint — dm_lint went RED but WITHOUT 'malformed row': $_out"; _arc=1
+  fi
+
+  # (4) pattern-lint: three table copies, each must fail dm_lint with its own message.
+  _plk=0
+  for _pl in empty-pattern dash-pattern empty-field4; do
+    _pcp="$_adir/$_pl.tsv"; cp "$TSV" "$_pcp" || return 1
+    case $_pl in
+      empty-pattern) printf 'doctor-advice\tdocs/operations/doctor.md\t\tpl-a\tkit\n' >> "$_pcp"; _pmsg="empty pattern" ;;
+      dash-pattern)  printf 'doctor-advice\tdocs/operations/doctor.md\t-x\tpl-b\tkit\n' >> "$_pcp"; _pmsg="pattern starts with -" ;;
+      empty-field4)  printf 'doctor-advice\tdocs/operations/doctor.md\tzz\t\tkit\tabsent\n' >> "$_pcp"; _pmsg="empty field 4" ;;
+    esac
+    if _out=$( ( TSV=$_pcp; dm_lint ) 2>&1 ); then
+      echo "SELFTEST FAIL: pattern-lint $_pl — dm_lint PASSED the bad row: $_out"; _arc=1
+    elif printf '%s\n' "$_out" | grep -qF "$_pmsg"; then
+      echo "SELFTEST PASS: pattern-lint $_pl — dm_lint RED via '$_pmsg'"; _plk=$((_plk+1))
+    else
+      echo "SELFTEST FAIL: pattern-lint $_pl — dm_lint went RED but WITHOUT '$_pmsg': $_out"; _arc=1
+    fi
+  done
+  [ "$_plk" = 3 ] && _total=$((_total+1))
+  return $_arc
 }
 
 _usage() { echo "usage: doc-markers.sh <case> [--selftest] | --selftest [case]   (takes no project-dir)" >&2; exit 2; }

@@ -203,6 +203,10 @@ _vs_load_record() {
 # or an ampersand) after its command. SWAS-393: a job that runs `verify.sh --shard` writes a PARTIAL record, so it is not a recorder
 # and is not graded here — but it must feed a job that runs `--merge`, which lists it in `needs:` (block list or inline), so a
 # shard can never be the only verdict. Else print why and return 1. Comment lines never count.
+# THE TWO EXCEPTIONS (SWAS-1050 E13 and E17, D-241127-8): jobs plant-proof and aa-undef-proof, whose first step carries id: scope,
+# may grade with the pinned if: steps.scope.outputs.in_scope != 'false' when their single recorder of that path carries the same
+# if: and the grade is the very next step. An exception and not a pattern: a third one needs its own owner ruling. Two recorders
+# of the path are refused.
 _vs_ci_shape() {
   if _sh_msg=$(LC_ALL=C awk '
     { l = $0; sub(/^[ \t]+/, "", l); ind = match($0, /[^ ]/) - 1 }
@@ -216,6 +220,8 @@ _vs_ci_shape() {
     !isnew && inst && ind <= sind { inst = 0; cur = 0 }
     !isnew && inst { att = (ind == sind + 2) }
     !inst && ind == 4 && l ~ /^continue-on-error:/ { v = l; sub(/^continue-on-error:[ \t]*/, "", v); if (v != "false") jobcoe[job] = 1 }
+    isnew && ++jst[job] == 1 { first[job] = cur }   # E13: the step number of the job first step
+    inst && att && l ~ /^id:/ { v = l; sub(/^id:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); sid[cur] = v }
     inst && att && l ~ /^if:/ { v = l; sub(/^if:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); hasif[cur] = 1; sif[cur] = v }
     inst && att && l ~ /^continue-on-error:/ { v = l; sub(/^continue-on-error:[ \t]*/, "", v); if (v != "false") scoe[cur] = 1 }
     index(l, "conformance/verify.sh") == 0 { next }
@@ -235,11 +241,12 @@ _vs_ci_shape() {
         tail = substr(l, index(l, "--from-output") + 13); sub(/^[ \t]+[^ \t]+/, "", tail); sub(/[ \t]#.*/, "", tail)
         if (tail ~ /[|;&]/) badtail[k] = 1
       }
-      if (rec && op != "" && !shd) recd[job SUBSEP op] = 1
+      if (rec && op != "" && !shd) { rk = job SUBSEP op; recd[rk] = 1; nrec[rk]++; rstep[rk] = cur }   # E13: count the recorders per key and keep the last one step number
       if (shd) shardjob[job] = 1
       if (mrg) mergejob[job] = 1
     }
     END {
+      pin = "steps.scope.outputs.in_scope != \047false\047"
       for (sj in shardjob) {   # SWAS-393: a shard job is a partial run, so it must feed a --merge job (never be a verdict on its own)
         ok = 0
         for (mj in mergejob) if (index(needs[mj], " " sj " ") > 0) ok = 1
@@ -254,7 +261,15 @@ _vs_ci_shape() {
         ns = split(gstep[k], sl, " ")
         for (i = 1; i <= ns; i++) {
           if (scoe[sl[i]]) { print "job " p[1] ": the grading step sets continue-on-error, so it can never fail the job"; bad = 1 }
-          if (hasif[sl[i]] && sif[sl[i]] != "${{ !cancelled() }}") { print "job " p[1] ": the grading step has an if: other than exactly ${{ !cancelled() }}, so it may never run"; bad = 1 }
+          if (hasif[sl[i]] && sif[sl[i]] != "${{ !cancelled() }}") {
+            # SWAS-1050 E13 and E17: the two exceptions, plant-proof and aa-undef-proof pinned scope pairs (six conditions; HP-SCOPE pins the only writer of in_scope=false)
+            cand = ((p[1] == "plant-proof" || p[1] == "aa-undef-proof") && sif[sl[i]] == pin)   # M106 M107 M110 M158 M159 M160 M172
+            cand = cand && sid[first[p[1]]] == "scope"   # M112
+            recok = (hasif[rstep[k]] && sif[rstep[k]] == pin)   # M108 M111
+            adj = (sl[i] == rstep[k] + 1)   # M109
+            if (cand && nrec[k] > 1) { print "job " p[1] " records the same path twice (" p[2] "), so the pinned scope pair cannot tell which recorder its grade follows"; bad = 1 }   # M113
+            else if (!(cand && recok && adj)) { print "job " p[1] ": the grading step has an if: other than exactly ${{ !cancelled() }}, so it may never run (the two exceptions: the pinned scope pairs of plant-proof and aa-undef-proof, SWAS-1050 E13 and E17)"; bad = 1 }
+          }
         }
       }
       exit (bad ? 3 : 0)
@@ -497,16 +512,26 @@ _mg_timing() {
   return 0
 }
 
+# _mg_split_recs <list> : print the newline-separated record paths one per line, an empty line dropped, a path kept whole (spaces and `*`
+# stay literal). No IFS is ever assigned; _mg_main reads this into its positional parameters.
+_mg_split_recs() {
+  printf '%s\n' "$1" | while IFS= read -r _ms_r; do
+    [ -n "$_ms_r" ] || continue   # MG:splitskip
+    printf '%s\n' "$_ms_r"
+  done
+}
+
 # _mg_main : the --merge run (the record paths are in $MERGE_RECS, newline-separated). On success sets the counters from the records
 # and the battery row, and MERGE_FINAL to the file holding the rebuilt rows; the caller prints it where the registry's rows would be.
 _mg_main() {
   if [ -n "$SEAM_ACTIVE" ]; then echo "verify --merge: REFUSED (a test seam is active: $SEAM_ACTIVE — a merge is a verdict, never a test)"; return 2; fi   # MG:seam
-  _mm_nl='
-'
-  _mm_oifs=$IFS; IFS=$_mm_nl; set -f
-  # shellcheck disable=SC2086  # the record list is newline-separated, and is split on purpose
-  set -- $MERGE_RECS
-  set +f; IFS=$_mm_oifs
+  set --
+  while IFS= read -r _mm_r; do
+    [ -n "$_mm_r" ] || continue
+    set -- "$@" "$_mm_r"
+  done <<EOF
+$(_mg_split_recs "$MERGE_RECS")
+EOF
   _mm_wd=$(mktemp -d "${TMPDIR:-/tmp}/verify-merge.XXXXXX") || { echo "verify --merge: REFUSED (no scratch directory)"; return 1; }
   _mm_hd=$(git rev-parse HEAD 2>/dev/null) || _mm_hd=none
   if [ -z "$_mm_hd" ]; then _mm_hd=none; fi
@@ -753,7 +778,7 @@ if [ "$MERGE" = 1 ]; then REQUIRE=1; fi
 # only an ABSENT --changed skips (a given-but-unusable one runs everything, errata 2). Values are made absolute BEFORE use.
 KS_CHANGED=""; KS_SUMMARY=""; KS_TIMING=""; _ks_prev=""; RS_SPEC=""
 KS_ON_CHANGE=0; KS_ALL=0; KS_NOLIST=0; KS_GIVEN=0   # E2:init
-KS_BYMAN=0; KS_EVENT=""; KS_FIRSTPUSH=0; SM_ON=0; SM_SKIP=" "; SM_SKIPPED=""; SM_REASON=""; SM_ACCEPT=""; SM_RUNROWS=""; SM_EDITED=""; SM_VER=""; SM_SHA=""   # SWAS-1008 slice 4 (manifest mode)
+KS_BYMAN=0; KS_EVENT=""; KS_FIRSTPUSH=0; SM_ON=0; SM_SKIP=" "; SM_SKIPPED=""; SM_DEFER=" "; SM_DEFERRED=""; SM_REASON=""; SM_ACCEPT=""; SM_RUNROWS=""; SM_EDITED=""; SM_VER=""; SM_SHA=""; SM_BODY=""; SM_PRESENT=""   # SWAS-1008 slice 4 (manifest mode)
 for _ks_a in "$@"; do
   [ "$_ks_a" = "--kit-selftests-by-manifest" ] && KS_BYMAN=1
   [ "$_ks_a" = "--first-push" ] && KS_FIRSTPUSH=1
@@ -962,6 +987,10 @@ check() {
     if [ "$SM_ON" = 1 ]; then
       case "$SM_SKIP" in
         *" $name "*) line "[$kind]" "$name" "N-A"; nas=$((nas+1)); SM_SKIPPED="$SM_SKIPPED $name"; _rt_log "$name" 0 "N-A"; return 0 ;;
+      esac
+      # SWAS-1152: a row the map defers to the scheduled run renders N-A through the same path, but joins its own list, never SM_SKIPPED (which alone feeds the proven count)
+      case "$SM_DEFER" in
+        *" $name "*) line "[$kind]" "$name" "N-A"; nas=$((nas+1)); SM_DEFERRED="$SM_DEFERRED $name"; _rt_log "$name" 0 "N-A"; return 0 ;;
       esac
     fi
   elif [ "${1:-}" = "--kitself" ]; then
@@ -1261,13 +1290,14 @@ if [ "${1:-}" = "--selftest" ]; then
   _sm_note() { printf '%s\n' "$_sm_o" | grep -e '^kit selftests ' -e '^edited kit files: ' | grep -qF -e "$1" || { _sm_why="the notice lacks: $1"; return 1; }; }
   _sm_lst() { printf '%s\n' "$2" > "$_vsd/sm-$1.lst"; }   # <name> <content>
   _sm_all_run() { _sm_exp PASS PASS PASS; }   # every eligible row ran
-  _sm_nohash_bin() {  # <dir> : links to every command on PATH except the two hashers
+  _sm_nohash_bin() {  # <dir> : links the first runnable regular file of each command name on PATH, except the two hashers (E20)
     mkdir -p "$1" || return 1
     printf '%s\n' "$PATH" | tr ':' '\n' | while read -r _smb_d; do
       [ -d "$_smb_d" ] || continue
       for _smb_f in "$_smb_d"/*; do
         _smb_n=${_smb_f##*/}
         case "$_smb_n" in shasum|sha256sum) continue ;; esac
+        { [ -f "$_smb_f" ] && [ -x "$_smb_f" ]; } || continue   # E20: link only what PATH lookup would run # SM:nh
         [ -e "$1/$_smb_n" ] || ln -s "$_smb_f" "$1/$_smb_n" 2>/dev/null || true
       done
     done
@@ -1277,7 +1307,7 @@ if [ "${1:-}" = "--selftest" ]; then
     rm -f "$_vsd/sm0.sum"
     _sm_run "$_vsd/sm0" --kit-selftests-by-manifest --event schedule --summary-file "$_vsd/sm0.sum"
     _sm_exp N-A N-A PASS || return 1
-    _sm_note "kit selftests proven by release v1.2.3 (manifest sha256 $(_sm_hash "$_vsd/sm0/conformance/kit-release.sha256")): 3 rows not re-run." || return 1
+    _sm_note "kit selftests proven by release v1.2.3 (manifest sha256 $(_sm_hash "$_vsd/sm0/conformance/kit-release.sha256")): 3 rows proven, not re-run." || return 1
     grep -qF 'proven by release v1.2.3' "$_vsd/sm0.sum" 2>/dev/null || { _sm_why="--summary-file did not get the notice"; return 1; }
   }
   _sm_c6() {  # one changed byte in one mapped file runs exactly the rows that map it, and the notice names the file
@@ -1325,7 +1355,7 @@ if [ "${1:-}" = "--selftest" ]; then
     _sm_nohash_bin "$_vsd/sm7a2.bin" || { _sm_why="no PATH copy"; return 1; }
     _sm_o=$( cd "$_vsd/sm7a2" && env -u CI -u GITHUB_ACTIONS VERIFY_SKIP_PREFLIGHT=1 VERIFY_SELFTEST_REGISTRY="$_vsd/sm.registry" PATH="$_vsd/sm7a2.bin" "$_sm_sh" "$_vsd/sm7a2/conformance/verify.sh" --kit-selftests-by-manifest --event schedule 2>&1 ) || true
     _sm_all_run || { _sm_why="no hasher: $_sm_why"; return 1; }
-    _sm_note 'no shasum or sha256sum' || return 1
+    _sm_note 'no shasum or sha256sum' || { _sm_why="$_sm_why; child notice: $(printf '%s\n' "$_sm_o" | grep -e '^kit selftests ' -e '^edited kit files: ' | tr '\n' '|' | tr -d '[:cntrl:]' | cut -c1-300); child tail: $(printf '%s\n' "$_sm_o" | tail -n 8 | tr '\n' '|' | tr -d '[:cntrl:]' | cut -c1-600); link dir: $(for _smd_n in mktemp tr awk sed grep cut cat sort rm; do if [ -f "$_vsd/sm7a2.bin/$_smd_n" ] && [ -x "$_vsd/sm7a2.bin/$_smd_n" ]; then printf '%s=ok ' "$_smd_n"; else printf '%s=BAD ' "$_smd_n"; fi; done)"; return 1; }   # E20-a: FAIL-branch text only
     _sm_mk "$1" "$_vsd/sm7a3" || { _sm_why="no tree"; return 1; }
     { printf '# kit-release vX\n'; sed 1d "$_vsd/sm7a3/conformance/kit-release.sha256"; } > "$_vsd/sm7a3.mf"
     cp "$_vsd/sm7a3.mf" "$_vsd/sm7a3/conformance/kit-release.sha256"
@@ -1340,6 +1370,19 @@ if [ "${1:-}" = "--selftest" ]; then
     _sm_run "$_vsd/sm7a5" --kit-selftests-by-manifest --event schedule
     _sm_exp N-A PASS PASS || { _sm_why="an extra tracked file: $_sm_why"; return 1; }
     _sm_note 'edited kit files: b/z.txt' || return 1
+  }
+  _sm_nh() {  # E20: the no-hasher link dir skips what PATH lookup skips: a dangling link, a directory and a non-executable file earlier on PATH
+    mkdir -p "$_vsd/smnh-a" || { _sm_why="no dir"; return 1; }
+    ln -s "$_vsd/smnh-a/no-such-target" "$_vsd/smnh-a/mktemp" 2>/dev/null || true
+    mkdir -p "$_vsd/smnh-a/sort"
+    printf 'x\n' > "$_vsd/smnh-a/cut"; chmod 644 "$_vsd/smnh-a/cut"
+    _smh_fn=$(sed -n '/^  _sm_nohash_bin() {/,/^  }$/p' "$1"); [ -n "$_smh_fn" ] || { _sm_why="no _sm_nohash_bin in $1"; return 1; }
+    case "$_smh_fn" in *"$_sm_nl  }") ;; *) _sm_why="the extracted _sm_nohash_bin does not end at its closing brace"; return 1 ;; esac
+    _smh_b=$(mktemp -d "$_vsd/smnh-bin.XXXXXX") || { _sm_why="no temporary directory"; return 1; }
+    ( unset -f _sm_nohash_bin; eval "$_smh_fn" || exit 1; command -v _sm_nohash_bin >/dev/null || exit 1; PATH="$_vsd/smnh-a:$PATH"; _sm_nohash_bin "$_smh_b" ) || { _sm_why="no PATH copy (or the extracted _sm_nohash_bin did not load)"; return 1; }
+    for _smh_n in mktemp sort cut; do
+      { [ -f "$_smh_b/$_smh_n" ] && [ -x "$_smh_b/$_smh_n" ]; } || { _sm_why="the link dir's $_smh_n does not resolve to a runnable file"; return 1; }
+    done
   }
   _sm_c8() {  # C8: the manifest-change rule
     _sm_mk "$1" "$_vsd/sm8" || { _sm_why="no tree"; return 1; }
@@ -1367,6 +1410,22 @@ if [ "${1:-}" = "--selftest" ]; then
     _sm_lst 9b '.github/kit-listing-refused'
     _sm_run "$_vsd/sm9b" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-9b.lst"
     _sm_all_run || return 1
+  }
+  # SM-M1e (SWAS-1050 E19): an empty --changed listing: the manifest refuses it with its reason and every flagged row runs
+  _sm_m1e() {
+    _sm_mk "$1" "$_vsd/sm-m1e" || { _sm_why="no tree"; return 1; }
+    : > "$_vsd/sm-m1e.lst"
+    _sm_run "$_vsd/sm-m1e" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-m1e.lst"
+    _sm_all_run || return 1
+    _sm_note 'missing, empty or unreadable' || return 1
+  }
+  # SM-M1b (SWAS-1050 E19): a --changed listing holding a byte outside printable ASCII (a CR): refused with its reason, every flagged row runs
+  _sm_m1b() {
+    _sm_mk "$1" "$_vsd/sm-m1b" || { _sm_why="no tree"; return 1; }
+    printf 'src/app.ts\r\n' > "$_vsd/sm-m1b.lst"
+    _sm_run "$_vsd/sm-m1b" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-m1b.lst"
+    _sm_all_run || return 1
+    _sm_note 'a byte outside printable ASCII' || return 1
   }
   _sm_ev() {  # E6: a missing --event, and any event outside the table, run everything
     _sm_mk "$1" "$_vsd/sm9c" || { _sm_why="no tree"; return 1; }
@@ -1477,6 +1536,79 @@ if [ "${1:-}" = "--selftest" ]; then
     _sm_note 'kit selftests by manifest: 0 rows not re-run' || return 1
     _sm_note 'the manifest and .kit-source both changed' || return 1
   }
+  # SWAS-1050 S2 (design 5, E48 verify side): the `?<path>` required-absent line and the body sha256 of the manifest. A map edit re-derives the manifest (the map is an @all input).
+  _sm_rqmk() {  # <verify-source> <dir> <row> <path> : a tree whose map also carries '<row><TAB>?<path>'
+    _sm_mk "$1" "$2" || return 1
+    printf '%s\n' "$3${_sm_tab}?$4" >> "$2/conformance/selftest-inputs.tsv" || return 1
+    _sm_mfst "$2" "$_sm_c"
+  }
+  _sm_refusal() {  # <label> : the last _sm_run met the by-manifest kit-tree refusal (SM:kit, not the shorter E2:kit one): before the aggregate, so no header, no row, no notice (E1)
+    printf '%s\n' "$_sm_o" | grep -qF -e '--kit-selftests-by-manifest is refused on a kit tree' || { _sm_why="$1: no by-manifest kit-tree refusal"; return 1; }
+    if printf '%s\n' "$_sm_o" | grep -q 'Conformance verification'; then _sm_why="$1: the aggregate started"; return 1; fi
+    if printf '%s\n' "$_sm_o" | grep -q -e '\[control\]' -e '^kit selftests '; then _sm_why="$1: a row or a notice appeared"; return 1; fi
+    [ "$_sm_rc" = 2 ] || { _sm_why="$1: exit $_sm_rc, not 2"; return 1; }
+  }
+  _sm_ra1() {  # RA1: a required-absent path planted as a regular file runs the row that names it, and the notice names the row and the path
+    for _smq in conformance/ci-gate-state.sh conformance/adopter-census.sh docs/ROADMAP-KIT.md; do
+      _sm_rqmk "$1" "$_vsd/sm20" rowb "$_smq" || { _sm_why="no tree"; return 1; }
+      mkdir -p "$_vsd/sm20/${_smq%/*}"; printf 'x\n' > "$_vsd/sm20/$_smq"; _sm_git "$_vsd/sm20" add -A
+      _sm_run "$_vsd/sm20" --kit-selftests-by-manifest --event schedule
+      if [ "$_smq" = docs/ROADMAP-KIT.md ]; then _sm_refusal "$_smq planted" || return 1; continue; fi   # E1: a regular file here is the kit-tree marker
+      _sm_exp N-A PASS PASS N-A || { _sm_why="$_smq planted: $_sm_why"; return 1; }
+      _sm_note 'present: required absent for rowb' || return 1
+      _sm_note "$_smq" || return 1
+    done
+  }
+  _sm_ra2() {  # RA2: each of RA1's three paths as a dangling symlink, a directory and an untracked file also runs the row (any type, tracked or not); a regular-file docs/ROADMAP-KIT.md meets the refusal (E1 item 3)
+    for _smq in conformance/ci-gate-state.sh conformance/adopter-census.sh docs/ROADMAP-KIT.md; do
+      for _smv in link dir file; do
+        _sm_rqmk "$1" "$_vsd/sm21" rowb "$_smq" || { _sm_why="no tree"; return 1; }
+        mkdir -p "$_vsd/sm21/${_smq%/*}"
+        case "$_smv" in
+          link) ln -s no-such-target "$_vsd/sm21/$_smq" ;;
+          dir) mkdir "$_vsd/sm21/$_smq" ;;
+          *) printf 'x\n' > "$_vsd/sm21/$_smq" ;;
+        esac
+        _sm_run "$_vsd/sm21" --kit-selftests-by-manifest --event schedule
+        if [ "$_smq" = docs/ROADMAP-KIT.md ] && [ "$_smv" = file ]; then _sm_refusal "$_smq as a $_smv" || return 1; continue; fi
+        _sm_exp N-A PASS PASS N-A || { _sm_why="$_smq as a $_smv: $_sm_why"; return 1; }
+        _sm_note 'present: required absent for rowb' || return 1
+        _sm_note "$_smq" || return 1
+      done
+    done
+  }
+  _sm_ra3() {  # RA3: the liveness anchor: the path absent and the inputs matching, the row stays N-A and the notice names no required-absent path
+    _sm_rqmk "$1" "$_vsd/sm22" rowb conformance/ci-gate-state.sh || { _sm_why="no tree"; return 1; }
+    _sm_run "$_vsd/sm22" --kit-selftests-by-manifest --event schedule
+    _sm_exp N-A N-A PASS || return 1
+    if printf '%s\n' "$_sm_o" | grep -q 'required absent'; then _sm_why="the notice names a required-absent path although none is present"; return 1; fi
+  }
+  _sm_ra4() {  # RA4: a `?` glob and a `?` on @all are lines this mode does not read (every row runs); a `?` path that is also a manifest line runs its row
+    _sm_rqmk "$1" "$_vsd/sm23a" rowd 'd/*.conf' || { _sm_why="no tree"; return 1; }
+    _sm_run "$_vsd/sm23a" --kit-selftests-by-manifest --event schedule
+    _sm_all_run || { _sm_why="a ? glob: $_sm_why"; return 1; }
+    _sm_note 'holds a line this mode does not read' || return 1
+    _sm_rqmk "$1" "$_vsd/sm23b" @all conformance/ci-gate-state.sh || { _sm_why="no tree"; return 1; }
+    _sm_run "$_vsd/sm23b" --kit-selftests-by-manifest --event schedule
+    _sm_all_run || { _sm_why="a ? on @all: $_sm_why"; return 1; }
+    _sm_note 'holds a line this mode does not read' || return 1
+    _sm_rqmk "$1" "$_vsd/sm23c" rowb a/one.txt || { _sm_why="no tree"; return 1; }
+    _sm_git "$_vsd/sm23c" rm -q a/one.txt   # a/one.txt is absent from disk but is a manifest line: rowb must run all the same
+    _sm_run "$_vsd/sm23c" --kit-selftests-by-manifest --event schedule
+    _sm_exp PASS PASS PASS N-A || { _sm_why="a ? path that is a manifest line: $_sm_why"; return 1; }
+    _sm_note 'present: required absent for rowb' || return 1
+  }
+  _sm_body() {  # BODY: the notice carries the sha256 of the manifest from line 2 on (the same in a mirror's re-export), and the whole-file sha256 is unchanged
+    _sm_mk "$1" "$_vsd/sm24" || { _sm_why="no tree"; return 1; }
+    _smy_f="$_vsd/sm24/conformance/kit-release.sha256"
+    sed 1d "$_smy_f" > "$_vsd/sm24.body"
+    _smy_b=$(_sm_hash "$_vsd/sm24.body"); _smy_w=$(_sm_hash "$_smy_f")
+    if [ -z "$_smy_b" ] || [ "$_smy_b" = "$_smy_w" ]; then _sm_why="the fixture's body sha256 is empty or equals the whole-file sha256 (the cell would be vacuous)"; return 1; fi
+    _sm_run "$_vsd/sm24" --kit-selftests-by-manifest --event schedule
+    _sm_exp N-A N-A PASS || return 1
+    _sm_note "(manifest sha256 $_smy_w): 3 rows proven, not re-run." || return 1
+    _sm_note "manifest body sha256 $_smy_b" || return 1
+  }
   # the sourced-file census (E37, E43): every file verify.sh sources carries an `@all` map line; `. "$VAR"` is resolved or fails closed
   _sm_census() {  # <verify-file> <map-file> : every reason it finds, one per line; rc 0 when none
     _smc_f=$1; _smc_m=$2; _smc_w=""
@@ -1557,6 +1689,227 @@ $_smc_p is sourced by $_smc_f and has no '@all' map line"
     if _sm_mark "$_vsd/sm-incept.mut"; then _sm_why="a dropped marker was not noticed"; return 0; fi
     return 1
   }
+  # SWAS-1050 E11 (a)-(c): the HYBRID precedence, cells SM-HY1 to SM-HY7 and SM-HY4b with M94 to M102 (E11's M63 to M69b, renumbered by E12); E18 adds SM-HY8 (the map guard fails closed) with M290 to M293; E19 adds SM-M1e and SM-M1b (the empty and odd-byte listing legs) with M296 and M297. A stub classifier is the existing
+  # VERIFY_CLASSIFIER seam, so every run here ends UNVERIFIED by the seam rule: each cell asserts the notice text and the N-A or run rows, never a 0 exit code.
+  printf '#!/bin/sh\necho ordinary\nexit 0\n' > "$_vsd/sm-cls-ord.sh"
+  printf '#!/bin/sh\necho sensitive\nexit 0\n' > "$_vsd/sm-cls-sens.sh"
+  printf '#!/bin/sh\necho control-plane\nexit 0\n' > "$_vsd/sm-cls-cp.sh"
+  printf '#!/bin/sh\necho ordinary\nexit 3\n' > "$_vsd/sm-cls-fail.sh"
+  _sm_hyrun() {  # <dir> <stub name: ord|sens|cp|fail> [args...] : the fixture's verify.sh under the stub registry and that stub classifier (rc and the output are kept)
+    _smh_d=$1; _smh_c="$_vsd/sm-cls-$2.sh"; shift 2
+    _sm_o=$( cd "$_smh_d" && env -u CI -u GITHUB_ACTIONS VERIFY_SKIP_PREFLIGHT=1 VERIFY_SELFTEST_REGISTRY="$_vsd/sm.registry" VERIFY_CLASSIFIER="$_smh_c" "$_sm_sh" "$_smh_d/conformance/verify.sh" "$@" 2>&1 ) && _sm_rc=0 || _sm_rc=$?
+  }
+  _sm_hyskip() {  # <class word> <summary file> : the on-change branch decided: every --kitselftest row N-A, its notice on stdout and in the summary file, and none of the manifest's
+    _sm_exp N-A N-A N-A N-A || return 1
+    _sm_note "kit selftests skipped: the change touches no kit path and the classifier reads it $1 (the on-change rule)" || return 1
+    if printf '%s\n' "$_sm_o" | grep -qe '^kit selftests proven by release' -e '^kit selftests by manifest' -e 'manifest body sha256'; then _sm_why="the manifest's notice printed beside the on-change skip"; return 1; fi
+    grep -qF "the classifier reads it $1 (the on-change rule)" "$2" 2>/dev/null || { _sm_why="--summary-file did not get the on-change notice"; return 1; }
+  }
+  _sm_hyman() {  # the manifest branch decided: its notice shows, and the on-change one does not
+    if printf '%s\n' "$_sm_o" | grep -q '^kit selftests skipped:'; then _sm_why="the on-change notice printed where the manifest should decide"; return 1; fi
+    printf '%s\n' "$_sm_o" | grep -qe '^kit selftests proven by release' -e '^kit selftests by manifest' || { _sm_why="the manifest's notice did not print"; return 1; }
+  }
+  _sm_hy1() {  # SM-HY1: an app-only listing, the stub answering ordinary (and sensitive): every row is N-A by the on-change rule, and the manifest does not decide
+    _sm_mk "$1" "$_vsd/smh1" || { _sm_why="no tree"; return 1; }
+    _sm_lst h1 'src/app.ts'
+    for _smh_w in ord:ordinary sens:sensitive; do
+      rm -f "$_vsd/smh1.sum"
+      _sm_hyrun "$_vsd/smh1" "${_smh_w%%:*}" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-h1.lst" --summary-file "$_vsd/smh1.sum"
+      _sm_hyskip "${_smh_w#*:}" "$_vsd/smh1.sum" || return 1
+    done
+  }
+  _sm_hy2() {  # SM-HY2: a floor path (.kit/dials.conf) in the listing, the stub answering ordinary: the manifest decides
+    _sm_mk "$1" "$_vsd/smh2" || { _sm_why="no tree"; return 1; }
+    _sm_lst h2 '.kit/dials.conf'
+    _sm_hyrun "$_vsd/smh2" ord --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-h2.lst"
+    _sm_exp N-A N-A PASS || return 1
+    _sm_hyman || return 1
+  }
+  _sm_hy3() {  # SM-HY3: an ordinary-looking listing, the stub answering control-plane, and again exiting non-zero: the manifest decides
+    _sm_mk "$1" "$_vsd/smh3" || { _sm_why="no tree"; return 1; }
+    _sm_lst h3 'src/app.ts'
+    for _smh_s in cp fail; do
+      _sm_hyrun "$_vsd/smh3" "$_smh_s" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-h3.lst"
+      _sm_exp N-A N-A PASS || { _sm_why="classifier stub $_smh_s: $_sm_why"; return 1; }
+      _sm_hyman || { _sm_why="classifier stub $_smh_s: $_sm_why"; return 1; }
+    done
+  }
+  _sm_hy4() {  # SM-HY4: a schedule with no listing, and a first push, each with the manifest flag alone and with both flags: the manifest decides, no no-listing rule skips a row
+    _sm_mk "$1" "$_vsd/smh4" || { _sm_why="no tree"; return 1; }
+    # shellcheck disable=SC2086  # $_smh_f is empty or one fixed flag, split on purpose
+    for _smh_f in '' '--kit-selftests-on-change'; do
+      _sm_hyrun "$_vsd/smh4" ord --kit-selftests-by-manifest $_smh_f --event schedule
+      _sm_exp N-A N-A PASS || { _sm_why="schedule, flags '$_smh_f': $_sm_why"; return 1; }
+      _sm_hyman || { _sm_why="schedule, flags '$_smh_f': $_sm_why"; return 1; }
+      _sm_hyrun "$_vsd/smh4" ord --kit-selftests-by-manifest $_smh_f --event push --first-push
+      _sm_exp N-A N-A PASS || { _sm_why="first push, flags '$_smh_f': $_sm_why"; return 1; }
+      _sm_hyman || { _sm_why="first push, flags '$_smh_f': $_sm_why"; return 1; }
+    done
+  }
+  _sm_hy4b() {  # SM-HY4b: both flags and an ordinary listing on a pull request: the on-change branch's skip holds
+    _sm_mk "$1" "$_vsd/smh4b" || { _sm_why="no tree"; return 1; }
+    _sm_lst h4b 'src/app.ts'
+    rm -f "$_vsd/smh4b.sum"
+    _sm_hyrun "$_vsd/smh4b" ord --kit-selftests-by-manifest --kit-selftests-on-change --event pull_request --changed "$_vsd/sm-h4b.lst" --summary-file "$_vsd/smh4b.sum"
+    _sm_hyskip ordinary "$_vsd/smh4b.sum" || return 1
+  }
+  _sm_hy5() {  # SM-HY5 (a pin): --kit-selftests beside the manifest flag and an ordinary listing: every row runs, and no notice prints
+    _sm_mk "$1" "$_vsd/smh5" || { _sm_why="no tree"; return 1; }
+    _sm_lst h5 'src/app.ts'
+    _sm_hyrun "$_vsd/smh5" ord --kit-selftests-by-manifest --kit-selftests --event pull_request --changed "$_vsd/sm-h5.lst"
+    _sm_all_run || return 1
+    if printf '%s\n' "$_sm_o" | grep -q '^kit selftests '; then _sm_why="a notice was printed although --kit-selftests overrode the mode"; return 1; fi
+  }
+  _sm_hy6() {  # SM-HY6: an ordinary listing, the stub answering ordinary, under a schedule and under a workflow_dispatch: the manifest's rule decides, so every row runs
+    _sm_mk "$1" "$_vsd/smh6" || { _sm_why="no tree"; return 1; }
+    _sm_lst h6 'src/app.ts'
+    for _smh_e in schedule workflow_dispatch; do
+      _sm_hyrun "$_vsd/smh6" ord --kit-selftests-by-manifest --event "$_smh_e" --changed "$_vsd/sm-h6.lst"
+      _sm_all_run || { _sm_why="event $_smh_e: $_sm_why"; return 1; }
+      if printf '%s\n' "$_sm_o" | grep -q '^kit selftests skipped:'; then _sm_why="event $_smh_e: the on-change notice printed"; return 1; fi
+    done
+  }
+  _sm_hy7() {  # SM-HY7: the map guard. A map path outside the floor (templates/A11Y-SIGNOFF-TEMPLATE.md), the same prefixed and upper-case, and .kit-source: the manifest decides each time
+    _sm_mk "$1" "$_vsd/smh7" || { _sm_why="no tree"; return 1; }
+    printf '%s\n' "rowc${_sm_tab}templates/A11Y-SIGNOFF-TEMPLATE.md" >> "$_vsd/smh7/conformance/selftest-inputs.tsv" || { _sm_why="no map"; return 1; }
+    _sm_mfst "$_vsd/smh7" "$_sm_c"
+    for _smh_p in 'templates/A11Y-SIGNOFF-TEMPLATE.md' './TEMPLATES/A11Y-SIGNOFF-TEMPLATE.md' '.kit-source'; do
+      _sm_lst h7 "$_smh_p"
+      _sm_hyrun "$_vsd/smh7" ord --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-h7.lst"
+      _sm_exp N-A N-A PASS || { _sm_why="listing $_smh_p: $_sm_why"; return 1; }
+      _sm_hyman || { _sm_why="listing $_smh_p: $_sm_why"; return 1; }
+    done
+  }
+  # SM-HY8 (SWAS-1050 E18): the map guard fails closed. A CRLF map, a symlinked map and a map that names no path, each with an app-only listing and the stub answering ordinary: the on-change notice never prints.
+  # No directory leg: on mawk a directory makes awk exit 2 (already fail-closed), so a mutant on it would survive on one awk and die on another. The cell does not assert which rows run: the manifest branch may run them for its own reasons.
+  _sm_hy8() {
+    for _smh_l in a b c; do
+      _smh_d="$_vsd/smh8$_smh_l"; _smh_m="$_smh_d/conformance/selftest-inputs.tsv"
+      _sm_mk "$1" "$_smh_d" || { _sm_why="leg $_smh_l: no tree"; return 1; }
+      case "$_smh_l" in
+        a) awk '{ printf "%s\r\n", $0 }' "$_smh_m" > "$_smh_m.crlf" && mv "$_smh_m.crlf" "$_smh_m" || { _sm_why="leg a: the CRLF map was not written"; return 1; } ;;
+        b) mv "$_smh_m" "$_smh_d/conformance/selftest-inputs.real" && ln -s selftest-inputs.real "$_smh_m" || { _sm_why="leg b: the symlinked map was not made"; return 1; } ;;
+        c) printf '# no path\n' > "$_smh_m" || { _sm_why="leg c: the path-less map was not written"; return 1; } ;;
+      esac
+      _sm_mfst "$_smh_d" "$_sm_c"
+      _sm_lst h8 'src/app.ts'
+      _sm_hyrun "$_smh_d" ord --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-h8.lst"
+      if printf '%s\n' "$_sm_o" | grep -q '^kit selftests skipped:'; then _sm_why="leg $_smh_l: the on-change notice printed: the guard did not fail closed"; return 1; fi
+    done
+  }
+  # SWAS-1152 slice A: the `@scheduled` line. Cells SM-SC1 to SM-SC8 with mutants X1-X5, X35, X39, X43 and X61 (the census and map-reader cells are in the SI leg). In these trees rowc carries the @scheduled
+  # line and the others keep their @hermetic lines; the manifest is rebuilt to the edited map, so only a cell's own edit differs from it. A deferred row renders N-A like a proven one, but is named by its own line.
+  _sm_scmk() {  # <verify-source> <dir> [strip] : _sm_mk's tree with rowc also carrying an @scheduled line; with `strip` every @hermetic line is dropped first, so no row can be proven
+    _sm_mk "$1" "$2" || return 1
+    if [ "${3:-}" = strip ]; then
+      grep -v "@hermetic" "$2/conformance/selftest-inputs.tsv" > "$2.map" || return 1
+      cp "$2.map" "$2/conformance/selftest-inputs.tsv" || return 1
+    fi
+    printf '%s\n' "rowc${_sm_tab}@scheduled${_sm_tab}docs/reviews/stub.md" >> "$2/conformance/selftest-inputs.tsv" || return 1
+    _sm_mfst "$2" "$_sm_c"
+  }
+  _sm_nodfl() { if printf '%s\n' "$_sm_o" | grep -qF -e 'kit selftests deferred to the scheduled run:'; then _sm_why="a deferred line printed"; return 1; fi; }
+  _sm_sc1() {  # SM-SC1: a pull request whose listing names a floor path, digests equal: rowc is N-A and named by the deferred line (stdout and --summary-file), and is not in the proven count
+    _sm_scmk "$1" "$_vsd/smsc1" || { _sm_why="no tree"; return 1; }
+    _sm_lst sc1 '.kit/dials.conf'
+    rm -f "$_vsd/smsc1.sum"
+    _sm_run "$_vsd/smsc1" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc1.lst" --summary-file "$_vsd/smsc1.sum"
+    _sm_exp N-A N-A N-A || return 1
+    _sm_note 'kit selftests deferred to the scheduled run: rowc — they read this repository' || return 1
+    _sm_note ': 3 rows proven, not re-run.' || return 1
+    grep -qF 'kit selftests deferred to the scheduled run: rowc' "$_vsd/smsc1.sum" 2>/dev/null || { _sm_why="--summary-file did not get the deferred line"; return 1; }
+    # with no @hermetic row skipped, the zero-skip line is the deferred-case text and never says every kit selftest runs
+    _sm_scmk "$1" "$_vsd/smsc1z" strip || { _sm_why="no tree"; return 1; }
+    _sm_run "$_vsd/smsc1z" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc1.lst"
+    _sm_exp PASS PASS N-A || { _sm_why="no @hermetic row: $_sm_why"; return 1; }
+    _sm_note 'kit selftests by manifest: 0 rows proven by release — no row is both marked @hermetic' || return 1
+    _sm_note 'kit selftests deferred to the scheduled run: rowc' || return 1
+    if printf '%s\n' "$_sm_o" | grep -qF -e 'so every kit selftest runs'; then _sm_why="the zero-skip line says every kit selftest runs while a row is deferred"; return 1; fi
+  }
+  _sm_sc2() {  # SM-SC2: one byte appended to rowc's mapped file runs it, and the notice names the file
+    _sm_scmk "$1" "$_vsd/smsc2" || { _sm_why="no tree"; return 1; }
+    printf 'c1!\n' > "$_vsd/smsc2/c/one.txt"
+    _sm_lst sc2 '.kit/dials.conf'
+    _sm_run "$_vsd/smsc2" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc2.lst"
+    _sm_exp N-A N-A PASS || return 1
+    _sm_note 'edited kit files: c/one.txt — these rows run: rowc' || return 1
+    _sm_nodfl || return 1
+  }
+  _sm_sc3() {  # SM-SC3: a schedule, a first push, a push or pull request with no listing, and another event: rowc runs in each
+    _sm_scmk "$1" "$_vsd/smsc3" || { _sm_why="no tree"; return 1; }
+    _sm_lst sc3 '.kit/dials.conf'
+    _sm_run "$_vsd/smsc3" --kit-selftests-by-manifest --event schedule
+    _sm_exp N-A N-A PASS || { _sm_why="schedule: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+    _sm_run "$_vsd/smsc3" --kit-selftests-by-manifest --event push --first-push
+    _sm_exp N-A N-A PASS || { _sm_why="a first push: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+    _sm_run "$_vsd/smsc3" --kit-selftests-by-manifest --event push
+    _sm_all_run || { _sm_why="a push with no listing: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+    _sm_run "$_vsd/smsc3" --kit-selftests-by-manifest --event pull_request
+    _sm_all_run || { _sm_why="a pull request with no listing: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+    _sm_run "$_vsd/smsc3" --kit-selftests-by-manifest --event workflow_dispatch --changed "$_vsd/sm-sc3.lst"
+    _sm_all_run || { _sm_why="workflow_dispatch: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+  }
+  _sm_sc4() {  # SM-SC4: the control defers rowc; then an @all file differs (the map, and separately verify.sh) while rowc's mapped file matches: every row runs, rowc too, and no deferred line prints
+    _sm_scmk "$1" "$_vsd/smsc4c" || { _sm_why="no tree"; return 1; }
+    _sm_lst sc4 '.kit/dials.conf'
+    _sm_run "$_vsd/smsc4c" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc4.lst"
+    _sm_exp N-A N-A N-A || { _sm_why="the control, nothing differing: $_sm_why"; return 1; }
+    _sm_note 'kit selftests deferred to the scheduled run: rowc' || { _sm_why="the control: $_sm_why"; return 1; }
+    _sm_scmk "$1" "$_vsd/smsc4a" || { _sm_why="no tree"; return 1; }
+    printf '# an edit\n' >> "$_vsd/smsc4a/conformance/selftest-inputs.tsv"
+    _sm_run "$_vsd/smsc4a" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc4.lst"
+    _sm_all_run || { _sm_why="the map differing: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+    _sm_scmk "$1" "$_vsd/smsc4b" || { _sm_why="no tree"; return 1; }
+    printf '# an edit\n' >> "$_vsd/smsc4b/conformance/verify.sh"
+    _sm_run "$_vsd/smsc4b" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc4.lst"
+    _sm_all_run || { _sm_why="verify.sh differing: $_sm_why"; return 1; }
+    _sm_nodfl || return 1
+  }
+  _sm_sc5() {  # SM-SC5 (a pin): --kit-selftests beside the manifest flag runs every row, rowc too, and prints no notice
+    _sm_scmk "$1" "$_vsd/smsc5" || { _sm_why="no tree"; return 1; }
+    _sm_lst sc5 '.kit/dials.conf'
+    _sm_run "$_vsd/smsc5" --kit-selftests-by-manifest --kit-selftests --event pull_request --changed "$_vsd/sm-sc5.lst"
+    _sm_all_run || return 1
+    if printf '%s\n' "$_sm_o" | grep -q '^kit selftests '; then _sm_why="a notice was printed although --kit-selftests overrode the mode"; return 1; fi
+  }
+  _sm_sc6() {  # SM-SC6: a row with both markers, and a row with two @scheduled lines (the manifest rebuilt to each map): the reason names the row and every row runs
+    _sm_scmk "$1" "$_vsd/smsc6a" || { _sm_why="no tree"; return 1; }
+    printf '%s\n' "rowa${_sm_tab}@scheduled${_sm_tab}docs/reviews/stub.md" >> "$_vsd/smsc6a/conformance/selftest-inputs.tsv" || { _sm_why="no map"; return 1; }
+    _sm_mfst "$_vsd/smsc6a" "$_sm_c"
+    _sm_lst sc6 '.kit/dials.conf'
+    _sm_run "$_vsd/smsc6a" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc6.lst"
+    _sm_all_run || { _sm_why="both kinds on rowa: $_sm_why"; return 1; }
+    _sm_note 'the map gives row rowa more than one marker line' || return 1
+    _sm_scmk "$1" "$_vsd/smsc6b" || { _sm_why="no tree"; return 1; }
+    printf '%s\n' "rowc${_sm_tab}@scheduled${_sm_tab}docs/reviews/stub.md" >> "$_vsd/smsc6b/conformance/selftest-inputs.tsv" || { _sm_why="no map"; return 1; }
+    _sm_mfst "$_vsd/smsc6b" "$_sm_c"
+    _sm_run "$_vsd/smsc6b" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc6.lst"
+    _sm_all_run || { _sm_why="two @scheduled lines on rowc: $_sm_why"; return 1; }
+    _sm_note 'the map gives row rowc more than one marker line' || return 1
+  }
+  _sm_sc7() {  # SM-SC7 (a pin): an app-only listing and the stub classifier answering ordinary, then sensitive: every row is N-A by the on-change rule, and no deferred line prints
+    _sm_scmk "$1" "$_vsd/smsc7" || { _sm_why="no tree"; return 1; }
+    _sm_lst sc7 'src/app.ts'
+    for _smh_w in ord:ordinary sens:sensitive; do
+      rm -f "$_vsd/smsc7.sum"
+      _sm_hyrun "$_vsd/smsc7" "${_smh_w%%:*}" --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc7.lst" --summary-file "$_vsd/smsc7.sum"
+      _sm_hyskip "${_smh_w#*:}" "$_vsd/smsc7.sum" || return 1
+      _sm_nodfl || return 1
+    done
+  }
+  _sm_sc8() {  # SM-SC8: an app-only listing, a map carrying an @scheduled line, the stub answering ordinary: the on-change notice prints (the map guard does not read the line as a bad path)
+    _sm_scmk "$1" "$_vsd/smsc8" || { _sm_why="no tree"; return 1; }
+    _sm_lst sc8 'src/app.ts'
+    rm -f "$_vsd/smsc8.sum"
+    _sm_hyrun "$_vsd/smsc8" ord --kit-selftests-by-manifest --event pull_request --changed "$_vsd/sm-sc8.lst" --summary-file "$_vsd/smsc8.sum"
+    _sm_hyskip ordinary "$_vsd/smsc8.sum" || return 1
+  }
   _sm_mut() {  # <label> <cell> <sed-script> : the cell must FAIL on a copy of this file edited by the script
     sed "$3" "$_SELF" > "$_vsd/sm-mut.sh" || _vs_die "SM $1: sed failed"
     if cmp -s "$_SELF" "$_vsd/sm-mut.sh"; then _vs_die "SM $1: the mutant changed nothing - its tag moved; retarget the sed"; fi
@@ -1566,7 +1919,7 @@ $_smc_p is sourced by $_smc_f and has no '@all' map line"
   if [ -z "$(_sm_hash "$_SELF")" ]; then
     echo "verify --selftest: SM (manifest mode) N-A — no shasum or sha256sum on this machine"
   else
-    for _smx in c0:C6-anchor c6:C6 hdr:C7-header lnk:C7-symlink all:C7-@all m2:M2-map c7:C7 c8:C8 nolist:E6-nolist refused:E6-refused ev:E6-event push:E27-push fpath:E35-path fp2:E35-usage kit:C9-kit of:C9-output-file ovr:override wins:wins-over-on-change ex1:E9-exclusion ex2:E9-extra nlname:R1-newline-name self:S1-self-lines c8n:R3-no-eligible-rows; do
+    for _smx in c0:C6-anchor c6:C6 hdr:C7-header lnk:C7-symlink all:C7-@all m2:M2-map c7:C7 nh:E20-nohash c8:C8 nolist:E6-nolist refused:E6-refused m1e:M1e-empty-listing m1b:M1b-odd-byte-listing ev:E6-event push:E27-push fpath:E35-path fp2:E35-usage kit:C9-kit of:C9-output-file ovr:override wins:wins-over-on-change ex1:E9-exclusion ex2:E9-extra nlname:R1-newline-name self:S1-self-lines c8n:R3-no-eligible-rows ra1:RA1-required-absent-file ra2:RA2-required-absent-any-type ra3:RA3-required-absent-anchor ra4:RA4-required-absent-grammar body:BODY-manifest-body-sha hy1:HY1-on-change-skip hy2:HY2-floor hy3:HY3-classifier hy4:HY4-no-listing hy4b:HY4b-both-flags hy5:HY5-override hy6:HY6-event hy7:HY7-map-guard hy8:HY8-map-guard-fails-closed sc1:SC1-deferred sc2:SC2-deferred-digest sc3:SC3-deferred-event sc4:SC4-deferred-all-reset sc5:SC5-override sc6:SC6-two-markers sc7:SC7-on-change-pin sc8:SC8-map-guard-scheduled; do
       "_sm_${_smx%%:*}" "$_SELF" || _vs_die "SM ${_smx#*:}: $_sm_why"
     done
     _sm_mut C6 _sm_c6 '/# SM:cmp$/s/st\[t\] != man\[t\]/st[t] != st[t]/'
@@ -1589,6 +1942,39 @@ $_smc_p is sourced by $_smc_f and has no '@all' map line"
     _sm_mut S1 _sm_self '/# SM:self$/s/.*/:/'
     _sm_mut S1-verify-half _sm_self '/# SM:self$/s/ || ! grep -Fqx "@all\${_sc_t}conformance\/verify\.sh" conformance\/selftest-inputs\.tsv//'
     _sm_mut R3 _sm_c8n '/# SM:n0$/s/-gt 0/-ge 0/'
+    _sm_mut M15 _sm_ra1 '/# SM:rqd$/s/if ((p in pr) || (p in man))/if (0)/'
+    _sm_mut M16 _sm_ra2 '/# SM:rqt$/s/\[ -e "\$_sc_p" \] || \[ -L "\$_sc_p" \]/grep -Fqx -- "$_sc_p" "$_sc_d\/trk.txt"/'
+    _sm_mut M17 _sm_ra3 '/# SM:rqg$/s/{ next }/{ print NR; exit }/'
+    _sm_mut M18 _sm_ra4 '/# SM:rqg$/s/9\._\/+-\]+/9._\/*+-]+/'
+    _sm_mut M19 _sm_body '/# SM:body$/s/SM_BODY=\${_sc_o%% \*}/SM_BODY=$SM_SHA/'
+    _sm_mut E20 _sm_nh '/# SM:nh$/s/.*/:/'
+    # E11's M63 to M69b, numbered M94 to M102 by E12 (E11's own numbers clash with E4's and E5's)
+    _sm_mut M94 _sm_hy1 '/# SM:hybrid$/s/.*/:/'
+    _sm_mut M95 _sm_hy2 '/# SM:hyfloor$/s/.*/:/'
+    _sm_mut M96 _sm_hy3 '/# SM:hycls$/s/\*) return 0/*) KS_HYBCLS=ordinary/;/# SM:hyfail$/s/else return 0/else :/'
+    _sm_mut M97 _sm_hy4 '/# SM:wins$/s/.*/:/'
+    _sm_mut M98 _sm_hy4b '/# SM:hyset$/s/SKIP_KS=1;/SKIP_KS=1; SKIP_KS=0;/'
+    _sm_mut M99 _sm_hy5 '/# SM:hyall$/s/ && \[ "\$KS_ALL" = 0 \]//'
+    _sm_mut M100 _sm_hy6 '/# SM:hyev$/s/.*/:/'
+    _sm_mut M101 _sm_hy7 '/# SM:hyguard$/s/.*/:/'
+    _sm_mut M102 _sm_hy7 '/# SM:hynorm$/s/; sub.*tolower(q)//'
+    _sm_mut M290 _sm_hy8 '/# SM:hyend$/s/hit || bad || n == 0/hit || n == 0/'
+    _sm_mut M291 _sm_hy8 '/# SM:hymap$/s/\[ ! -L conformance\/selftest-inputs\.tsv \] && //'
+    _sm_mut M292 _sm_hy8 '/# SM:hyend$/s/ || n == 0//'
+    _sm_mut M293 _sm_hy8 '/# SM:hybad$/s/bad = 1/bad = 0/'
+    _sm_mut M296 _sm_m1e '/# SM:empty$/s/ || \[ ! -s "\$KS_CHANGED" \]//'
+    _sm_mut M297 _sm_m1b '/# SM:odd$/s/if \[ -n "\$_sr_odd" \]/if [ -n "" ]/'
+    # SWAS-1152 slice A: X1 to X5, X35, X39, X43 and X61 (SM-SC5 and SM-SC7 are pins and carry none)
+    _sm_mut X1 _sm_sc1 '/# SM:defer$/s/SM_DEFER="\$SM_DEFER\$_sc_r "/SM_SKIP="$SM_SKIP$_sc_r "/'
+    _sm_mut X2 _sm_sc1 '/# SM:herm$/s/ || (sched\[r\] == 1 && herm\[r\] == 0 && schedok == 1)//'
+    _sm_mut X3 _sm_sc2 '/# SM:cmp$/s/{ b = 1; note(t) }/{ if (sched[r] == 0) { b = 1; note(t) } }/'
+    _sm_mut X4 _sm_sc3 '/# SM:schedok$/s/if \[ "\$KS_GIVEN" = 1 \] && \[ "\$KS_FIRSTPUSH" = 0 \]; then _sc_sok=1; fi/_sc_sok=1/'
+    _sm_mut X5 _sm_sc6 '/# SM:two$/s/m\[r\] > 1/m[r] > 9/'
+    # X35's sed is unanchored on purpose: the hysched tag is mid-line on _sm_gawk's skip, not at its end, and this _sm_mut line's own `\$2` spelling does not match the pattern, so only that one source line changes.
+    _sm_mut X35 _sm_sc8 '/# SM:hysched/s/ || \$2 == "@scheduled"//'
+    _sm_mut X39 _sm_sc1 '/# SM:schedg$/s/ || \$2 == "@scheduled"//'
+    _sm_mut X43 _sm_sc1 '/# SM:zdef$/s/-n "\$SM_DEFERRED"/-n ""/'
+    _sm_mut X61 _sm_sc4 '/# SM:allreset$/s/ SM_DEFER=" ";//'
     _sm_cen "$_SELF" conformance/selftest-inputs.tsv || _vs_die "SM E37: $_sm_why"
     if ! _sm_cenmap "$_SELF" conformance/selftest-inputs.tsv; then :; else _vs_die "SM E37 mutant: $_sm_why"; fi
     if ! _sm_cenvar "$_SELF" conformance/selftest-inputs.tsv; then :; else _vs_die "SM E43 mutant: $_sm_why"; fi
@@ -1596,7 +1982,7 @@ $_smc_p is sourced by $_smc_f and has no '@all' map line"
       _sm_mark scripts/incept.sh || _vs_die "SM R3-m1: $_sm_why"
       if ! _sm_markmut scripts/incept.sh; then :; else _vs_die "SM R3-m1 mutant: $_sm_why"; fi
     fi
-    echo "verify --selftest: SM manifest mode holds (23 cells, 20 mutants, the sourced-file census with 2, the marker cell with 1)"
+    echo "verify --selftest: SM manifest mode holds (48 cells, 50 mutants, the sourced-file census with 2, the marker cell with 1)"
   fi
 
   # -- ROW-SHARDS (SWAS-393, slice S3 of SWAS-314; design 2026-10-24-ci-shaping section 4.2; controls C6, C7, C8) -----------
@@ -1772,6 +2158,24 @@ $_smc_p is sourced by $_smc_f and has no '@all' map line"
   _ng_m=$(_mg_mut _mg_timing timing 's/cat /: /') || _vs_die "ROW-SHARDS(timing): no mutant — _mg_timing has no line tagged MG:timing"
   printf 'aa-join\t1\tPASS\n' > "$_vsd/t2.tsv"; ( eval "$_ng_m"; _mg_timing "$_vsd/t2.tsv" "$_vsd/s1.rec" "$_vsd/s2.rec" )
   [ "$(grep -c '' "$_vsd/t2.tsv")" = 1 ] || _vs_die "ROW-SHARDS(timing): the MUTANT (_mg_timing without its cat) still concatenated — the leg does not prove that line"
+
+  # -- the record split (SWAS-1050): _mg_split_recs sets no IFS, and still drops an empty line, keeps a spaced path whole, keeps `*` literal --
+  _sp_in="a/one.rec
+
+b/two words.rec
+c/*.rec
+d/three.rec
+"
+  _sp_want=$(printf '%s\n' 'a/one.rec' 'b/two words.rec' 'c/*.rec' 'd/three.rec')
+  _sp_ifs0=$IFS; _sp_ifsset0=${IFS+set}
+  _mg_split_recs "$_sp_in" > "$_vsd/split.out"   # the CURRENT shell (a redirect, not a substitution), so a changed IFS would show
+  [ "$IFS" = "$_sp_ifs0" ] && [ "${IFS+set}" = "$_sp_ifsset0" ] || _vs_die "ROW-SHARDS(split): _mg_split_recs changed IFS"
+  _sp_out=$(cat "$_vsd/split.out")
+  [ "$(printf '%s\n' "$_sp_out" | grep -c '')" = 4 ] || _vs_die "ROW-SHARDS(split): the record list did not split into exactly 4 parameters" "$_sp_out"
+  [ "$_sp_out" = "$_sp_want" ] || _vs_die "ROW-SHARDS(split): the parameters are not the 4 paths in order, spaced path whole, * literal" "$_sp_out"
+  _ng_m=$(_mg_mut _mg_split_recs splitskip 's/\[ -n "\$_ms_r" \] || continue/:/') || _vs_die "ROW-SHARDS(split): no mutant — _mg_split_recs has no line tagged MG:splitskip"
+  _sp_mout=$( eval "$_ng_m"; _mg_split_recs "$_sp_in" )
+  [ "$(printf '%s\n' "$_sp_mout" | grep -c '')" = 5 ] || _vs_die "ROW-SHARDS(split): the MUTANT (no empty-line skip) did not yield 5 parameters — the leg does not prove that line" "$_sp_mout"
 
   # -- the usage refusals (exit 2 before anything runs), each with its mutant ----------------------------------------
   _ru_ci() { ( unset CI; _rs_usage "$@" ); }
@@ -2005,6 +2409,105 @@ $_cs_req
         if: \${{ !cancelled() }}
         continue-on-error: false
 $_cs_gr" ok
+  # SWAS-1050 E13: the ONE exception, plant-proof's pinned scope pair. Each cell changes one thing in the good pair; the kill list is
+  # in the design of record (hermetic-manifest-1050-errata E13), the awk lines carry their mutant ids (M106 to M113), and the mutants run below.
+  _cs_ppjob() {  # <job-id> <first-step extra line> <recorder if line> <steps between> <grade if line> ; an argument may be empty
+    printf '  %s:\n    steps:\n      - name: PP scope\n%s\n      - name: record\n%s\n        run: sh conformance/verify.sh --merge --output-file "$RUNNER_TEMP/pp.out" "$RUNNER_TEMP"/r/*.rec\n%s\n      - name: grade\n%s\n        run: sh conformance/verify.sh --selftest --from-output "$RUNNER_TEMP/pp.out"' "$1" "$2" "$3" "$4" "$5"
+  }
+  _cs_ppid='        id: scope'
+  _cs_ppin="        if: steps.scope.outputs.in_scope != 'false'"
+  _cs_ppx='an if: other than exactly'
+  _cs_b_ok=$(_cs_ppjob plant-proof "$_cs_ppid" "$_cs_ppin" '' "$_cs_ppin")
+  _cs_b_job=$(_cs_ppjob cf-pp "$_cs_ppid" "$_cs_ppin" '' "$_cs_ppin")
+  _cs_b_if=$(_cs_ppjob plant-proof "$_cs_ppid" "$_cs_ppin" '' "        if: steps.scope.outputs.in_scope == 'true'")
+  _cs_b_rec=$(_cs_ppjob plant-proof "$_cs_ppid" '' '' "$_cs_ppin")
+  _cs_b_recif=$(_cs_ppjob plant-proof "$_cs_ppid" '        if: always()' '' "$_cs_ppin")
+  _cs_b_gap=$(_cs_ppjob plant-proof "$_cs_ppid" "$_cs_ppin" '      - name: gap
+        run: echo gap' "$_cs_ppin")
+  _cs_b_false=$(_cs_ppjob plant-proof "$_cs_ppid" '        if: false' '' '        if: false')
+  _cs_b_noscope=$(_cs_ppjob plant-proof '        run: echo noscope' "$_cs_ppin" '' "$_cs_ppin")
+  _cs_b_2rec=$(_cs_ppjob plant-proof "$_cs_ppid" "$_cs_ppin" "      - name: record again
+$_cs_ppin
+        run: sh conformance/verify.sh --merge --output-file \"\$RUNNER_TEMP/pp.out\" \"\$RUNNER_TEMP\"/r/*.rec" "$_cs_ppin")
+  _cs_expect 'CS-PP-OK' "$_cs_b_ok" ok
+  _cs_expect 'CS-PP-JOB' "$_cs_b_job" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-IF' "$_cs_b_if" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-REC' "$_cs_b_rec" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-RECIF' "$_cs_b_recif" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-GAP' "$_cs_b_gap" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-FALSE' "$_cs_b_false" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-NOSCOPE' "$_cs_b_noscope" bad "$_cs_ppx"
+  _cs_expect 'CS-PP-2REC' "$_cs_b_2rec" bad 'records the same path twice'
+  # SWAS-1050 E17: the SECOND exception, aa-undef-proof, held by the same six conditions (shared awk code). Same fixture builder, the job id first.
+  _cs_a_ok=$(_cs_ppjob aa-undef-proof "$_cs_ppid" "$_cs_ppin" '' "$_cs_ppin")
+  _cs_a_suf=$(_cs_ppjob aa-undef-proof-x "$_cs_ppid" "$_cs_ppin" '' "$_cs_ppin")
+  _cs_a_sib=$(_cs_ppjob shape-c-proof "$_cs_ppid" "$_cs_ppin" '' "$_cs_ppin")
+  _cs_a_rec=$(_cs_ppjob aa-undef-proof "$_cs_ppid" '' '' "$_cs_ppin")
+  _cs_a_gap=$(_cs_ppjob aa-undef-proof "$_cs_ppid" "$_cs_ppin" '      - name: gap
+        run: echo gap' "$_cs_ppin")
+  _cs_a_noscope=$(_cs_ppjob aa-undef-proof '        run: echo noscope' "$_cs_ppin" '' "$_cs_ppin")
+  _cs_a_2rec=$(_cs_ppjob aa-undef-proof "$_cs_ppid" "$_cs_ppin" "      - name: record again
+$_cs_ppin
+        run: sh conformance/verify.sh --merge --output-file \"\$RUNNER_TEMP/pp.out\" \"\$RUNNER_TEMP\"/r/*.rec" "$_cs_ppin")
+  _cs_a_if=$(_cs_ppjob aa-undef-proof "$_cs_ppid" "$_cs_ppin" '' "        if: steps.scope.outputs.in_scope == 'true'")
+  _cs_a_recif=$(_cs_ppjob aa-undef-proof "$_cs_ppid" '        if: always()' '' "$_cs_ppin")
+  _cs_a_false=$(_cs_ppjob aa-undef-proof "$_cs_ppid" '        if: false' '' '        if: false')
+  _cs_expect 'CS-AA-OK' "$_cs_a_ok" ok
+  _cs_expect 'CS-AA-SUF' "$_cs_a_suf" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-SIB' "$_cs_a_sib" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-REC' "$_cs_a_rec" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-GAP' "$_cs_a_gap" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-NOSCOPE' "$_cs_a_noscope" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-2REC' "$_cs_a_2rec" bad 'records the same path twice'
+  _cs_expect 'CS-AA-IF' "$_cs_a_if" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-RECIF' "$_cs_a_recif" bad "$_cs_ppx"
+  _cs_expect 'CS-AA-FALSE' "$_cs_a_false" bad "$_cs_ppx"
+  # The mutants (M106 to M113), the file's own idiom (the E2 mutants above): each is one sed edit of a COPY of this file, the copy's
+  # _vs_ci_shape is taken out by its own boundaries, and its CELL must now grade ok (a bad fixture turned green), else the cell is vacuous.
+  _cs_mut() {  # <label> <sed-script> <fixture body>
+    sed "$2" "$_SELF" > "$_vsd/cs-mut.sh" || _vs_die "CI-SHAPE $1: sed failed"
+    if cmp -s "$_SELF" "$_vsd/cs-mut.sh"; then _vs_die "CI-SHAPE $1: the mutant changed nothing - its target moved; retarget the sed"; fi
+    sed -n '/^_vs_ci_shape() {$/,/^}$/p' "$_vsd/cs-mut.sh" > "$_vsd/cs-mut.fn"
+    [ -s "$_vsd/cs-mut.fn" ] || _vs_die "CI-SHAPE $1: _vs_ci_shape could not be taken out of the mutated copy"
+    printf 'jobs:\n  cf-x:\n%s\n' "$3" > "$_vsd/cs-mut.yml"
+    if ( . "$_vsd/cs-mut.fn"; _vs_ci_shape "$_vsd/cs-mut.yml" ) > /dev/null 2>&1; then :; else
+      _vs_die "CI-SHAPE $1: the mutant SURVIVED or broke the function - its cell still grades bad on a copy with the behaviour removed (vacuous), or the mutated function did not source"
+    fi
+  }
+  _cs_mut 'M106 (the whole id test dropped; CS-PP-JOB)' '/^ *cand = ((p\[1\] == "plant-proof" ||/s/(p\[1\] == "plant-proof" || p\[1\] == "aa-undef-proof") && //' "$_cs_b_job"
+  _cs_mut 'M107 (the pin test dropped from cand; CS-PP-IF)' '/^ *cand = ((p\[1\] == "plant-proof" ||/s/ && sif\[sl\[i\]\] == pin)   # M106/)   # M106/' "$_cs_b_if"
+  _cs_mut 'M108 (the recorder if: not compared; CS-PP-REC)' 's/recok = (hasif\[rstep\[k\]\] && sif\[rstep\[k\]\] == pin)/recok = 1/' "$_cs_b_rec"
+  _cs_mut 'M109 (the adjacency test dropped; CS-PP-GAP)' 's/adj = (sl\[i\] == rstep\[k\] + 1)/adj = 1/' "$_cs_b_gap"
+  _cs_mut 'M110 (same if: as the recorder in place of the pin; CS-PP-FALSE)' 's/ == pin)/ == sif[rstep[k]])/g' "$_cs_b_false"
+  _cs_mut 'M111 (only whether the recorder has an if:; CS-PP-RECIF)' 's/ && sif\[rstep\[k\]\] == pin)/)/' "$_cs_b_recif"
+  _cs_mut 'M112 (the id: scope test dropped; CS-PP-NOSCOPE)' 's/cand = cand && sid\[first\[p\[1\]\]\] == "scope"/cand = cand/' "$_cs_b_noscope"
+  _cs_mut 'M113 (the last recorder wins; CS-PP-2REC)' 's/cand && nrec\[k\] > 1/0/' "$_cs_b_2rec"
+  # SWAS-1050 E17: the mutants of the second exception. Every edit of the :cand line is addressed to the code line (its own text), so a
+  # call line below, which begins with two spaces and _cs_mut, can never satisfy the changed-nothing guard.
+  # _cs_mut_ok: the inverse of _cs_mut. The mutant must turn an OK cell BAD, and the refusal must hold the needle (a mutated copy that
+  # did not even source would also read non-zero, so the needle is the proof it ran).
+  _cs_mut_ok() {  # <label> <sed-script> <fixture body> <needle>
+    sed "$2" "$_SELF" > "$_vsd/cs-mut.sh" || _vs_die "CI-SHAPE $1: sed failed"
+    if cmp -s "$_SELF" "$_vsd/cs-mut.sh"; then _vs_die "CI-SHAPE $1: the mutant changed nothing - its target moved; retarget the sed"; fi
+    sed -n '/^_vs_ci_shape() {$/,/^}$/p' "$_vsd/cs-mut.sh" > "$_vsd/cs-mut.fn"
+    [ -s "$_vsd/cs-mut.fn" ] || _vs_die "CI-SHAPE $1: _vs_ci_shape could not be taken out of the mutated copy"
+    printf 'jobs:\n  cf-x:\n%s\n' "$3" > "$_vsd/cs-mut.yml"
+    if _cs_o=$( ( . "$_vsd/cs-mut.fn"; _vs_ci_shape "$_vsd/cs-mut.yml" ) 2>&1 ); then
+      _vs_die "CI-SHAPE $1: the mutant SURVIVED - its OK cell still grades ok on a copy with the behaviour removed (vacuous)"
+    fi
+    case $_cs_o in *"$4"*) ;; *) _vs_die "CI-SHAPE $1: the mutated copy graded bad but without the expected refusal ($4) - it may not have sourced" ;; esac
+  }
+  _cs_mut_ok 'M158 (the aa-undef-proof id dropped; CS-AA-OK)' '/^ *cand = ((p\[1\] == "plant-proof" ||/s/ || p\[1\] == "aa-undef-proof"//' "$_cs_a_ok" "$_cs_ppx"
+  _cs_mut 'M159 (the id test a prefix match; CS-AA-SUF)' '/^ *cand = ((p\[1\] == "plant-proof" ||/s,(p\[1\] == "plant-proof" || p\[1\] == "aa-undef-proof"),(p[1] ~ /^(plant-proof|aa-undef-proof)/),' "$_cs_a_suf"
+  _cs_mut 'M160 (the admitted ids widened to the sibling; CS-AA-SIB)' '/^ *cand = ((p\[1\] == "plant-proof" ||/s/ || p\[1\] == "aa-undef-proof")/ || p[1] == "aa-undef-proof" || p[1] == "shape-c-proof")/' "$_cs_a_sib"
+  _cs_mut 'M161 (recorder and adjacency waived for aa-undef-proof; CS-AA-REC)' 's/else if (!(cand && recok && adj))/else if (!(cand \&\& (p[1] == "aa-undef-proof" || (recok \&\& adj))))/' "$_cs_a_rec"
+  _cs_mut 'M161 (recorder and adjacency waived for aa-undef-proof; CS-AA-GAP)' 's/else if (!(cand && recok && adj))/else if (!(cand \&\& (p[1] == "aa-undef-proof" || (recok \&\& adj))))/' "$_cs_a_gap"
+  _cs_mut 'M162 (the id: scope test waived for aa-undef-proof; CS-AA-NOSCOPE)' 's/cand = cand && sid\[first\[p\[1\]\]\] == "scope"/cand = cand \&\& (p[1] == "aa-undef-proof" || sid[first[p[1]]] == "scope")/' "$_cs_a_noscope"
+  _cs_mut 'M163 (two recorders admitted for aa-undef-proof; CS-AA-2REC)' 's/if (cand && nrec\[k\] > 1)/if (cand \&\& nrec[k] > 1 \&\& p[1] != "aa-undef-proof")/' "$_cs_a_2rec"
+  _cs_mut 'M172 (the grade pin test waived for aa-undef-proof; CS-AA-IF)' '/^ *cand = ((p\[1\] == "plant-proof" ||/s/cand = ((p\[1\] == "plant-proof" || p\[1\] == "aa-undef-proof") && sif\[sl\[i\]\] == pin)/cand = ((p[1] == "plant-proof" \&\& sif[sl[i]] == pin) || p[1] == "aa-undef-proof")/' "$_cs_a_if"
+  _cs_mut 'M173 (the recorder if: text waived for aa-undef-proof; CS-AA-RECIF)' 's/recok = (hasif\[rstep\[k\]\] && sif\[rstep\[k\]\] == pin)/recok = (hasif[rstep[k]] \&\& (p[1] == "aa-undef-proof" || sif[rstep[k]] == pin))/' "$_cs_a_recif"
+  _cs_mut 'M174 (same if: as the recorder in place of the pin for aa-undef-proof; CS-AA-FALSE)' 's/recok = (hasif\[rstep\[k\]\] && sif\[rstep\[k\]\] == pin)/recok = (hasif[rstep[k]] \&\& (p[1] == "aa-undef-proof" || sif[rstep[k]] == pin))/;/^ *cand = ((p\[1\] == "plant-proof" ||/s/cand = ((p\[1\] == "plant-proof" || p\[1\] == "aa-undef-proof") && sif\[sl\[i\]\] == pin)/cand = ((p[1] == "plant-proof" \&\& sif[sl[i]] == pin) || (p[1] == "aa-undef-proof" \&\& sif[sl[i]] == sif[rstep[k]]))/' "$_cs_a_false"
+  echo "verify --selftest: CI-SHAPE plant-proof exception holds (9 cells, 8 mutants M106-M113 killed); aa-undef-proof exception holds (10 cells, 9 mutants M158-M163, M172-M174 killed)"
   # SWAS-393: a row-shard leg writes a PARTIAL record that only --merge grades, so it owes no grading step; the merge job is the
   # recorder (it writes the full record), so it owes exactly the one --selftest --from-output of the SAME path.
   _cs_mj='  cf-m:
@@ -2273,8 +2776,8 @@ $(printf '%s\n' "$_cs_mj" | sed 's/      - cf-x/      - cf-y/')" bad 'no --merge
             check control c6midline sh -c 'echo "  [N/A]   db-postgres — stateless fixture"; echo "  summary: 12 GREEN, 1 N/A, 0 MISCONFIGURED-RED"; exit 0' 2>&1 )
   printf '%s\n' "$_c6mid" | grep -q 'c6midline .* PASS' || {
     echo "verify --selftest: FAIL (a RUNNING check that merely mentions N/A mid-line was demoted to N-A —"
-    echo "  the classifier lost its line anchor and now under-claims real proofs, e.g. every"
-    echo "  incept-first-run-green row, whose per-gate render legitimately prints '  [N/A]  <id>')"; exit 1; }
+    echo "  the classifier lost its line anchor and now under-claims real proofs, e.g."
+    echo "  incept-first-run-green's per-profile run, whose per-gate render legitimately prints '  [N/A]  <id>')"; exit 1; }
   # PARTIAL-SKIP leg: a check that skips SOME items and VERIFIES the rest has verified something, so it
   # is a PASS. This fixture reproduces the two rows that falsified the design's one-conjunct predicate
   # at build time (image-supply and runtime-floor iterate the ten profiles, skip the few with no
@@ -2792,16 +3295,27 @@ $(printf '%s\n' "$_cs_mj" | sed 's/      - cf-x/      - cf-y/')" bad 'no --merge
   #   leg 3  agent-autonomy's resolved inputs equal aa_input_list on this tree, tracked files only (E9, E26)
   #   plus   no profiles/ line (E8) · scripts/ lines are exact paths (E1.2) · `!` is exact and agent-autonomy's alone (E29)
   #          · the map is its own @all input (E7) · the manifest names no line for itself
-  # What it cannot see: a selftest that starts reading a file its map omits (SWAS-1014). The @hermetic and `?` legs wait for
-  # the PR that adds the first `@hermetic` line: a map line grants nothing until then.
+  # What it cannot see: a selftest that starts reading a file its map omits (SWAS-1014).
+  # SWAS-1050 S4 adds the @hermetic legs (HC1-HC3: a row with input lines carries exactly one `@hermetic` line (SWAS-1152, HC1s: or exactly one `@scheduled` line), the record lists it HERMETIC with
+  # a <row>-plant cell and a run link, and a row the record grades otherwise has no lines (SWAS-1152, HC3s: unless it carries an `@scheduled` line; HC-S judges that line against the closed list `_si_sched`)) and the required-absent legs (RA-C1-RA-C3: the `?` lines of
+  # each of promotion-verify, promotion-actuate and ci-gates-selftest that is off the ledger below; no `?` path in the export's manifest scope; a `?` line
+  # only on a row with @hermetic). Two reader-failure checks (a map reader that exits non-zero reds the unmatched leg and RA-C2) are marked SI:rcum and SI:rcra.
+  # The record is export-ignored, so those legs run only here, behind the kit-tree latch below.
   # LEDGER of --kitselftest rows with NO map line yet, and why (a row leaves it in the PR that maps it; one on it with lines reds):
   #   row shellcheck           P3 by nature: lints the adopter's own scripts, which no manifest covers (E5, E8)
-  #   prepush-lane             HEAD-SEEDED: TR8 clones the live HEAD, and it reads profiles/ (E8, E51)
-  #   inception-done-surface   HEAD-SEEDED until its P2 fix lands (E50)
-  #   ci-gates-selftest        selftest :4434-7879 unread; its map lines and `?docs/ROADMAP-KIT.md` come with its @hermetic PR (E55)
-  #   promotion-verify        two reads open (ceremony-binding.sh's live root run; guard-core.sh), and its `?` lines need @hermetic (E47, E48, E54)
-  #   promotion-actuate        the same (E47, E48, E54)
-  _si_ledger='shellcheck prepush-lane inception-done-surface ci-gates-selftest promotion-verify promotion-actuate'
+  #   promotion-actuate        ungraded: no doc answers what guard-core.sh reads in its GUARD fixtures (1050 errata E2 item 1), so no map line and no `?` line
+  #   row harness-adapter-selftest  no green PLANT-PROOF on the gating run 46326557900 (SWAS-1050 S4b): its map lines are dropped
+  #   row promotion-verify     no green PLANT-PROOF on the gating run 46326557900 (SWAS-1050 S4b): its shape-(c) compare read DIFFER, so its map lines and `?` lines are dropped
+  #   row ci-gates-selftest    no green PLANT-PROOF on the gating run 46326557900 (SWAS-1050 S4b): its map lines and `?` line are dropped
+  # (promotion-verify and ci-gates-selftest left the ledger in SWAS-1050 S4 and came back in S4b; each leaves it again in the PR that maps it with a green proof. prepush-lane and inception-done-surface
+  # left it in SWAS-1152: each carries map lines and an @scheduled line, and the reason it is not @hermetic (HEAD-SEEDED, E8, E51, E50) is on its record row.)
+  # A ledger row is never skipped through the map: the manifest branch runs it on any run it decides; the hybrid's on-change branch (E11 (a)) can still skip it on an app-only change.
+  _si_ledger='shellcheck promotion-actuate harness-adapter-selftest promotion-verify ci-gates-selftest'
+  # SWAS-1152 HC-S: the closed list of rows that may carry an @scheduled line, one per line: <row> <DECISIONS id that deferred it> <known unmappable inputs, comma-separated, or - for none>.
+  # A third row needs an entry here and a DECISIONS entry, both reviewed in a kit PR.
+  _si_sched='prepush-lane D-241129-1 profiles/typescript-node/ci.yml
+inception-done-surface D-241129-1 -'
+  _si_dec=docs/governance/DECISIONS.md
   _si_t=$(printf '\t')
   _si_map=conformance/selftest-inputs.tsv
   # one awk program, two modes. scope: the paths of the list file that a (named) row's lines match, `!` paths removed.
@@ -2822,6 +3336,9 @@ $(printf '%s\n' "$_cs_mj" | sed 's/      - cf-x/      - cf-y/')" bad 'no --merge
     BEGIN { FS = "\t" }
     FNR == NR {
       if ($0 ~ /^#/ || NF < 2) next
+      if ($2 == "@hermetic") next   # SI:herm  the HC legs read this line, it is no path
+      if ($2 == "@scheduled") next   # SI:sched  the HC legs read this line, it is no path
+      if (substr($2, 1, 1) == "?") next   # SI:rq  the RA legs read this line, it is a path that must be ABSENT
       n++; r[n] = $1; v[n] = $2
       if (substr($2, 1, 1) == "!") { ex[$1 SUBSEP substr($2, 2)] = 1; re[n] = ""; next }
       re[n] = rx($2); next
@@ -2849,13 +3366,119 @@ $(printf '%s\n' "$_cs_mj" | sed 's/      - cf-x/      - cf-y/')" bad 'no --merge
     if [ "$3" = 1 ]; then LC_ALL=C comm -12 "$_ksd/si-aa" "$_ksd/si-tracked" > "$_ksd/si-aa2"; else cp "$_ksd/si-aa" "$_ksd/si-aa2"; fi
     cmp -s "$_ksd/si-res" "$_ksd/si-aa2"
   }
+  # SWAS-1050 S4: the record HC2 and HC3 judge (export-ignored, so only a kit tree has it; a cell points _si_rec at an edited copy), and
+  # _si_rec_rows <record> : one line per row of every table headed `Row ... Grade`: the row's name (the first backticked token of its first
+  # cell), TAB, the first backticked token of its Grade cell ("not graded" when it has none), TAB, 1 when the line holds the token `<row>-plant` (the
+  # row's own name, compared as a string and never as a regex, since row names hold ( ) and .; conduct, not enforced: it reads the token's text only),
+  # TAB, 1 when the line cites https://github.com/<o>/<r>/actions/runs/<digits>. The leg reads the whole line, so the column is the record's choice.
+  _si_rec=docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
+  _si_rec_rows() {
+    awk -F'|' '
+      !/^\|/ { gi = 0; next }
+      { gsub(/\\\|/, "\001") }
+      $2 ~ /^ *Row/ { gi = 0; for (i = 2; i < NF; i++) { c = $i; gsub(/^ +| +$/, "", c); if (c == "Grade") gi = i }; next }
+      gi == 0 { next }
+      {
+        if (!match($2, /`[^`]+`/)) next
+        nm = substr($2, RSTART + 1, RLENGTH - 2)
+        g = "not graded"
+        if (match($gi, /`[^`]+`/)) g = substr($gi, RSTART + 1, RLENGTH - 2)
+        pl = (index($0, "`" nm "-plant`") > 0) ? 1 : 0
+        lk = ($0 ~ "https://github[.]com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+") ? 1 : 0
+        print nm "\t" g "\t" pl "\t" lk
+      }' "$1"
+  }
+  # SWAS-1152 HC-S: _si_rec_sched <record> <row> <known unmappable inputs, comma-separated, or -> : one finding per line for the row's first record line, selected as _si_rec_rows selects it
+  # (the first backticked token of the first cell of a `Row ... Grade` table). By string compare (index()), never a regex: NOROW (no such row), NOBECAUSE (no `scheduled because` text), INPUT <path> (a
+  # listed input not named as a backticked path). The grade is read by HC-S from _si_rec_rows' own output, as HC2 reads it.
+  _si_rec_sched() {
+    awk -F'|' -v want="$2" -v ins="$3" '
+      !/^\|/ { gi = 0; next }
+      { gsub(/\\\|/, "\001") }
+      $2 ~ /^ *Row/ { gi = 0; for (i = 2; i < NF; i++) { c = $i; gsub(/^ +| +$/, "", c); if (c == "Grade") gi = i }; next }
+      gi == 0 || done { next }
+      {
+        if (!match($2, /`[^`]+`/)) next
+        if (substr($2, RSTART + 1, RLENGTH - 2) != want) next
+        done = 1
+        if (index($0, "scheduled because") == 0) print "NOBECAUSE"
+        n = split(ins, a, ",")
+        for (k = 1; k <= n; k++) if (a[k] != "" && a[k] != "-" && index($0, "`" a[k] "`") == 0) print "INPUT " a[k]
+      }
+      END { if (!done) print "NOROW" }' "$1"
+  }
+  # _si_hc <map> <export file list> : the @hermetic legs (E5, E30, E54) and the required-absent legs (E48, E55), one reason per finding, none when all hold.
+  #   HC1  a row with any input line carries exactly one marker line, @hermetic or @scheduled
+  #   HC2  an @hermetic line names the record, which lists the row graded HERMETIC, names its -plant cell and cites an actions/runs link
+  #   HC3  a row the record grades as anything else has no map line at all, unless it carries an @scheduled line (SWAS-1152)
+  #   HC-S an @scheduled line names the record; its row is in the closed list _si_sched, whose entry cites a DECISIONS id that DECISIONS.md holds as an entry heading; the record grades
+  #        the row HEAD-SEEDED or LIVE-TREE, with a `scheduled because` reason and each of the entry's known unmappable inputs named as a backticked path
+  #   RA-C1  each of promotion-verify, promotion-actuate and ci-gates-selftest that is OFF the ledger carries its `?` lines: three for each promotion
+  #          row, one for ci-gates-selftest. A ledger row has no map lines, so it is skipped and the requirement returns when it leaves the ledger (E12)
+  #   RA-C2  no `?` path is in the default export's manifest scope (a path in the export's manifest scope can never be required absent)
+  #   RA-C3  a `?` line is only on a row that carries an @hermetic line
+  _si_hc() {
+    _hc_m=$1; _hc_x=$2
+    if [ -f "$_si_rec" ]; then _si_rec_rows "$_si_rec" > "$_ksd/si-rec"; else
+      : > "$_ksd/si-rec"; echo "HC2: the record $_si_rec is absent, so HC2 and HC3 judge nothing"
+    fi
+    awk -F'\t' '/^#/ || NF < 2 || $1 == "@all" { next } $2 == "@hermetic" || $2 == "@scheduled" { h[$1]++; next } substr($2, 1, 1) == "?" { next } { i[$1] = 1 } END { for (r in i) if (h[r] != 1) print r }' "$_hc_m" | LC_ALL=C sort | while IFS= read -r _hc_r; do
+      echo "HC1: $_hc_r has input lines but not exactly one marker line (@hermetic or @scheduled)"
+    done
+    awk -F'\t' '/^#/ || NF != 3 || $2 != "@hermetic" { next } { print $1 "\t" $3 }' "$_hc_m" | while IFS="$_si_t" read -r _hc_r _hc_p; do
+      if [ "$_hc_p" != "$_si_rec" ]; then echo "HC2: $_hc_r is marked @hermetic but names $_hc_p, not the record $_si_rec"; continue; fi
+      awk -F'\t' -v r="$_hc_r" '$1 == r && $2 == "HERMETIC" && $3 == 1 && $4 == 1 { f = 1 } END { exit !f }' "$_ksd/si-rec" || echo "HC2: $_hc_r is marked @hermetic but its record row is not graded HERMETIC with a -plant cell and an actions/runs link"
+    done
+    awk -F'\t' '/^#/ || NF < 2 || $1 == "@all" { next } { print $1 }' "$_hc_m" | LC_ALL=C sort -u > "$_ksd/si-hc-rows"
+    awk -F'\t' '/^#/ || NF < 2 { next } $2 == "@scheduled" { print $1 }' "$_hc_m" | LC_ALL=C sort -u > "$_ksd/si-hc-sched"
+    awk -F'\t' '$2 != "HERMETIC" { print $1 }' "$_ksd/si-rec" | LC_ALL=C sort -u | LC_ALL=C comm -12 - "$_ksd/si-hc-rows" | LC_ALL=C comm -23 - "$_ksd/si-hc-sched" | while IFS= read -r _hc_r; do
+      echo "HC3: $_hc_r is graded other than HERMETIC in the record, yet the map has lines for it"
+    done
+    awk -F'\t' '/^#/ || NF != 3 || $2 != "@scheduled" { next } { print $1 "\t" $3 }' "$_hc_m" | while IFS="$_si_t" read -r _hs_r _hs_p; do
+      if [ "$_hs_p" != "$_si_rec" ]; then echo "HC-S: $_hs_r is marked @scheduled but names $_hs_p, not the record $_si_rec"; continue; fi
+      _hs_e=$(printf '%s\n' "$_si_sched" | awk -v r="$_hs_r" '$1 == r { print; exit }')
+      if [ -z "$_hs_e" ]; then echo "HC-S: $_hs_r is marked @scheduled but is not in the closed list _si_sched"; continue; fi
+      _hs_id=$(printf '%s\n' "$_hs_e" | awk '{ print $2 }'); _hs_in=$(printf '%s\n' "$_hs_e" | awk '{ print $3 }')
+      if [ ! -f "$_si_dec" ]; then echo "HC-S: $_si_dec is absent, so the DECISIONS id $_hs_id cannot be read"; else
+        awk -v id="$_hs_id" 'index($0, "**`" id "`") == 1 { f = 1 } END { exit !f }' "$_si_dec" || echo "HC-S: the closed-list entry for $_hs_r cites $_hs_id, which $_si_dec does not hold as an entry heading"
+      fi
+      awk -F'\t' -v r="$_hs_r" '$1 == r && ($2 == "HEAD-SEEDED" || $2 == "LIVE-TREE") { f = 1 } END { exit !f }' "$_ksd/si-rec" || echo "HC-S: $_hs_r is marked @scheduled but its record row is not graded HEAD-SEEDED or LIVE-TREE"
+      [ -f "$_si_rec" ] || continue
+      _si_rec_sched "$_si_rec" "$_hs_r" "$_hs_in" | while IFS= read -r _hs_f; do
+        case "$_hs_f" in
+          NOROW) echo "HC-S: $_hs_r has no row in the record $_si_rec" ;;
+          NOBECAUSE) echo "HC-S: the record row of $_hs_r has no 'scheduled because' reason" ;;
+          INPUT*) echo "HC-S: the record row of $_hs_r does not name its known unmappable input ${_hs_f#INPUT }" ;;
+        esac
+      done
+    done
+    for _ra_r in promotion-verify promotion-actuate ci-gates-selftest; do
+      case " $_si_ledger " in *" $_ra_r "*) continue ;; esac   # SI:rqled
+      _ra_ps='docs/ROADMAP-KIT.md conformance/ci-gate-state.sh conformance/adopter-census.sh'
+      [ "$_ra_r" != ci-gates-selftest ] || _ra_ps='docs/ROADMAP-KIT.md'
+      # shellcheck disable=SC2086  # a space-separated list of fixed paths, split on purpose
+      for _ra_p in $_ra_ps; do
+        grep -Fqx "$_ra_r${_si_t}?$_ra_p" "$_hc_m" || echo "RA-C1: $_ra_r lacks its required-absent line ?$_ra_p"
+      done
+    done
+    awk -F'\t' '/^#/ || NF != 2 || substr($2, 1, 1) != "?" { next } { print substr($2, 2) }' "$_hc_m" > "$_ksd/si-q"
+    _ra_rc=0; _si_run scope "" "$_hc_m" "$_ksd/si-q" > "$_ksd/si-qs" || _ra_rc=$?
+    [ "$_ra_rc" = 0 ] || echo "the map reader failed (awk exit $_ra_rc), so RA-C2 judges nothing"   # SI:rcra
+    LC_ALL=C sort -u "$_ksd/si-qs" | grep -Fx -f "$_hc_x" | while IFS= read -r _ra_p; do
+      echo "RA-C2: ?$_ra_p is in the default export's manifest scope (a path in the export's manifest scope can never be required absent)"
+    done
+    awk -F'\t' '/^#/ || NF < 2 { next } $2 == "@hermetic" { h[$1] = 1; next } substr($2, 1, 1) == "?" { q[$1] = 1 } END { for (r in q) if (!(r in h)) print r }' "$_hc_m" | LC_ALL=C sort | while IFS= read -r _ra_r; do
+      echo "RA-C3: $_ra_r has ? lines but no @hermetic line"
+    done
+  }
   # _si_census <map> <export file list> : prints every reason it finds (one per line); rc 0 when none
   _si_census() {
     _sc_m=$1; _sc_x=$2; _sc_why=""
     if [ ! -s "$_sc_m" ]; then echo "the map is absent or empty"; return 1; fi
-    _sc_bad=$(awk -F'\t' '/^#/ || NF == 0 { next } NF != 2 || $1 !~ "^(@all|[A-Za-z0-9_.()-]+)$" || $2 !~ "^!?[A-Za-z0-9._/*+-]+$" { print NR ": " $0 }' "$_sc_m")
+    # the line grammar is the one the verify mode reads (SM:rqg): two fields with an optional `!`, `<row> @hermetic <record>`, `<row> @scheduled <record>` (SWAS-1152), and `<row> ?<exact path>`; the mode alone also refuses an `@all` line with `!` or `*`
+    _sc_bad=$(awk -F'\t' '/^#/ || NF == 0 { next } NF == 3 && ($2 == "@hermetic" || $2 == "@scheduled") && $1 ~ "^[A-Za-z0-9_.()-]+$" && $3 ~ "^[A-Za-z0-9._/-]+$" { next } NF == 2 && $1 ~ "^[A-Za-z0-9_.()-]+$" && $2 ~ "^[?][A-Za-z0-9._/+-]+$" { next } NF != 2 || $1 !~ "^(@all|[A-Za-z0-9_.()-]+)$" || $2 !~ "^!?[A-Za-z0-9._/*+-]+$" { print NR ": " $0 }' "$_sc_m")
     [ -z "$_sc_bad" ] || _sc_why="$_sc_why
-malformed map line (a row name and one path of letters, digits and . _ / * + -): $(printf '%s' "$_sc_bad" | head -3 | tr '\n' ' ')"
+malformed map line (a row name and one path of letters, digits and . _ / * + -, or '<row> @hermetic <record>', or '<row> @scheduled <record>', or '<row> ?<exact path>'): $(printf '%s' "$_sc_bad" | head -3 | tr '\n' ' ')"
     awk -F'\t' '/^#/ || NF < 2 { next } { p = $2; sub(/^!/, "", p) } p ~ /^profiles\// { print }' "$_sc_m" | grep -q . && _sc_why="$_sc_why
 a map line reaches profiles/ (E8: the manifest is profile-independent)"
     awk -F'\t' '/^#/ || NF < 2 { next } { p = $2; sub(/^!/, "", p) } p ~ /^scripts\// && p ~ /[*]/ { print }' "$_sc_m" | grep -q . && _sc_why="$_sc_why
@@ -2895,9 +3518,14 @@ a mapped row's check line is not 'sh <script>', so its own script cannot be judg
       grep -Fqx "$_sc_n${_si_t}$_sc_s" "$_ksd/si-lines" || grep -Fqx "@all${_si_t}$_sc_s" "$_ksd/si-lines" || _sc_why="$_sc_why
 a mapped row's own script is not one of its inputs: $_sc_n ($_sc_s)"
     done < "$_si_regf"
-    _sc_x5=$(_si_run unmatched "" "$_sc_m" "$_sc_x" | tr '\t\n' ' ;')
+    _sc_rc=0; _si_run unmatched "" "$_sc_m" "$_sc_x" > "$_ksd/si-unm" || _sc_rc=$?
+    [ "$_sc_rc" = 0 ] || _sc_why=$(printf '%s\nthe map reader failed (awk exit %s), so the unmatched leg judges nothing' "$_sc_why" "$_sc_rc")   # SI:rcum
+    _sc_x5=$(tr '\t\n' ' ;' < "$_ksd/si-unm")
     [ -z "$_sc_x5" ] || _sc_why="$_sc_why
 a map line matches no file in the default export: $_sc_x5"
+    _sc_hc=$(_si_hc "$_sc_m" "$_sc_x")
+    [ -z "$_sc_hc" ] || _sc_why="$_sc_why
+$_sc_hc"
     _si_aa_cmp . "$_sc_m" 1 || _sc_why="$_sc_why
 agent-autonomy's resolved inputs differ from aa_input_list on this tree (tracked files)"
     [ -z "$_sc_why" ] && return 0
@@ -2919,7 +3547,6 @@ agent-autonomy's resolved inputs differ from aa_input_list on this tree (tracked
     _si_exp="$_ksd/si-exp"
     sh scripts/adopter-export.sh "$_si_exp" >/dev/null 2>&1 || _ks_die "SI: a default export did not build, so the map's globs cannot be judged on it"
     ( cd "$_si_exp" && find . -type f | sed 's|^\./||' | LC_ALL=C sort ) > "$_ksd/si-exp.list"
-    _si_out=$(_si_census "$_si_map" "$_ksd/si-exp.list") || _ks_die "SI: the map census is red on the real map" "$_si_out"
     # each mutant is one edit of a COPY of the map, and must red for ITS reason (a substring of the census output)
     _si_kill() {  # <label> <reason substring> <sed script>
       sed -e "$3" "$_si_map" > "$_ksd/si-mut"
@@ -2927,6 +3554,247 @@ agent-autonomy's resolved inputs differ from aa_input_list on this tree (tracked
       _sk_out=$(_si_census "$_ksd/si-mut" "$_ksd/si-exp.list") && _ks_die "SI mutant $1: the census stayed green on an edited map"
       printf '%s\n' "$_sk_out" | grep -qF -e "$2" || _ks_die "SI mutant $1: red, but not for its reason ('$2')" "census said:" "$_sk_out"
     }
+    # SWAS-1050 S4 cells (design 5 S4: HC1-HC3 with M23-M26, RA-C1-RA-C3 with M27-M29, the widened grammar and _si_awk with M48-M49). Each edits a copy
+    # of the map or of the record, so none depends on a row's @hermetic line on the real map and all run BEFORE the live-map
+    # line below, which held the red-first for HC1, HC3 and RA-C3 until the data landed (S4b). The cells for RA-C1 (M27, RA-C1b, M27b) run on a fixture map:
+    # the live map's promotion-verify and ci-gates-selftest are on the ledger with no lines (S4b), so the fixture adds back their `?` lines. The census cells after M49 (RA-C1b, the readers'
+    # skips, RC-EXIT, RX-PIN) are SWAS-1050 E12's; E18 adds RX-PIN's fifth copy (_sm_gawk) with M294 and the M295 plant cell. The appended row is shellcheck (P3 by nature: a row that never carries
+    # @hermetic), so the cells hold after the data PR too. SWAS-1152: prepush-lane and inception-done-surface carry @scheduled lines, so X9 (M26) deletes prepush-lane's line instead of appending one.
+    _si_kill "HC1 (M23): an input line on a row with no @hermetic line" "HC1: shellcheck has input lines" "\$a\\
+shellcheck${_si_t}conformance/shellcheck.sh"
+    _si_kill "HC2 (M24): an @hermetic line on a row the record grades P3" "HC2: shellcheck is marked @hermetic" "\$a\\
+shellcheck${_si_t}@hermetic${_si_t}$_si_rec"
+    _si_kill "HC3 (X9, S4's M26 retargeted): prepush-lane's @scheduled line deleted" "HC3: prepush-lane is graded other than HERMETIC" "/^prepush-lane${_si_t}@scheduled${_si_t}/d"
+    # RA-C1 (M27) and RA-C1b run on a fixture: the live map plus the `?` lines of promotion-verify (E48) and ci-gates-selftest (E55), with both rows OFF the ledger
+    _rb_keep=$_si_ledger
+    _rf_map="$_ksd/si-rf-map"
+    { cat "$_si_map"; printf 'promotion-verify\t?docs/ROADMAP-KIT.md\npromotion-verify\t?conformance/ci-gate-state.sh\npromotion-verify\t?conformance/adopter-census.sh\nci-gates-selftest\t?docs/ROADMAP-KIT.md\n'; } > "$_rf_map"
+    _rf_ledger='shellcheck promotion-actuate harness-adapter-selftest'
+    sed "/^promotion-verify${_si_t}?conformance\\/ci-gate-state\\.sh\$/d" "$_rf_map" > "$_ksd/si-rf-m27"
+    if cmp -s "$_rf_map" "$_ksd/si-rf-m27"; then _ks_die "SI mutant M27 changed nothing - its target line moved; retarget the sed"; fi
+    _si_ledger=$_rf_ledger
+    _rb_o=$(_si_hc "$_rf_map" "$_ksd/si-exp.list")
+    _rb_m=$(_si_hc "$_ksd/si-rf-m27" "$_ksd/si-exp.list")
+    _si_ledger=$_rb_keep
+    if printf '%s\n' "$_rb_o" | grep -qF -e "RA-C1: promotion-verify"; then _ks_die "SI RA-C1 (M27): the pristine fixture was refused" "legs said:" "$_rb_o"; fi
+    printf '%s\n' "$_rb_m" | grep -qF -e "RA-C1: promotion-verify lacks its required-absent line ?conformance/ci-gate-state.sh" || _ks_die "SI mutant RA-C1 (M27): one ? line dropped, but not reported for its reason" "legs said:" "$_rb_m"
+    _si_kill "RA-C2 (M28): a ? path in the manifest scope" "RA-C2: ?conformance/verify.sh is in the default export's manifest scope" "\$a\\
+promotion-verify${_si_t}?conformance/verify.sh"
+    _si_kill "RA-C3 (M29): a ? line on a row without @hermetic" "RA-C3: shellcheck has ? lines but no @hermetic line" "\$a\\
+shellcheck${_si_t}?docs/ROADMAP-KIT.md"
+    _si_kill "a ? line holding a glob (exact paths only)" "malformed map line" "\$a\\
+promotion-verify${_si_t}?conformance/*.sh"
+    # HC2 (M25): the record's ci-classify row with a run link of the form is accepted, and the same link with no digits is refused (a row with no link)
+    _hc_rp="$_ksd/si-rec-link.md"; _hc_rn="$_ksd/si-rec-nolink.md"
+    sed 's#^\(| `ci-classify` .*\) |$#\1 https://github.com/o/r/actions/runs/1 |#' "$_si_rec" > "$_hc_rp"
+    if cmp -s "$_si_rec" "$_hc_rp"; then _ks_die "SI mutant M25 changed nothing - the ci-classify row of the record moved; retarget the sed"; fi
+    sed 's#/actions/runs/[0-9][0-9]*#/actions/runs/none#g' "$_hc_rp" > "$_hc_rn"
+    printf 'ci-classify\tconformance/ci-classify-changes.sh\nci-classify\t@hermetic\t%s\n' "$_hc_rp" > "$_ksd/si-hc-p.tsv"
+    printf 'ci-classify\tconformance/ci-classify-changes.sh\nci-classify\t@hermetic\t%s\n' "$_hc_rn" > "$_ksd/si-hc-n.tsv"
+    _hc_keep=$_si_rec
+    _si_rec=$_hc_rp; _hc_o=$(_si_hc "$_ksd/si-hc-p.tsv" "$_ksd/si-exp.list")
+    ! printf '%s\n' "$_hc_o" | grep -qF -e "HC2: ci-classify" || _ks_die "SI HC2: a record row graded HERMETIC with a -plant cell and a run link of the form was refused" "legs said:" "$_hc_o"
+    _si_rec=$_hc_rn; _hc_o=$(_si_hc "$_ksd/si-hc-n.tsv" "$_ksd/si-exp.list")
+    printf '%s\n' "$_hc_o" | grep -qF -e "HC2: ci-classify" || _ks_die "SI mutant M25: a record row with no run link of the form was accepted" "legs said:" "$_hc_o"
+    _si_rec=$_hc_keep
+    # HC2 (M295, SWAS-1050 E18): a record row naming another row's -plant cell is refused: HC2 binds the <row>-plant token by string compare, not any -plant token
+    grep -qF -e '`ci-classify-plant`' "$_hc_rp" || _ks_die "SI M295: the ci-classify row names no ci-classify-plant cell - retarget"
+    sed 's#`ci-classify-plant`#`other-plant`#' "$_hc_rp" > "$_ksd/si-rec-plant.md"
+    if cmp -s "$_hc_rp" "$_ksd/si-rec-plant.md"; then _ks_die "SI mutant M295 changed nothing - the ci-classify-plant token of the record moved; retarget the sed"; fi
+    printf 'ci-classify\tconformance/ci-classify-changes.sh\nci-classify\t@hermetic\t%s\n' "$_ksd/si-rec-plant.md" > "$_ksd/si-hc-pp.tsv"
+    _si_rec="$_ksd/si-rec-plant.md"; _hc_o=$(_si_hc "$_ksd/si-hc-pp.tsv" "$_ksd/si-exp.list")
+    _si_rec=$_hc_keep
+    printf '%s\n' "$_hc_o" | grep -qF -e "HC2: ci-classify" || _ks_die "SI M295: a record row naming another row's -plant cell was accepted" "legs said:" "$_hc_o"
+    # M48, M49: _si_awk must set the `?` line and the @hermetic line aside before rx(). The fixture map is the real map plus one of each, and the census
+    # must not call either unmatched; with the marked skip cut out of the awk program it must (the cell names the substring it looks for).
+    { cat "$_si_map"; printf 'promotion-verify\t?docs/ROADMAP-KIT.md\nci-classify\t@hermetic\t%s\n' "$_si_rec"; } > "$_ksd/si-fxam"
+    _si_am() {  # <label> <marker in _si_awk> <reason substring>
+      _am_keep=$_si_awk
+      _am_ok=$(_si_census "$_ksd/si-fxam" "$_ksd/si-exp.list" || true)
+      if printf '%s\n' "$_am_ok" | grep -qF -e "$3"; then _ks_die "SI mutant $1: the unmutated census already says '$3' (a skip that is in place hides nothing)" "census said:" "$_am_ok"; fi
+      _si_awk=$(printf '%s\n' "$_si_awk" | sed "/# SI:$2 /d")
+      if [ "$_si_awk" = "$_am_keep" ]; then _ks_die "SI mutant $1 changed nothing - its marker moved; retarget the sed"; fi
+      _am_out=$(_si_census "$_ksd/si-fxam" "$_ksd/si-exp.list" || true)
+      _si_awk=$_am_keep
+      printf '%s\n' "$_am_out" | grep -qF -e "$3" || _ks_die "SI mutant $1: red, but not for its reason ('$3')" "census said:" "$_am_out"
+    }
+    _si_am "M48: the ? skip dropped from _si_awk" rq "promotion-verify ?docs/ROADMAP-KIT.md;"
+    _si_am "M49: the @hermetic skip dropped from _si_awk" herm "ci-classify @hermetic;"
+    # SWAS-1152 slice A (design 9): HC1s, HC-S, HC3s, SL1, SA-S and SG-S with X6-X8, X10, X11, X38, X40-X42, X62 and X63 (X9 is the HC3 line above, S4's M26 retargeted; MR-S is below). Each edits a COPY of the map, the record, the closed
+    # list or the ledger and never the live map (risk 9: the live-map line below dies on any red, so it cannot tell a mutant from the background); all run BEFORE that line.
+    [ -f "$_si_dec" ] || _ks_die "SI HC-S: $_si_dec is absent in a kit tree, so the closed list's DECISIONS id cannot be read"
+    # the positive cell: against the real DECISIONS.md, which holds the D-241129-1 entry, the live map and the live record are refused by none of HC1s, HC3s and HC-S, and the two rows are off the ledger and on the map (SL1); a lost or renamed heading reds this cell
+    _sw_out=$(_si_hc "$_si_map" "$_ksd/si-exp.list")
+    for _sw_r in 'HC1: prepush-lane' 'HC1: inception-done-surface' 'HC3: prepush-lane' 'HC3: inception-done-surface' 'HC-S:'; do
+      if printf '%s\n' "$_sw_out" | grep -qF -e "$_sw_r"; then _ks_die "SI HC1s/HC3s/HC-S: the live map and record were refused on a good tree ('$_sw_r')" "legs said:" "$_sw_out"; fi
+    done
+    case " $_si_ledger " in *" prepush-lane "*|*" inception-done-surface "*) _ks_die "SI SL1: prepush-lane or inception-done-surface is still on the ledger" ;; esac
+    for _sw_r in prepush-lane inception-done-surface; do
+      grep -q "^${_sw_r}${_si_t}" "$_si_map" || _ks_die "SI SL1: $_sw_r has no map line"
+    done
+    _sw_rec() {  # <label> <reason substring> <sed script on the record> : the record edited by the script (the map's record names pointed at the copy) must red the census for its reason
+      sed "$3" "$_si_rec" > "$_ksd/si-swrec.md"
+      if cmp -s "$_si_rec" "$_ksd/si-swrec.md"; then _ks_die "SI mutant $1 changed nothing - its target text of the record moved; retarget the sed"; fi
+      sed "s#${_si_t}$_si_rec\$#${_si_t}$_ksd/si-swrec.md#" "$_si_map" > "$_ksd/si-swmap"
+      _sw_keep=$_si_rec; _si_rec="$_ksd/si-swrec.md"
+      _sw_out=$(_si_census "$_ksd/si-swmap" "$_ksd/si-exp.list") && _ks_die "SI mutant $1: the census stayed green on an edited record"
+      _si_rec=$_sw_keep
+      printf '%s\n' "$_sw_out" | grep -qF -e "$2" || _ks_die "SI mutant $1: red, but not for its reason ('$2')" "census said:" "$_sw_out"
+    }
+    _sw_run() {  # <label> <reason substring> : the census on the live map, with the variable the cell edited (_si_sched or _si_ledger), must red for its reason
+      _sw_out=$(_si_census "$_si_map" "$_ksd/si-exp.list") && _ks_die "SI mutant $1: the census stayed green on an edited list"
+      printf '%s\n' "$_sw_out" | grep -qF -e "$2" || _ks_die "SI mutant $1: red, but not for its reason ('$2')" "census said:" "$_sw_out"
+    }
+    _si_kill "HC1s (X6): inception-done-surface's @scheduled line deleted, its input line left" "HC1: inception-done-surface has input lines but not exactly one marker line (@hermetic or @scheduled)" "/^inception-done-surface${_si_t}@scheduled${_si_t}/d"
+    _sw_rec "HC-S (X7): prepush-lane's record row graded P3 by nature" "HC-S: prepush-lane is marked @scheduled but its record row is not graded HEAD-SEEDED or LIVE-TREE" '/^| `prepush-lane` /s#| `HEAD-SEEDED`#| `P3 by nature`#'
+    _sw_rec "HC-S (X8): inception-done-surface's record row graded NOT-VERDICT-MOVING" "HC-S: inception-done-surface is marked @scheduled but its record row is not graded HEAD-SEEDED or LIVE-TREE" '/^| `inception-done-surface` /s#| `HEAD-SEEDED`#| `NOT-VERDICT-MOVING`#'
+    _sw_keep=$_si_ledger; _si_ledger="$_sw_keep prepush-lane"
+    _sw_run "SL1 (X10): prepush-lane kept on the ledger with its lines" "ledger row (no map line yet) has map lines: prepush-lane"
+    _si_ledger=$_sw_keep
+    _si_kill "HC-S (X40): an @scheduled line on a row outside the closed list" "HC-S: ci-classify is marked @scheduled but is not in the closed list _si_sched" "\$a\\
+ci-classify${_si_t}@scheduled${_si_t}$_si_rec"
+    _sw_keep=$_si_sched; _si_sched=$(printf '%s\n' "$_sw_keep" | sed 's/D-241129-1/D-000000-0/')
+    if [ "$_si_sched" = "$_sw_keep" ]; then _ks_die "SI mutant X41 changed nothing - the closed list no longer cites D-241129-1; retarget the sed"; fi
+    _sw_run "HC-S (X41): a closed-list entry citing an id DECISIONS.md lacks" "HC-S: the closed-list entry for prepush-lane cites D-000000-0, which"
+    _si_sched=$_sw_keep
+    _sw_rec "HC-S (X42): prepush-lane's record row without its unmappable input as a backticked path" "HC-S: the record row of prepush-lane does not name its known unmappable input profiles/typescript-node/ci.yml" '/^| `prepush-lane` /s#`profiles/typescript-node/ci.yml`#profiles/typescript-node/ci.yml#g'
+    _sw_rec "HC-S (X62): prepush-lane's record row without 'scheduled because'" "HC-S: the record row of prepush-lane has no 'scheduled because' reason" '/^| `prepush-lane` /s#scheduled because#scheduled for#g'
+    _si_kill "HC-S (X63): an @scheduled line naming another record" "HC-S: prepush-lane is marked @scheduled but names docs/reviews/other.md" "/^prepush-lane${_si_t}@scheduled${_si_t}/s#[^/]*\$#other.md#"
+    # SA-S (X11): _si_awk sets an @scheduled line aside before rx(); the fixture is S4's si-fxam plus an @scheduled line, so with the marked skip cut the census calls the line unmatched
+    printf 'prepush-lane\t@scheduled\t%s\n' "$_si_rec" >> "$_ksd/si-fxam"
+    _si_am "X11: the @scheduled skip dropped from _si_awk" sched "prepush-lane @scheduled;"
+    # SG-S (X38): the census grammar admits '<row> @scheduled <record>' and nothing looser: a copy of the map with such a line on ci-classify is not called malformed, and with the admit cut out of an extracted _si_census it is
+    { cat "$_si_map"; printf 'ci-classify\t@scheduled\t%s\n' "$_si_rec"; } > "$_ksd/si-sgmap"
+    _sg_ok=$(_si_census "$_ksd/si-sgmap" "$_ksd/si-exp.list" || true)
+    if printf '%s\n' "$_sg_ok" | grep -qF -e "malformed map line"; then _ks_die "SI SG-S: the census grammar refused a '<row> @scheduled <record>' line as malformed" "census said:" "$_sg_ok"; fi
+    awk '/^  _si_census[(][)] [{]$/,/^  [}]$/' "$_SELF" > "$_ksd/si-sg.fn"
+    [ -s "$_ksd/si-sg.fn" ] || _ks_die "SI mutant X38: no _si_census function could be extracted from this file"
+    sed 's/ || \$2 == "@scheduled"//' "$_ksd/si-sg.fn" > "$_ksd/si-sg-m.fn"
+    if cmp -s "$_ksd/si-sg.fn" "$_ksd/si-sg-m.fn"; then _ks_die "SI mutant X38 changed nothing - the @scheduled admit of the census grammar moved; retarget the sed"; fi
+    _sg_mo=$( . "$_ksd/si-sg-m.fn"; _si_census "$_ksd/si-sgmap" "$_ksd/si-exp.list" || true )
+    printf '%s\n' "$_sg_mo" | grep -qF -e "malformed map line" || _ks_die "SI mutant X38: with the @scheduled admit cut the census still did not call the line malformed, so the cell would not catch it" "census said:" "$_sg_mo"
+    # RA-C1b (M27b, E12): RA-C1 counts a row's ? lines only when the row is off the ledger. _si_hc is called directly, _si_ledger is saved and restored.
+    # Leg (i): promotion-actuate off the ledger, on a map copy with its ? lines deleted, is reported. Leg (ii): ci-gates-selftest ON the ledger, on a copy
+    # with its ? line deleted, is not. M27b cuts the marked case line from an extracted copy of _si_hc; leg (ii) then reds.
+    sed "/^promotion-actuate${_si_t}?/d" "$_si_map" > "$_ksd/si-rb1"
+    sed "/^ci-gates-selftest${_si_t}?/d" "$_rf_map" > "$_ksd/si-rb2"
+    if cmp -s "$_rf_map" "$_ksd/si-rb2"; then _ks_die "SI RA-C1b: the map has no ci-gates-selftest ? line to delete - its line moved; retarget the sed"; fi
+    _si_ledger='shellcheck'
+    _rb_o=$(_si_hc "$_ksd/si-rb1" "$_ksd/si-exp.list")
+    _si_ledger=$_rb_keep
+    printf '%s\n' "$_rb_o" | grep -qF -e "RA-C1: promotion-actuate lacks its required-absent line ?docs/ROADMAP-KIT.md" || _ks_die "SI RA-C1b (i): a row off the ledger with no ? lines was not reported" "legs said:" "$_rb_o"
+    _si_ledger="$_rf_ledger ci-gates-selftest"
+    _rb_o=$(_si_hc "$_ksd/si-rb2" "$_ksd/si-exp.list")
+    _si_ledger=$_rb_keep
+    if printf '%s\n' "$_rb_o" | grep -qF -e "RA-C1: ci-gates-selftest"; then _ks_die "SI RA-C1b (ii): a row on the ledger was held to its ? lines" "legs said:" "$_rb_o"; fi
+    awk '/^  _si_hc[(][)] [{]$/,/^  [}]$/' "$_SELF" > "$_ksd/si-hcf"
+    [ -s "$_ksd/si-hcf" ] || _ks_die "SI M27b: no _si_hc function could be extracted from this file"
+    sed '/# SI:rqled/d' "$_ksd/si-hcf" > "$_ksd/si-hcf-m"
+    if cmp -s "$_ksd/si-hcf" "$_ksd/si-hcf-m"; then _ks_die "SI mutant M27b changed nothing - its marker moved; retarget the sed"; fi
+    _rb_o=$( . "$_ksd/si-hcf-m"; _si_ledger="$_rf_ledger ci-gates-selftest"; _si_hc "$_ksd/si-rb2" "$_ksd/si-exp.list" )
+    printf '%s\n' "$_rb_o" | grep -qF -e "RA-C1: ci-gates-selftest" || _ks_die "SI mutant M27b: with the ledger condition cut, a ledger row was still not held to its ? lines, so the cell would not catch it" "legs said:" "$_rb_o"
+    # MR-SCOPE, MR-FX, RX-PIN (E12): the two other map readers, _rm_scope_awk (scripts/adopter-export.sh) and _km_scope (conformance/kit-manifest.sh),
+    # set the ? line and the @hermetic line aside before rx(). Each is extracted by range and sourced in a subshell, so the real files are untouched.
+    awk '/^_rm_scope_awk[(][)] [{]/,/^}/' scripts/adopter-export.sh > "$_ksd/si-rm.fn"
+    [ -s "$_ksd/si-rm.fn" ] || _ks_die "SI MR-FX: no _rm_scope_awk function could be extracted from scripts/adopter-export.sh"
+    awk '/^_km_scope[(][)] [{]/,/^}/' conformance/kit-manifest.sh > "$_ksd/si-km.fn"
+    [ -s "$_ksd/si-km.fn" ] || _ks_die "SI MR-FX: no _km_scope function could be extracted from conformance/kit-manifest.sh"
+    # MR-SCOPE (a pin): the default export's manifest scope is the same with and without the ?, @hermetic and @scheduled lines, in both readers and in the export's own manifest
+    awk -F'\t' '/^#/ { print; next } NF >= 2 && ($2 == "@hermetic" || $2 == "@scheduled" || substr($2, 1, 1) == "?") { next } { print }' "$_si_map" > "$_ksd/si-ms-map"
+    ( . "$_ksd/si-rm.fn"; _rm_scope_awk "$_si_map" "$_ksd/si-exp.list" ) > "$_ksd/si-ms1.raw" || _ks_die "SI MR-SCOPE: _rm_scope_awk failed on the live map"
+    ( . "$_ksd/si-rm.fn"; _rm_scope_awk "$_ksd/si-ms-map" "$_ksd/si-exp.list" ) > "$_ksd/si-ms2.raw" || _ks_die "SI MR-SCOPE: _rm_scope_awk failed on the map without ?, @hermetic and @scheduled lines"
+    ( . "$_ksd/si-km.fn"; _km_scope "$_si_exp" ) > "$_ksd/si-ms3.raw" || _ks_die "SI MR-SCOPE: _km_scope failed on the default export"
+    [ -s "$_si_exp/conformance/kit-release.sha256" ] || _ks_die "SI MR-SCOPE: the default export has no conformance/kit-release.sha256"
+    sed '1d; s/^[0-9a-f]*  //' "$_si_exp/conformance/kit-release.sha256" > "$_ksd/si-ms4.raw"
+    for _ms_n in 1 2 3 4; do LC_ALL=C sort -u "$_ksd/si-ms$_ms_n.raw" > "$_ksd/si-ms$_ms_n"; done
+    [ -s "$_ksd/si-ms1" ] || _ks_die "SI MR-SCOPE: the default export's manifest scope is empty"
+    for _ms_n in 2 3 4; do
+      cmp -s "$_ksd/si-ms1" "$_ksd/si-ms$_ms_n" || _ks_die "SI MR-SCOPE: the manifest scope differs (list $_ms_n against the live map's _rm_scope_awk list)" "diff:" "$(diff "$_ksd/si-ms1" "$_ksd/si-ms$_ms_n" | head -5)"
+    done
+    echo "verify --selftest: SI MR-SCOPE: the default export's manifest scope is $(wc -l < "$_ksd/si-ms1" | tr -d ' ') paths, the same with and without the ?, @hermetic and @scheduled lines, in _rm_scope_awk, _km_scope and the export's own kit-release.sha256"
+    # MR-FX (M90-M93, and X36-X37 for MR-S): a fixture tree with q.txt planted (it kills reading 4 of an awk that takes the ? as an ignored anchor), ?q.txt, an @hermetic file and an @scheduled file
+    _fx="$_ksd/si-mrfx"; mkdir -p "$_fx/conformance"
+    printf 'r\treal.txt\nr\t?q.txt\nr\t@hermetic\trec.md\nr\t@scheduled\trec.md\n' > "$_fx/conformance/selftest-inputs.tsv"
+    : > "$_fx/real.txt"; : > "$_fx/q.txt"; : > "$_fx/?q.txt"; : > "$_fx/@hermetic"; : > "$_fx/@scheduled"
+    ( cd "$_fx" && find . -type f | sed 's|^\./||' | LC_ALL=C sort ) > "$_ksd/si-mrfx.list"
+    _mf_ok() {  # <function file> <rm|km> : 0 when the reader gives exactly real.txt and exits 0 (_km_scope's rc is always 0, so its list decides)
+      # shellcheck disable=SC1090  # $1 is an extracted temp copy of the reader (MR-FX), resolved at runtime
+      case "$2" in
+        rm) _mf_o=$( . "$1"; _rm_scope_awk "$_fx/conformance/selftest-inputs.tsv" "$_ksd/si-mrfx.list" 2>/dev/null ) || return 1 ;;
+        *) _mf_o=$( . "$1"; _km_scope "$_fx" 2>/dev/null ) || return 1 ;;
+      esac
+      [ "$_mf_o" = real.txt ]
+    }
+    _mf_cut() {  # <label> <rm|km> <function file> <marker> : the reader with its marked skip line cut must NOT give exactly real.txt
+      sed "/# $4/d" "$3" > "$3.mut"
+      if cmp -s "$3" "$3.mut"; then _ks_die "SI mutant $1 changed nothing - its marker moved; retarget the sed"; fi
+      if _mf_ok "$3.mut" "$2"; then _ks_die "SI mutant $1: the reader still gives exactly real.txt with the skip cut, so the cell would not catch it"; fi
+    }
+    _mf_ok "$_ksd/si-rm.fn" rm || _ks_die "SI MR-FX: _rm_scope_awk on the fixture did not give exactly real.txt (got: $_mf_o)"
+    _mf_ok "$_ksd/si-km.fn" km || _ks_die "SI MR-FX: _km_scope on the fixture did not give exactly real.txt (got: $_mf_o)"
+    _mf_cut "M90: the ? skip cut from _rm_scope_awk" rm "$_ksd/si-rm.fn" "RM:rq"
+    _mf_cut "M91: the @hermetic skip cut from _rm_scope_awk" rm "$_ksd/si-rm.fn" "RM:herm"
+    _mf_cut "M92: the ? skip cut from _km_scope" km "$_ksd/si-km.fn" "KM:rq"
+    _mf_cut "M93: the @hermetic skip cut from _km_scope" km "$_ksd/si-km.fn" "KM:herm"
+    _mf_cut "X36: the @scheduled skip cut from _rm_scope_awk" rm "$_ksd/si-rm.fn" "RM:sched"
+    _mf_cut "X37: the @scheduled skip cut from _km_scope" km "$_ksd/si-km.fn" "KM:sched"
+    echo "verify --selftest: SI MR-FX: both readers give exactly real.txt on the fixture (real.txt, q.txt, ?q.txt, @hermetic, @scheduled); M90-M93 and X36-X37 killed"
+    # RC-EXIT (M103, M104): a map reader that exits non-zero must red the unmatched leg and RA-C2 (the census failed open before). The cell sets _si_awk to
+    # `BEGIN { exit 2 }`, runs the census on the live map and requires both reasons; each mutant cuts one marked line from an extracted copy.
+    _rc_why1="the map reader failed (awk exit 2), so the unmatched leg judges nothing"
+    _rc_why2="the map reader failed (awk exit 2), so RA-C2 judges nothing"
+    _rc_keep=$_si_awk
+    _si_awk='BEGIN { exit 2 }'
+    _rc_o=$(_si_census "$_si_map" "$_ksd/si-exp.list" || true)
+    _si_awk=$_rc_keep
+    printf '%s\n' "$_rc_o" | grep -qF -e "$_rc_why1" || _ks_die "SI RC-EXIT: a failing map reader did not red the unmatched leg" "census said:" "$_rc_o"
+    printf '%s\n' "$_rc_o" | grep -qF -e "$_rc_why2" || _ks_die "SI RC-EXIT: a failing map reader did not red RA-C2" "census said:" "$_rc_o"
+    _rc_cut() {  # <label> <census|hc> <marker> <reason> : the function with its marked line cut, run on the same failing reader, must lose its reason
+      case "$2" in
+        census) awk '/^  _si_census[(][)] [{]$/,/^  [}]$/' "$_SELF" > "$_ksd/si-rc.fn" ;;
+        *) awk '/^  _si_hc[(][)] [{]$/,/^  [}]$/' "$_SELF" > "$_ksd/si-rc.fn" ;;
+      esac
+      [ -s "$_ksd/si-rc.fn" ] || _ks_die "SI mutant $1: no function could be extracted from this file"
+      sed "/# SI:$3/d" "$_ksd/si-rc.fn" > "$_ksd/si-rc-m.fn"
+      if cmp -s "$_ksd/si-rc.fn" "$_ksd/si-rc-m.fn"; then _ks_die "SI mutant $1 changed nothing - its marker moved; retarget the sed"; fi
+      _rc_mo=$( . "$_ksd/si-rc-m.fn"; _si_awk='BEGIN { exit 2 }'; _si_census "$_si_map" "$_ksd/si-exp.list" || true )
+      if printf '%s\n' "$_rc_mo" | grep -qF -e "$4"; then _ks_die "SI mutant $1: the reason is still said with its check cut, so the cell would not catch it" "census said:" "$_rc_mo"; fi
+    }
+    _rc_cut "M103: the unmatched leg's exit check cut" census rcum "$_rc_why1"
+    _rc_cut "M104: RA-C2's exit check cut" hc rcra "$_rc_why2"
+    # RX-PIN (M105 and M294, kit-only; M294 and the fifth copy, _sm_gawk, are E18's): the five rx() bodies are byte-identical once each line's leading blanks are stripped. A body runs from the line holding
+    # `function rx(` to the first line that is only `}` after the line holding `return o "$"`, the end test reading the blank-stripped line too.
+    _px_body() {  # <file> <regex of the line the program text starts at> : the rx() body, blanks stripped
+      awk -v st="$2" -v q="'" '
+        $0 ~ st { on = 1 }
+        !on { next }
+        { l = $0; sub(/^[ \t]+/, "", l) }
+        !inb && index(l, "function rx(") == 1 { inb = 1 }
+        !inb && $0 ~ ("[}]" q "$") { exit }
+        !inb { next }
+        l == "}" && seenret { print l; exit }
+        { print l }
+        index(l, "return o \"$\"") > 0 { seenret = 1 }' "$1"
+    }
+    _px_body "$_SELF" '^  _si_awk=' > "$_ksd/si-px1"
+    _px_body "$_SELF" '^_sm_awk=' > "$_ksd/si-px2"
+    _px_body "$_ksd/si-rm.fn" '^' > "$_ksd/si-px3"
+    _px_body "$_ksd/si-km.fn" '^' > "$_ksd/si-px4"
+    _px_body "$_SELF" '^_sm_gawk=' > "$_ksd/si-px6"
+    for _px_n in 1 2 3 4 6; do [ -s "$_ksd/si-px$_px_n" ] || _ks_die "SI RX-PIN: no rx() body could be extracted (copy $_px_n: 1 _si_awk, 2 _sm_awk, 3 _rm_scope_awk, 4 _km_scope, 6 _sm_gawk)"; done
+    for _px_n in 2 3 4 6; do
+      cmp -s "$_ksd/si-px1" "$_ksd/si-px$_px_n" || _ks_die "SI RX-PIN: the rx() bodies differ (copy $_px_n against _si_awk's)" "diff:" "$(diff "$_ksd/si-px1" "$_ksd/si-px$_px_n" | head -5)"
+    done
+    sed 's/"\\\\+"/"+"/' "$_ksd/si-km.fn" > "$_ksd/si-km-m105.fn"
+    if cmp -s "$_ksd/si-km.fn" "$_ksd/si-km-m105.fn"; then _ks_die "SI mutant M105 changed nothing - the + line of _km_scope's rx() moved; retarget the sed"; fi
+    _px_body "$_ksd/si-km-m105.fn" '^' > "$_ksd/si-px5"
+    if cmp -s "$_ksd/si-px1" "$_ksd/si-px5"; then _ks_die "SI mutant M105: the pin still holds with one rx() changed, so the cell would not catch it"; fi
+    sed '/^_sm_gawk=/,/^  }/s/o = o "\\\\+"/o = o "+"/' "$_SELF" > "$_ksd/si-gawk-m294.sh"
+    if cmp -s "$_SELF" "$_ksd/si-gawk-m294.sh"; then _ks_die "SI mutant M294 changed nothing - the + line of _sm_gawk's rx() moved; retarget the sed"; fi
+    _px_body "$_ksd/si-gawk-m294.sh" '^_sm_gawk=' > "$_ksd/si-px7"
+    if cmp -s "$_ksd/si-px1" "$_ksd/si-px7"; then _ks_die "SI mutant M294: the pin still holds with _sm_gawk's rx() changed, so the cell would not catch it"; fi
+    echo "verify --selftest: SI RX-PIN: the five rx() bodies are equal; M105 and M294 killed"
+    _si_out=$(_si_census "$_si_map" "$_ksd/si-exp.list") || _ks_die "SI: the map census is red on the real map" "$_si_out"
     _si_kill "drop one row's lines" "no map line and is not in the ledger: ci-classify" "/^ci-classify${_si_t}/d"
     _si_kill "drop agent-autonomy's scripts/kit-guard line" "agent-autonomy's resolved inputs differ" "/^agent-autonomy${_si_t}scripts\\/kit-guard\$/d"
     _si_kill "drop agent-autonomy's dials.conf exclusion (the ! form is read)" "agent-autonomy's resolved inputs differ" "/^agent-autonomy${_si_t}!\\.kit\\/dials\\.conf\$/d"
@@ -2962,7 +3830,7 @@ agent-autonomy${_si_t}!.kit/*.conf"
     printf 'x\n' > "$_si_fx/.claude/settings.local.json"
     _si_aa_cmp "$_si_fx" "$_si_map" 1 || _ks_die "SI E26: an untracked .claude/ file made the agent-autonomy compare red (the compare must read tracked files only)"
     if _si_aa_cmp "$_si_fx" "$_si_map" 0; then _ks_die "SI E26 mutant: without the tracked-files intersection the compare still holds, so the cell cannot see an untracked input"; fi
-    echo "verify --selftest: SI selftest-input map census holds (13 mutants, the B3 cell and the E26 cell killed)"
+    echo "verify --selftest: SI selftest-input map census holds (20 map mutants, the M25 record cell, the M295 plant cell, M48 and M49 on the awk, M27b, M90-M93, M103-M105 and M294 on the ledger condition, the two other readers, the exit checks and the rx() pin, the B3 cell and the E26 cell killed; SWAS-1152: HC1s, HC-S, HC3s (X9), SL1, SA-S, SG-S and MR-S, X6-X11, X36-X38, X40-X42, X62 and X63 killed)"
   fi
   rm -rf "$_ksd"
 
@@ -3315,7 +4183,10 @@ agent-autonomy${_si_t}!.kit/*.conf"
   echo "                         lines (at most 8 and an overflow line); off, half-on, library-absent, nested, green and merge shapes are pinned; each cell has a mutant"
   echo "                       + SM (SWAS-1008 slice 4): --kit-selftests-by-manifest skips a row only when its @hermetic line, the manifest, .kit-source and every mapped"
   echo "                         file agree, and runs it on every unknown (newline name, no self line, symlink, extra, missing, bad event or listing); the kit tree and"
-  echo "                         --output-file refuse it; the sourced-file census and the incept marker cell hold; each cell has a mutant that goes red"
+  echo "                         --output-file refuse it; the sourced-file census and the incept marker cell hold; each cell has a mutant that goes red
+                         + SM-HY1 to SM-HY8, SM-HY4b (SWAS-1050 E11, E18): an ordinary listing that names no map, manifest, .kit-source or floor path skips every row by the on-change rule; a map the guard cannot read cleanly, and every other run, goes to the manifest; SM-M1e, SM-M1b (E19): an empty or odd-byte listing runs every row"
+  echo "                         + SM RA1-RA4, BODY (SWAS-1050 S2): a '?<path>' line runs its row when the path exists in any form, a '?' glob or '?' on @all runs every row,"
+  echo "                         a regular-file docs/ROADMAP-KIT.md meets the kit-tree refusal, and the notice prints the manifest body sha256"
   echo "                       + PRE-FLIGHT: NO COMMITS fails in seconds naming the missing first"
   echo "                         commit, and stays silent on a tree that has history — both probes"
   echo "                         ANCHORED to the pre-flight's OWN sentence, so a failing child's prose"
@@ -3389,19 +4260,21 @@ _ks_floor_hit() {  # <listing> -> 3 = examined, no floor path (skip allowed); an
   return "$_kf_rc"
 }
 # ── SWAS-1008 slice 4: --kit-selftests-by-manifest (design 3.3 and 5; errata E5 E6 E7 E19 E27 E35 E37 E43) ───────────────────────────────────
-# In an adopter's CI a `--kitselftest` row is shown N-A ONLY when ALL of these hold, decided ONCE here, before any row runs: the row has map lines
-# and exactly one `@hermetic` line in conformance/selftest-inputs.tsv (E5: no row has one yet, so today the mode skips nothing); the release manifest
+# In an adopter's CI a `--kitselftest` row is shown N-A by the manifest branch ONLY when ALL of these hold, decided ONCE here, before any row runs: the row has map lines
+# and exactly one `@hermetic` line (SWAS-1152: or exactly one `@scheduled` line, which only DEFERS the row: it shows N-A but is never counted proven, and only on an accepted pull_request or push with a listing; on any other run it runs) in conformance/selftest-inputs.tsv (E5: a row skips only through an `@hermetic` line (from SWAS-1050 S4b fifteen rows have one, listed in the map) and defers only through an `@scheduled` line on a row the census's closed list names; a row with no map lines is on the census ledger and the manifest branch never skips or defers it; the hybrid's on-change branch, below, is the one other skip, and it skips every --kitselftest row, ledger rows included); the release manifest
 # conformance/kit-release.sha256 is a readable regular file whose header parses and agrees with .kit-source (a half-applied kit update fails this); the
 # event and listing rules below accept the tree's manifest; and every TRACKED file the row's globs resolve to is a regular file, never a symlink (E19),
-# listed in the manifest with an equal sha256, and every manifest path those globs match is present. EVERYTHING ELSE RUNS THE ROW: an unknown costs
+# listed in the manifest with an equal sha256, every manifest path those globs match is present, and no `?` path of the row is present (any type, tracked or not). EVERYTHING ELSE RUNS THE ROW: an unknown costs
 # CI time, never coverage (D-240903-3 item 3). `@all` paths (this file, the map, scripts/fail-annotate.sh and the shared libraries: E7, E37) are
-# digest-checked the same way, and a difference runs EVERY row. The listing never skips anything here: only the manifest-change rule reads it.
+# digest-checked the same way, and a difference runs EVERY row. THE HYBRID (E11 (a)): a pull_request or push with a readable non-empty listing that names no map path, no .kit-source, no manifest and
+# no floor path, and that the classifier calls ordinary or sensitive, skips every --kitselftest row by on-change's own rule (_sm_hybrid; its own notice); every other run is decided by the manifest, and there the
+# listing only feeds the manifest-change rule.
 # THE EVENT TABLE (E6, E27, E35): a pull_request or push WITH a usable listing applies the manifest-change rule (the manifest named without .kit-source
 # runs every row; both named accepts it; neither accepts it); a pull_request with no listing, the refused-diff sentinel, a push with no listing and no
 # --first-push, a schedule with a listing, an unusable listing, a missing or unknown --event: every row runs. Accepted with no listing: a schedule, and a
 # push with --first-push. HONEST CEILING (E23, E36, E42): the job runs the PR's own verify.sh, map, manifest and workflow, so no check in it binds a hostile
 # PR; the binding controls are server-side. Threat model: docs/architecture/2026-11-25-adopter-ci-manifest-1008-threat-model.md.
-# SOURCED FILES (E37, E43): this decision sources nothing and runs no helper beyond git, awk, tr and the hasher; the census in `verify.sh --selftest`
+# SOURCED FILES (E37, E43): this decision sources nothing and runs no helper beyond git, awk, tr, tail, grep, wc, mktemp, rm and the hasher (the notice also runs cut); the census in `verify.sh --selftest`
 # holds every file this script sources to an `@all` map line.
 _sm_msg() {  # <text> : the text with every byte outside a safe set replaced (a hostile path name cannot forge a log line or a workflow command)
   printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._/+() ,:=-' '?'
@@ -3419,9 +4292,9 @@ _sm_rule() {  # the event and listing rules (E6, E27, E35): sets SM_REASON when 
     esac
   fi
   if [ "$KS_EVENT" = schedule ]; then SM_REASON="a scheduled run carries a changed-path listing, which is not expected"; return 0; fi
-  if [ -z "$KS_CHANGED" ] || [ ! -f "$KS_CHANGED" ] || [ ! -r "$KS_CHANGED" ] || [ ! -s "$KS_CHANGED" ]; then SM_REASON="the changed-path listing is missing, empty or unreadable"; return 0; fi
+  if [ -z "$KS_CHANGED" ] || [ ! -f "$KS_CHANGED" ] || [ ! -r "$KS_CHANGED" ] || [ ! -s "$KS_CHANGED" ]; then SM_REASON="the changed-path listing is missing, empty or unreadable"; return 0; fi   # SM:empty
   if _sr_odd=$(LC_ALL=C tr -d ' -~\n' < "$KS_CHANGED"); then :; else _sr_odd=x; fi
-  if [ -n "$_sr_odd" ]; then SM_REASON="the changed-path listing holds a byte outside printable ASCII"; return 0; fi
+  if [ -n "$_sr_odd" ]; then SM_REASON="the changed-path listing holds a byte outside printable ASCII"; return 0; fi   # SM:odd
   if _sr_fl=$(LC_ALL=C awk '
     BEGIN { f = 0; m = 0; s = 0 }
     { p = $0; sub(/^\.\//, "", p); q = tolower(p); if (q == ".github/kit-listing-refused") f = 1; if (q == "conformance/kit-release.sha256") m = 1; if (p == ".kit-source") s = 1 }   # SM:lst
@@ -3433,7 +4306,8 @@ _sm_rule() {  # the event and listing rules (E6, E27, E35): sets SM_REASON when 
   return 0
 }
 # one awk program, two modes. need: the tracked paths to hash (every eligible row's resolved inputs, and the @all paths). decide: one line each:
-# `ALL<TAB>paths` (the @all paths that differ), `SKIP<TAB>row`, `RUN<TAB>row`, `INELIGIBLE<TAB>row`, `EDIT<TAB>paths` (every file that differs, once). `*` is
+# `ALL<TAB>paths` (the @all paths that differ), `SKIP<TAB>row`, `DEFER<TAB>row` (an `@scheduled` row, N-A but never proven), `RUN<TAB>row`, `INELIGIBLE<TAB>row`, `PRES<TAB>row (paths)` (a `?<path>` required-absent line whose path exists
+# on disk as any type, or is a manifest line: the row runs), `EDIT<TAB>paths` (every file that differs, once). A third mode, qpaths, lists the `?` paths of eligible rows. `*` is
 # any run of characters, `/` included; the map grammar check below admits only letters, digits and `. _ / * + -` in a path, so the conversion is exact.
 _sm_awk='
   function rx(g,  i, c, o) {
@@ -3457,15 +4331,22 @@ _sm_awk='
     if ($0 ~ /^#/ || $0 == "") next
     if ($1 == "@all") { na++; allp[na] = $2; next }
     if ($2 == "@hermetic") { herm[$1]++; next }
+    if ($2 == "@scheduled") { sched[$1]++; next }
     if (!($1 in seen)) { seen[$1] = 1; nrows++; rows[nrows] = $1 }
+    if (substr($2, 1, 1) == "?") { nq[$1]++; q[$1, nq[$1]] = substr($2, 2); next }   # a required-absent path (exact: the grammar check admits no glob)
     if (substr($2, 1, 1) == "!") { ex[$1, substr($2, 2)] = 1; next }   # SM:ex
     ng[$1]++; g[$1, ng[$1]] = rx($2); next
   }
   FILENAME == f_man { nm++; mp[nm] = $1; man[$1] = $2; next }
   FILENAME == f_trk { nt++; tl[nt] = $0; trk[$0] = 1; next }
   FILENAME == f_st { if ($2 == "OK") st[$1] = $3; next }
+  FILENAME == f_pr { pr[$1] = 1; next }
   END {
-    for (i = 1; i <= nrows; i++) { r = rows[i]; if (herm[r] == 1 && ng[r] > 0) elig[r] = 1 }   # SM:herm
+    for (i = 1; i <= nrows; i++) { r = rows[i]; if (ng[r] > 0 && ((herm[r] == 1 && sched[r] == 0) || (sched[r] == 1 && herm[r] == 0 && schedok == 1))) elig[r] = 1 }   # SM:herm
+    if (mode == "qpaths") {
+      for (i = 1; i <= nrows; i++) { r = rows[i]; if (r in elig) for (k = 1; k <= nq[r]; k++) print q[r, k] }
+      exit 0
+    }
     if (mode == "need") {
       for (i = 1; i <= na; i++) if (!(allp[i] in done)) { done[allp[i]] = 1; print allp[i] }
       for (i = 1; i <= nrows; i++) {
@@ -3481,7 +4362,7 @@ _sm_awk='
     for (i = 1; i <= nrows; i++) {
       r = rows[i]
       if (!(r in elig)) { print "INELIGIBLE\t" r; continue }
-      b = 0; seenany = 0
+      b = 0; seenany = 0; pq = ""
       for (j = 1; j <= nt; j++) {
         t = tl[j]
         if (!hit(r, t) || ((r, t) in ex)) continue
@@ -3495,7 +4376,10 @@ _sm_awk='
         if (!(p in trk)) { b = 1; note(p) }
       }
       if (!seenany) b = 1
-      if (b == 0) print "SKIP\t" r; else print "RUN\t" r
+      for (k = 1; k <= nq[r]; k++) { p = q[r, k]; if ((p in pr) || (p in man)) pq = pq (pq == "" ? "" : ", ") p }   # SM:rqd
+      if (pq != "") { b = 1; print "PRES\t" r " (" pq ")" }
+      tag = (sched[r] > 0) ? "DEFER" : "SKIP"
+      if (b == 0) print tag "\t" r; else print "RUN\t" r
     }
     print "EDIT\t" edl
   }'
@@ -3532,22 +4416,41 @@ _sm_core() {  # <scratch dir> : sets SM_REASON when a global unknown makes every
   if [ "$_sc_h" = shasum ]; then _sc_o=$(shasum -a 256 -- conformance/kit-release.sha256 2>/dev/null) || _sc_o=""; else _sc_o=$(sha256sum -- conformance/kit-release.sha256 2>/dev/null) || _sc_o=""; fi
   SM_SHA=${_sc_o%% *}
   case "$SM_SHA" in *[!0-9a-f]*|'') SM_REASON="the manifest could not be hashed"; return 0 ;; esac
+  # the body sha256 (the manifest from line 2 on, the same bytes in a mirror's re-export that rewrites line 1: design 1, Δ3), by the same hasher
+  if tail -n +2 conformance/kit-release.sha256 > "$_sc_d/body" 2>/dev/null; then :; else SM_REASON="the manifest body could not be hashed"; return 0; fi   # a file, not a pipe: a failed tail must not leave a well-formed hash of a partial body
+  if [ "$_sc_h" = shasum ]; then _sc_o=$(shasum -a 256 -- "$_sc_d/body" 2>/dev/null) || _sc_o=""; else _sc_o=$(sha256sum -- "$_sc_d/body" 2>/dev/null) || _sc_o=""; fi
+  SM_BODY=${_sc_o%% *}   # SM:body
+  case "$SM_BODY" in *[!0-9a-f]*|'') SM_REASON="the manifest body could not be hashed"; return 0 ;; esac
   _sm_rule
   [ -z "$SM_REASON" ] || return 0
   _sc_t=$(printf '\t')
   _sc_bad=$(LC_ALL=C awk -F'\t' '
     /^#/ || $0 == "" { next }
     NF == 2 && $1 ~ "^(@all|[A-Za-z0-9_.()-]+)$" && $2 ~ "^!?[A-Za-z0-9._/*+-]+$" && !($1 == "@all" && $2 ~ "[!*]") { next }
-    NF == 3 && $2 == "@hermetic" && $1 ~ "^[A-Za-z0-9_.()-]+$" && $3 ~ "^[A-Za-z0-9._/-]+$" { next }
+    NF == 3 && ($2 == "@hermetic" || $2 == "@scheduled") && $1 ~ "^[A-Za-z0-9_.()-]+$" && $3 ~ "^[A-Za-z0-9._/-]+$" { next }   # SM:schedg
+    NF == 2 && $1 ~ "^[A-Za-z0-9_.()-]+$" && $2 ~ "^[?][A-Za-z0-9._/+-]+$" { next }   # SM:rqg
     { print NR; exit }' conformance/selftest-inputs.tsv) || _sc_bad=1
   if [ -n "$_sc_bad" ]; then SM_REASON="conformance/selftest-inputs.tsv holds a line this mode does not read (the first is line $_sc_bad)"; return 0; fi
+  # SWAS-1152: a row with two marker lines (both kinds, or two of either) is refused, so every row runs
+  _sc_two=$(LC_ALL=C awk -F'\t' '$2 == "@hermetic" || $2 == "@scheduled" { m[$1]++ } END { for (r in m) if (m[r] > 1) { print r; exit } }' conformance/selftest-inputs.tsv) || _sc_two="?"   # SM:two
+  if [ -n "$_sc_two" ]; then SM_REASON="the map gives row $(_sm_msg "$_sc_two") more than one marker line"; return 0; fi
+  # SWAS-1152: a scheduled row is eligible only on a pull request or push whose listing was given, with no --first-push (_sm_rule set no SM_REASON above); every other run is 0
+  _sc_sok=0
+  case "$KS_EVENT" in pull_request|push) if [ "$KS_GIVEN" = 1 ] && [ "$KS_FIRSTPUSH" = 0 ]; then _sc_sok=1; fi ;; esac   # SM:schedok
   if git ls-files -z > "$_sc_d/trk.z" 2>/dev/null && LC_ALL=C tr '\0' '\n' < "$_sc_d/trk.z" > "$_sc_d/trk.txt"; then :; else SM_REASON="git ls-files failed (this is not a git work tree)"; return 0; fi
   # a tracked name holding a newline is two lines in the list below, so an extra input under a glob could go unseen: the count of NUL-ended names must equal the count of lines (as adopter-export.sh counts)
   _sc_nul=$(LC_ALL=C tr -cd '\0' < "$_sc_d/trk.z" | wc -c | tr -d ' ') || _sc_nul=x
   _sc_ln=$(wc -l < "$_sc_d/trk.txt" | tr -d ' ') || _sc_ln=y
   if [ "$_sc_nul" != "$_sc_ln" ]; then SM_REASON="a tracked file name holds a newline, so the list of tracked files cannot be read line by line"; return 0; fi   # SM:nl
   if ! grep -Fqx "@all${_sc_t}conformance/selftest-inputs.tsv" conformance/selftest-inputs.tsv || ! grep -Fqx "@all${_sc_t}conformance/verify.sh" conformance/selftest-inputs.tsv; then SM_REASON="the map has no '@all' line for itself or for conformance/verify.sh, so an edit to them would go unseen"; return 0; fi   # SM:self
-  if LC_ALL=C awk -v mode=need -v f_map=conformance/selftest-inputs.tsv -v f_man="$_sc_d/man.tsv" -v f_trk="$_sc_d/trk.txt" "$_sm_awk" conformance/selftest-inputs.tsv "$_sc_d/man.tsv" "$_sc_d/trk.txt" > "$_sc_d/need.txt"; then :; else SM_REASON="the map could not be resolved"; return 0; fi
+  if LC_ALL=C awk -v mode=need -v schedok="$_sc_sok" -v f_map=conformance/selftest-inputs.tsv -v f_man="$_sc_d/man.tsv" -v f_trk="$_sc_d/trk.txt" "$_sm_awk" conformance/selftest-inputs.tsv "$_sc_d/man.tsv" "$_sc_d/trk.txt" > "$_sc_d/need.txt"; then :; else SM_REASON="the map could not be resolved"; return 0; fi
+  # a required-absent (`?`) path of an eligible row that exists on disk as ANY type, tracked or not, makes that row run (it only adds ways to run)
+  if LC_ALL=C awk -v mode=qpaths -v schedok="$_sc_sok" -v f_map=conformance/selftest-inputs.tsv "$_sm_awk" conformance/selftest-inputs.tsv > "$_sc_d/qp.txt"; then :; else SM_REASON="the map could not be resolved"; return 0; fi
+  : > "$_sc_d/pr.txt"
+  while IFS= read -r _sc_p; do
+    [ -n "$_sc_p" ] || continue
+    if [ -e "$_sc_p" ] || [ -L "$_sc_p" ]; then printf '%s\n' "$_sc_p" >> "$_sc_d/pr.txt"; fi   # SM:rqt
+  done < "$_sc_d/qp.txt"
   : > "$_sc_d/st.tsv"
   while IFS= read -r _sc_p; do
     [ -n "$_sc_p" ] || continue
@@ -3559,16 +4462,18 @@ _sm_core() {  # <scratch dir> : sets SM_REASON when a global unknown makes every
     [ "${#_sc_x}" -eq 64 ] || continue
     printf '%s\tOK\t%s\n' "$_sc_p" "$_sc_x" >> "$_sc_d/st.tsv"
   done < "$_sc_d/need.txt"
-  if LC_ALL=C awk -v mode=decide -v f_map=conformance/selftest-inputs.tsv -v f_man="$_sc_d/man.tsv" -v f_trk="$_sc_d/trk.txt" -v f_st="$_sc_d/st.tsv" "$_sm_awk" conformance/selftest-inputs.tsv "$_sc_d/man.tsv" "$_sc_d/trk.txt" "$_sc_d/st.tsv" > "$_sc_d/dec.tsv"; then :; else SM_REASON="the decision could not be made"; return 0; fi
+  if LC_ALL=C awk -v mode=decide -v schedok="$_sc_sok" -v f_map=conformance/selftest-inputs.tsv -v f_man="$_sc_d/man.tsv" -v f_trk="$_sc_d/trk.txt" -v f_st="$_sc_d/st.tsv" -v f_pr="$_sc_d/pr.txt" "$_sm_awk" conformance/selftest-inputs.tsv "$_sc_d/man.tsv" "$_sc_d/trk.txt" "$_sc_d/st.tsv" "$_sc_d/pr.txt" > "$_sc_d/dec.tsv"; then :; else SM_REASON="the decision could not be made"; return 0; fi
   while IFS="$_sc_t" read -r _sc_k _sc_r; do
     case "$_sc_k" in
       ALL) if [ -n "$_sc_r" ]; then SM_REASON="a file that every row depends on differs from the manifest"; fi ;;
       SKIP) SM_SKIP="$SM_SKIP$_sc_r " ;;
+      DEFER) SM_DEFER="$SM_DEFER$_sc_r " ;;   # SM:defer
       RUN) SM_RUNROWS="$SM_RUNROWS${SM_RUNROWS:+, }$_sc_r" ;;
+      PRES) SM_PRESENT="$SM_PRESENT${SM_PRESENT:+, }present: required absent for $_sc_r" ;;
       EDIT) SM_EDITED=$_sc_r ;;
     esac
   done < "$_sc_d/dec.tsv"
-  if [ -n "$SM_REASON" ]; then SM_SKIP=" "; fi   # an @all path differs: every eligible row runs
+  if [ -n "$SM_REASON" ]; then SM_SKIP=" "; SM_DEFER=" "; fi   # an @all path differs: every eligible row runs, a deferred one too   # SM:allreset
   return 0
 }
 _sm_decide() {
@@ -3586,17 +4491,76 @@ edited kit files: $_sn_ed"
   else
     # "proven by release" is said only when a row was really skipped; with none, the notice says so and still carries the accept line and the edited files
     if [ "$_sn_n" -gt 0 ]; then   # SM:n0
-      _sn_t="kit selftests proven by release v$(_sm_msg "$SM_VER") (manifest sha256 $SM_SHA): $_sn_n rows not re-run."
+      _sn_t="kit selftests proven by release v$(_sm_msg "$SM_VER") (manifest sha256 $SM_SHA): $_sn_n rows proven, not re-run."
+    elif [ -n "$SM_DEFERRED" ]; then   # SM:zdef
+      _sn_t="kit selftests by manifest: 0 rows proven by release — no row is both marked @hermetic in conformance/selftest-inputs.tsv and unchanged"
     else
       _sn_t="kit selftests by manifest: 0 rows not re-run — no row is both marked @hermetic in conformance/selftest-inputs.tsv and unchanged, so every kit selftest runs"
     fi
+    # SWAS-1152: a literal; only the row list passes through _sm_msg (the sanitizer has no apostrophe or semicolon)
+    [ -z "$SM_DEFERRED" ] || _sn_t="$_sn_t
+kit selftests deferred to the scheduled run:$(_sm_msg "$SM_DEFERRED") — they read this repository's own files. Their mapped kit files match this tree's release manifest, but a kit update changes both together, so new kit code for them first runs here on the scheduled run. To run them now (the full battery, about 70 minutes on GitHub's hosted runners, measured 2026-11): sh conformance/verify.sh --require"
     [ -z "$SM_ACCEPT" ] || _sn_t="$_sn_t
 kit selftests by manifest: $SM_ACCEPT (release v$(_sm_msg "$SM_VER"), manifest sha256 $SM_SHA)"
+    # the body sha256 (the manifest from line 2 on) is the value that is the same in the published tree and in a mirror's re-export: compare this one with the release
+    _sn_t="$_sn_t
+kit selftests by manifest: manifest body sha256 $SM_BODY"
+    [ -z "$SM_PRESENT" ] || _sn_t="$_sn_t
+kit selftests by manifest: $(_sm_msg "$SM_PRESENT") — each of these rows runs"
     [ -z "$_sn_ed" ] || _sn_t="$_sn_t
 edited kit files: $_sn_ed — these rows run: $(_sm_msg "$SM_RUNROWS")"
   fi
   printf '%s\n' "$_sn_t"
   if [ -n "$KS_SUMMARY" ]; then ( printf '%s\n' "$_sn_t" >> "$KS_SUMMARY" ) 2>/dev/null || true; fi
+}
+# SWAS-1050 E11 (a): the HYBRID. Under --kit-selftests-by-manifest an ordinary listing earns on-change's full skip (the map guard, the literal floor and the classifier, in that order), and every other run
+# goes to the manifest. The guard reads the LIVE map, so a line any slice adds is covered with no second list. KS_ALL still overrides all of it.
+# _sm_gawk: the guard's reader. It reads the map, then the listing, and exits 0 when any listing path matches a path-bearing map line (field 2 of a <row> or @all line, a `!` or `?` stripped; `#` and
+# @hermetic and @scheduled lines are no path), or is .kit-source or the manifest; 1 when none does. Each map path and each listing path is lower-cased, the listing's leading `./` stripped, as the floor does. Its rx() is
+# _sm_awk's, copied (the glob conversion the mode itself uses). It also exits 0 when a map path holds an unexpected byte (a CR from CRLF line ends, a space, a quote) or the map names no path at all (SWAS-1050 E18).
+_sm_gawk='
+  function rx(g,  i, c, o) {
+    o = "^"
+    for (i = 1; i <= length(g); i++) {
+      c = substr(g, i, 1)
+      if (c == "*") o = o ".*"
+      else if (c == ".") o = o "\\."
+      else if (c == "+") o = o "\\+"
+      else o = o c
+    }
+    return o "$"
+  }
+  BEGIN { FS = "\t" }
+  FNR == NR {
+    if ($0 ~ /^#/ || NF < 2 || $2 == "@hermetic" || $2 == "@scheduled") next   # SM:hysched, before the byte test below
+    p = $2; sub(/^[!?]/, "", p)
+    if (p !~ /^[A-Za-z0-9._\/*+_-]+$/) bad = 1   # SM:hybad
+    n++; re[n] = rx(tolower(p)); next
+  }
+  {
+    q = $0; sub(/^\.\//, "", q); q = tolower(q)   # SM:hynorm
+    if (q == ".kit-source" || q == "conformance/kit-release.sha256") { hit = 1; exit }
+    for (i = 1; i <= n; i++) if (q ~ re[i]) { hit = 1; exit }
+  }
+  END { exit((hit || bad || n == 0) ? 0 : 1) }   # SM:hyend
+'
+_sm_guard() {  # <listing> : 0 when the run must go to the manifest branch (a hit, or ANY failure to read: fail closed), 1 only when the guard examined the whole listing and found nothing; the map must be a regular, readable, non-empty file that is not a symlink
+  [ -f conformance/selftest-inputs.tsv ] && [ ! -L conformance/selftest-inputs.tsv ] && [ -r conformance/selftest-inputs.tsv ] && [ -s conformance/selftest-inputs.tsv ] || return 0   # SM:hymap
+  if LC_ALL=C awk "$_sm_gawk" conformance/selftest-inputs.tsv "$1" 2>/dev/null; then return 0; else _gd_rc=$?; fi
+  [ "$_gd_rc" = 1 ] || return 0
+  return 1
+}
+_sm_hybrid() {  # sets SKIP_KS=1, KS_HYB=1 and KS_HYBCLS only when the on-change branch applies; every other path leaves them alone, so the manifest decides
+  case "$KS_EVENT" in pull_request|push) ;; *) return 0 ;; esac   # SM:hyev
+  if [ -z "$KS_CHANGED" ] || [ ! -f "$KS_CHANGED" ] || [ ! -r "$KS_CHANGED" ] || [ ! -s "$KS_CHANGED" ]; then return 0; fi
+  if _sm_guard "$KS_CHANGED"; then return 0; fi   # SM:hyguard
+  if _ks_floor_hit "$KS_CHANGED"; then _hy_fr=0; else _hy_fr=$?; fi
+  [ "$_hy_fr" = 3 ] || return 0   # SM:hyfloor
+  if _hy_cls=$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "${VERIFY_CLASSIFIER:-conformance/promotion-readiness.sh}" --class --changed "$KS_CHANGED" 2>/dev/null); then :; else return 0; fi   # SM:hyfail
+  _hy_cls=$(printf '%s\n' "$_hy_cls" | tail -n 1)
+  case "$_hy_cls" in ordinary) KS_HYBCLS=ordinary ;; sensitive) KS_HYBCLS=sensitive ;; *) return 0 ;; esac   # SM:hycls
+  SKIP_KS=1; KS_HYB=1   # SM:hyset
+  return 0
 }
 if [ "$KS_BYMAN" = 0 ] && [ -n "$KS_CHANGED" ] && [ -f "$KS_CHANGED" ] && [ -r "$KS_CHANGED" ] && [ -s "$KS_CHANGED" ]; then
   if _ks_floor_hit "$KS_CHANGED"; then _ks_fr=0; else _ks_fr=$?; fi
@@ -3614,10 +4578,15 @@ fi
 # fail-closed rule in depth. --kit-selftests overrides every skip. Without the flag nothing here fires.
 if [ "$KS_ON_CHANGE" = 1 ] && [ "$SKIP_KS" = 0 ] && [ "$KS_GIVEN" = 0 ]; then SKIP_KS=1; KS_NOLIST=1; fi   # E2:nolist
 if [ "$KS_ALL" = 1 ]; then SKIP_KS=0; KS_NOLIST=0; fi   # E2:all
-# SWAS-1008 slice 4: the manifest mode REPLACES --kit-selftests-on-change's decision (that flag's no-listing skip is dropped when both are given, and the classifier
-# never skips a row in this mode: only the manifest decides), and --kit-selftests overrides it.
+# SWAS-1008 slice 4: the manifest mode REPLACES --kit-selftests-on-change's decision (that flag's no-listing skip is dropped when both are given), and --kit-selftests overrides it.
+# SWAS-1050 E11 (a): the classifier may skip a row in this mode only through _sm_hybrid's on-change branch (an ordinary listing that passes the map guard and the floor); every other run is
+# decided by the manifest alone (_sm_decide). The no-listing skip stays dropped, so a first push and the weekly run go to the manifest.
 if [ "$KS_BYMAN" = 1 ]; then SKIP_KS=0; KS_NOLIST=0; fi   # SM:wins
-if [ "$KS_BYMAN" = 1 ] && [ "$KS_ALL" = 0 ]; then _sm_decide; fi
+KS_HYB=0; KS_HYBCLS=""
+if [ "$KS_BYMAN" = 1 ] && [ "$KS_ALL" = 0 ]; then   # SM:hyall
+  _sm_hybrid   # SM:hybrid
+  if [ "$KS_HYB" = 1 ]; then :; else _sm_decide; fi
+fi
 
 # SWAS-393: a --merge validates its records and grades the battery row BEFORE it prints anything (a refused merge prints no rows).
 if [ "$MERGE" = 1 ]; then
@@ -3869,15 +4838,18 @@ check control release-tag       sh conformance/release-tag-wired.sh
 check control release-tag-selftest --kitselftest sh scripts/release-tag.sh --selftest
 check control token-scope         sh conformance/token-scope.sh
 check control author-not-approver sh conformance/author-not-approver-wired.sh
-# --kitselftest (design §3 (a)+(b)): reads scripts/runaway-guard.sh (it sources nothing), scripts/orchestrator-run.sh (scanned; missing is a FAIL) and the real .kit/budget.conf (all control-plane) + temp git fixtures (listed in conformance/selftest-inputs.tsv).
+# --kitselftest (design §3 (a)+(b)): reads scripts/runaway-guard.sh (it sources nothing), scripts/orchestrator-run.sh (scanned; missing is a FAIL) and the real .kit/budget.conf (all control-plane) + temp git fixtures (the same three, listed in conformance/selftest-inputs.tsv; errata E49).
 check control runaway-killswitch --kitselftest sh conformance/runaway-killswitch-wired.sh --selftest
 # --adopter (ADOPTER-GATES-INERT A3): the subject is the ADOPTER'S OWN VERSION file vs THEIR OWN git
 # tags — it correctly N/As pre-inception (no tags cut yet) and ARMS once the adopter releases; --kitself
 # would silence a real adopter gate forever.
 check control version-tag-coherent --adopter sh conformance/version-tag-coherent.sh
-# --kitselftest (design §3 (a)+(b)): reads scripts/promotion-verify.sh, conformance/backlog-lib.sh, hooks/pre-push, .claude/hooks/guard-core.sh and
-# .github/workflows/ci.yml (all control-plane) + temp git fixtures. Residual: the ci.yml trace-lock latches on the kit marker docs/ROADMAP-KIT.md
-# (existence only; an adopter tree never carries it).
+# --kitselftest (design §3 (a)+(b)): reads scripts/promotion-verify.sh, conformance/backlog-lib.sh, conformance/ceremony-binding.sh,
+# conformance/ci-classify-changes.sh, hooks/pre-push, .claude/hooks/guard-core.sh, .kit/budget.conf, scripts/runaway-guard.sh and
+# .github/workflows/ci.yml (all control-plane) + temp git fixtures; the map in conformance/selftest-inputs.tsv lists the same inputs (errata E49;
+# ci.yml is an adopter file the manifest cannot hold). Residual: the ci.yml trace-lock latches on the kit marker docs/ROADMAP-KIT.md (existence only;
+# an adopter tree never carries it), and the presence files conformance/ci-gate-state.sh and conformance/adopter-census.sh set the kit kind; the
+# three are the map's `?` lines (required absent, E48).
 check control promotion-verify  --kitselftest sh conformance/promotion-verify-wired.sh --selftest
 check control control-plane-revert-drill  sh conformance/control-plane-revert-drill.sh --selftest
 # --kitselftest on both rows (design §3 (a)+(b)): the selftest reads scripts/promotion-verify.sh, conformance/verify.sh, .claude/hooks/guard-core.sh and
@@ -4028,6 +5000,8 @@ if [ -n "$SKIPPED_KS" ]; then
     _ks_n=0; for _ks_w in $SKIPPED_KS; do _ks_n=$((_ks_n+1)); done
     _ks_note="kit selftests not re-run: $_ks_n rows — this CI run has no changed-path listing (first push, schedule, or a non-default branch); the kit's own CI ran them on the released kit bytes; run with --kit-selftests to run them"
   fi
+  # SWAS-1050 E11 (a): the manifest mode's on-change branch has its own line. It never says "proven by release" or "passed"; the class word is a literal from the match, never the classifier's raw output.
+  if [ "$KS_HYB" = 1 ]; then _ks_note="kit selftests skipped: the change touches no kit path and the classifier reads it $KS_HYBCLS (the on-change rule)"; fi
   printf '%s\n' "$_ks_note"
   if [ -n "$KS_SUMMARY" ]; then ( printf '%s\n' "$_ks_note" >> "$KS_SUMMARY" ) 2>/dev/null || true; fi
 fi

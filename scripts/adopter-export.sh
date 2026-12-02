@@ -99,6 +99,37 @@ dest_only_holds_git() {  # <dest> -> 0 when the ONLY entry is a real, non-symlin
   [ -d "$_dg/.git" ] && [ ! -L "$_dg/.git" ]
 }
 
+# _rm_scope_awk <map> <file list> : prints the paths of <file list> that some line of <map> matches (the scope conformance/kit-release.sha256
+# hashes), and returns the awk's exit. A top-level function so a selftest cell can extract it (verify.sh --selftest, MR-FX and RX-PIN).
+# Its program is the same as _km_scope's in conformance/kit-manifest.sh; `!` lines, `?` lines and `@hermetic` lines are set aside before rx().
+_rm_scope_awk() {
+  awk '
+    function rx(g,  i, c, o) {
+      o = "^"
+      for (i = 1; i <= length(g); i++) {
+        c = substr(g, i, 1)
+        if (c == "*") o = o ".*"
+        else if (c == ".") o = o "\\."
+        else if (c == "+") o = o "\\+"
+        else o = o c
+      }
+      return o "$"
+    }
+    BEGIN { FS = "\t" }
+    FNR == NR {
+      if ($0 ~ /^#/ || NF < 2) next
+      if ($2 == "@hermetic") next   # RM:herm  a marker line, it is no path
+      if ($2 == "@scheduled") next   # RM:sched  a marker line, it is no path
+      if (substr($2, 1, 1) == "?") next   # RM:rq  a path that must be ABSENT, it is no input
+      if (substr($2, 1, 1) == "!") { ex[$1 SUBSEP substr($2, 2)] = 1; next }
+      n++; r[n] = $1; re[n] = rx($2); next
+    }
+    {
+      if ($0 == "conformance/kit-release.sha256") next
+      for (i = 1; i <= n; i++) if ($0 ~ re[i] && !((r[i] SUBSEP $0) in ex)) { print; next }
+    }' "$1" "$2"
+}
+
 # CP-4: do_export is now ATOMIC. It stages into a sibling temp dir, verifies, and only then renames
 # into place. Previously it extracted into <dest> BEFORE the carve could fail — so a failed export
 # left a non-empty <dest>, and the retry hit "refusing to clobber". The adopter was WEDGED, and the
@@ -485,29 +516,9 @@ _export_into() {  # <staging-dir> <profile-or-empty> [<brownfield-target-or-empt
       rm -f "$_rm_all" "$_rm_scope"; echo "adopter-export: refusing to write conformance/kit-release.sha256 — a shipped path contains a newline (shown here with ~ for the newline): $_rm_nlp" >&2; return 1
     fi
     # the map's grammar is read in conformance/kit-manifest.sh: `<row>TAB<glob>`, `@all TAB<path>`, `<row>TAB!<path>`; a glob's
-    # `*` is any run of characters, `/` included
-    awk '
-      function rx(g,  i, c, o) {
-        o = "^"
-        for (i = 1; i <= length(g); i++) {
-          c = substr(g, i, 1)
-          if (c == "*") o = o ".*"
-          else if (c == ".") o = o "\\."
-          else if (c == "+") o = o "\\+"
-          else o = o c
-        }
-        return o "$"
-      }
-      BEGIN { FS = "\t" }
-      FNR == NR {
-        if ($0 ~ /^#/ || NF < 2) next
-        if (substr($2, 1, 1) == "!") { ex[$1 SUBSEP substr($2, 2)] = 1; next }
-        n++; r[n] = $1; re[n] = rx($2); next
-      }
-      {
-        if ($0 == "conformance/kit-release.sha256") next
-        for (i = 1; i <= n; i++) if ($0 ~ re[i] && !((r[i] SUBSEP $0) in ex)) { print; next }
-      }' "$_rm_map" "$_rm_all" > "$_rm_scope" || { rm -f "$_rm_all" "$_rm_scope"; echo "adopter-export: release manifest scope failed" >&2; return 1; }
+    # `*` is any run of characters, `/` included. Two more forms are set aside, never read as a path: `<row>TAB?<path>` (a path that
+    # must be ABSENT) and `<row>TAB@hermetic TAB<record>` (a marker line). The program is _rm_scope_awk, defined above do_export.
+    _rm_scope_awk "$_rm_map" "$_rm_all" > "$_rm_scope" || { rm -f "$_rm_all" "$_rm_scope"; echo "adopter-export: release manifest scope failed" >&2; return 1; }
     rm -f "$_rm_all"
     if [ ! -s "$_rm_scope" ]; then
       rm -f "$_rm_scope"; echo "adopter-export: refusing to write an EMPTY conformance/kit-release.sha256 (the map matches no file)" >&2; return 1

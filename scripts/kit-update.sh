@@ -2665,6 +2665,19 @@ if [ -n "$ECFILE" ]; then
 fi
 echo ""
 
+# SWAS-1050 S5: one line, only when the --from release's stack profile carries --kit-selftests-by-manifest (the same plain-name and
+# present-in-the-release guards as the CI WIRING section above; a gitlab pipeline is a different file and is not named here).
+if [ "$CI" != gitlab ]; then
+  case "$STACK" in
+    ''|*[!A-Za-z0-9_-]*) : ;;
+    *)
+      if git -C "$W" show "$C_THEIRS:profiles/$STACK/ci.yml" > "$TMP/ci-manifest-profile.yml" 2>/dev/null && awk '/^[ \t]*#/ { next } index($0, "--kit-selftests-by-manifest") { f = 1 } END { exit !f }' "$TMP/ci-manifest-profile.yml"; then
+        echo "ci: this release's profile checks the kit's files against conformance/kit-release.sha256; take the offered .github/workflows/ci.yml change to use it."
+        echo ""
+      fi ;;
+  esac
+fi
+
 # ── THE HONEST CEILING — printed, every run, in the tool's own output ────────────────────────────────
 echo "HONEST CEILING — what this tool does NOT do:"
 echo "  * LATEST ONLY. --from carries whatever that source's HEAD is; the public mirror carries only the"

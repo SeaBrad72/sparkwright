@@ -107,6 +107,12 @@ on:
 permissions:
   contents: read
 
+# SWAS-274 / SWAS-1081: a newer push to the same pull request cancels its superseded run of this workflow.
+# A push, schedule or manual run gets its own run-unique group and is never cancelled. Never re-run a superseded run; re-run the head's.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
 env:
   # THE DIAL. Ships `enforce` since 2026-08-30. Change this one line to `observe` to opt out and
   # make loop-state a nudge instead of a merge-gate. See the header for why the default flipped.

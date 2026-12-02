@@ -27,6 +27,12 @@ on:
 permissions:
   contents: read
 
+# SWAS-274 / SWAS-1081: a newer push to the same pull request cancels its superseded run of this workflow.
+# A push, schedule or manual run gets its own run-unique group and is never cancelled. Never re-run a superseded run; re-run the head's.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
 jobs:
   ci:
     runs-on: ubuntu-24.04

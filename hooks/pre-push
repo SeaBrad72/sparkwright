@@ -643,7 +643,11 @@ go_check_ref() { # local_ref local_sha remote_ref remote_sha
   # Δ2 — an ABSENT local ledger is N/A with ONE observe-line naming the fetch (never a refusal:
   # a fresh clone has no refs/notes/* and that is a normal state, not a missing ceremony).
   if ! git rev-parse -q --verify "refs/notes/$_go_notes" >/dev/null 2>&1; then
-    printf "kit pre-push (GO): no local GO ledger (refs/notes/%s) - N/A. Fetch it: git fetch origin '+refs/notes/*:refs/notes/*'\n" "$_go_notes" >&2
+    _go_top="$ROOT"
+    case "$_go_top" in
+      ''|*[!A-Za-z0-9._/@:+=,-]*) _go_top="'<repo>'" ;;
+    esac
+    printf 'kit pre-push (GO): no local GO ledger (refs/notes/%s) - N/A. Fetch it: git -C %s fetch origin refs/notes/%s:refs/notes/%s\n' "$_go_notes" "$_go_top" "$_go_notes" "$_go_notes" >&2   # MUT-1026-NUDGE
     return 0
   fi
   # Δ3 — the class gate on the PUSHED change-set, via the single authority the kit's gates share
@@ -2110,8 +2114,39 @@ EOF_READER
   rm -f "$T/go-invoked"
   go_run "$T" enforce "refs/heads/feature/x $HEAD refs/heads/feature/x $Z"
   decl_expect_rc "$go_rc" allow "GO leg: absent ledger ref is N/A even under enforce"
-  decl_expect_contains "GO leg: absent-ledger N/A names the fetch remedy" "+refs/notes/*:refs/notes/*" "$go_out"
+  decl_expect_contains "GO leg: absent-ledger N/A names the single-ref fetch remedy" "fetch origin refs/notes/promotions:refs/notes/promotions" "$go_out"
+  decl_expect_absent "GO leg: absent-ledger N/A no longer names the forced glob refspec" "+refs/notes/*" "$go_out"
+  # The safe-path half: `git -C <resolved toplevel>` (macOS resolves a temp dir through a symlink, so the raw
+  # $T is not what the hook prints). A resolved path holding a byte outside the plain set prints '<repo>' instead.
+  _g1_top=$(cd "$T" && git rev-parse --show-toplevel)
+  case "$_g1_top" in
+    ''|*[!A-Za-z0-9._/@:+=,-]*) _g1_top="'<repo>'" ;;
+  esac
+  decl_expect_contains "GO leg: absent-ledger N/A names the fetch under git -C <resolved toplevel>" "git -C $_g1_top fetch origin refs/notes/promotions:refs/notes/promotions" "$go_out"
   decl_expect_not_invoked "GO leg: absent ledger ref (predicate must not run)" "$T/go-invoked"
+
+  # G1p — the path rule (SWAS-1026): a repository path holding a byte outside the plain set (here one
+  # space) prints the literal '<repo>', never the path, so a pasted remedy carries no shell bytes. Same
+  # shape as G1 in a second throwaway repo whose path holds one space; go_run quotes its dir argument.
+  TGP_BASE=$(mktemp -d)
+  if [ ! -d "$TGP_BASE" ]; then
+    echo "FAIL: G1p fixture directory was NOT created by mktemp - skipping the G1p cell"; fail=1
+  else
+  TGP="$TGP_BASE/g1 p"
+  mkdir "$TGP"
+  ( cd "$TGP" && git init -q \
+      && git -c user.email=t@kit -c user.name=kit commit -q --allow-empty -m c1 \
+      && git -c user.email=t@kit -c user.name=kit commit -q --allow-empty -m c2 )
+  GPHEAD=$(cd "$TGP" && git rev-parse HEAD)
+  go_no_ledger "$TGP"
+  go_plant_stub "$TGP" 1 "$TGP/go-invoked"
+  rm -f "$TGP/go-invoked"
+  go_run "$TGP" enforce "refs/heads/feature/x $GPHEAD refs/heads/feature/x $Z"
+  decl_expect_rc "$go_rc" allow "GO leg: absent ledger in a spaced path is N/A even under enforce"
+  decl_expect_contains "GO leg: a spaced repository path prints '<repo>'" "git -C '<repo>' fetch origin refs/notes/promotions:refs/notes/promotions" "$go_out"
+  decl_expect_absent "GO leg: a spaced repository path is never printed" "g1 p" "$go_out"
+  decl_expect_not_invoked "GO leg: absent ledger in a spaced path (predicate must not run)" "$TGP/go-invoked"
+  fi
 
   # The fixture ledger for every case below — inside the throwaway repo $T, never the real one.
   go_mkledger "$T"
@@ -3454,6 +3489,20 @@ refs/heads/main $MHEAD refs/heads/main $MHEAD"
     fi
     mut_ok=1
   }
+  # mut_lit: like mut_sub, but the replacement line is taken from MUT_REPL as DATA (awk ENVIRON, printed
+  # with print, never as a format or a sed/awk program), so text holding / * ' " $ \ survives byte for byte.
+  mut_lit() { # marker-name out-file (replacement in MUT_REPL) -> a copy of $SELF; sets mut_ok=1|0
+    mut_ok=0
+    _ml_n=$(awk -v m="$1" 'index($0, "# " m) && $0 ~ ("# " m "$") { n++ } END { print n + 0 }' "$SELF")
+    if [ "$_ml_n" != 1 ]; then
+      echo "FAIL: mutant $1: the marker must end exactly ONE line of the hook (found $_ml_n)"; fail=1; return 0
+    fi
+    MUT_REPL="$MUT_REPL" awk -v m="$1" 'BEGIN { r = ENVIRON["MUT_REPL"] } index($0, "# " m) && $0 ~ ("# " m "$") { print r; next } { print }' "$SELF" > "$2"
+    if cmp -s "$SELF" "$2"; then
+      echo "FAIL: mutant $1: the awk changed nothing"; fail=1; return 0
+    fi
+    mut_ok=1
+  }
   # M-H1: the leg returns 0 on a FAIL -> H1 flips to an allow.
   mut_sub MUT-DC-H1 "$TM/mut-dc.sh" "      return 0"
   if [ "$mut_ok" = 1 ]; then
@@ -3495,6 +3544,33 @@ refs/heads/main $MHEAD refs/heads/main $MHEAD"
   if [ "$mut_ok" = 1 ]; then
     dc_run_with "$TM/mut-dc.sh" "$DC20" "refs/heads/feature/x $DC20S refs/heads/feature/x $Z"
     decl_expect_rc "$dc_rc" allow "M-H20: a blob read error treated as absent lets H20's push through (H20 reds)"
+  fi
+  # M-1026: restore-old-remedy-hook — the nudge goes back to the forced glob fetch. G1's case is re-run on
+  # the copy in a fresh absent-ledger repo; the mutant counts as killed only when the copy RAN to the nudge
+  # (its output holds `no local GO ledger`) and G1's new assertions then fail on it (single-ref text missing,
+  # glob text present). MUT_REPL is the old nudge line, without its marker.
+  MUT_REPL="    printf \"kit pre-push (GO): no local GO ledger (refs/notes/%s) - N/A. Fetch it: git fetch origin '+refs/notes/*:refs/notes/*'\\n\" \"\$_go_notes\" >&2"
+  mut_lit MUT-1026-NUDGE "$TM/mut-nudge.sh"
+  if [ "$mut_ok" = 1 ]; then
+    TMN=$(mktemp -d)
+    if [ ! -d "$TMN" ]; then
+      echo "FAIL: MUT restore-old-remedy-hook fixture directory was NOT created by mktemp - skipping the cell"; fail=1
+    else
+    ( cd "$TMN" && git init -q \
+        && git -c user.email=t@kit -c user.name=kit commit -q --allow-empty -m c1 \
+        && git -c user.email=t@kit -c user.name=kit commit -q --allow-empty -m c2 )
+    MNHEAD=$(cd "$TMN" && git rev-parse HEAD)
+    go_plant_stub "$TMN" 1
+    mut_nudge_out=$(cd "$TMN" && printf '%s\n' "refs/heads/feature/x $MNHEAD refs/heads/feature/x $Z" \
+      | KIT_GUARD_CORE="$DECL_CORE" KIT_PUSH_GO=enforce sh "$TM/mut-nudge.sh" 2>&1)
+    case "$mut_nudge_out" in
+      *'no local GO ledger'*)
+        decl_expect_contains "MUT restore-old-remedy-hook: the copy ran to the nudge and prints the old glob remedy" "+refs/notes/*" "$mut_nudge_out"
+        decl_expect_absent "MUT restore-old-remedy-hook: G1's single-ref assertion fails on the old remedy (killed)" "fetch origin refs/notes/promotions:refs/notes/promotions" "$mut_nudge_out" ;;
+      *) echo "FAIL: MUT restore-old-remedy-hook: the mutant copy did not run to the nudge, so the kill proves nothing"
+         echo "  got: $mut_nudge_out"; fail=1 ;;
+    esac
+    fi
   fi
 
   [ "$fail" -eq 0 ] && { echo "OK: pre-push selftest"; exit 0; } || { echo "FAIL: pre-push selftest"; exit 1; }

@@ -82,13 +82,9 @@ if [ -f "$_ID_GHTLS" ]; then . "$_ID_GHTLS"; fi
 ID_FIRST_SLICE_IDS="charter stack-adr repo-protect env-secrets ci-green project-files config roles identities"
 ID_FIRST_DEPLOY_IDS="slo envs oncall bia rb-deploy rb-rollback rb-dr rb-monitor"
 
-# ── SWAS-1010 — the header-field WARN epoch (owner ruling Q4: MINOR on the 3.x line; the precedent is the model axis's one-release WARN in decision-integrity.sh).
-# An ABSENT `**Project:**` or `**Intent owner:**` line, and (strict) an absent `## 1. Overview` heading, print WARN and leave the verdict alone for ONE release;
-# SWAS-1019 turns the WARN into a FAIL. ID_HDR_WARN_UNTIL is the last version that warns: the release cut that ships this slice, not the VERSION at its land.
-# Selftest cell v4 compares VERSION with it through conformance/version-helpers.sh and reds the kit's own CI on the first VERSION past it, so the flip cannot be forgotten.
-ID_HDR_WARN_UNTIL=3.250.0
-# _id_absent <what is absent> <the fix> : the one place an absent field is worded. SWAS-1019 changes this function to print FAIL and set the verdict.
-_id_absent() { echo "WARN: $1 — this warns through $ID_HDR_WARN_UNTIL and then fails (SWAS-1019); $2"; }
+# ── SWAS-1010 / SWAS-1019 — an ABSENT `**Project:**` or `**Intent owner:**` line, and (strict) an absent `## 1. Overview` heading, FAIL (SWAS-1010 only noticed them, as a WARN).
+# _id_absent <what is absent> <the fix> : the one place an absent field is worded and graded; it writes the gate's `fail` accumulator like every other FAIL leg.
+_id_absent() { echo "FAIL: $1 — $2"; fail=1; }
 
 # ── SWAS-779 — the draft banner. Hard-coded HERE and never read from templates/INCEPTION-DRAFT-TEMPLATE.md, because an agent can edit that
 # template; selftest cell dr8 locks the two together. A ratified file that still carries this whole line was moved into place unread.
@@ -214,8 +210,7 @@ _id_leg_backend() {
 }
 
 # _id_leg_hdr : the project CLAUDE.md key header fields. A leftover placeholder is a FAIL. An ABSENT line is the SWAS-1010 case: before it, the placeholder test alone
-# read an absent line as filled. During the WARN epoch (ID_HDR_WARN_UNTIL) an absent line prints WARN and leaves the verdict alone; the PASS line is printed only
-# when both lines exist and neither is a placeholder.
+# read an absent line as filled. An absent line is a FAIL (SWAS-1019); the PASS line is printed only when both lines exist and neither is a placeholder.
 _id_leg_hdr() {
   if grep -Eq '\*\*Project:\*\* \[name\]|\*\*Intent owner:\*\* \[(who owns|owed)' CLAUDE.md 2>/dev/null; then
     echo "FAIL: project CLAUDE.md key fields not filled (Project / Intent owner)"; fail=1; return 0
@@ -814,7 +809,7 @@ fi
 #    returned OK with §1 Overview still `[what problem this solves, for whom]` and ADR-000 still the
 #    unfilled example — the exit gate proved presence, not decision.
 #    Honest ceiling: what is detected is the TEMPLATE placeholder, and (SWAS-1010, errata E-m7) the absence of the `## 1. Overview` heading itself: a deleted section no
-#    longer passes (a WARN through ID_HDR_WARN_UNTIL, then a FAIL once SWAS-1019 lands). A one-word charter still passes; whether the decision is GOOD stays the owner's Go/No-Go. The ADR leg reuses the
+#    longer passes (a FAIL, SWAS-1019). A one-word charter still passes; whether the decision is GOOD stays the owner's Go/No-Go. The ADR leg reuses the
 #    decision-integrity engine's own verdict: its unfilled-example N/A (correct for a lint that runs
 #    all loop long) is a FAIL at THIS gate, and so is an absent ADR. Fail-closed if the engine is absent.
 if [ "$MODE" = strict ]; then
@@ -1243,7 +1238,10 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
     # emitter to lock; say so instead of an opaque rc-127 red. Never n/a on a tree that ships it.
     echo "selftest n/a: (m) skipped — $ROOT/scripts/incept.sh absent (epilogue emitter not on this tree)"
   else
-  OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue 2>&1 ); RC=$?
+  # SWAS-1089 (F21): incept now reads the 14 names the guard's first-push seatbelt reads, so every driver of the epilogue runs under `env -u` for all of them; a runner's own GIT_DIR (a git hook), a harness's
+  # GIT_CONFIG_* or a shell's GIT_SSH_COMMAND must not move a cell. The cells that set a name on purpose set it alone, after the scrub.
+  _rl89_env() { env -u KIT_GUARD_CORE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_EXEC_PATH -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_NOSYSTEM -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS -u SSH_ASKPASS "$@"; }
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue 2>&1 ); RC=$?
   st_rc 0
   st_has "Commit the incepted baseline — the FIRST commit"
   st_has "Verify now: sh conformance/inception-done.sh --surface"
@@ -1252,6 +1250,7 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   # SWAS-907 C4: each pre-baseline step names its actor and the one draft; the push names the agent and the read-back.
   st_has "One draft carries CLAUDE.md §1 (charter: problem, vision, success metrics, scope), §3 (per-project config: autonomy tiers, SLO, operator fluency, review routing, WIP) and §4 (roles): the agent writes docs/inception-draft/PROJECT-CLAUDE.md from your words; a person pastes all three into CLAUDE.md before the baseline commit"
   st_has "the agent commits the baseline after your paste, then runs git push origin main and reads it back with git ls-remote --heads origin main"
+  st_has "a person creates the empty repository and adds it as origin"   # SWAS-1094: no origin argument reads absent, so today's text prints
   st_has "done in step 1's draft and pasted before the baseline commit"
   st_has "the guard refuses the agent's own write to CLAUDE.md (Edit, Write or a shell write); later edits go through a dev clone and a PR"
   # SWAS-907 R1 order: the draft-and-paste text comes before the baseline commit step.
@@ -1265,12 +1264,18 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   fi
   # SWAS-907 R2: the protect step branches on the governance answer, as new.sh's owed line does.
   _OUT_SAVE=$OUT
-  OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue --team team 2>&1 )
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --team team 2>&1 )
   st_has "scripts/branch-protection-apply.sh --replace --team on an unprotected main"
   st_has "in a real terminal, with an admin credential (docs/operations/forge-identity-switch.md, step 5)"
-  OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue --team solo 2>&1 )
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --team solo 2>&1 )
   st_has "scripts/branch-protection-apply.sh --replace on an unprotected main"
   st_hasnt "--replace --team"
+  # SWAS-1094: with origin set the step drops the person's create-and-add clause and keeps both pinned substrings.
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --origin present 2>&1 ); RC=$?
+  st_rc 0
+  st_hasnt "a person creates the empty repository"
+  st_has "Commit the incepted baseline — the FIRST commit"
+  st_has "the agent commits the baseline after your paste, then runs git push origin main and reads it back with git ls-remote --heads origin main"
   OUT=$_OUT_SAVE
   # SWAS-316: the closing output tells the person where to launch the agent session (the guard loads only from the launch directory).
   # SWAS-934 E1: the label is a whole line of its own; the command is the next line (the cells below read it).
@@ -1322,7 +1327,7 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
     _pb=$(mktemp -d); mkdir -p "$_pb/bin" "$_pb/cwd"
     printf '%s\n' '#!/bin/sh' 'pwd -P' 'for _n in CLAUDE_CONFIG_DIR GH_CONFIG_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM; do' '  eval "_v=\${$_n:-}"' '  if [ -n "$_v" ]; then printf "set:%s\n" "$_n"; fi' 'done' > "$_pb/bin/claude"; chmod +x "$_pb/bin/claude"
     _pr="$_pb/it's \"q\" \$(touch PWNED) \`touch PWNED2\`"; mkdir -p "$_pr"
-    if [ -n "$2" ]; then OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$_pr" --names "$2" 2>&1 ); else OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$_pr" 2>&1 ); fi
+    if [ -n "$2" ]; then OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$_pr" --names "$2" 2>&1 ); else OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$_pr" 2>&1 ); fi
     _rl_cmdline > "$_pb/line.sh"
     if [ -s "$_pb/line.sh" ] && sh -n "$_pb/line.sh" 2>/dev/null; then echo "PASS: $1: the command line, as printed, parses"; else echo "FAIL: $1: the command line, as printed, does not parse"; st_fail=1; fi
     _pout=$( cd "$_pb/cwd" && env PATH="$_pb/bin:$PATH" CLAUDE_CONFIG_DIR=sentinel-p-1 GH_CONFIG_DIR=sentinel-p-2 sh "$_pb/line.sh" 2>&1 ) || true
@@ -1345,7 +1350,7 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   _rl_has relaunch-plain "Then check, once: /hooks lists a PreToolUse hook running .claude/hooks/guard.sh, and /status shows Project settings on its Setting sources line." "the /hooks and /status line follows"
   _rl_hasnt relaunch-plain "env -i" "no redirected form without names"
   echo "--- (m-relaunch) the redirected form: references, never values ---"
-  OUT=$( env CLAUDE_CONFIG_DIR=sentinel-c-5d2f GH_CONFIG_DIR=sentinel-g-5d2f sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "CLAUDE_CONFIG_DIR GH_CONFIG_DIR" 2>&1 )
+  OUT=$( _rl89_env CLAUDE_CONFIG_DIR=sentinel-c-5d2f GH_CONFIG_DIR=sentinel-g-5d2f sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "CLAUDE_CONFIG_DIR GH_CONFIG_DIR" 2>&1 )
   _rl_split relaunch-redirected " && env -i HOME=\"\$HOME\" PATH=\"\$PATH\" TERM=\"\$TERM\" CLAUDE_CONFIG_DIR=\"\$CLAUDE_CONFIG_DIR\" GH_CONFIG_DIR=\"\$GH_CONFIG_DIR\" claude"
   _rl_has relaunch-redirected "This session runs with a redirected environment: CLAUDE_CONFIG_DIR GH_CONFIG_DIR. Paste the line below" "the sentence names the recorded variables"
   _rl_has relaunch-redirected "sh scripts/preflight.sh names any of these that the new session lacks." "the check line points at preflight"
@@ -1361,20 +1366,111 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
       cr) _rr=$(printf 'a\rb') ;;
       bidi) _rr=$(printf 'a\342\200\256b') ;;
     esac
-    OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$_rr" 2>&1 )
+    OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$_rr" 2>&1 )
     _rl_has "relaunch-refuse-$_rc_case" "the project root holds a control, bidi or zero-width character, so no line is printed to paste; cd into it by hand and start the session there." "the notice is printed"
     _rl_hasnt "relaunch-refuse-$_rc_case" "Start your agent session here: cd " "no line to paste is printed"
     if [ -z "$(_rl_cmdline)" ]; then echo "PASS: relaunch-refuse-$_rc_case: no command line follows the notice"; else echo "FAIL: relaunch-refuse-$_rc_case: a command line follows a label"; st_fail=1; fi
     _rl_hasnt "relaunch-refuse-$_rc_case" "  cd '" "no indented command line is printed"
   done
   echo "--- (m-relaunch) a root that is not valid UTF-8: the notice or a correct line, never cd '' ---"
-  OUT=$( sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$(printf 'a\377b')" 2>&1 )
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --root "$(printf 'a\377b')" 2>&1 )
   _rl_hasnt relaunch-invalid-utf8 "cd ''" "no empty-root line is printed"
   case "$OUT" in
     *"the project root holds a control, bidi or zero-width character"*) echo "PASS: relaunch-invalid-utf8 the notice is printed" ;;
     *"  cd 'a"*) echo "PASS: relaunch-invalid-utf8 a line naming the root is printed" ;;
     *) echo "FAIL: relaunch-invalid-utf8 neither the notice nor a line naming the root"; st_fail=1 ;;
   esac
+  # SWAS-1089: a session that carries GIT_CONFIG_GLOBAL or GIT_CONFIG_NOSYSTEM has its first push declined by the guard's environment seatbelt (the 883-ENV line), so incept says
+  # who pushes. Every cell here runs under `env -u` for all 14 names the seatbelt reads (F21), so the runner's own environment never moves a cell; a cell that sets a name sets it alone,
+  # to the sentinel. The sentence and the step-3 person form are the design's exact text.
+  _rl89_tail="the guard will not admit the agent's first push of main (it declines: the environment check failed). A person makes that one push from their own terminal, in the project root, from a shell without these variables: git push origin main. Every later change goes through a branch and a PR as usual."
+  _rl89_step3_person="the agent commits the baseline after your paste; then a person runs git push origin main (see the line under \"Start your agent session here\" below) and the agent reads it back with git ls-remote --heads origin main"
+  _rl89_step3_main="the agent commits the baseline after your paste, then runs git push origin main and reads it back with git ls-remote --heads origin main"
+  echo "--- (m-relaunch-1089) the first push of a redirected session is a person's: the sentence and step 3 ---"
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM" 2>&1 )
+  _rl_has RL1089-FP "With GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM set, $_rl89_tail" "the person-push sentence names both recorded names"
+  _rl_has RL1089-FP "$_rl89_step3_person" "step 3 reads the person form"
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "CLAUDE_CONFIG_DIR GIT_CONFIG_NOSYSTEM" 2>&1 )
+  _rl_has RL1089-FP-NOSYS "With GIT_CONFIG_NOSYSTEM set, $_rl89_tail" "the sentence names GIT_CONFIG_NOSYSTEM alone"
+  _rl_hasnt RL1089-FP-NOSYS "With CLAUDE_CONFIG_DIR" "the sentence never names CLAUDE_CONFIG_DIR"
+  _rl_hasnt RL1089-FP-NOSYS "GIT_CONFIG_GLOBAL" "a name that was not recorded is never named"
+  _rl_has RL1089-FP-NOSYS "$_rl89_step3_person" "step 3 reads the person form"
+  OUT=$( _rl89_env GIT_CONFIG_NOSYSTEM=SENTINEL1089 sh "$ROOT/scripts/incept.sh" __emit-epilogue 2>&1 )
+  _rl_has RL1089-FP-LIVE-NOSYS "With GIT_CONFIG_NOSYSTEM set, $_rl89_tail" "the plain branch names GIT_CONFIG_NOSYSTEM from the live environment, with no trigger and no recorded name"
+  _rl_has RL1089-FP-LIVE-NOSYS "$_rl89_step3_person" "step 3 reads the person form"
+  _rl_hasnt RL1089-FP-LIVE-NOSYS "env -i" "no redirected form: nothing was recorded"
+  OUT=$( _rl89_env GIT_CONFIG_GLOBAL=SENTINEL1089 sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "" 2>&1 )
+  _rl_has RL1089-FP-RECFAIL "With GIT_CONFIG_GLOBAL set, $_rl89_tail" "a recording failure that blanks the names still names GIT_CONFIG_GLOBAL from the live environment"
+  _rl_has RL1089-FP-RECFAIL "$_rl89_step3_person" "step 3 reads the person form"
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "CLAUDE_CONFIG_DIR GH_CONFIG_DIR" 2>&1 )
+  _rl_hasnt RL1089-NOFP "the guard will not admit the agent's first push of main" "the redirected form with no listed name prints no person-push sentence"
+  _rl_has RL1089-NOFP "$_rl89_step3_main" "step 3 is byte-identical to main's"
+  _rl_hasnt RL1089-NOFP "a person runs git push origin main" "step 3 does not read the person form"
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue 2>&1 )
+  _rl_hasnt RL1089-NOFP "the guard will not admit the agent's first push of main" "the plain form with no listed name prints no person-push sentence"
+  _rl_has RL1089-NOFP "$_rl89_step3_main" "the plain form's step 3 is byte-identical to main's"
+  OUT=$( _rl89_env GIT_CONFIG_GLOBAL=SENTINEL1089 GIT_SSH_COMMAND=SENTINEL1089 sh "$ROOT/scripts/incept.sh" __emit-epilogue --names "GIT_CONFIG_GLOBAL" 2>&1 )
+  _rl_hasnt RL1089-NOVAL "SENTINEL1089" "no variable's value is in the output (redirected form)"
+  OUT=$( _rl89_env GIT_CONFIG_GLOBAL=SENTINEL1089 GIT_SSH_COMMAND=SENTINEL1089 sh "$ROOT/scripts/incept.sh" __emit-epilogue 2>&1 )
+  _rl_hasnt RL1089-NOVAL "SENTINEL1089" "no variable's value is in the output (plain form)"
+  OUT=$( _rl89_env sh "$ROOT/scripts/incept.sh" __emit-epilogue --origin present --names "GIT_CONFIG_GLOBAL" 2>&1 )
+  _rl_has RL1089-FP-ORIGIN "origin is set; $_rl89_step3_person" "origin set plus a listed name: step 3 reads the person form"
+  _rl_hasnt RL1089-FP-ORIGIN "a person creates the empty repository" "origin set plus a listed name: no create-and-add clause"
+  # RL1089-PARITY: incept's own copy of the 14 names (it cannot source the guard) is exactly the guard's 883-ENV list, as sets. Both are read as TEXT. The guard's line is the one line carrying
+  # the 883-ENV marker and ${NAME+x} tests; incept's is the one line carrying the MUT-1089-RLPARITY marker, which holds the names as one double-quoted, space-separated word list.
+  _rl89_parity() {  # <incept file> -> rc 0 iff its marker line holds exactly the guard's 14 names, as sets; the reason on stdout otherwise
+    _rp_g=$(grep -F '883-ENV' "$ROOT/.claude/hooks/guard-core.sh" 2>/dev/null | grep -F '+x}' || true)
+    _rp_i=$(grep -F 'MUT-1089-RLPARITY' "$1" 2>/dev/null || true)
+    _rp_gn=$(printf '%s\n' "$_rp_g" | awk 'NF { n++ } END { print n + 0 }')
+    _rp_in=$(printf '%s\n' "$_rp_i" | awk 'NF { n++ } END { print n + 0 }')
+    if [ "$_rp_gn" -ne 1 ]; then
+      echo "the guard's 883-ENV line is not exactly one line ($_rp_gn found), so there is nothing to hold incept's list to"; return 1
+    elif [ "$_rp_in" -ne 1 ]; then
+      echo "incept.sh carries no single MUT-1089-RLPARITY line holding its copy of the 14 names ($_rp_in found)"; return 1
+    fi
+    _rp_gs=$(printf '%s\n' "$_rp_g" | grep -o '{[A-Z_]*+x}' | tr -d '{}+x' | LC_ALL=C sort -u)
+    _rp_is=$(printf '%s\n' "$_rp_i" | sed 's/^[^"]*"\([^"]*\)".*$/\1/' | tr ' ' '\n' | awk 'NF' | LC_ALL=C sort -u)
+    _rp_gc=$(printf '%s\n' "$_rp_gs" | awk 'NF { n++ } END { print n + 0 }')
+    if [ "$_rp_gc" -eq 14 ] && [ "$_rp_gs" = "$_rp_is" ]; then return 0; fi
+    echo "incept's list differs from the guard's (guard $_rp_gc names; guard '$(printf '%s' "$_rp_gs" | tr '\n' ' ')' incept '$(printf '%s' "$_rp_is" | tr '\n' ' ')')"; return 1
+  }
+  if _rp_why=$(_rl89_parity "$ROOT/scripts/incept.sh"); then echo "PASS: RL1089-PARITY: incept's 14 names are exactly the guard's 883-ENV list, as sets"; else echo "FAIL: RL1089-PARITY: $_rp_why"; st_fail=1; fi
+  # The mutants (SWAS-1089), each a sed on a COPY of incept.sh run through the same seam in a temp dir that also holds stamp-lib.sh (incept sources it from its own directory); none is applied in place.
+  # A mutant that does not apply, does not parse, or does not run the unmutated copy to the expected text first (a vacuous route) is a FAIL.
+  _rl89_mcopy() {  # <name> <sed expr> -> _rm_inc (the mutated copy); rc 1 and a FAIL when it cannot be made, applies to nothing, does not parse
+    _rm_d=$(mktemp -d) || { echo "FAIL: mutant $1 (no temp dir)"; st_fail=1; return 1; }
+    cp "$ROOT/scripts/stamp-lib.sh" "$_rm_d/stamp-lib.sh" 2>/dev/null || { echo "FAIL: mutant $1 (scripts/stamp-lib.sh could not be copied beside the mutant)"; st_fail=1; rm -rf "$_rm_d"; return 1; }
+    sed "$2" "$ROOT/scripts/incept.sh" > "$_rm_d/incept.sh"
+    if cmp -s "$ROOT/scripts/incept.sh" "$_rm_d/incept.sh"; then echo "FAIL: mutant $1 did not apply (the sed expression matched nothing)"; st_fail=1; rm -rf "$_rm_d"; return 1; fi
+    if ! sh -n "$_rm_d/incept.sh" 2>/dev/null; then echo "FAIL: mutant $1 does not parse (a mutant that cannot run would read as killed)"; st_fail=1; rm -rf "$_rm_d"; return 1; fi
+    _rm_inc="$_rm_d/incept.sh"
+  }
+  _rl89_mrun() {  # <incept file> [NAME=value ...] -- <seam args...> -> OUT: the seam run under the 14-name scrub, then the cell's own names
+    _mr_f=$1; shift; _mr_e=""
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do _mr_e="$_mr_e $1"; shift; done
+    [ "$#" -eq 0 ] || shift
+    # shellcheck disable=SC2086  # $_mr_e is a short list of NAME=value words built here
+    OUT=$( _rl89_env $_mr_e sh "$_mr_f" "$@" 2>&1 )
+  }
+  _rl89_kill() {  # <name> <sed expr> <id> <needle> <present in the original: 1|0> <incept args: [NAME=value ...] -- seam args...>: the mutant must flip whether the needle is in the output
+    _mk_n=$1; _mk_s=$2; _mk_i=$3; _mk_p=$4; _mk_o=$5; shift 5
+    _rl89_mrun "$ROOT/scripts/incept.sh" "$@"
+    case "$OUT" in *"$_mk_p"*) _mk_h=1 ;; *) _mk_h=0 ;; esac
+    if [ "$_mk_h" -ne "$_mk_o" ]; then echo "FAIL: mutant $_mk_n is vacuous: the unmutated incept does not read '$_mk_o' for '$_mk_p' in $_mk_i"; st_fail=1; return 0; fi
+    _rl89_mcopy "$_mk_n" "$_mk_s" || return 0
+    _rl89_mrun "$_rm_inc" "$@"
+    case "$OUT" in *"$_mk_p"*) _mk_h=1 ;; *) _mk_h=0 ;; esac
+    if [ "$_mk_h" -eq "$_mk_o" ]; then echo "FAIL: mutant $_mk_n survived ($_mk_i did not red)"; st_fail=1; else echo "PASS: mutant $_mk_n is killed (it reds $_mk_i)"; fi
+    rm -rf "$_rm_d"
+  }
+  _rl89_kill MUT-1089-RLFP '/# MUT-1089-RLFP$/s/\[ -z "\$_pr_lst" \]/[ -n "$_pr_lst" ]/' RL1089-FP "With GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM set," 1 -- __emit-epilogue --names "GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM"
+  _rl89_kill MUT-1089-RLFP-NOFP '/# MUT-1089-RLFP$/s/\[ -z "\$_pr_lst" \]/[ -n "$_pr_lst" ]/' RL1089-NOFP "the guard will not admit the agent's first push of main" 0 -- __emit-epilogue --names "CLAUDE_CONFIG_DIR GH_CONFIG_DIR"
+  _rl89_kill MUT-1089-RLGLOBAL '/# MUT-1089-RLGLOBAL$/s/GIT_CONFIG_GLOBAL|GIT_CONFIG_NOSYSTEM)/GIT_CONFIG_GLOBAL)/' "RL1089-FP-NOSYS" "With GIT_CONFIG_NOSYSTEM set," 1 -- __emit-epilogue --names "CLAUDE_CONFIG_DIR GIT_CONFIG_NOSYSTEM"
+  _rl89_kill MUT-1089-RLLIVE '/# MUT-1089-RLLIVE$/s/.*/RELAUNCH_LIVE=""/' "RL1089-FP-LIVE-NOSYS" "With GIT_CONFIG_NOSYSTEM set," 1 GIT_CONFIG_NOSYSTEM=SENTINEL1089 -- __emit-epilogue
+  if _rl89_mcopy MUT-1089-RLPARITY '/MUT-1089-RLPARITY/s/ GIT_SSH / /'; then
+    if _rp_why=$(_rl89_parity "$_rm_inc"); then echo "FAIL: mutant MUT-1089-RLPARITY survived (RL1089-PARITY did not red)"; st_fail=1; else echo "PASS: mutant MUT-1089-RLPARITY is killed (it reds RL1089-PARITY)"; fi
+    rm -rf "$_rm_d"
+  fi
   fi
 
   # (n) B6 rider (a): an UNFILLED CHOICE-LIST backend declaration — CLAUDE.md's field still reads
@@ -1992,35 +2088,35 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
     done
   fi
 
-  # (ab1)-(ab7) SWAS-1010 — an ABSENT field is not a filled one. The placeholder-only test read a CLAUDE.md with no `**Project:**` / `**Intent owner:**` line, no
-  # `## 1. Overview` heading, or no SLO / Environments / On-call anchor as filled (FIELD-REPORT item 28). Under the one-release WARN epoch (owner Q4; the
-  # decision-integrity model-axis precedent) the first two print WARN and the verdict is unchanged; the OWED lines print `absent` (they never graded anything).
+  # (ab1)-(ab7) (ab4, the WARN-epoch pin, is retired by SWAS-1019) SWAS-1010 — an ABSENT field is not a filled one. The placeholder-only test read a CLAUDE.md with no `**Project:**` / `**Intent owner:**` line, no
+  # `## 1. Overview` heading, or no SLO / Environments / On-call anchor as filled (FIELD-REPORT item 28). The first two now FAIL (SWAS-1019; they only
+  # warned for one release, SWAS-1010); the OWED lines print `absent` (they never graded anything).
   _v_strip() { # <dir> <ERE of the CLAUDE.md lines to drop>
     grep -v -E -e "$2" "$1/CLAUDE.md" > "$1/CLAUDE.md.v"; mv "$1/CLAUDE.md.v" "$1/CLAUDE.md"
   }
-  echo "--- (ab1) a CLAUDE.md with no **Project:** line, or no **Intent owner:** line, WARNs (never PASS) and the surface verdict stays OK ---"
+  echo "--- (ab1) a CLAUDE.md with no **Project:** line, or no **Intent owner:** line, FAILs (never PASS) and the surface verdict is not satisfied ---"
   d=$(_s2_fix v1p filled); _v_strip "$d" '^\*\*Project:\*\* '
   st_run "$d" surface
-  st_has "WARN: project CLAUDE.md missing the **Project:** header field"; st_has "SWAS-1019"; st_hasnt "PASS: project CLAUDE.md key header fields filled"
-  st_hasnt "FAIL: project CLAUDE.md"; st_has "OK: Inception-Done gate satisfied"; st_rc 0
+  st_has "FAIL: project CLAUDE.md missing the **Project:** header field"; st_hasnt "PASS: project CLAUDE.md key header fields filled"
+  st_hasnt "OK: Inception-Done gate satisfied"; st_rc 1
   d=$(_s2_fix v1o filled); _v_strip "$d" '^\*\*Intent owner:\*\* '
   st_run "$d" surface
-  st_has "WARN: project CLAUDE.md missing the **Intent owner:** header field"; st_hasnt "PASS: project CLAUDE.md key header fields filled"
-  st_hasnt "FAIL: project CLAUDE.md"; st_has "OK: Inception-Done gate satisfied"; st_rc 0
-  echo "--- (ab1c) both lines present and decided -> the PASS line, no WARN (the fix does not fire on a filled header) ---"
+  st_has "FAIL: project CLAUDE.md missing the **Intent owner:** header field"; st_hasnt "PASS: project CLAUDE.md key header fields filled"
+  st_hasnt "OK: Inception-Done gate satisfied"; st_rc 1
+  echo "--- (ab1c) both lines present and decided -> the PASS line, no FAIL (the fix does not fire on a filled header) ---"
   d=$(_s2_fix v1c filled)
   st_run "$d" surface
-  st_has "PASS: project CLAUDE.md key header fields filled"; st_hasnt "WARN: project CLAUDE.md missing"
-  echo "--- (ab2) strict: a CLAUDE.md with no '## 1. Overview' heading WARNs charter absent (never PASS) and adds no FAIL line ---"
+  st_has "PASS: project CLAUDE.md key header fields filled"; st_hasnt "FAIL: project CLAUDE.md missing"
+  echo "--- (ab2) strict: a CLAUDE.md with no '## 1. Overview' heading FAILs charter absent (never PASS) and the verdict is not satisfied ---"
   d=$(_s2_fix v2 filled); _v_strip "$d" '^## 1\. Overview'
   st_run "$d" strict
-  st_has "WARN: charter absent — CLAUDE.md has no '## 1. Overview' section"; st_has "SWAS-1019"; st_hasnt "PASS: charter decided"; st_hasnt "FAIL: charter"
+  st_has "FAIL: charter absent — CLAUDE.md has no '## 1. Overview' section"; st_hasnt "PASS: charter decided"; st_hasnt "OK: Inception-Done gate satisfied"; st_rc 1
   _v_nfail=$(printf '%s\n' "$OUT" | grep -c '^FAIL' || true)
-  if [ "$_v_nfail" = 2 ]; then printf '    ok  : exactly 2 FAIL lines (the no-remote protection leg and the summary), none from the charter\n'; else printf '    BAD : %s FAIL lines (wanted exactly 2)\n' "$_v_nfail"; st_fail=1; fi
+  if [ "$_v_nfail" = 3 ]; then printf '    ok  : exactly 3 FAIL lines (the charter, the no-remote protection leg and the summary)\n'; else printf '    BAD : %s FAIL lines (wanted exactly 3)\n' "$_v_nfail"; st_fail=1; fi
   echo "--- (ab2c) strict: the heading present and no placeholder -> PASS charter decided ---"
   d=$(_s2_fix v2c filled)
   st_run "$d" strict
-  st_has "PASS: charter decided"; st_hasnt "WARN: charter absent"
+  st_has "PASS: charter decided"; st_hasnt "FAIL: charter absent"
   echo "--- (ab3) the first-deploy OWED line reads absent, never filled, when its anchor is gone: each of slo, envs, oncall alone ---"
   for _v_it in slo envs oncall; do
     case "$_v_it" in slo) _v_re='SLO / error-budget posture' ;; envs) _v_re='\*\*Environments\*\*' ;; oncall) _v_re='On-call / operator' ;; esac
@@ -2042,31 +2138,6 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
       if [ -n "${_id_owa:-}" ] && grep -qF -e "$_id_owa" "$_s2_tc"; then printf '    ok  : [%s] anchor is in %s\n' "$_v_it" "${_s2_tc##*/}"; else printf '    BAD : [%s] anchor [%s] is not in %s (a reworded template would read every item as absent)\n' "$_v_it" "${_id_owa:-}" "${_s2_tc##*/}"; st_fail=1; fi
     done
   fi
-  echo "--- (ab4) the WARN epoch is pinned to VERSION: equal is green, the next version is red, and the kit's own VERSION is not past it ---"
-  if [ ! -f "$ROOT/VERSION" ] || [ ! -f "$ROOT/conformance/version-helpers.sh" ]; then
-    echo "selftest n/a: (ab4) skipped — VERSION or conformance/version-helpers.sh is not in this tree"
-  elif [ -z "${ID_HDR_WARN_UNTIL:-}" ]; then
-    printf '    BAD : ID_HDR_WARN_UNTIL is not defined (the WARN epoch has no end to pin)\n'; st_fail=1
-  else
-    . "$ROOT/conformance/version-helpers.sh"
-    _v4_nxt="${ID_HDR_WARN_UNTIL%%.*}.$(( $(printf '%s' "${ID_HDR_WARN_UNTIL#*.}" | cut -d. -f1) + 1 )).0"
-    if ver_gt "$ID_HDR_WARN_UNTIL" "$ID_HDR_WARN_UNTIL"; then printf '    BAD : the epoch reads as ended at its own last version %s\n' "$ID_HDR_WARN_UNTIL"; st_fail=1; else printf '    ok  : VERSION equal to %s is green\n' "$ID_HDR_WARN_UNTIL"; fi
-    if ver_gt "$_v4_nxt" "$ID_HDR_WARN_UNTIL"; then printf '    ok  : the next version %s is red\n' "$_v4_nxt"; else printf '    BAD : the next version %s does not read as past %s\n' "$_v4_nxt" "$ID_HDR_WARN_UNTIL"; st_fail=1; fi
-    # The kit's own tree, read the way adopter-export.sh reads it: the KIT_INTERNAL_MARKERS that scripts/incept.sh carries (the one list). A single forged file must not arm the read, so TWO markers are required.
-    _v4_nm=0
-    for _v4_m in $(sed -n "s/^KIT_INTERNAL_MARKERS='\\(.*\\)'.*/\\1/p" "$ROOT/scripts/incept.sh" 2>/dev/null); do
-      if [ -e "$ROOT/$_v4_m" ]; then _v4_nm=$((_v4_nm + 1)); fi
-    done
-    _v4_cur=$(head -n 1 "$ROOT/VERSION" | tr -d '[:space:]')
-    if [ "$_v4_nm" -lt 2 ]; then
-      echo "selftest n/a: (ab4) the live VERSION read is the kit's own tree only (an adopter's VERSION is theirs; $_v4_nm kit-internal marker(s) here, 2 needed)"
-    elif ! printf '%s\n' "$_v4_cur" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
-      printf '    BAD : VERSION [%s] is not X.Y.Z, so the epoch pin cannot compare it\n' "$_v4_cur"; st_fail=1
-    else
-      if ver_gt "$_v4_cur" "$ID_HDR_WARN_UNTIL"; then printf '    BAD : the inception-done header-field WARN epoch ended at %s; land SWAS-1019 (VERSION is %s)\n' "$ID_HDR_WARN_UNTIL" "$_v4_cur"; st_fail=1; else printf '    ok  : the kit VERSION %s is not past the epoch end %s\n' "$_v4_cur" "$ID_HDR_WARN_UNTIL"; fi
-    fi
-  fi
-
   # (qk1)-(qk13) and (hk1)-(hk6) SWAS-1010 — `--quick`: the file-reading legs of the gate, run before a first push. It is its own mode, never the gate: its OK line says so.
   _q_fix() { # <name> -> a fixture shaped like what incept leaves: stamped header, harness and backlog backend; ADR-000 and RUNBOOK carry the TEMPLATE's own unfilled decision sections; the model map all-unset
     _qf=$(st_mkfix "$1" claude-code) || return 1
@@ -2094,7 +2165,7 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   echo "--- (qk6) --quick: a bias-only harness rationale -> FAIL (the harness axis is a leg) ---"
   d=$(_q_fix q6); printf '#### Harness fit rationale\nit is the default everyone uses\n' >> "$d/CLAUDE.md"; _q_run "$d"
   st_has "FAIL: CLAUDE.md — Harness fit rationale cites no recognized fit dimension"; st_has "FAIL: quick check not satisfied"; st_rc 1
-  echo "--- (qk7) --quick: the field legs: an unfilled header and an undeclared backend FAIL; an absent header line WARNs and the verdict stays OK ---"
+  echo "--- (qk7) --quick: the field legs: an unfilled header and an undeclared backend FAIL; an absent header line FAILs too (SWAS-1019) ---"
   d=$(_q_fix q7h); printf '%s\n' '**Intent owner:** [who owns the why]' >> "$d/CLAUDE.md"; _q_run "$d"
   st_has "FAIL: project CLAUDE.md key fields not filled"; st_rc 1
   d=$(_q_fix q7b); rm -f "$d/BACKLOG.md"; _v_strip "$d" 'Backlog backend'; _q_run "$d"
@@ -2102,7 +2173,7 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   d=$(_q_fix q7t); _v_strip "$d" 'Target harness'; _q_run "$d"
   st_has "FAIL: project CLAUDE.md missing the Target harness(es) field"; st_rc 1
   d=$(_q_fix q7a); _v_strip "$d" '^\*\*Project:\*\* '; _q_run "$d"
-  st_has "WARN: project CLAUDE.md missing the **Project:** header field"; st_has "OK: quick check satisfied"; st_rc 0
+  st_has "FAIL: project CLAUDE.md missing the **Project:** header field"; st_has "FAIL: quick check not satisfied"; st_hasnt "OK: quick check"; st_rc 1
   d=$(_q_fix q7m); rm -f "$d/CLAUDE.md"; _q_run "$d"
   st_has "FAIL missing: CLAUDE.md"; st_has "FAIL: quick check not satisfied"; st_hasnt "Target harness(es) field"; st_rc 1   # the guard returns before any leg, so a leg's own FAIL cannot stand in for it
   d=$(_q_fix q7u); _v_strip "$d" 'Target harness'; printf '%s\n' '- **Target harness(es)** (§harness-neutrality): [claude-code]' >> "$d/CLAUDE.md"; _q_run "$d"
@@ -2149,6 +2220,9 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   st_hasnt "FAIL"; st_has "OK: hook check satisfied"; st_hasnt "OK: quick check"; st_has "the drafts are not read here"; st_rc 0
   echo "--- (hk5) --hook discloses that only the model map is read from the working tree, and reads the drafts leg as not read ---"
   st_has "model axis: only the map (.kit/model-map.conf) is read from the working tree, not the pushed commit"; st_has "OWED (inception drafts): not read from a pushed commit"
+  echo "--- (hk14) --hook: an ABSENT **Project:** line (SWAS-1019) prints OWED for leg 1 and is never refused ---"
+  d=$(_q_fix hk14); t=$(_h_tree hk14); printf '# Entry contract only\n**Intent owner:** a named owner\n' > "$t/CLAUDE.md"; _h_run "$d" "$t"
+  st_has "OWED (inception): project CLAUDE.md missing the **Project:** header field"; st_hasnt "FAIL"; st_has "OK: hook check satisfied"; st_rc 0
   echo "--- (hk2) --hook: leg 4 refuses a missing '## Fit rationale' in the temp tree, naming the absolute file ---"
   d=$(_q_fix hk2); t=$(_h_tree hk2); printf '# ADR-000\n\nno rationale\n' > "$t/docs/architecture/ADR-000-stack.md"; _h_run "$d" "$t"
   st_has "FAIL: $t/docs/architecture/ADR-000-stack.md — missing required '## Fit rationale' section"; st_has "FAIL: quick check not satisfied"; st_rc 1
@@ -2203,10 +2277,10 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   }
   echo "--- (ab5) mutant M-V1: the header-line presence test reverted to the placeholder-only read -> the ab1 cell must red ---"
   d=$(_s2_fix v5 filled); _v_strip "$d" '^\*\*Project:\*\* '
-  _v_mut "$d" M-V1 '/# MUT-V1$/s/.*/    if false; then/' "WARN: project CLAUDE.md missing the **Project:** header field" "PASS: project CLAUDE.md key header fields filled" --surface
+  _v_mut "$d" M-V1 '/# MUT-V1$/s/.*/    if false; then/' "FAIL: project CLAUDE.md missing the **Project:** header field" "PASS: project CLAUDE.md key header fields filled" --surface
   echo "--- (ab6) mutant M-V2: the Overview presence test removed -> the ab2 cell must red ---"
   d=$(_s2_fix v6 filled); _v_strip "$d" '^## 1\. Overview'
-  _v_mut "$d" M-V2 '/# MUT-V2$/s/.*/  elif false; then/' "WARN: charter absent" "PASS: charter decided" --strict
+  _v_mut "$d" M-V2 '/# MUT-V2$/s/.*/  elif false; then/' "FAIL: charter absent" "PASS: charter decided" --strict
   echo "--- (ab7) mutant M-V3: the absent state folded into filled -> the ab3 cell must red ---"
   d=$(_s2_fix v7 filled); _v_strip "$d" 'SLO / error-budget posture'
   _v_mut "$d" M-V3 '/# MUT-V3$/s/_id_ows=absent/_id_ows=filled/' "OWED (first-deploy set): slo — absent" "OWED (first-deploy set): slo — filled" --surface

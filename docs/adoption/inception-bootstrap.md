@@ -20,6 +20,7 @@ From a kit checkout, `sh scripts/sparkwright new <dest-dir>` runs the whole fron
 ```
 clone the kit
   → run incept            (git init + in-place transform + guard install + ADR-000 stamp)
+  → person: relaunch the agent session in the project root (incept's printed line); the agent writes nothing in the project before it
   → person: create the empty repository, add it as origin
   → agent:  write docs/inception-draft/PROJECT-CLAUDE.md from the owner's words
   → person: paste what is right into CLAUDE.md, delete docs/inception-draft/
@@ -31,7 +32,7 @@ clone the kit
                     and runs the full design → plan → build gates
 ```
 
-The agent cannot write `CLAUDE.md` before the first push (control-plane; the guard refuses it by any route), which is why the charter, config and roles reach it through the one draft and a person's paste. The first push is the guard's own admission for a push that creates `main` on an empty remote; no documented bypass is involved. The agent may commit a baseline that is mostly control-plane because the baseline commit is part of Inception (the exception above).
+The agent cannot write `CLAUDE.md` before the first push (control-plane; the guard refuses it by any route), which is why the charter, config and roles reach it through the one draft and a person's paste. The first push is the guard's own admission for a push that creates `main` on an empty remote; no documented bypass is involved. The admission takes exactly `git push origin main` (or `git -C <absolute project root> push origin main`; each with or without `-u`): an environment prefix, a `cd … &&`, a pipe, a redirect or a second command is a different command and is refused. If the session carries `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` or `GIT_SSH_COMMAND` (incept's redirected relaunch line can carry the first two), the guard declines the agent's push, and a person makes that one push from their own terminal, in the project root, from a shell without these variables; the kit's pre-push hook still runs and admits only the creation of an absent `main` (START-HERE.md §3). The agent may commit a baseline that is mostly control-plane because the baseline commit is part of Inception (the exception above).
 
 ## The three traps
 

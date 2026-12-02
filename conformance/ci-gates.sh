@@ -388,6 +388,73 @@ _prc_val() {  # <key> (stdin: comment-stripped workflow) -> the trimmed value of
     inb && index($0, k) == 1 { v = substr($0, length(k) + 1); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; exit }'
 }
 
+# check_profile_pr_concurrency_tree <root> (SWAS-1081, PPC): the SWAS-274 lock ported to the adopter reference workflows. Judges every
+# <root>/profiles/*.yml, <root>/profiles/*/ci.yml and <root>/docs/operations/*.github.yml. A file whose top-level on: block has the exact
+# key pull_request (never pull_request_target) and is not in PPC_EXCLUDED must pass check_pr_concurrency; every other file, the excluded ones
+# included, must carry no concurrency key on any comment-stripped line. The trigger read never guesses: no on: block of two-space keys is a FAIL.
+# It runs only when a <root>/profiles/*/ci.yml exists (silent rc 0 otherwise), and then <root>/profiles/adopter-gates.yml absent is a FAIL.
+# Every line it prints itself starts "PPC:"; the lines check_pr_concurrency forwards keep their own form, and the leg adds its own
+# "FAIL: PPC: <path>: concurrency block" line after them. WHAT IT PROVES: the text of the block, not that GitHub cancels anything.
+# A review event (pull_request_review) joins the pull request's group and can replace a queued pull_request run on the same head, and the
+# forge keeps the worst conclusion per required context, so these two PR-triggered files stay out of any group (D-240828-1):
+PPC_EXCLUDED='profiles/ratification.yml docs/operations/sod-gate.github.yml'
+_ppc_keys() {  # <file> -> the two-space keys under the top-level on: block, comments stripped, one per line (none for a flow, quoted or sequence form)
+  sed 's/#.*//' "$1" | awk '
+    /^on:[ \t]*$/ { on = 1; next }
+    on && /^[^ \t]/ { on = 0 }
+    on && /^  [^ \t]/ && !/^  [A-Za-z_][A-Za-z0-9_-]*:/ { print "?"; next }
+    on && /^  [A-Za-z_]/ { k = $1; sub(/:.*/, "", k); print k }'
+}
+_ppc_haspr() {  # <file> -> 0 when the trigger keys include exactly pull_request
+  case " $(_ppc_keys "$1" | tr '\n' ' ') " in *" pull_request "*) return 0 ;; esac
+  return 1
+}
+check_profile_pr_concurrency_tree() {  # <root> -> 0 ok or nothing to judge; 1 any PPC FAIL
+  _ppcl_any=0
+  for _ppcl_f in "$1"/profiles/*/ci.yml; do
+    if [ -f "$_ppcl_f" ]; then _ppcl_any=1; fi
+  done
+  [ "$_ppcl_any" = 1 ] || return 0
+  _ppcl_rc=0; _ppcl_pr=0; _ppcl_no=0; _ppcl_nn=""
+  if [ ! -f "$1/profiles/adopter-gates.yml" ]; then
+    echo "FAIL: PPC: profiles/adopter-gates.yml: adopter-gates.yml absent (a tree with stack profiles but no shared gate file is not one this leg can judge)"; _ppcl_rc=1
+  fi
+  for _ppcl_f in "$1"/profiles/*.yml "$1"/profiles/*/ci.yml "$1"/docs/operations/*.github.yml; do
+    [ -f "$_ppcl_f" ] || continue
+    _ppcl_rel=${_ppcl_f#"$1"/}
+    _ppcl_k=$(_ppc_keys "$_ppcl_f")
+    case "$_ppcl_k" in
+      ""|*"?"*)
+        echo "FAIL: PPC: $_ppcl_rel: cannot read this workflow's triggers (no top-level on: block of two-space keys, or a two-space line under on: that is not a plain key; a flow, quoted or sequence form is refused, never guessed)"; _ppcl_rc=1; continue ;;
+    esac
+    case " $PPC_EXCLUDED " in *" $_ppcl_rel "*) _ppcl_ex=1 ;; *) _ppcl_ex=0 ;; esac
+    if [ "$_ppcl_ex" = 0 ] && _ppc_haspr "$_ppcl_f"; then
+      _ppcl_pr=$((_ppcl_pr + 1))
+      check_pr_concurrency "$_ppcl_f" || { echo "FAIL: PPC: $_ppcl_rel: concurrency block"; _ppcl_rc=1; }
+      continue
+    fi
+    _ppcl_no=$((_ppcl_no + 1)); _ppcl_nn="$_ppcl_nn $_ppcl_rel"
+    _ppcl_n=$(sed 's/#.*//' "$_ppcl_f" | grep -cE '^[[:space:]]*["'"'"']?concurrency["'"'"']?:' || true)
+    if [ "$_ppcl_n" != 0 ]; then
+      echo "FAIL: PPC: $_ppcl_rel: carries a concurrency key ($_ppcl_n found; a push, schedule, trace, pull_request_target or excluded workflow must carry none)"; _ppcl_rc=1
+    fi
+  done
+  for _ppcl_x in $PPC_EXCLUDED; do
+    if [ ! -f "$1/$_ppcl_x" ]; then
+      echo "FAIL: PPC: $_ppcl_x: stale exclusion (the file is absent; drop it from PPC_EXCLUDED)"; _ppcl_rc=1
+    elif ! _ppc_haspr "$1/$_ppcl_x"; then
+      echo "FAIL: PPC: $_ppcl_x: stale exclusion (the file no longer carries a pull_request trigger; drop it from PPC_EXCLUDED)"; _ppcl_rc=1
+    fi
+  done
+  if [ "$_ppcl_pr" = 0 ]; then
+    echo "FAIL: PPC: liveness: no pull_request-triggered file was judged (a glob that matched nothing must not pass)"; _ppcl_rc=1
+  fi
+  if [ "$_ppcl_rc" = 0 ]; then
+    echo "OK: PPC: $_ppcl_pr file(s) carry the group; $_ppcl_no carry none (${_ppcl_nn# })"
+  fi
+  return "$_ppcl_rc"
+}
+
 # check_runner_pinned <file> (SWAS-306): the kit's runner-pin lock (RP). Every `ubuntu-` token on a code line
 # (comments stripped, matched case-insensitively, a trailing . or - trimmed so "ubuntu-24.04." at a sentence end
 # compares as the label) must equal KIT_HOSTED_RUNNER. One text rule reds ubuntu-latest, ubuntu-slim, a stray
@@ -1739,6 +1806,7 @@ own_tree_run() {  # [<root>]  (default .)
       [ -f "$_ot_root/.github/workflows/$_ot_cw" ] || continue
       check_pr_concurrency "$_ot_root/.github/workflows/$_ot_cw" || _ot_rc=1
     done
+    check_profile_pr_concurrency_tree "$_ot_root" || _ot_rc=1  # SWAS-1081: the adopter reference workflows' PR-cancel lock (PPC); runs only where a profiles/*/ci.yml exists
     check_runner_pins_tree "$_ot_root" || _ot_rc=1  # SWAS-306: the runner-pin lock (RP); kit trees only
     [ ! -f "$_ot_root/.github/workflows/ci.yml" ] || check_sast_parse_spans "$_ot_root/.github/workflows/ci.yml" || _ot_rc=1  # SWAS-278: the SAST-parse spans line (SP)
     [ ! -f "$_ot_root/.github/workflows/ci.yml" ] || check_guard_delta_step "$_ot_root/.github/workflows/ci.yml" || _ot_rc=1  # SWAS-301: the guard delta step (GD)
@@ -1993,6 +2061,101 @@ _a1_jobs_shape() {
   return "$_aj_rc"
 }
 
+# _plantproof_jobs_shape <ci-yml> -> rc 0 iff the plant-proof job (SWAS-1050 S1a, E57's route, HP-SCOPE) has the pinned shape, else a "FAIL: pp-jobs-shape" line each. Text, line-based, on the kit's own ci.yml only (the caller latches it):
+#   the job-level if: is exactly the !cancelled() form behind the changes result and the push-graded skip (the join it reads is not a required check and skips at job level, and without !cancelled() a skipped or failed needs: job would skip
+#   this one and the aggregator would red on a skip); no not-required marker (it binds the merge); step one is `PP scope`, id scope, carries no if:, binds only JOIN_RESULT and prints only the fixed lines,
+#   step two is `PP scope check`, whose one if: is the pinned literal form and whose run: prints the fixed FAIL line and exits 1; and EVERY step from the third carries exactly one step-level if: steps.scope.outputs.in_scope != 'false', so only the literal false is out of scope.
+#   No single line of any plant-proof run: body holds, in literal spelling, an expression that names needs (HP-SCOPE-RUN).
+_plantproof_jobs_shape() {
+  _pj_rc=0
+  _pj_blk=$(_a1_block "$1" plant-proof)
+  if [ -z "$_pj_blk" ]; then echo "FAIL: pp-jobs-shape — there is no plant-proof job in $1"; return 1; fi
+  printf '%s\n' "$_pj_blk" | grep -Fxq "    if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' }}" || { echo "FAIL: pp-jobs-shape — plant-proof's job-level if: is not exactly the !cancelled() form behind the changes result and the push-graded skip"; _pj_rc=1; }
+  if printf '%s\n' "$_pj_blk" | grep -qF "$_agg_marker"; then echo "FAIL: pp-jobs-shape — plant-proof carries the not-required marker, but it binds the merge through the aggregator's needs:"; _pj_rc=1; fi
+  _pj_stp=$(printf '%s\n' "$_pj_blk" | awk '/^    steps:[ \t]*$/ { on = 1; next } on')   # the steps only: the job's needs: is a block list whose items sit at the same indent as a step
+  _pj_first=$(printf '%s\n' "$_pj_stp" | awk '/^      - / { n++ } n == 1 { print } n > 1 { exit }')
+  _pj_want=$(printf '%s\n' '      - name: PP scope' '        id: scope' '        env:' \
+    '          JOIN_RESULT: ${{ needs.artifact-gate-brownfield.result }}' \
+    '        run: |' \
+    '          if [ "$JOIN_RESULT" = success ]; then' \
+    '            echo "PLANT-PROOF: in scope"' \
+    '            echo "in_scope=true" >> "$GITHUB_OUTPUT"' \
+    '          elif [ "$JOIN_RESULT" = skipped ]; then' \
+    '            echo "PLANT-PROOF: brownfield family skipped (out of scope only on a docs-only or export-ignored-only run; the next step checks)"' \
+    '            echo "in_scope=false" >> "$GITHUB_OUTPUT"' \
+    '          else' \
+    '            echo "PLANT-PROOF: FAIL (brownfield family $JOIN_RESULT on a code run)"' \
+    '            exit 1' \
+    '          fi')
+  [ "$_pj_first" = "$_pj_want" ] || { echo "FAIL: pp-jobs-shape — plant-proof's first step is not the pinned 'PP scope' step (id scope, no if:, only its bound JOIN_RESULT, the fixed lines)"; _pj_rc=1; }
+  _pj_second=$(printf '%s\n' "$_pj_stp" | awk '/^      - / { n++ } n == 2 { print } n > 2 { exit }')
+  _pj_want2=$(printf '%s\n' '      - name: PP scope check' \
+    "        if: steps.scope.outputs.in_scope == 'false' && !(needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.export_ignored_only == 'true')" \
+    '        run: |' \
+    '          echo "PLANT-PROOF: FAIL (brownfield family skipped on a code run)"' \
+    '          exit 1')
+  [ "$_pj_second" = "$_pj_want2" ] || { echo "FAIL: pp-jobs-shape — plant-proof's second step is not the pinned 'PP scope check' step (its one if: is the pinned literal form, its run: prints the fixed FAIL line and exits 1)"; _pj_rc=1; }
+  _pj_runbad=$(printf '%s\n' "$_pj_stp" | awk '
+    /^      - / { inb = 0 }
+    /^        run:/ || /^      - run:/ { inb = 1; if (tolower($0) ~ /[$][{][{].*needs/) bad = 1; next }
+    inb && $0 !~ /^[ \t]*$/ && $0 !~ /^         / { inb = 0 }
+    inb && tolower($0) ~ /[$][{][{].*needs/ { bad = 1 }
+    END { if (bad) print "x" }')
+  [ -z "$_pj_runbad" ] || { echo "FAIL: pp-jobs-shape — HP-SCOPE-RUN: a plant-proof run: body line holds an expression that names needs (a needs value interpolated into a script is an injection sink)"; _pj_rc=1; }
+  _pj_bad=$(printf '%s\n' "$_pj_stp" | awk -v want="        if: steps.scope.outputs.in_scope != 'false'" '
+    function chk() { if (n >= 3 && !(ifs == 1 && ok == 1)) printf "%d ", n }
+    /^      - / { chk(); n++; ifs = 0; ok = 0 }
+    /^        if:/ { ifs++; if ($0 == want) ok = 1 }
+    END { chk(); if (n < 3) printf "none " }')
+  if printf '%s\n' "$_pj_blk" | grep -Eq '^[[:space:]]*(- )?["'"'"']?continue-on-error["'"'"']?[[:space:]]*:'; then echo "FAIL: pp-jobs-shape — plant-proof carries continue-on-error (at the job level or on a step): a masked proof is not a binding one"; _pj_rc=1; fi
+  [ -z "$_pj_bad" ] || { echo "FAIL: pp-jobs-shape — every step from the third (after 'PP scope check') must carry exactly one step-level if: steps.scope.outputs.in_scope != 'false' (step(s): $_pj_bad)"; _pj_rc=1; }
+  return "$_pj_rc"
+}
+
+# _aaundef_jobs_shape <ci-yml> -> rc 0 iff the aa-undef-proof job (SWAS-1050 E17, HP-SCOPE-AA) has the pinned shape, else a "FAIL: aa-jobs-shape" line each. Text, line-based, on the kit's own ci.yml only (the caller latches it).
+#   It carries every leg of _plantproof_jobs_shape bar the step-two pin, which does not fit this job: step one itself reds a non-success join on an in-scope run, and leg 1 pins that branch.
+#   Leg 0 the job exists; J the job-level if: is exactly the !cancelled() form; M no not-required marker; R no run: body line names needs in an expression (HP-SCOPE-RUN); 1 step one is the pinned 'S1B proof scope' step, byte for byte
+#   (it alone writes in_scope=false, so CI-SHAPE's co-skip of the record and its grade rests on it); 2 EVERY step from the second carries exactly one step-level if: steps.scope.outputs.in_scope != 'false'; 3 no continue-on-error.
+_aaundef_jobs_shape() {
+  _aj2_rc=0
+  _aj2_blk=$(_a1_block "$1" aa-undef-proof)
+  if [ -z "$_aj2_blk" ]; then echo "FAIL: aa-jobs-shape — there is no aa-undef-proof job in $1"; return 1; fi
+  printf '%s\n' "$_aj2_blk" | grep -Fxq "    if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' }}" || { echo "FAIL: aa-jobs-shape — aa-undef-proof's job-level if: is not exactly the !cancelled() form behind the changes result and the push-graded skip"; _aj2_rc=1; }
+  if printf '%s\n' "$_aj2_blk" | grep -qF "$_agg_marker"; then echo "FAIL: aa-jobs-shape — aa-undef-proof carries the not-required marker, but it binds the merge through the aggregator's needs:"; _aj2_rc=1; fi
+  _aj2_stp=$(printf '%s\n' "$_aj2_blk" | awk '/^    steps:[ \t]*$/ { on = 1; next } on')   # the steps only: the job's needs: is a block list whose items sit at the same indent as a step
+  _aj2_first=$(printf '%s\n' "$_aj2_stp" | awk '/^      - / { n++ } n == 1 { print } n > 1 { exit }')
+  _aj2_want=$(printf '%s\n' '      - name: S1B proof scope' '        id: scope' '        env:' \
+    '          A1_FULL: ${{ needs.changes.outputs.a1_full }}' \
+    '          JOIN_RESULT: ${{ needs.artifact-gate-brownfield.result }}' \
+    '        run: |' \
+    '          if [ "$A1_FULL" = false ]; then' \
+    '            echo "S1B-PROOF: out of scope (no release cut and no schedule)"' \
+    '            echo "in_scope=false" >> "$GITHUB_OUTPUT"' \
+    '          elif [ "$JOIN_RESULT" = success ]; then' \
+    '            echo "S1B-PROOF: in scope"' \
+    '            echo "in_scope=true" >> "$GITHUB_OUTPUT"' \
+    '          else' \
+    '            echo "S1B-PROOF: FAIL (brownfield family $JOIN_RESULT on a release or schedule run)"' \
+    '            exit 1' \
+    '          fi')
+  [ "$_aj2_first" = "$_aj2_want" ] || { echo "FAIL: aa-jobs-shape — aa-undef-proof's first step is not the pinned 'S1B proof scope' step (id scope, no if:, only its bound A1_FULL and JOIN_RESULT, the fixed lines; it alone writes in_scope=false, and it reds a non-success join on a release or schedule run)"; _aj2_rc=1; }
+  _aj2_runbad=$(printf '%s\n' "$_aj2_stp" | awk '
+    /^      - / { inb = 0 }
+    /^        run:/ || /^      - run:/ { inb = 1; if (tolower($0) ~ /[$][{][{].*needs/) bad = 1; next }
+    inb && $0 !~ /^[ \t]*$/ && $0 !~ /^         / { inb = 0 }
+    inb && tolower($0) ~ /[$][{][{].*needs/ { bad = 1 }
+    END { if (bad) print "x" }')
+  [ -z "$_aj2_runbad" ] || { echo "FAIL: aa-jobs-shape — HP-SCOPE-RUN: an aa-undef-proof run: body line holds an expression that names needs (a needs value interpolated into a script is an injection sink)"; _aj2_rc=1; }
+  _aj2_bad=$(printf '%s\n' "$_aj2_stp" | awk -v want="        if: steps.scope.outputs.in_scope != 'false'" '
+    function chk() { if (n >= 2 && !(ifs == 1 && ok == 1)) printf "%d ", n }
+    /^      - / { chk(); n++; ifs = 0; ok = 0 }
+    /^        if:/ { ifs++; if ($0 == want) ok = 1 }
+    END { chk(); if (n < 2) printf "none " }')
+  if printf '%s\n' "$_aj2_blk" | grep -Eq '^[[:space:]]*(- )?["'"'"']?continue-on-error["'"'"']?[[:space:]]*:'; then echo "FAIL: aa-jobs-shape — aa-undef-proof carries continue-on-error (at the job level or on a step): a masked proof is not a binding one"; _aj2_rc=1; fi
+  [ -z "$_aj2_bad" ] || { echo "FAIL: aa-jobs-shape — every step from the second (after 'S1B proof scope') must carry exactly one step-level if: steps.scope.outputs.in_scope != 'false' (step(s): $_aj2_bad)"; _aj2_rc=1; }
+  return "$_aj2_rc"
+}
+
 # aggregator_needs_lock <ci-yml> <ci-classify-changes.sh> -> rc0 iff both legs above hold.
 aggregator_needs_lock() {
   _al_yml="$1"; _al_cls="$2"; _al_pin="${3:-$_AGG_CC_STEP_PIN}"
@@ -2065,6 +2228,20 @@ aggregator_needs_lock() {
       esac
     done
     _a1_jobs_shape "$_al_yml" || _al_bad=1
+    # AGG-PP (SWAS-1050 S1a, E57's route): the plant-proof job binds the merge the same way, under the same latch
+    case "$_al_needs_sp" in
+      *" plant-proof "*) : ;;
+      *) echo "FAIL: aggregator-needs-lock — AGG-PP: the plant-proof job is not in the aggregator's needs: (a red plant proof must red the required conformance context)"; _al_bad=1 ;;
+    esac
+    _plantproof_jobs_shape "$_al_yml" || _al_bad=1
+    _aaundef_jobs_shape "$_al_yml" || _al_bad=1   # M170 (E17 HP-SCOPE-AA: the aa-undef-proof job shape, under the same latch)
+    # AGG-S1B (SWAS-1050 S1b, E57's route): the two release-and-schedule proof jobs bind the merge the same way, under the same latch
+    for _al_s1b in shape-c-proof aa-undef-proof; do
+      case "$_al_needs_sp" in
+        *" $_al_s1b "*) : ;;
+        *) echo "FAIL: aggregator-needs-lock — AGG-S1B: the S1b proof job '$_al_s1b' is not in the aggregator's needs: (a red release-and-schedule proof must red the required conformance context)"; _al_bad=1 ;;
+      esac
+    done
   fi
 
   # the step-count pin on conformance-core.
@@ -2287,7 +2464,7 @@ count_legs_run() {  # <root> -> 0 ok; 1 a refusal (FAIL lines on stdout)
 #        gate-test id: reaching it attests every join check, which attest every leg (extends OT15 in the KIT section of the selftest).
 # HONEST CEILING: line-based awk at the indents the kit's workflows use (jobs at 2, steps at 6, step keys at 8), the same as the rest of this file; it
 # is not a YAML parser. extract_job_block is the one extractor (no second parser); _sj_blk only cuts its output at a job header that carries a comment.
-_SJ_DOCS_PIN=58   # T0 (SWAS-409 plan §2.6): the 61 docs steps minus the checkout and the jq probe; SWAS-627 removed one docs step (59 -> 58). Adding or removing a docs step reds until this moves, by a deliberate control-plane edit.
+_SJ_DOCS_PIN=49   # T0 (SWAS-409 plan §2.6): the 61 docs steps minus the checkout and the jq probe; SWAS-627 removed one docs step (59 -> 58); SWAS-629 folded the ten per-profile incept steps into one loop (58 -> 49). Adding or removing a docs step reds until this moves, by a deliberate control-plane edit.
 _sj_marker='not a required check -> a job-level skip is safe'
 _sj_fail() { echo "FAIL: shard-join — $*"; _sj_bad=1; }
 _sj_blk() {  # <wf> <job> -> the job's lines, cut at the next 2-space job header even when that header carries a trailing comment
@@ -2710,7 +2887,7 @@ ag loop-state false,false
 tt trunk-trace persisted"
 
 # ══ SWAS-280 — THE RUNNER-SWITCH LOCK (RS, R1-R7). KIT TREES ONLY (called from the kit block of own_tree_run; the twin-marker test). ══
-# The repository variable KIT_CI_RUNNER (a human act) points the MOVABLE jobs of ci.yml at RunsOn runners on same-repository pull requests and scheduled runs; unset, every
+# The repository variable KIT_CI_RUNNER (a human act) points the MOVABLE jobs of ci.yml at RunsOn runners on same-repository pull requests, scheduled runs and dispatched runs; unset, every
 # job keeps ubuntu-24.04. Design: docs/architecture/2026-10-28-runner-switch-280-design.md (§2.1 the one expression, §2.2 the lists, §6 the rules); the schedule branch: its errata E7 and docs/architecture/2026-11-13-runner-switch-schedule-882-design.md.
 #   R1  every job's job-level runs-on is the literal KIT_HOSTED_RUNNER or exactly KIT_RUNNER_EXPR; a job carrying the expression is on KIT_RUNNER_MOVABLE
 #   R2  every actions/checkout step of a MOVABLE job carries persist-credentials: false
@@ -2724,16 +2901,17 @@ tt trunk-trace persisted"
 #       the lock reads the raw line), declares no permission beyond contents: read, and the workflow level (inherited by every job) holds permissions
 #       of exactly contents: read and no token in an env:. Structure: every jobs: line at indent 2 is a bare job header, no anchor, alias or merge key,
 #       one runs-on per job, and persist-credentials: false counts only under the checkout step's own with:.
+# SWAS-1050 E4: the moved set holds no secret, no token beyond contents: read and no persisted credential (R2, R7), so a dispatched run on the RunsOn runner adds no trust; E2 layer 1 reds a non-main dispatch at the gate. The lock rests on that enforced property, not on an ordering: the runs-on: expression names the event only, never the ref.
 # WHAT IT PROVES: the workflow TEXT. It cannot read the variable's value, and it cannot prove what GitHub resolves (the build PR's run, with the variable
 # unset, and the first run with it set, do). Comments are stripped before a structural read (the file's idiom), so a `#` inside a quoted value hides the rest.
-KIT_RUNNER_EXPR="\${{ (github.event_name == 'schedule' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.KIT_CI_RUNNER && format('runs-on={0}-{1}/{2}', github.run_id, strategy.job-index, vars.KIT_CI_RUNNER) || 'ubuntu-24.04' }}"
-KIT_RUNNER_MOVABLE="conformance-docs-1 conformance-selftests-1 conformance-selftests-2 conformance-selftests-3 conformance-selftests-4 cf-verify-enforced-shard cf-goc-rows cf-goc-battery cf-export-claims cf-claims guard-battery-shard guard-delta non-vacuity artifact-gate-gitlab-shard artifact-gate-brownfield-shard"
-KIT_RUNNER_HOSTED_FLOOR="secret-scan sast sbom artifact-gate artifact-gate-shard artifact-gate-gitlab artifact-gate-brownfield a1-premise a1-premise-full boundary-redteam gate changes conformance conformance-core conformance-docs conformance-docs-2 conformance-selftests cf-doctor cf-export cf-verify-enforced cf-green-on-clone guard-battery ci-time-report bootstrap repo-ownership docs-links h2-face h2-hermetic nightly-report $TT_CI_JOBS"   # SWAS-864: the two H2 jobs run on the literal hosted runner (the measured basis, the owner's ruling); SWAS-869: nightly-report holds a token, so it stays hosted
+KIT_RUNNER_EXPR="\${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.KIT_CI_RUNNER && format('runs-on={0}-{1}/{2}', github.run_id, strategy.job-index, vars.KIT_CI_RUNNER) || 'ubuntu-24.04' }}"
+KIT_RUNNER_MOVABLE="conformance-docs-1 conformance-selftests-1 conformance-selftests-2 conformance-selftests-3 conformance-selftests-4 cf-verify-enforced-shard cf-goc-rows cf-goc-battery cf-export-claims cf-claims guard-battery-shard guard-delta non-vacuity artifact-gate-gitlab-shard artifact-gate-brownfield-shard aa-undef-proof shape-c-proof"   # SWAS-1050 E4 and E8: the two S1b moves. aa-undef-proof runs the undeferred guard battery (about 91 min locally [M, SWAS-1034]) with timeout-minutes: 120; shape-c-proof runs two wired selftests (about 62 min locally [inferred]) with timeout-minutes: 140; a hosted runner was once shut down at 49m55s (docs/reviews/2026-11-01-lean-release-numbers-640.md :105)
+KIT_RUNNER_HOSTED_FLOOR="secret-scan sast sbom artifact-gate artifact-gate-shard artifact-gate-gitlab artifact-gate-brownfield a1-premise a1-premise-full plant-proof boundary-redteam gate changes conformance conformance-core conformance-docs conformance-docs-2 conformance-selftests cf-doctor cf-export cf-verify-enforced cf-green-on-clone guard-battery ci-time-report bootstrap repo-ownership docs-links h2-face h2-hermetic nightly-report $TT_CI_JOBS"   # SWAS-864: the two H2 jobs run on the literal hosted runner (the measured basis, the owner's ruling); SWAS-869: nightly-report holds a token, so it stays hosted
 # SWAS-552: the on-demand macOS reading of the boundary cells lives in its own workflow file (not ci.yml), whose one job runs on the LITERAL KIT_MACOS_RUNNER and nothing else (never
 # the expression, never another label): a variable flip must not move it to a Linux box. R5 allows that one literal for that one file (KIT_MACOS_WORKFLOW) and for no other file.
 KIT_MACOS_RUNNER=macos-15
 KIT_MACOS_WORKFLOW=boundary-redteam-macos.yml
-# SWAS-725: the dispatch-only pre-release adopter fixture has its OWN runner expression (it picks the RunsOn runner on workflow_dispatch, because the hosted runner stops a ~100-minute job). R5 allows
+# SWAS-725: the dispatch-only pre-release adopter fixture has its OWN runner expression (it picks the RunsOn runner on workflow_dispatch, because the hosted runner was once shut down at about 50 minutes). R5 allows
 # that exact text, as a runs-on value and past the variable-name scan, for that one file (KIT_FIXTURE_WORKFLOW) and for no other file; any edit to the expression, or the expression in another file, reds.
 KIT_FIXTURE_WORKFLOW=adopter-fixture.yml
 KIT_FIXTURE_EXPR="\${{ github.event_name == 'workflow_dispatch' && vars.KIT_CI_RUNNER && format('runs-on={0}-{1}/{2}', github.run_id, github.run_attempt, vars.KIT_CI_RUNNER) || 'ubuntu-24.04' }}"
@@ -3106,7 +3284,7 @@ _tt_fixture() {  # <dir> <default-branch> -> <dir>/origin.git: trunk commit A, b
 # A cheap job that waits on another job, or carries a lane condition, would be skipped with it, so a draft's run would grade less than the cheap set. The lock:
 #   CS-a  every job on CS_JOBS exists in the workflow
 #   CS-b  none carries a job-level needs: (a `gate` or `changes` edge is exactly what this lock refuses)
-#   CS-c  none carries a job-level if:, except the three obligation jobs, which may carry exactly the PR-event clause they carry today
+#   CS-c  none carries a job-level if:, except the three obligation jobs, which may carry exactly the PR-scoped clause (CS_PR_IF: a pull request, or a run off main, which reds on its Dispatch refusal)
 #   CS-d  every semgrep invocation (pipx run, pip install, uvx ... semgrep) is pinned semgrep==<x.y.z>, all to ONE version, and the sast job runs one
 #   CS-e  no cheap job uses a YAML merge key or alias (the line reader cannot expand either: _sj_noalias), none carries a job-level or step-level
 #         continue-on-error: true (or an expression), and none has a set +e, a bare exit 0, a `|| true` / `|| :` or a `; exit 0` in its run text
@@ -3118,7 +3296,7 @@ _tt_fixture() {  # <dir> <default-branch> -> <dir>/origin.git: trunk commit A, b
 # The PR-event clause only, not the other triggers: `on:` is judged elsewhere (the proportional-gate and aggregator locks).
 CS_JOBS="secret-scan sast sbom threat-obligation uat-obligation a11y-obligation"
 CS_PR_IF_JOBS="threat-obligation uat-obligation a11y-obligation"
-CS_PR_IF="github.event_name == 'pull_request'"
+CS_PR_IF="github.event_name == 'pull_request' || github.ref != 'refs/heads/main'"   # SWAS-1050 E2 layer 3: the PR-scoped clause, which a non-main dispatch also satisfies so the job runs and reds on its Dispatch refusal
 # SWAS-382 S3: the PR-scoped required jobs run on every push of every PR too (design 19.5 keeps them "on each PR's head, in the cheap set"), so they wait on nothing either.
 # They are held to CS-b ONLY: they cannot join CS_JOBS as is, because CS-e would red backlog-presence's `set +e` and ceremony-binding's `|| true`, which are legal there.
 CS_PR_SCOPED="backlog-presence ceremony-binding review-lane loop-state"
@@ -3360,12 +3538,14 @@ check_gate_shape() {  # <workflow> [<decider>|-] -> 0 ok; 1 with a FAIL line per
 
 # ══ SWAS-869 (SA) — THE SCHEDULED-ANCHOR LOCK (called by check_gate_shape, so --gate-shape and the kit block of --own-tree run it) ══
 # ci.yml also runs on a weekly `schedule`; the `nightly-report` job reads that run's results and opens one issue when it is red. What this lock holds (the workflow TEXT, line-based):
-#   SA1 `on:` holds exactly the keys pull_request, push and schedule (no workflow_dispatch: the GO'd errata C2 bars it; no other trigger), and the schedule exactly one weekly cron (minute 1-59, hour 0-23, any day of the month, any month, one weekday)
+#   SA1 `on:` holds exactly the keys pull_request, push, schedule and workflow_dispatch (the last with no inputs; no other trigger), and the schedule exactly one weekly cron (minute 1-59, hour 0-23, any day of the month, any month, one weekday).
+#       workflow_dispatch is admitted with no inputs, only with the inline main-only refusals (HP-DREF) and the PR-scoped jobs' two-clause if: and Dispatch refusal: C2 (docs/architecture/2026-11-12-ci-local-parity-nightly-errata.md) as amended by SWAS-1050 E2 layers 1, 3 and 4
 #   SA2 nightly-report exists once and its permissions are one block key holding exactly one line, `issues: write` (every deeper line is read, trailing comments stripped: a quoted or commented extra scope reds)
 #   SA3 it uses no action (no `uses:`) and runs no repo script (no scripts/, conformance/, hooks/, .claude/ path, no sh, bash, source or . of a relative path)
 #   SA4 its job-level if: is exactly `always() && github.event_name == 'schedule'`
 #   SA5 its needs: lists every other job id except ci-time-report (which waits on it)
-#   SA6 its PR_SCOPED_JOBS literal equals the jobs whose job-level if: is exactly the pull_request clause (derived from the file)
+#   SA6 its PR_SCOPED_JOBS literal equals the jobs whose job-level if: is exactly the PR-scoped clause (derived from the file): `github.event_name == 'pull_request' || github.ref != 'refs/heads/main'` (SWAS-1050 E2 layer 3);
+#       and every job-level if: that names pull_request is exactly that two-clause form (a one-clause, wrapped or joined form would skip on a non-main dispatch)
 #   SA7 no workflow expression in a run body; toJSON(needs) once, in the env; the jq line pinned byte for byte; the only gh verbs are issue list, issue create and issue comment
 #   SA8 the changes job enters its push-graded lane on a push to main only, and writes docs_only=false before it: on a schedule the lane never runs, so every skip test sees false and the full set runs
 # HONEST CEILING: line-based awk at the indents the kit's workflows use, not a YAML parser; the run text is pinned only where named above, so another command in the run body is caught only by SA3 and SA7.
@@ -3388,8 +3568,12 @@ check_scheduled_anchor() {  # <workflow> -> a FAIL line per break (through _gsh_
     END { print sl + 0, nc + 0 }')
   set -- "$_sa_wf" $_sa_c
   if [ "$#" != 3 ]; then _gsh_fail "scheduled-anchor SA1 — the on: block could not be read (the awk answered $# words, want 3)"; return 0; fi  # SA1
-  if [ "$2" != 1 ] || [ "$3" != 1 ] || [ "$_sa_keys" != "pull_request push schedule " ]; then  # SA1
-    _gsh_fail "scheduled-anchor SA1 — on: must hold exactly the keys pull_request, push and schedule (no workflow_dispatch, no other trigger), and the schedule exactly one weekly cron ('<minute 1-59> <hour 0-23> * * <weekday 0-6>') (found keys: ${_sa_keys:-none}; schedule lines $2, weekly crons $3)"  # SA1
+  if [ "$2" != 1 ] || [ "$3" != 1 ] || [ "$_sa_keys" != "pull_request push schedule workflow_dispatch " ]; then  # SA1
+    _gsh_fail "scheduled-anchor SA1 — on: must hold exactly the keys pull_request, push, schedule and workflow_dispatch (no other trigger), and the schedule exactly one weekly cron ('<minute 1-59> <hour 0-23> * * <weekday 0-6>') (found keys: ${_sa_keys:-none}; schedule lines $2, weekly crons $3)"  # SA1
+  fi  # SA1
+  _sa_wi=$(printf '%s\n' "$_sa_on" | awk '/^  [A-Za-z_]+:/ { sect = $1; next } sect == "workflow_dispatch:" { n++ } END { print n + 0 }')
+  if [ "$_sa_wi" != 0 ]; then  # SA1
+    _gsh_fail "scheduled-anchor SA1 — workflow_dispatch must carry no inputs ($_sa_wi line(s) sit under workflow_dispatch: in the on: block): a dispatch input is a value from the event that could reach a shell (SWAS-1050 E2, M45)"  # SA1
   fi  # SA1
   _sa_nh=$(grep -Ec '^  nightly-report:[[:space:]]*$' "$_sa_wf" || :)
   if [ "$_sa_nh" != 1 ]; then _gsh_fail "scheduled-anchor SA2 — the nightly-report job must exist exactly once (found $_sa_nh)"; return 0; fi
@@ -3423,9 +3607,13 @@ check_scheduled_anchor() {  # <workflow> -> a FAIL line per break (through _gsh_
   _sa_lit=$(printf '%s\n' "$_sa_blk" | sed -n 's/^          PR_SCOPED_JOBS: //p')
   _sa_ln=$(printf '%s\n' "$_sa_lit" | grep -c . || :)
   _sa_lw=$(printf '%s\n' $_sa_lit | sort | tr '\n' ' ')
-  _sa_dw=$(sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$_sa_wf" | awk '/^jobs:[ \t]*$/ { inj = 1; next } /^[^ \t]/ { inj = 0 } inj && /^  [A-Za-z0-9_-]+:$/ { j = $1; sub(/:$/, "", j) } inj && /^    if: github[.]event_name == \047pull_request\047$/ { print j }' | sort | tr '\n' ' ')
+  _sa_dw=$(sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$_sa_wf" | awk '/^jobs:[ \t]*$/ { inj = 1; next } /^[^ \t]/ { inj = 0 } inj && /^  [A-Za-z0-9_-]+:$/ { j = $1; sub(/:$/, "", j) } inj && /^    if: github[.]event_name == \047pull_request\047 [|][|] github[.]ref != \047refs\/heads\/main\047$/ { print j }' | sort | tr '\n' ' ')
   if [ "$_sa_ln" != 1 ] || [ -z "$_sa_dw" ] || [ "$_sa_lw" != "$_sa_dw" ]; then  # SA6
-    _gsh_fail "scheduled-anchor SA6 — PR_SCOPED_JOBS (once, in nightly-report's env) must equal the jobs whose job-level if: is exactly the pull_request clause (literal: ${_sa_lw:-none}; derived: ${_sa_dw:-none})"  # SA6
+    _gsh_fail "scheduled-anchor SA6 — PR_SCOPED_JOBS (once, in nightly-report's env) must equal the jobs whose job-level if: is exactly the PR-scoped clause (literal: ${_sa_lw:-none}; derived: ${_sa_dw:-none})"  # SA6
+  fi  # SA6
+  _sa_sx=$(sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$_sa_wf" | awk '/^jobs:[ \t]*$/ { inj = 1; next } /^[^ \t]/ { inj = 0 } inj && /^  [A-Za-z0-9_-]+:$/ { j = $1; sub(/:$/, "", j) } inj && /^    if:/ && /pull_request/ && $0 != "    if: github.event_name == \047pull_request\047 || github.ref != \047refs/heads/main\047" { print j }' | sort | tr '\n' ' ')
+  if [ -n "$_sa_sx" ]; then  # SA6
+    _gsh_fail "scheduled-anchor SA6 — a job-level if: names pull_request but is not the exact two-clause form (the old one-clause form, a \${{ }} wrapping, quotes or a PR clause joined to another would skip on a non-main dispatch): job(s) ${_sa_sx}"  # SA6
   fi  # SA6
   _sa_xl=$(printf '%s\n' "$_sa_blk" | awk '
     /^(        |      - )run:/ { v = $0; sub(/^(        |      - )run:[ \t]*/, "", v); if (v ~ /^[|>]/) { blk = 1; next } if (v ~ /[$][{][{]/) print NR; next }
@@ -6570,6 +6758,141 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
   esac
   _st_mark LB
 
+  # ── SWAS-1081 — the adopter PR-cancel lock (PPC): check_profile_pr_concurrency_tree ──
+  # Every fixture copies the REAL profiles/*.yml, profiles/*/ci.yml and docs/operations/*.github.yml into $d/ppc/<id>. "real" is the copies as they are;
+  # "full" has the SWAS-274 block inserted into the eleven PR-triggered copies (green before and after the profiles carry it). Cells PPC0-PPC12 call the leg
+  # directly (2>&1); PPCj and the two mutants run --own-tree, the only way to reach the leg's call line. The mutants are sed-edited COPIES of this script.
+  _ppc_kr=$(dirname "$0")/..
+  if [ -f "$_ppc_kr/docs/ROADMAP-KIT.md" ] && [ -f "$_ppc_kr/profiles/adopter-gates.yml" ] && [ -f "$_ppc_kr/scripts/new-profile.sh" ]; then
+    mkdir -p "$d/ppc"
+    _ppc_blk() {  # the SWAS-274 block, built from the lock's own constants
+      printf '%s\n' '# SWAS-274 / SWAS-1081: a newer push to the same pull request cancels its superseded run of this workflow.' 'concurrency:'
+      printf '  group: %s\n' "$PRC_GROUP"
+      printf '  cancel-in-progress: %s\n' "$PRC_CANCEL"
+    }
+    _ppc_rm() {  # <file> -> the file without its top-level concurrency block
+      awk '/^concurrency:/ { skip = 1; next } skip && /^[ \t]/ { next } { skip = 0; print }' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+    }
+    _ppc_add() {  # <file> -> the block after the top-level permissions: block, before the next column-0 line
+      _ppc_blk > "$1.blk"
+      awk -v blk="$1.blk" '
+        /^permissions:/ { inp = 1; print; next }
+        inp && /^[^ \t]/ { while ((getline l < blk) > 0) print l; close(blk); inp = 0 }
+        { print }' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+      rm -f "$1.blk"
+    }
+    _ppc_app() {  # <file> -> the block appended at the end (for files that need no permissions: block to take it)
+      { printf '\n'; _ppc_blk; } >> "$1"
+    }
+    _ppc_mk() {  # <id> <real|full> -> $d/ppc/<id>: the kit marker plus the copies described above
+      _ppcm_r="$d/ppc/$1"; mkdir -p "$_ppcm_r/profiles" "$_ppcm_r/docs/operations"; : > "$_ppcm_r/docs/ROADMAP-KIT.md"
+      for _ppcm_f in "$_ppc_kr"/profiles/*.yml "$_ppc_kr"/docs/operations/*.github.yml; do
+        [ -f "$_ppcm_f" ] || continue
+        cp "$_ppcm_f" "$_ppcm_r/${_ppcm_f#"$_ppc_kr"/}"
+      done
+      for _ppcm_f in "$_ppc_kr"/profiles/*/ci.yml; do
+        [ -f "$_ppcm_f" ] || continue
+        _ppcm_s=${_ppcm_f#"$_ppc_kr"/}; mkdir -p "$_ppcm_r/${_ppcm_s%/ci.yml}"; cp "$_ppcm_f" "$_ppcm_r/$_ppcm_s"
+      done
+      [ "$2" = full ] || return 0
+      for _ppcm_f in "$_ppcm_r"/profiles/*/ci.yml "$_ppcm_r/profiles/adopter-gates.yml"; do
+        [ -f "$_ppcm_f" ] || continue
+        _ppc_rm "$_ppcm_f"; _ppc_add "$_ppcm_f"
+      done
+    }
+    _ppc_cell() {  # <id> <desc> <root> <want-rc> <needle> [<absent-needle>|-] [<exact FAIL: PPC: line count>|-] -> the leg on the fixture, graded on rc, needle, absence and count
+      _ppcq_id=$1; _ppcq_desc=$2; _ppcq_root=$3; _ppcq_want=$4; _ppcq_nd=$5; _ppcq_ab=${6:--}; _ppcq_nf=${7:--}
+      if _ppcq_o=$(check_profile_pr_concurrency_tree "$_ppcq_root" 2>&1); then _ppcq_rc=0; else _ppcq_rc=$?; fi
+      _ppcq_ok=1
+      [ "$_ppcq_rc" = "$_ppcq_want" ] || _ppcq_ok=0
+      case "$_ppcq_o" in *"$_ppcq_nd"*) : ;; *) _ppcq_ok=0 ;; esac
+      if [ "$_ppcq_ab" != - ]; then case "$_ppcq_o" in *"$_ppcq_ab"*) _ppcq_ok=0 ;; esac; fi
+      if [ "$_ppcq_nf" != - ]; then
+        _ppcq_n=$(printf '%s\n' "$_ppcq_o" | awk '/FAIL: PPC:/ { n++ } END { print n + 0 }')
+        [ "$_ppcq_n" = "$_ppcq_nf" ] || _ppcq_ok=0
+      fi
+      if [ "$_ppcq_ok" = 1 ]; then echo "selftest PASS: $_ppcq_id — $_ppcq_desc"
+      else echo "selftest FAIL: $_ppcq_id — $_ppcq_desc (rc=$_ppcq_rc want $_ppcq_want; needle '$_ppcq_nd'; must lack '$_ppcq_ab'; FAIL: PPC: lines want '$_ppcq_nf'; out='$_ppcq_o')"; sf=1; fi
+    }
+    _ppc_mk ppc0 real
+    _ppc_cell PPC0 "the real tree: eleven files carry the group, six carry none (red until the profiles carry the block)" "$d/ppc/ppc0" 0 "OK: PPC: 11 file(s) carry the group; 6 carry none"
+    _ppc_mk ppc0f full
+    _ppc_cell PPC0f "the full fixture (the block inserted in the eleven PR-triggered copies) is green (the in-process twin of PPC0j)" "$d/ppc/ppc0f" 0 "OK: PPC: 11 file(s) carry the group; 6 carry none"
+    _ppc_mk ppc1 full; _ppc_rm "$d/ppc/ppc1/profiles/python/ci.yml"
+    _ppc_cell PPC1 "python/ci.yml without its block -> RED naming only it" "$d/ppc/ppc1" 1 "FAIL: PPC: profiles/python/ci.yml" - 1
+    _ppc_mk ppc2 full; _ppc_rm "$d/ppc/ppc2/profiles/adopter-gates.yml"
+    _ppc_cell PPC2 "adopter-gates.yml without its block -> RED naming only it" "$d/ppc/ppc2" 1 "FAIL: PPC: profiles/adopter-gates.yml" - 1
+    _ppc_mk ppc3 full; _ppc_app "$d/ppc/ppc3/profiles/adopter-trunk-trace.yml"
+    _ppc_cell PPC3 "a trace workflow given the block -> RED" "$d/ppc/ppc3" 1 "PPC: profiles/adopter-trunk-trace.yml: carries a concurrency key"
+    _ppc_mk ppc4 full; _ppc_app "$d/ppc/ppc4/profiles/solo-go.yml"
+    _ppc_cell PPC4 "solo-go.yml given the block -> RED" "$d/ppc/ppc4" 1 "PPC: profiles/solo-go.yml: carries a concurrency key"
+    _ppc_mk ppc5 full; _ppc_app "$d/ppc/ppc5/profiles/adopter-tracker-gates.yml"
+    _ppc_cell PPC5 "a pull_request_target workflow given the block -> RED (pull_request_target is not pull_request)" "$d/ppc/ppc5" 1 "PPC: profiles/adopter-tracker-gates.yml: carries a concurrency key"
+    _ppc_mk ppc5r full; _ppc_app "$d/ppc/ppc5r/docs/operations/release-tag.github.yml"
+    _ppc_cell PPC5r "release-tag.github.yml (push only, contents: write) given the block -> RED" "$d/ppc/ppc5r" 1 "PPC: docs/operations/release-tag.github.yml: carries a concurrency key"
+    _ppc_mk ppc6 full; _ppc_app "$d/ppc/ppc6/profiles/ratification.yml"
+    _ppc_cell PPC6 "the excluded ratification.yml given the block -> RED" "$d/ppc/ppc6" 1 "PPC: profiles/ratification.yml: carries a concurrency key"
+    _ppc_mk ppc6s full; _ppc_app "$d/ppc/ppc6s/docs/operations/sod-gate.github.yml"
+    _ppc_cell PPC6s "the excluded sod-gate.github.yml given the block -> RED" "$d/ppc/ppc6s" 1 "PPC: docs/operations/sod-gate.github.yml: carries a concurrency key"
+    _ppc_mk ppc7 full; printf 'name: CI\non: [pull_request, push]\npermissions:\n  contents: read\n' > "$d/ppc/ppc7/profiles/python/ci.yml"
+    _ppc_cell PPC7 "a flow-form on: -> RED, the triggers are not guessed" "$d/ppc/ppc7" 1 "PPC: profiles/python/ci.yml: cannot read this workflow's triggers"
+    _ppc_mk ppc7b full; printf 'name: CI\non:\n    - pull_request\n    - push\npermissions:\n  contents: read\n' > "$d/ppc/ppc7b/profiles/python/ci.yml"
+    _ppc_cell PPC7b "an on: block sequence (keys at four spaces, zero two-space keys) -> RED" "$d/ppc/ppc7b" 1 "PPC: profiles/python/ci.yml: cannot read this workflow's triggers"
+    _ppc_mk ppc7c full; printf 'name: CI\non:\n  push:\n  "pull_request":\npermissions:\n  contents: read\n' > "$d/ppc/ppc7c/profiles/python/ci.yml"
+    _ppc_cell PPC7c "a quoted two-space key beside push: -> RED, not read as a non-PR file" "$d/ppc/ppc7c" 1 "PPC: profiles/python/ci.yml: cannot read this workflow's triggers"
+    _ppc_mk ppc8 full
+    # shellcheck disable=SC2016
+    sed 's/^  group: .*/  group: ${{ github.ref }}/' "$d/ppc/ppc8/profiles/python/ci.yml" > "$d/ppc/ppc8/g.yml" && mv "$d/ppc/ppc8/g.yml" "$d/ppc/ppc8/profiles/python/ci.yml"
+    _ppc_cell PPC8 "a github.ref group in one profile -> RED through check_pr_concurrency's own group message" "$d/ppc/ppc8" 1 "concurrency group is"
+    _ppc_mk ppc9 full; rm -f "$d/ppc/ppc9/profiles/ratification.yml"
+    _ppc_cell PPC9 "ratification.yml deleted -> RED, a stale exclusion" "$d/ppc/ppc9" 1 "PPC: profiles/ratification.yml: stale exclusion"
+    _ppc_mk ppc10 full
+    for _ppc_f in "$d"/ppc/ppc10/profiles/*/ci.yml "$d/ppc/ppc10/profiles/adopter-gates.yml"; do
+      [ -f "$_ppc_f" ] || continue
+      _ppc_rm "$_ppc_f"; sed 's/^  pull_request:/  push:/' "$_ppc_f" > "$_ppc_f.new" && mv "$_ppc_f.new" "$_ppc_f"
+    done
+    _ppc_cell PPC10 "no file left on pull_request (the exclusions untouched) -> RED on liveness alone" "$d/ppc/ppc10" 1 "PPC: liveness" - 1
+    _ppc_mk ppc11 full; rm -f "$d/ppc/ppc11/profiles/adopter-gates.yml"
+    _ppc_cell PPC11 "adopter-gates.yml absent from a tree with stack profiles -> RED" "$d/ppc/ppc11" 1 "adopter-gates.yml absent"
+    # PPC12: the scaffold stub's ci.yml, read as text from the heredoc (never run), passes the SWAS-274 lock
+    awk '/<<\047YAML\047/ && !seen { on = 1; seen = 1; next } on && $0 == "YAML" { on = 0 } on' "$_ppc_kr/scripts/new-profile.sh" > "$d/ppc/stub.yml"
+    if _ppc_o=$(check_pr_concurrency "$d/ppc/stub.yml" 2>&1); then _ppc_rc=0; else _ppc_rc=$?; fi
+    if [ "$_ppc_rc" = 0 ]; then echo "selftest PASS: PPC12 — the new-profile.sh stub's ci.yml heredoc carries the SWAS-274 block (red until the stub carries it)"
+    else echo "selftest FAIL: PPC12 — the new-profile.sh stub's ci.yml heredoc fails check_pr_concurrency (rc=$_ppc_rc): $_ppc_o"; sf=1; fi
+    # PPCj and the mutants: --own-tree on a kit-marked fixture (the full profiles plus a one-job ci.yml); graded on needle presence, never on the rc (other legs may red)
+    _ppc_ot() {  # <id> -> a kit-marked own-tree fixture
+      _ppc_mk "$1" full
+      # shellcheck disable=SC2086
+      _ot_gh "$d/ppc/$1" 0 $ALLG
+    }
+    _ppc_ot ppcj; _ppc_rm "$d/ppc/ppcj/profiles/python/ci.yml"
+    sed '/^    check_profile_pr_concurrency_tree "\$_ot_root" || _ot_rc=1/d' "$0" > "$d/ppc/Mk.sh"
+    if cmp -s "$0" "$d/ppc/Mk.sh"; then echo "selftest FAIL: PPC-Mk — unbound: the leg's call line in own_tree_run was not found, so the mutant equals the original"; sf=1
+    else
+      _ppc_a=$(sh "$0" --own-tree "$d/ppc/ppcj" 2>&1) || :
+      _ppc_b=$(sh "$d/ppc/Mk.sh" --own-tree "$d/ppc/ppcj" 2>&1) || :
+      case "$_ppc_a" in *"FAIL: PPC: profiles/python/ci.yml"*) _ppc_ha=1 ;; *) _ppc_ha=0 ;; esac
+      case "$_ppc_b" in *"FAIL: PPC: profiles/python/ci.yml"*) _ppc_hb=1 ;; *) _ppc_hb=0 ;; esac
+      if [ "$_ppc_ha" = 1 ] && [ "$_ppc_hb" = 0 ]; then
+        echo "selftest PASS: PPCj — --own-tree names the python profile's missing block through the leg's call line"
+        echo "selftest PASS: PPC-Mk — a copy without the call line does not name it, so the call is load-bearing (mutant killed)"
+      else echo "selftest FAIL: PPCj — own-tree names the needle with the call: $_ppc_ha (want 1; 0 means the fixture does not reach the kit block: erratum), without it: $_ppc_hb (want 0; PPC-Mk survived): $_ppc_a"; sf=1; fi
+    fi
+    # PPC0j (erratum E1) and the mutant PPC-Mp: the exact-key test widened to a prefix test, run through --own-tree on a full-fixture tree (PPC0f runs in-process, a mutant is a copy)
+    _ppc_ot ppc0j
+    sed 's/\*" pull_request "\*) return 0/*" pull_request"*) return 0/' "$0" > "$d/ppc/Mp.sh"
+    if cmp -s "$0" "$d/ppc/Mp.sh"; then echo "selftest FAIL: PPC-Mp — unbound: the exact-key test in _ppc_haspr was not found, so the mutant equals the original"; sf=1
+    else
+      _ppc_a=$(sh "$0" --own-tree "$d/ppc/ppc0j" 2>&1) || :
+      _ppc_b=$(sh "$d/ppc/Mp.sh" --own-tree "$d/ppc/ppc0j" 2>&1) || :
+      case "$_ppc_a" in *"OK: PPC: 11 file(s) carry the group; 6 carry none"*) _ppc_ha=1 ;; *) _ppc_ha=0 ;; esac
+      case "$_ppc_b" in *"FAIL: PPC: profiles/adopter-tracker-gates.yml"*) _ppc_hb=1 ;; *) _ppc_hb=0 ;; esac
+      if [ "$_ppc_ha" = 1 ] && [ "$_ppc_hb" = 1 ]; then echo "selftest PASS: PPC0j — a prefix test counts pull_request_target and reds the full fixture that the exact-key leg passes; PPC-Mp killed"
+      else echo "selftest FAIL: PPC0j — PPC-Mp not killed: the original reaches the OK line: $_ppc_ha (want 1), the mutant names adopter-tracker-gates.yml: $_ppc_hb (want 1): $_ppc_a"; sf=1; fi
+    fi
+  else echo "selftest SKIP: PPC — not a kit tree (no docs/ROADMAP-KIT.md, profiles/adopter-gates.yml or scripts/new-profile.sh)"; fi
+  _st_mark PPC
+
   # SCP1-SCP26 (SWAS-499) — the shellcheck pin lock (check_shellcheck_pin_tree). Fixtures are workflow files in scratch trees; every case runs the lock through its
   # REAL read-only entry point (--shellcheck-pin). Each mutant is a sed-edited COPY of this script run on the fixture the cell reds: the original must show the cell's
   # needle (it reds) and the mutant must not. A sed that matches nothing is "unbound" and fails loud.
@@ -6655,9 +6978,9 @@ EOF
   _scp_case SCP11 "a data-flow list in shellcheck.sh with one more file than the lock holds -> RED naming it" 1 "SC_NOFLOW_FILES in conformance/shellcheck.sh" "$d/scp/t-list1"
   _scp_case SCP11b "both lists equal to the lock's literals -> green" 0 "the data-flow lists match" "$d/scp/t-list2"
   _scp_case SCP11c "the no--x list widened by one file -> RED naming SC_NOFOLLOW_FILES" 1 "SC_NOFOLLOW_FILES in conformance/shellcheck.sh" "$d/scp/t-list3"
-  # SCP12: the real kit tree, exactly its twelve linting jobs (a new linting job is a deliberate edit of this count, with its installer; the eighth is SWAS-725's adopter-fixture job; SWAS-837 adds the three artifact shard jobs, each with its installer first; SWAS-864 adds h2-face, whose lane step runs selftest-hermetic.sh --touched after the installer and --check, while conformance-core still lints through its gate-lint step)
+  # SCP12: the real kit tree, exactly its thirteen linting jobs (a new linting job is a deliberate edit of this count, with its installer; the eighth is SWAS-725's adopter-fixture job; SWAS-837 adds the three artifact shard jobs, each with its installer first; SWAS-864 adds h2-face, whose lane step runs selftest-hermetic.sh --touched after the installer and --check, while conformance-core still lints through its gate-lint step; SWAS-1050 S5 adds adopter-fixture-fx, the FX steps on a hosted runner, with its installer and --check first)
   if [ -f "$_kr/.github/workflows/ci.yml" ] && [ -f "$_kr/docs/ROADMAP-KIT.md" ]; then
-    _scp_case SCP12 "the real kit tree: its 12 linting jobs all run the pinned installer first, and the data-flow lists match" 0 "OK: shellcheck-pin — 12 linting job(s)" "$_kr"
+    _scp_case SCP12 "the real kit tree: its 13 linting jobs all run the pinned installer first, and the data-flow lists match" 0 "OK: shellcheck-pin — 13 linting job(s)" "$_kr"
   else echo "selftest SKIP: SCP12 — not a kit tree (no kit-source ci.yml, or an adopter export/incept where the kit markers are pruned)"; fi
   # SCP13: a .github/workflows/ that holds no workflow file must RED (a glob that matched nothing is a vacuous green)
   mkdir -p "$d/scp/t-empty/.github/workflows"
@@ -6821,10 +7144,10 @@ EOF
                  "m27:more than one runs-on:M280-27:a second job-level runs-on on boundary-redteam" \
                  "m28:non-vacuity:M280-28:a quoted uses: checkout without persist-credentials" \
                  "m29:guard-delta:M280-29:persist-credentials under env: instead of with:" \
-                 "m46:schedule branch:M280-46:the old PR-only expression on one moved job" \
+                 "m46:schedule branch:M280-46:the schedule term and the parentheses stripped from one moved job's expression" \
                  "m47:(R1):M280-47:the parentheses dropped on every line" \
                  "m48:(R1):M280-48:a third event added inside the parentheses" \
-                 "m49:schedule branch:M280-49:the schedule event swapped for workflow_dispatch"; do
+                 "m49:schedule branch:M280-49:the schedule event replaced by a second workflow_dispatch term"; do
       _rs_f=${_rs_m%%:*}; _rs_r=${_rs_m#*:}; _rs_want=${_rs_r%%:*}; _rs_r=${_rs_r#*:}
       _rs_id=${_rs_r%%:*}; _rs_desc=${_rs_r#*:}
       if cmp -s "$_rs_real" "$d/rs/$_rs_f.yml"; then
@@ -7346,7 +7669,7 @@ $1"
     _cs_job secret-scan
     _cs_job sast '' 'pipx run semgrep==1.182.1 --version'
     _cs_job sbom
-    for _cs_o in threat-obligation uat-obligation a11y-obligation; do _cs_job "$_cs_o" "    if: github.event_name == 'pull_request'"; done
+    for _cs_o in threat-obligation uat-obligation a11y-obligation; do _cs_job "$_cs_o" "    if: $CS_PR_IF"; done
     for _cs_o in backlog-presence ceremony-binding review-lane loop-state; do _cs_job "$_cs_o" "    if: github.event_name == 'pull_request'"; done  # SWAS-382 S3: the PR-scoped required jobs (CS_PR_SCOPED)
     _cs_job other '    needs: [sast]'
   } > "$d/cs/good.yml"
@@ -7378,6 +7701,9 @@ $1"
   _cs_case CS2a m2a "job-level if:" "sast given a lane if: (docs_only)"
   _cs_case CS2b m2b "job-level if:" "an obligation job's PR-event clause swapped for a lane clause"
   _cs_case CS2c m2c "job-level if:" "secret-scan given the PR-event clause (only the obligation jobs may carry it)"
+  # CS-OLD (SWAS-1050 E2, layer 3): the obligation jobs' exact clause is CS_PR_IF, now the two-clause form; an obligation job that still carries the OLD one-clause form reds CSM2, so the lock's exactness is witnessed
+  sed "/^  a11y-obligation:/,/^    runs-on/s/^    if: .*\$/    if: github.event_name == 'pull_request'/" "$d/cs/good.yml" > "$d/cs/mold.yml"
+  _cs_case CS-OLD mold "job-level if:" "an obligation job carrying the OLD one-clause PR-event form"
   _cs_case CS3a m3a "unpinned semgrep" "an unpinned semgrep"
   _cs_case CS3b m3b "unpinned semgrep" "semgrep>=1.0 (a range, not a pin)"
   _cs_case CS3c m3c "pin drift" "a second semgrep version in the workflow"
@@ -7708,7 +8034,7 @@ $1"
     _cs_job secret-scan
     _cs_job sast '' 'pipx run semgrep==1.182.1 --version'
     _cs_job sbom
-    for _cs_o in threat-obligation uat-obligation a11y-obligation; do _cs_job "$_cs_o" "    if: github.event_name == 'pull_request'"; done
+    for _cs_o in threat-obligation uat-obligation a11y-obligation; do _cs_job "$_cs_o" "    if: $CS_PR_IF"; done
     for _cs_o in backlog-presence ceremony-binding review-lane loop-state; do _cs_job "$_cs_o" "    if: github.event_name == 'pull_request'" 'sh x || true'; done
   } > "$d/cs/ps-good.yml"
   if o=$(check_cheap_set "$d/cs/ps-good.yml" 2>&1) && _has "$o" "PR-scoped"; then echo "selftest PASS: CS12 — the four PR-scoped jobs without a needs: (and with a masking run text, which CS-e would refuse on a cheap job) -> green, and the OK line counts them"
@@ -7750,10 +8076,10 @@ $1"
     echo "selftest SKIP: SA0-SA8/GT5x — not a kit tree (no kit-source ci.yml)"
   else
     o=$(check_scheduled_anchor "$_gt_real" 2>&1)
-    if [ -z "$o" ]; then echo "selftest PASS: SA0 — the real ci.yml: exactly the keys pull_request, push and schedule with one weekly cron, a nightly-report job holding issues: write and nothing else, no action or repo script, its if: and needs: exact, its text and its jq line pinned, the changes job's push lane entered on a push only"
+    if [ -z "$o" ]; then echo "selftest PASS: SA0 — the real ci.yml: exactly the keys pull_request, push, schedule and workflow_dispatch, the last with no inputs, with one weekly cron, a nightly-report job holding issues: write and nothing else, no action or repo script, its if: and needs: exact, its text and its jq line pinned, the changes job's push lane entered on a push only"
     else echo "selftest FAIL: SA0 — the real ci.yml does not satisfy the scheduled-anchor lock: $o"; sf=1; fi
     # SA0b — a small fixture (printf-built, the nightly-report job cut from the real file with its needs: and PR_SCOPED_JOBS rewritten): another weekday and hour pass too, so the lock is not tied to the kit's own numbers
-    { printf 'on:\n  pull_request:\n    types: [opened]\n  push:\n    branches: [main]\n  schedule:\n    - cron: %s\njobs:\n  a:\n    if: %s\n    runs-on: ubuntu-24.04\n' "'5 4 * * 2'" "github.event_name == 'pull_request'"
+    { printf 'on:\n  pull_request:\n    types: [opened]\n  push:\n    branches: [main]\n  schedule:\n    - cron: %s\n  workflow_dispatch:\njobs:\n  a:\n    if: %s\n    runs-on: ubuntu-24.04\n' "'5 4 * * 2'" "github.event_name == 'pull_request' || github.ref != 'refs/heads/main'"
       printf '  changes:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: |\n%s\n%s\n            :\n            fi\n  nightly-report:\n    needs:\n      - a\n      - changes\n' "$_SA_DOCS_FALSE" "$_SA_PUSH_LANE"
       _sa_job "$_gt_real" nightly-report | awk '/^    needs:[ \t]*$/ { n = 1; next } n && /^      - / { next } { n = 0; print }' | sed 's/^\(          PR_SCOPED_JOBS: \).*$/\1a/'; } > "$d/sa/fx.yml"
     o=$(check_scheduled_anchor "$d/sa/fx.yml" 2>&1)
@@ -7766,7 +8092,7 @@ $1"
     else echo "selftest FAIL: SA0b-M — reds without naming SA5: $o"; sf=1; fi
     sed '/^  schedule:$/,/^    - cron:/d' "$_gt_real" > "$d/sa/m1.yml"
     sed "s/- cron: '37 8 \* \* 1'/- cron: '37 8 * * *'/" "$_gt_real" > "$d/sa/m2.yml"
-    awk '{ print } /^    - cron: / { print "  workflow_dispatch:" }' "$_gt_real" > "$d/sa/m3.yml"
+    awk '{ print } /^    - cron: / { print "  repository_dispatch:" }' "$_gt_real" > "$d/sa/m3.yml"
     awk '{ print } /^    - cron: / { print "  merge_group:" }' "$_gt_real" > "$d/sa/m3b.yml"
     _gt_inj nightly-report '{ print } j && /^      issues: write$/ { print "      contents: read" }' > "$d/sa/m4.yml"
     _gt_inj nightly-report '{ print } j && /^      issues: write$/ { print "      pull-requests: write" }' > "$d/sa/m5.yml"
@@ -7777,7 +8103,7 @@ $1"
     _gt_inj nightly-report 'j && /^    if: / { print "    if: github.event_name == \047schedule\047"; next } { print }' > "$d/sa/m8.yml"
     _gt_inj nightly-report 'j && /^    if: / { print "    if: always() && github.event_name != \047pull_request\047"; next } { print }' > "$d/sa/m9.yml"
     { cat "$_gt_real"; printf '  extra-job:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo x\n'; } > "$d/sa/m10.yml"
-    { cat "$_gt_real"; printf "  pr-only-extra:\n    runs-on: ubuntu-24.04\n    if: github.event_name == 'pull_request'\n    steps:\n      - run: echo x\n"; } > "$d/sa/m11.yml"
+    { cat "$_gt_real"; printf "  pr-only-extra:\n    runs-on: ubuntu-24.04\n    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'\n    steps:\n      - run: echo x\n"; } > "$d/sa/m11.yml"
     _gt_inj nightly-report '{ print } j && /^          set -eu$/ { print "          echo ${{ github.event.head_commit.message }}" }' > "$d/sa/m12.yml"
     _gt_inj nightly-report '{ print } j && /^    steps:$/ { print "      - run: echo ${{ github.event.head_commit.message }}" }' > "$d/sa/m12b.yml"
     _gt_inj nightly-report '{ print } j && /^          set -eu$/ { print "          gh api repos/x/y" }' > "$d/sa/m13.yml"
@@ -7789,7 +8115,7 @@ $1"
     _gt_inj changes '!d && j && /^            echo "docs_only=false"/ { d = 1; next } { print }' > "$d/sa/m17.yml"
     _sa_case SAM1 m1 "scheduled-anchor SA1" "the schedule: trigger dropped"
     _sa_case SAM2 m2 "scheduled-anchor SA1" "the cron made daily (* * *)"
-    _sa_case SAM3 m3 "scheduled-anchor SA1" "a workflow_dispatch: trigger added (the GO'd errata C2 bars it)"
+    _sa_case SAM3 m3 "scheduled-anchor SA1" "an unlisted trigger (repository_dispatch:) added"
     _sa_case SAM3b m3b "scheduled-anchor SA1" "a merge_group: trigger added (the on: key set is exactly pull_request, push, schedule)"
     _sa_case SAM4 m4 "scheduled-anchor SA2" "contents: read added to nightly-report"
     _sa_case SAM5 m5 "scheduled-anchor SA2" "pull-requests: write added to nightly-report"
@@ -7901,6 +8227,623 @@ $1"
     _a1_case A1e11 "a quoted \"continue-on-error\": key on a step of a1-premise" "continue-on-error" "$d/a1/e11.yml" shape
     _a1_case A1e12 "continue-on-error on a step of a1-premise-full" "continue-on-error" "$d/a1/e12.yml" shape
     _a1_case A1e13 "|| true on a line of a1-premise-full's loop" "masking" "$d/a1/e13.yml" shape
+    # PP-BIND and HP-SCOPE (SWAS-1050 S1a, E57's route for the plant-proof job) — written red-first: on the base the job and the lock they read do not exist. The lock is _plantproof_jobs_shape (it prints "FAIL: pp-jobs-shape — ..."
+    # lines), and the aggregator lock's AGG-PP leg names the job the way AGG-A1 names the A1 jobs. Each mutant is a scratch copy of the real ci.yml (and, for M4, of ci-classify-changes.sh) and must differ from it, red AND name its cause.
+    mkdir -p "$d/pp"
+    _ppb_case() {  # <id> <what> <needle> <mutant yml> <command: shape|lock|gate> [<mutant cls>] -> must differ from the original, red, and name the needle
+      if cmp -s "$_gt_real" "$4"; then echo "selftest FAIL: $1 — the mutant equals the original (nothing to mutate; the line is not pinned)"; sf=1; return 0; fi
+      case "$5" in
+        shape) o=$(_plantproof_jobs_shape "$4" 2>&1) && o="" ;;
+        lock) o=$(sh "$0" --aggregator-lock "$4" "${6:-$_a1_cls}" 2>&1) && o="" ;;
+        gate) o=$(check_gate_shape "$4" - 2>&1) && o="" ;;
+      esac
+      if [ -z "$o" ]; then echo "selftest FAIL: $1 — $2 was NOT caught"; sf=1
+      elif _has "$o" "$3"; then echo "selftest PASS: $1 — $2 -> RED, naming '$3'"
+      else echo "selftest FAIL: $1 — $2 reds without naming '$3': $o"; sf=1; fi
+    }
+    # PP-BIND: the real pair binds the job three ways: it is in the aggregator's needs:, in PG_NEEDED, and its result is in the light step's RESULTS
+    _ppb_needs=$(grep -E '^ *needs: \[.*\]$' "$_gt_real" || :)
+    _ppb_pg=$(grep -E "^PG_NEEDED='" "$_a1_cls" || :)
+    if _has "$_ppb_needs" ", plant-proof" && _has "$_ppb_pg" " plant-proof " && grep -qF '${{ needs.plant-proof.result }}' "$_gt_real"; then
+      echo "selftest PASS: PP-BIND — plant-proof is in the aggregator's needs:, in PG_NEEDED and in the light step's RESULTS"
+    else echo "selftest FAIL: PP-BIND — plant-proof is missing from the aggregator's needs:, from PG_NEEDED or from the light step's RESULTS"; sf=1; fi
+    # M4: dropped from needs: AND PG_NEEDED, the exemption marker restored on its job -> the two older legs pass, AGG-PP reds
+    sed 's/ plant-proof / /' "$_a1_cls" > "$d/pp/cls-m4.sh"
+    sed -e 's/, plant-proof,/,/' -e "/^  plant-proof:\$/,/^    timeout-minutes/ s/^\\(    if: .*\\)\$/\\1   # not a required check -> a job-level skip is safe/" "$_gt_real" > "$d/pp/m4.yml"
+    if cmp -s "$_a1_cls" "$d/pp/cls-m4.sh"; then echo "selftest FAIL: PP-BIND-M4 — the classifier mutant equals the original (the PG_NEEDED edit applied to nothing)"; sf=1; fi   # R7: the mutant of the classifier must differ too
+    _ppb_case PP-BIND-M4 "plant-proof dropped from needs: and PG_NEEDED with the marker restored" "AGG-PP" "$d/pp/m4.yml" lock "$d/pp/cls-m4.sh"
+    # M5: its result dropped from the light step's RESULTS -> GTM8 reds
+    sed 's/ [$]{{ needs\.plant-proof\.result }}//' "$_gt_real" > "$d/pp/m5.yml"
+    _ppb_case PP-BIND-M5 "plant-proof's result dropped from RESULTS" "RESULTS must be written out" "$d/pp/m5.yml" gate
+    # HP-SCOPE: the real ci.yml has the pinned shape: the job-level if: is the !cancelled() form, step one (PP scope) binds only JOIN_RESULT and prints only the fixed lines, step two (PP scope check) is the pinned literal-if: FAIL step, every step from the third carries the != 'false' if:, and no run: body names needs (HP-SCOPE-RUN)
+    if o=$(_plantproof_jobs_shape "$_gt_real" 2>&1); then echo "selftest PASS: HP-SCOPE — the real ci.yml: plant-proof's job-level if: carries !cancelled(), step one binds only JOIN_RESULT, step two is the pinned PP scope check, every step from the third carries the != 'false' if:, and no run: body names needs"
+    else echo "selftest FAIL: HP-SCOPE — the real ci.yml breaks the plant-proof job shape: $o"; sf=1; fi
+    # _ppm_ins <out> <line> [<line2>]: the real ci.yml with <line> (then <line2>) added right after the PP compare step's summary line, so inside that step's run: body (HP-SCOPE-RUN's mutants)
+    _ppm_ins() {
+      awk -v a="$2" -v b="${3-}" -v n="$#" '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } { print } j && $0 == "          cat \"$RUNNER_TEMP/pp-compare.txt\" >> \"$GITHUB_STEP_SUMMARY\"" { print a; if (n == 3) print b }' "$_gt_real" > "$1"
+    }
+    # M11: a step from the third on gets its if: made == 'true' (the fast exit would fire when in scope)
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^        if: steps[.]scope[.]outputs[.]in_scope != .false.$/ { sub(/!= .false.$/, "== '"'"'true'"'"'") } { print }' "$_gt_real" > "$d/pp/m11.yml"
+    # M12: step two's if: loses its boolean clause (a skipped join on a code run passes as out of scope)
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^        if: steps[.]scope[.]outputs[.]in_scope == .false. &&/ { print "        if: steps.scope.outputs.in_scope == '"'"'false'"'"' && false"; next } { print }' "$_gt_real" > "$d/pp/m12.yml"
+    # M40: !cancelled() dropped from the job-level if: (a skipped or failed needs: job would skip this one too)
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^    if: / { sub(/!cancelled[(][)] && /, "") } { print }' "$_gt_real" > "$d/pp/m40.yml"
+    # M41: step one maps a failure join to out of scope (its skipped test becomes "not success")
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^ *elif \[ "\$JOIN_RESULT" = skipped \]/ { sub(/"\$JOIN_RESULT" = skipped/, "\"$JOIN_RESULT\" != success") } { print }' "$_gt_real" > "$d/pp/m41.yml"
+    # M42: step two's docs_only test becomes != 'false' (an empty or missing output reads as docs-only, so a code run passes as out of scope)
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^        if: steps[.]scope[.]outputs[.]in_scope == .false. &&/ { sub(/docs_only == .true./, "docs_only != '"'"'false'"'"'") } { print }' "$_gt_real" > "$d/pp/m42.yml"
+    # M43: step two exits 0 (the FAIL step cannot red)
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0; s2 = 0 } j && /^      - / { s2 = ($0 == "      - name: PP scope check") } j && s2 && /^          exit 1$/ { sub(/1$/, "0") } { print }' "$_gt_real" > "$d/pp/m43.yml"
+    # M44: step two deleted
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0; skip = 0 } j && /^      - / { skip = ($0 == "      - name: PP scope check") } j && skip { next } { print }' "$_gt_real" > "$d/pp/m44.yml"
+    # M45: step one gets an if:
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && $0 == "        id: scope" { print; print "        if: always()"; next } { print }' "$_gt_real" > "$d/pp/m45.yml"
+    # M46: DOCS_ONLY restored to step one's env:
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^          JOIN_RESULT: / { print; print "          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}"; next } { print }' "$_gt_real" > "$d/pp/m46.yml"
+    # M47: every step from the third on deleted, leaving only the two scope steps
+    awk '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0; ins = 0; sn = 0 } j && /^    steps:[ \t]*$/ { ins = 1 } j && ins && /^      - / { sn++ } j && ins && sn >= 3 { next } { print }' "$_gt_real" > "$d/pp/m47.yml"
+    # M48 (spaced), M48b (spaceless), M48c (toJSON(needs)), M48e (a blank line first), M48f (a } inside the expression): a needs reference in the compare step's run: body
+    _ppm_ins "$d/pp/m48.yml" '          echo "${{ needs.changes.outputs.docs_only }}"'
+    _ppm_ins "$d/pp/m48b.yml" '          echo "${{needs.changes.outputs.docs_only}}"'
+    _ppm_ins "$d/pp/m48c.yml" "          echo '\${{ toJSON(needs) }}'"
+    _ppm_ins "$d/pp/m48e.yml" "" '          echo "${{ needs.changes.outputs.docs_only }}"'
+    _ppm_ins "$d/pp/m48f.yml" "          echo \"\${{ format('{0}', needs.changes.outputs.docs_only) }}\""
+    # M48d: a new step written step-first (- run:) carrying the pinned later-step if:, added before the checkout (only HP-SCOPE-RUN can red it)
+    _ppm_if="        if: steps.scope.outputs.in_scope != 'false'"
+    awk -v l1='      - run: echo "${{ needs.changes.outputs.docs_only }}"' -v l2="$_ppm_if" '/^  plant-proof:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && !done && index($0, "      - uses: actions/checkout@") == 1 { print l1; print l2; done = 1 } { print }' "$_gt_real" > "$d/pp/m48d.yml"
+    _ppb_case HP-SCOPE-M11 "a step from the third on with its if: made == 'true'" "every step from the third" "$d/pp/m11.yml" shape
+    _ppb_case HP-SCOPE-M12 "step two's if: losing its boolean clause" "second step" "$d/pp/m12.yml" shape
+    _ppb_case HP-SCOPE-M40 "!cancelled() dropped from the job-level if:" "job-level if:" "$d/pp/m40.yml" shape
+    _ppb_case HP-SCOPE-M41 "step one mapping a failure join to in_scope=false" "first step" "$d/pp/m41.yml" shape
+    _ppb_case HP-SCOPE-M42 "step two's docs_only test made != 'false'" "second step" "$d/pp/m42.yml" shape
+    _ppb_case HP-SCOPE-M43 "step two exiting 0" "second step" "$d/pp/m43.yml" shape
+    _ppb_case HP-SCOPE-M44 "step two deleted" "second step" "$d/pp/m44.yml" shape
+    _ppb_case HP-SCOPE-M45 "an if: given to step one" "first step" "$d/pp/m45.yml" shape
+    _ppb_case HP-SCOPE-M46 "DOCS_ONLY restored to step one's env:" "first step" "$d/pp/m46.yml" shape
+    _ppb_case HP-SCOPE-M47 "every step from the third on deleted" "step(s): none" "$d/pp/m47.yml" shape
+    _ppb_case HP-SCOPE-M48 "a spaced needs expression in the compare step's run:" "HP-SCOPE-RUN" "$d/pp/m48.yml" shape
+    _ppb_case HP-SCOPE-M48b "a spaceless needs expression in a run:" "HP-SCOPE-RUN" "$d/pp/m48b.yml" shape
+    _ppb_case HP-SCOPE-M48c "toJSON(needs) in a run:" "HP-SCOPE-RUN" "$d/pp/m48c.yml" shape
+    _ppb_case HP-SCOPE-M48d "a step-first - run: step naming needs" "HP-SCOPE-RUN" "$d/pp/m48d.yml" shape
+    _ppb_case HP-SCOPE-M48e "a blank line, then a needs expression, in a run: body" "HP-SCOPE-RUN" "$d/pp/m48e.yml" shape
+    _ppb_case HP-SCOPE-M48f "a } inside the expression naming needs in a run:" "HP-SCOPE-RUN" "$d/pp/m48f.yml" shape
+    # PP-EXIST (SWAS-1050 S1a fix round 1, R2's M2 and R8): in the shard and in the join, PP-EXIST names exactly the paths the planting step writes, and the planting step stages exactly those paths (git add --, never -A). A planting step that is gone writes nothing, so the cell reds.
+    _ppx_check() {  # <yml> -> rc 0 iff, in both brownfield jobs, written paths == PP-EXIST's list == the staged list, and they are not empty; prints the first break
+      for _ppx_j in artifact-gate-brownfield-shard artifact-gate-brownfield; do
+        _ppx_b=$(_a1_block "$1" "$_ppx_j")
+        _ppx_pl=$(printf '%s\n' "$_ppx_b" | awk '/^      - name: Plant the populated-adopter/ { on = 1; next } on && /^      - / { exit } on')
+        _ppx_w=$(printf '%s\n' "$_ppx_pl" | sed -n 's/^.* > \([A-Za-z0-9_./-]*\)$/\1/p' | sort | tr '\n' ' ')
+        _ppx_a=$(printf '%s\n' "$_ppx_pl" | sed -n 's/^.* add -- //p' | tr ' ' '\n' | sort | tr '\n' ' ')
+        _ppx_e=$(printf '%s\n' "$_ppx_b" | awk '/^      - name: PP-EXIST/ { on = 1; next } on && /^      - / { exit } on' | sed -n 's/^ *for pp_f in \(.*\); do$/\1/p' | tr ' ' '\n' | sort | tr '\n' ' ')
+        if [ -z "$_ppx_w" ]; then echo "FAIL: pp-exist — $_ppx_j has no planting step that writes a file"; return 1; fi
+        if [ "$_ppx_w" != "$_ppx_e" ]; then echo "FAIL: pp-exist — $_ppx_j: PP-EXIST names [$_ppx_e] but the planting step writes [$_ppx_w]"; return 1; fi
+        if [ "$_ppx_w" != "$_ppx_a" ]; then echo "FAIL: pp-exist — $_ppx_j: the planting step stages [$_ppx_a] (git add -- <the plant list>) but writes [$_ppx_w]"; return 1; fi
+      done
+      return 0
+    }
+    if o=$(_ppx_check "$_gt_real" 2>&1); then echo "selftest PASS: PP-EXIST — in the brownfield shard and join, PP-EXIST names exactly the paths the planting step writes, and the planting step stages exactly those paths"
+    else echo "selftest FAIL: PP-EXIST — $o"; sf=1; fi
+    awk '/^  artifact-gate-brownfield:$/ { j = 1 } j && /^      - name: Plant the populated-adopter/ { skip = 1; next } skip && /^      - / { skip = 0 } !skip { print }' "$_gt_real" > "$d/pp/m2.yml"
+    if cmp -s "$_gt_real" "$d/pp/m2.yml"; then echo "selftest FAIL: PP-EXIST-M2 — the mutant equals the original (nothing to mutate; the planting step is not pinned)"; sf=1
+    elif o=$(_ppx_check "$d/pp/m2.yml" 2>&1); then echo "selftest FAIL: PP-EXIST-M2 — the planting step dropped from the join was NOT caught"; sf=1
+    elif _has "$o" "FAIL: pp-exist"; then echo "selftest PASS: PP-EXIST-M2 — the planting step dropped from the join -> RED, naming 'pp-exist'"
+    else echo "selftest FAIL: PP-EXIST-M2 — reds without naming 'pp-exist': $o"; sf=1; fi
+    # ---- SWAS-1050 S1b (the design section 5 S1b as amended by erratum E2) — written red-first: on the base neither S1b job, the dispatch twins, the planted-tree hand-off, the main-only refusals nor the PR-scoped
+    # jobs' new clause exist, so every cell below reds. A mutant cell first requires the REAL file to satisfy its check (a mutant proves nothing against a base that already fails), then a scratch copy that differs, red AND naming its cause.
+    # The two jobs are shape-c-proof (PVC-RUN, PAC-RUN, PVC-NEG, PAC-NEG, PVC-EXIST) and aa-undef-proof (AA-UNDEF). The checks read the live ci.yml in selftest, like PP-EXIST and HP-SCOPE above.
+    mkdir -p "$d/s1b"
+    _S1B_JOBS="shape-c-proof aa-undef-proof"
+    _S1B_IF="    if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' }}"
+    _S1B_STEPIF="        if: steps.scope.outputs.in_scope != 'false'"
+    _S1B_TREE="plant-proof-bf-tree"
+    _S1B_GUARD='            if [ "$REF" != refs/heads/main ]; then echo "FAIL: a non-pull-request run counts on refs/heads/main only, not $REF" >&2; exit 1; fi'
+    _S1B_REFUSE='        run: '\''if [ "$EVENT" != pull_request ]; then echo "FAIL: this job grades pull requests only, and a run off main reds it" >&2; exit 1; fi'\'''
+    _S1B_PRIF="    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'"
+    _S1B_DREF_JOBS="backlog-presence threat-obligation uat-obligation a11y-obligation ceremony-binding review-lane loop-state"
+    _s1b_hdr() { _sa_job "$1" "$2" | awk '/^    steps:[ \t]*$/ { exit } { print }'; }   # <yml> <job> -> the job's lines above steps:
+    _s1b_stp() { _sa_job "$1" "$2" | awk '/^    steps:[ \t]*$/ { s = 1; next } s'; }   # <yml> <job> -> the job's lines below steps:
+    _s1b_mut() {  # <id> <what> <needle> <mutant file> <check fn> [<real file>] -> the real file must satisfy the check, the mutant must differ, red and name the needle
+      _s1m_real=${6:-$_gt_real}
+      if ! o=$("$5" "$_s1m_real" 2>&1); then echo "selftest FAIL: $1 — the real file does not satisfy $5, so the mutant proves nothing: $o"; sf=1; return 0; fi
+      if cmp -s "$_s1m_real" "$4"; then echo "selftest FAIL: $1 — the mutant equals the original (nothing to mutate; the line is not pinned)"; sf=1; return 0; fi
+      if o=$("$5" "$4" 2>&1); then echo "selftest FAIL: $1 — $2 was NOT caught"; sf=1
+      elif _has "$o" "$3"; then echo "selftest PASS: $1 — $2 -> RED, naming '$3'"
+      else echo "selftest FAIL: $1 — $2 reds without naming '$3': $o"; sf=1; fi
+    }
+    _s1b_pos() {  # <id> <pass text> <check fn> [<real file>] -> the real file must satisfy the check
+      if o=$("$3" "${4:-$_gt_real}" 2>&1); then echo "selftest PASS: $1 — $2"; else echo "selftest FAIL: $1 — the real file breaks it: $o"; sf=1; fi
+    }
+    # HP-SCOPE extended (M11, M12): both S1b jobs bind the merge, always report, wait on the join, and are out of scope only on a literal false a1_full
+    _s1b_scope_shape() {  # <yml> -> rc 0 iff both S1b jobs have the pinned job-level if:, needs:, step one and != 'false' step ifs
+      _s1_rc=0
+      for _s1_j in $_S1B_JOBS; do
+        _s1_h=$(_s1b_hdr "$1" "$_s1_j"); _s1_s=$(_s1b_stp "$1" "$_s1_j")
+        if [ -z "$_s1_h" ]; then echo "FAIL: s1b-jobs-shape — the job $_s1_j is missing"; _s1_rc=1; continue; fi
+        if ! printf '%s\n' "$_s1_h" | grep -Fxq -- "$_S1B_IF"; then echo "FAIL: s1b-jobs-shape — $_s1_j's job-level if: is not the !cancelled() form"; _s1_rc=1; fi
+        _s1_nd=$(printf '%s\n' "$_s1_h" | awk '/^    needs:[ \t]*$/ { n = 1; next } n && /^      - / { print $2; next } n { n = 0 }' | sort | tr '\n' ' ')
+        for _s1_nn in changes artifact-gate-brownfield; do
+          case " $_s1_nd " in
+            *" $_s1_nn "*) : ;;
+            *) echo "FAIL: s1b-jobs-shape — $_s1_j's needs: must list changes and artifact-gate-brownfield as a block list (found: ${_s1_nd:-none})"; _s1_rc=1 ;;
+          esac
+        done
+        _s1_one=$(printf '%s\n' "$_s1_s" | awk '/^      - / { n++ } n == 1')
+        for _s1_t in '        id: scope' '          A1_FULL: ${{ needs.changes.outputs.a1_full }}' '          JOIN_RESULT: ${{ needs.artifact-gate-brownfield.result }}'; do
+          if ! printf '%s\n' "$_s1_one" | grep -Fxq -- "$_s1_t"; then echo "FAIL: s1b-jobs-shape — $_s1_j's step one lacks the line [$_s1_t]"; _s1_rc=1; fi
+        done
+        for _s1_t in 'if [ "$A1_FULL" = false ]; then' 'elif [ "$JOIN_RESULT" = success ]; then' 'S1B-PROOF: out of scope' 'S1B-PROOF: in scope' 'S1B-PROOF: FAIL'; do
+          if ! printf '%s\n' "$_s1_one" | grep -Fq -- "$_s1_t"; then echo "FAIL: s1b-jobs-shape — $_s1_j's step one lacks [$_s1_t]"; _s1_rc=1; fi
+        done
+        _s1_bad=$(printf '%s\n' "$_s1_s" | awk -v w="$_S1B_STEPIF" '/^      - / { if (n >= 2 && !ok) bad++; n++; ok = 0; next } n >= 2 && $0 == w { ok = 1 } END { if (n >= 2 && !ok) bad++; if (n < 2) bad++; print bad + 0 }')
+        if [ "$_s1_bad" != 0 ]; then echo "FAIL: s1b-jobs-shape — in $_s1_j, $_s1_bad later step(s) lack the exact if: steps.scope.outputs.in_scope != 'false' (or the job has no later step)"; _s1_rc=1; fi
+      done
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos HP-SCOPE2 "the real ci.yml: both S1b jobs carry the !cancelled() if:, wait on changes and the join, print the fixed step-one lines from their bound env and carry the != 'false' if: on every later step" _s1b_scope_shape
+    for _s1_j in $_S1B_JOBS; do
+      awk -v j="  $_s1_j:" '$0 == j { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^        if: steps[.]scope[.]outputs[.]in_scope != .false.$/ { sub(/!= .false.$/, "== \047true\047") } { print }' "$_gt_real" > "$d/s1b/m11-$_s1_j.yml"
+      awk -v j="  $_s1_j:" '$0 == j { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^ *if \[ "\$A1_FULL" = false \]; then/ { sub(/if .*; then/, "if true; then") } { print }' "$_gt_real" > "$d/s1b/m12-$_s1_j.yml"
+      _s1b_mut "HP-SCOPE2-M11 [$_s1_j]" "a later step's if: made == 'true'" "s1b-jobs-shape" "$d/s1b/m11-$_s1_j.yml" _s1b_scope_shape
+      _s1b_mut "HP-SCOPE2-M12 [$_s1_j]" "step one printing the out-of-scope line whatever its input" "s1b-jobs-shape" "$d/s1b/m12-$_s1_j.yml" _s1b_scope_shape
+    done
+    # HP-SCOPE-AA (SWAS-1050 E17): aa-undef-proof's scope step pinned as plant-proof's is, by _aaundef_jobs_shape (it prints "FAIL: aa-jobs-shape — ..." lines, and runs in the aggregator lock too). Each mutant is a scratch copy of the real ci.yml
+    # that must differ, red AND name its own leg. The mutants of the lock's own code (M164 to M171, M175 to M178) are hand mutants run by the conductor, not cells here (this file has no in-selftest runner for code mutants).
+    mkdir -p "$d/aa"
+    _aa_ins() {  # <out> <anchor line> <added line> -> the real ci.yml with <added line> right after the FIRST line of the aa-undef-proof job that equals <anchor line>
+      awk -v anc="$2" -v add="$3" '$0 == "  aa-undef-proof:" { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } { print } j && !done && $0 == anc { print add; done = 1 }' "$_gt_real" > "$1"
+    }
+    _aa_kmi() {  # <out> <added line> -> the real ci.yml with <added line> right after the kitmerge step's if: line
+      awk -v add="$2" -v pin="$_S1B_STEPIF" '$0 == "  aa-undef-proof:" { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } { print } j && $0 == "        id: kitmerge" { k = 1; next } j && k && $0 == pin { print add; k = 0 }' "$_gt_real" > "$1"
+    }
+    _aa_ins "$d/aa/tail.yml" '          fi' '          echo "in_scope=false" >> "$GITHUB_OUTPUT"'
+    _aa_ins "$d/aa/s1if.yml" '        id: scope' '        if: always()'
+    awk -v pin="$_S1B_STEPIF" '$0 == "  aa-undef-proof:" { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && !done && $0 == pin { done = 1; next } { print }' "$_gt_real" > "$d/aa/noif2.yml"
+    _aa_kmi "$d/aa/twoif.yml" '        if: always()'
+    _aa_ins "$d/aa/coej.yml" '    timeout-minutes: 120' '    continue-on-error: true'
+    _aa_kmi "$d/aa/coes.yml" '        continue-on-error: true'
+    _aa_kmi "$d/aa/coeq.yml" '        "continue-on-error": true'
+    sed 's/^  aa-undef-proof:$/  aa-undef-proof-x:/' "$_gt_real" > "$d/aa/gone.yml"
+    awk '$0 == "  aa-undef-proof:" { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^    if: / { sub(/!cancelled[(][)] && /, "") } { print }' "$_gt_real" > "$d/aa/jif.yml"
+    _aa_ins "$d/aa/mark.yml" '    timeout-minutes: 120' '    # not a required check -> a job-level skip is safe'
+    _aa_ins "$d/aa/run.yml" '          cat "$RUNNER_TEMP/aa-compare.txt"' '          echo "${{ needs.changes.outputs.a1_full }}"'
+    _s1b_pos HP-AA "the real ci.yml: aa-undef-proof's job-level if: carries !cancelled(), it has no not-required marker, step one is the pinned S1B proof scope step byte for byte, every step from the second carries the != 'false' if:, no continue-on-error, and no run: body names needs" _aaundef_jobs_shape
+    _s1b_mut HP-AA-TAIL "a second in_scope=false writer added to step one" "first step" "$d/aa/tail.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-S1IF "an if: given to step one" "first step" "$d/aa/s1if.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-NOIF2 "the checkout (step two) with its if: removed" "every step from the second" "$d/aa/noif2.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-TWOIF "the kitmerge step with a second if:" "every step from the second" "$d/aa/twoif.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-COEJ "continue-on-error at the job level" "continue-on-error" "$d/aa/coej.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-COES "continue-on-error on the kitmerge step" "continue-on-error" "$d/aa/coes.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-COEQ "a quoted continue-on-error key on the kitmerge step" "continue-on-error" "$d/aa/coeq.yml" _aaundef_jobs_shape
+    _ppb_case AGG-AA "a second in_scope=false writer in step one, through the aggregator lock" "aa-jobs-shape" "$d/aa/tail.yml" lock
+    _s1b_mut HP-AA-GONE "the aa-undef-proof job renamed" "there is no aa-undef-proof job" "$d/aa/gone.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-JIF "!cancelled() dropped from the job-level if:" "job-level if:" "$d/aa/jif.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-MARK "the not-required marker added to the job" "not-required marker" "$d/aa/mark.yml" _aaundef_jobs_shape
+    _s1b_mut HP-AA-RUN "a needs expression in the AA-UNDEF verdict step's run: body" "HP-SCOPE-RUN" "$d/aa/run.yml" _aaundef_jobs_shape
+    # HP-PHASE (M42, M43): every proof outcome goes through plant-proof.sh compare with the map, and through no other equality test
+    _s1b_phase() {  # <yml> -> rc 0 iff each S1b job's verdict step calls compare with the map and no job compares outputs with cmp or diff
+      _s1_rc=0
+      for _s1_j in $_S1B_JOBS; do
+        _s1_b=$(_sa_job "$1" "$_s1_j")
+        if [ -z "$_s1_b" ]; then echo "FAIL: hp-phase — the job $_s1_j is missing"; _s1_rc=1; continue; fi
+        _s1_min=1; if [ "$_s1_j" = shape-c-proof ]; then _s1_min=2; fi
+        _s1_n=$(printf '%s\n' "$_s1_b" | grep -F 'sh scripts/plant-proof.sh compare' | grep -Fc 'conformance/selftest-inputs.tsv' || :)
+        if [ "$_s1_n" -lt "$_s1_min" ]; then echo "FAIL: hp-phase — $_s1_j has $_s1_n verdict compare line(s) passing the map conformance/selftest-inputs.tsv, want at least $_s1_min (a compare with no map cannot see @hermetic)"; _s1_rc=1; fi
+        _s1_eq=$(printf '%s\n' "$_s1_b" | grep -Ev '^[[:space:]]*git[[:space:]]' | grep -Ec '(^|[;&|({!]|then|do|else|run:|if|elif|while|until|command|env|exec|time)[[:space:]]*(cmp|diff)[[:space:]]' || :)
+        if [ "$_s1_eq" != 0 ]; then echo "FAIL: hp-phase — $_s1_j compares outputs with cmp or diff ($_s1_eq line(s)): a proof outcome goes through the shared compare only"; _s1_rc=1; fi
+        # the third equality form: a [ ... = ... ] or [ ... != ... ] test with an operand that names a run-output file (a path holding s1b- and ending .out or .raw, or a $(cat ...) of one)
+        _s1_ev=$(printf '%s\n' "$_s1_b" | grep -Ec '\[[[:space:]][^]]*s1b-[^]]*[.](out|raw)[^]]*[[:space:]]!?=[[:space:]]|\[[[:space:]][^]]*[[:space:]]!?=[[:space:]][^]]*s1b-[^]]*[.](out|raw)' || :)
+        if [ "$_s1_ev" != 0 ]; then echo "FAIL: hp-phase — $_s1_j compares a run-output file with a [ ... = ... ] test ($_s1_ev line(s)): a proof outcome goes through the shared compare only"; _s1_rc=1; fi
+      done
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos HP-PHASE "the real ci.yml: each S1b job's verdict step calls plant-proof.sh compare with the map, and no job compares outputs with cmp or diff" _s1b_phase
+    awk '$0 == "  shape-c-proof:" { inj = 1 } inj && /^    steps:[ \t]*$/ { print; print "      - run: cmp \"$RUNNER_TEMP/s1b-a.out\" \"$RUNNER_TEMP/s1b-b.out\" || exit 1"; inj = 0; next } { print }' "$_gt_real" > "$d/s1b/m42.yml"
+    awk '/^  (shape-c-proof|aa-undef-proof):$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /sh scripts\/plant-proof[.]sh compare/ { gsub(/ conformance\/selftest-inputs[.]tsv/, "") } { print }' "$_gt_real" > "$d/s1b/m43.yml"
+    awk '$0 == "  shape-c-proof:" { inj = 1 } inj && /^    steps:[ \t]*$/ { print; print "      - run: '\''[ \"$(cat s1b-planted.out)\" = \"$(cat s1b-unplanted.out)\" ] || exit 1'\''"; inj = 0; next } { print }' "$_gt_real" > "$d/s1b/m86.yml"
+    _s1b_mut HP-PHASE-M86 "a job comparing its two outputs with a [ ... = ... ] test over \$(cat ...) of the run files" "hp-phase" "$d/s1b/m86.yml" _s1b_phase
+    _s1b_mut HP-PHASE-M42 "a job comparing its two outputs with cmp (hard equality before S4)" "hp-phase" "$d/s1b/m42.yml" _s1b_phase
+    awk '$0 == "  shape-c-proof:" { inj = 1 } inj && /^    steps:[ \t]*$/ { print; print "      - run: if cmp -s a b; then exit 1; fi"; inj = 0; next } { print }' "$_gt_real" > "$d/s1b/m90.yml"
+    _s1b_mut HP-PHASE-M90 "a job comparing outputs with cmp behind an if" "hp-phase" "$d/s1b/m90.yml" _s1b_phase
+    _s1b_mut HP-PHASE-M43 "a job passing the compare no map (FAIL is never reached after S4)" "hp-phase" "$d/s1b/m43.yml" _s1b_phase
+    # PVC-RUN, PAC-RUN (M7): each selftest runs twice, and the only mask is one sed that replaces the mktemp directory token
+    _s1b_run_shape() {  # <yml> -> rc 0 iff shape-c-proof runs each wired selftest twice and masks only the mktemp token
+      _s1_rc=0
+      _s1_b=$(_sa_job "$1" shape-c-proof)
+      if [ -z "$_s1_b" ]; then echo "FAIL: s1b-run-shape — the job shape-c-proof is missing"; return 1; fi
+      for _s1_c in promotion-verify-wired promotion-actuate-wired; do
+        _s1_n=$(printf '%s\n' "$_s1_b" | grep -Fc "sh conformance/$_s1_c.sh --selftest" || :)
+        if [ "$_s1_n" != 2 ]; then echo "FAIL: s1b-run-shape — shape-c-proof must run $_s1_c.sh --selftest exactly twice (unplanted and planted), found $_s1_n"; _s1_rc=1; fi
+      done
+      # a mask form is sed, awk, tr or grep -v on a line that names a run's files (s1b-...); the job holds two, both the one mktemp sed (PVC-RUN, and PVC-NEG's identical copy)
+      _s1_mf='(^|[^A-Za-z0-9_-])(sed|awk|tr)[[:space:]]|grep[[:space:]]+-[A-Za-z]*v'
+      _s1_sd=$(printf '%s\n' "$_s1_b" | grep -Ec '(^|[^A-Za-z0-9_-])sed[[:space:]]' || :)
+      _s1_ot=$(printf '%s\n' "$_s1_b" | grep -E '(^|[^A-Za-z0-9_-])(awk|tr)[[:space:]]|grep[[:space:]]+-[A-Za-z]*v' | sed -E 's#RUNNER_TEMP[}]?/s1b-(list|now|baseline)[.]txt##g' | grep -Ec 's1b-[^[:space:]]*[.](raw|masked|out)|p[va][cn]-[^[:space:]]*[.](out|raw)|RUNNER_TEMP[}]?/' || :)
+      _s1_sed=$((_s1_sd + _s1_ot))
+      _s1_mk=$(printf '%s\n' "$_s1_b" | grep -E "$_s1_mf" | grep -F 's1b-' | grep -Fc '#MKTEMP#g' || :)
+      if [ "$_s1_sed" != 2 ] || [ "$_s1_mk" != 2 ]; then echo "FAIL: s1b-run-shape — the only mask is the sed replacing the mktemp directory token (#MKTEMP#g), once in PVC-RUN and once in PVC-NEG: found $_s1_sed sed/awk/tr/grep -v mask line(s) over the run files, $_s1_mk of them that mask the token (a second mask can hide a plant)"; _s1_rc=1; fi
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos "PVC-RUN/PAC-RUN" "the real ci.yml: shape-c-proof runs promotion-verify-wired and promotion-actuate-wired --selftest twice each and masks only the mktemp directory token" _s1b_run_shape
+    awk '$0 == "  shape-c-proof:" { inj = 1 } inj && /^    steps:[ \t]*$/ { print; print "      - run: sed -i \"/SKIP/d\" \"$RUNNER_TEMP/s1b-planted.out\""; inj = 0; next } { print }' "$_gt_real" > "$d/s1b/m7.yml"
+    _s1b_mut PVC-RUN-M7 "a second mask (the skip note masked) beside the mktemp mask" "s1b-run-shape" "$d/s1b/m7.yml" _s1b_run_shape
+    awk '$0 == "  shape-c-proof:" { inj = 1 } inj && /^    steps:[ \t]*$/ { print; print "      - run: awk '\''{ sub(/x/,\"\") } 1'\'' \"$RUNNER_TEMP/pvc-b.out\" > \"$RUNNER_TEMP/pvc-b.m\""; inj = 0; next } { print }' "$_gt_real" > "$d/s1b/m91.yml"
+    _s1b_mut PVC-RUN-M91 "a second mask (an awk over a verdict file) beside the mktemp mask" "s1b-run-shape" "$d/s1b/m91.yml" _s1b_run_shape
+    # PVC-NEG, PAC-NEG (M8): the edited copy of each check reds on the planted gate line and its red names it, so the compare can see a plant
+    _s1b_neg_shape() {  # <yml> -> rc 0 iff both negative controls build their edited copy and assert its own line
+      _s1_rc=0
+      _s1_b=$(_sa_job "$1" shape-c-proof)
+      if [ -z "$_s1_b" ]; then echo "FAIL: s1b-neg-shape — the job shape-c-proof is missing"; return 1; fi
+      for _s1_c in PVC PAC; do
+        _s1_n=$(printf '%s\n' "$_s1_b" | grep -Fc "$_s1_c-NEG: the planted gate line is present" || :)
+        if [ "$_s1_n" -lt 2 ]; then echo "FAIL: s1b-neg-shape — $_s1_c-NEG must build the edited copy (an awk insertion) and assert its own line, found $_s1_n line(s) naming 'the planted gate line is present'"; _s1_rc=1; fi
+      done
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos "PVC-NEG/PAC-NEG" "the real ci.yml: shape-c-proof builds an edited copy of each wired check that reds on the planted gate line and asserts its own red line" _s1b_neg_shape
+    awk '/^  shape-c-proof:$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /awk/ && /NEG: the planted gate line is present/ { next } { print }' "$_gt_real" > "$d/s1b/m8.yml"
+    _s1b_mut PVC-NEG-M8 "the edited copy dropped (it ignores the planted gate line)" "s1b-neg-shape" "$d/s1b/m8.yml" _s1b_neg_shape
+    # PVC-EXIST (M9, erratum E2 item 3.4): the planted files exist at the recorded commit, its message, its one parent, and each planted path absent or different at HEAD~1
+    _s1b_exist_shape() {  # <yml> -> rc 0 iff shape-c-proof's PVC-EXIST step makes the four assertions
+      _s1_x=$(_s1b_stp "$1" shape-c-proof | awk '/^      - name: PVC-EXIST/ { on = 1; print; next } on && /^      - / { exit } on')
+      if [ -z "$_s1_x" ]; then echo "FAIL: s1b-exist — shape-c-proof has no PVC-EXIST step"; return 1; fi
+      _s1_rc=0
+      for _s1_t in 'cat-file -e "$pp_planted:' 'chore: plant the populated-adopter files' 'rev-list --parents' '"$pp_planted"~1:' 'chore: plant the E50 gate line (variant B)' 'artifact-gate <artifact-gate@ci>' 'diff --name-only "$pp_planted" "$pp_gate"' '^  gate:[[:space:]]*$'; do
+        if ! printf '%s\n' "$_s1_x" | grep -Fq -- "$_s1_t"; then echo "FAIL: s1b-exist — PVC-EXIST lacks [$_s1_t] (files at the planted commit, its message, one parent, each path absent or different at its parent, and the gate commit's parent, message, author, file and one gate line)"; _s1_rc=1; fi
+      done
+      # E4 item 2, assertion 6's partner: the step that plants the line appends exactly "  gate:" (text after the colon plants nothing, E50)
+      if ! _sa_job "$1" shape-c-proof | grep -Fxq "          printf '%s\\n' '  gate:' >> .github/workflows/ci.yml"; then echo "FAIL: s1b-exist — shape-c-proof must append exactly the line '  gate:' (two spaces, gate:, nothing after the colon) to .github/workflows/ci.yml"; _s1_rc=1; fi
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos PVC-EXIST "the real ci.yml: PVC-EXIST checks the planted files, the commit message, the one parent and each path against HEAD~1" _s1b_exist_shape
+    awk '/^  shape-c-proof:$/ { inj = 1 } inj && /^      - name: PVC-EXIST/ { skip = 1; next } skip && /^      - / { skip = 0 } /^  [A-Za-z0-9_-]+:/ && !/^  shape-c-proof:$/ { inj = 0; skip = 0 } !skip { print }' "$_gt_real" > "$d/s1b/m9.yml"
+    _s1b_mut PVC-EXIST-M9 "the PVC-EXIST step dropped (no check that the planted state is real)" "s1b-exist" "$d/s1b/m9.yml" _s1b_exist_shape
+    # M63 (E4 item 2): the gate line written with text after the colon plants nothing, so the cell must red
+    sed "s/'  gate:' >>/'  gate: # x' >>/" "$_gt_real" > "$d/s1b/m63.yml"
+    _s1b_mut PVC-EXIST-M63 "the gate line written as '  gate: # x' (text after the colon plants nothing)" "s1b-exist" "$d/s1b/m63.yml" _s1b_exist_shape
+    # AA-UNDEF (M10): the agent-autonomy run on the planted tree with the two deferral variables unset, a liveness failure line, and the shared compare
+    _s1b_aa_shape() {  # <yml> -> rc 0 iff aa-undef-proof runs the battery undeferred and names the variables only to unset them
+      _s1_rc=0
+      _s1_b=$(_sa_job "$1" aa-undef-proof)
+      if [ -z "$_s1_b" ]; then echo "FAIL: s1b-aa-shape — the job aa-undef-proof is missing"; return 1; fi
+      _s1_n=$(printf '%s\n' "$_s1_b" | grep -Fc 'unset KIT_GUARD_BATTERY_REF KIT_GUARD_BATTERY_VARIANTS' || :)
+      if [ "$_s1_n" -lt 1 ]; then echo "FAIL: s1b-aa-shape — aa-undef-proof never unsets KIT_GUARD_BATTERY_REF and KIT_GUARD_BATTERY_VARIANTS"; _s1_rc=1; fi
+      _s1_n=$(printf '%s\n' "$_s1_b" | grep 'KIT_GUARD_BATTERY_' | grep -Fvc 'unset KIT_GUARD_BATTERY_REF KIT_GUARD_BATTERY_VARIANTS' || :)
+      if [ "$_s1_n" != 0 ]; then echo "FAIL: s1b-aa-shape — aa-undef-proof names KIT_GUARD_BATTERY_* on $_s1_n line(s) other than the unset (a set variable defers the battery)"; _s1_rc=1; fi
+      if ! printf '%s\n' "$_s1_b" | grep -Fq 'sh conformance/agent-autonomy.sh'; then echo "FAIL: s1b-aa-shape — aa-undef-proof runs no bare sh conformance/agent-autonomy.sh"; _s1_rc=1; fi
+      if ! printf '%s\n' "$_s1_b" | grep -Fq 'AA-UNDEF: no cell-count line'; then echo "FAIL: s1b-aa-shape — aa-undef-proof has no liveness failure line (AA-UNDEF: no cell-count line)"; _s1_rc=1; fi
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos AA-UNDEF "the real ci.yml: aa-undef-proof runs the bare battery with the two deferral variables unset, fails when no cell-count line is printed, and compares through the shared compare" _s1b_aa_shape
+    awk '$0 == "  aa-undef-proof:" { inj = 1 } inj && /^    steps:[ \t]*$/ { print; print "      - run: echo \"KIT_GUARD_BATTERY_REF=$RUNNER_TEMP/x\" >> \"$GITHUB_ENV\""; inj = 0; next } { print }' "$_gt_real" > "$d/s1b/m10.yml"
+    _s1b_mut AA-UNDEF-M10 "KIT_GUARD_BATTERY_REF set (the battery defers and no cell-count line is printed)" "s1b-aa-shape" "$d/s1b/m10.yml" _s1b_aa_shape
+    # AA-KIT (SWAS-1050 erratum E7, M84 M85 M87): aa-undef-proof's kit-side verdict is the join of THIS run's workspace shard records (verify.sh --merge --battery), read as the literal PASS or the job stops; the planted tree's battery stays undeferred (AA-UNDEF above is untouched)
+    # The merge step's and the verdict step's run: lines are the two constants below, each compared with -Fx and by count, as _S1B_REFUSE is; the verdict step's KIT_AA env: line is the third
+    cat > "$d/s1b/aakit-merge.const" <<'S1B_KMERGE_EOF'
+          set -eu
+          if sh conformance/verify.sh --merge --battery "$RUNNER_TEMP/aa-recs" --output-file "$RUNNER_TEMP/pp-kit.out" "$RUNNER_TEMP"/ve-shards/*.rec > "$RUNNER_TEMP/kit-merge.log" 2>&1; then rc=0; else rc=$?; fi
+          row=$(awk '/^  \[[^]]*\] / && $2 == "agent-autonomy" { n++; v = $3 " " NF } END { print n + 0, v }' "$RUNNER_TEMP/pp-kit.out" 2>/dev/null || :)
+          if [ "$rc" -ne 0 ] || [ "$row" != "1 PASS 3" ]; then
+            echo "FAIL: AA-KIT: the kit side did not read PASS (verify exit $rc, agent-autonomy row count and verdict: $row); a join refusal and a real battery red both render FAIL, so this stops the job" >&2
+            cat "$RUNNER_TEMP/kit-merge.log" >&2 || :
+            grep -F agent-autonomy "$RUNNER_TEMP/pp-kit.out" >&2 || :
+            exit 1
+          fi
+          echo "kit_aa=PASS" >> "$GITHUB_OUTPUT"
+S1B_KMERGE_EOF
+    cat > "$d/s1b/aakit-verdict.const" <<'S1B_KVERDICT_EOF'
+          set -eu
+          [ "$KIT_AA" = PASS ] || { echo "FAIL: AA-UNDEF: the kit side did not read PASS, so nothing may be compared" >&2; exit 1; }
+          if [ "$(cat "$RUNNER_TEMP/aa-undef.rc")" = 0 ]; then
+            grep -Eq '^OK: agent-autonomy guard denies .* cells=[0-9]+' "$RUNNER_TEMP/aa-undef.out" || { echo "FAIL: AA-UNDEF: no cell-count line in the battery's output (a deferred run prints none), so nothing was proved" >&2; exit 1; }
+            aa_v=PASS
+          else
+            aa_v=FAIL
+          fi
+          printf '  %-9s %-18s %s\n' '[control]' agent-autonomy "$aa_v" > "$RUNNER_TEMP/aa-verdict.out"
+          printf '%s\n' agent-autonomy > "$RUNNER_TEMP/aa-rows.txt"
+          printf '  %-9s %-18s %s\n' '[control]' agent-autonomy "$KIT_AA" > "$RUNNER_TEMP/pp-kit.out"
+          if sh scripts/plant-proof.sh compare "$RUNNER_TEMP/pp-kit.out" "$RUNNER_TEMP/aa-verdict.out" "$RUNNER_TEMP/aa-rows.txt" conformance/selftest-inputs.tsv > "$RUNNER_TEMP/aa-compare.txt"; then rc=0; else rc=$?; fi
+          cat "$RUNNER_TEMP/aa-compare.txt"
+          cat "$RUNNER_TEMP/aa-compare.txt" >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 0 ] || { echo "FAIL: the AA-UNDEF compare exited $rc" >&2; exit "$rc"; }
+S1B_KVERDICT_EOF
+    _S1B_KITENV='          KIT_AA: ${{ steps.kitmerge.outputs.kit_aa }}'
+    _S1B_KMERGE_NAME="Merge the kit tree's records into one verdict listing"
+    _S1B_KVERDICT_NAME="AA-UNDEF verdict - the planted tree's battery line against the kit tree's, through the shared compare"
+    _s1b_aastep() {  # <yml> <step name> -> the aa-undef-proof step's own lines: its "- name:" line, then every line indented 8 or more
+      _s1b_stp "$1" aa-undef-proof | awk -v w="      - name: $2" '$0 == w { on = 1; print; next } on && /^      - / { exit } on && /^        / { print }'
+    }
+    _s1b_aarun() {  # <yml> <step name> -> the step's run: block lines (every line after the run: | line)
+      _s1b_aastep "$1" "$2" | awk '/^        run: [|]$/ { r = 1; next } r'
+    }
+    _s1b_aapin() {  # <yml> <step name> <constant file> <label> -> rc 0 iff the step's run: block holds every constant line (-Fx) and the same number of lines
+      _s1p_b=$(_s1b_aarun "$1" "$2")
+      if [ -z "$_s1p_b" ]; then echo "FAIL: aa-kit — the $4 step has no run: block (or the step is missing)"; return 1; fi
+      _s1p_rc=0
+      while IFS= read -r _s1p_l; do
+        if ! printf '%s\n' "$_s1p_b" | grep -Fxq -- "$_s1p_l"; then echo "FAIL: aa-kit — the $4 step lacks the pinned line [$_s1p_l]"; _s1p_rc=1; fi
+      done < "$3"
+      _s1p_n=$(printf '%s\n' "$_s1p_b" | grep -c '' || :)
+      _s1p_k=$(grep -c '' "$3" || :)
+      if [ "$_s1p_n" != "$_s1p_k" ]; then echo "FAIL: aa-kit — the $4 step's run: block holds $_s1p_n line(s) and the pin holds $_s1p_k"; _s1p_rc=1; fi
+      return "$_s1p_rc"
+    }
+    _s1b_aakit_shape() {  # <yml> -> rc 0 iff aa-undef-proof joins this run's workspace shard records for the kit side, reads only PASS, and binds KIT_AA in its own env:
+      _s1_rc=0
+      _s1_h=$(_s1b_hdr "$1" aa-undef-proof); _s1_s=$(_s1b_stp "$1" aa-undef-proof)
+      if [ -z "$_s1_h" ]; then echo "FAIL: aa-kit — the job aa-undef-proof is missing"; return 1; fi
+      _s1_nd=$(printf '%s\n' "$_s1_h" | awk '/^    needs:[ \t]*$/ { n = 1; next } n && /^      - / { print $2; next } n { n = 0 }' | sort | tr '\n' ' ')
+      case " $_s1_nd " in
+        *" guard-battery-shard "*) : ;;
+        *) echo "FAIL: aa-kit — aa-undef-proof's needs: must list guard-battery-shard (found: ${_s1_nd:-none})"; _s1_rc=1 ;;
+      esac
+      # one download step takes pattern: aa-shard-workspace-* with merge-multiple into the directory aa-recs; no other step of the job takes any aa-shard- pattern, and no other path: names aa-recs
+      _s1_dk=$(printf '%s\n' "$_s1_s" | awk -v a='        uses: actions/download-artifact@' -v b='          pattern: aa-shard-workspace-*' -v c='          merge-multiple: true' -v d='          path: ${{ runner.temp }}/aa-recs' '
+        function fl(   t) { if (st == "") return; t = "\n" st; if (index(t, "\n          pattern: aa-shard-")) any++; if (index(t, "\n" a) && index(t, "\n" b "\n") && index(t, "\n" c "\n") && index(t, "\n" d "\n")) ok++; st = "" }
+        /^      - / { fl() }
+        { st = st $0 "\n" }
+        END { fl(); print ok + 0, any + 0 }')
+      if [ "$_s1_dk" != "1 1" ]; then echo "FAIL: aa-kit — exactly one download step of aa-undef-proof must take pattern: aa-shard-workspace-* with merge-multiple: true into \${{ runner.temp }}/aa-recs, and no other may take an aa-shard- pattern (found: $_s1_dk)"; _s1_rc=1; fi
+      _s1_ps=$(printf '%s\n' "$_s1_s" | grep -E '^ +path:' | grep -Fc '/aa-recs' || :)
+      if [ "$_s1_ps" != 1 ]; then echo "FAIL: aa-kit — exactly one with: path: of aa-undef-proof may name aa-recs, a directory no other download writes (found $_s1_ps)"; _s1_rc=1; fi
+      if ! _s1b_aastep "$1" "$_S1B_KMERGE_NAME" | grep -Fxq -- '        id: kitmerge'; then echo "FAIL: aa-kit — the merge step lacks the line [        id: kitmerge]"; _s1_rc=1; fi
+      _s1b_aapin "$1" "$_S1B_KMERGE_NAME" "$d/s1b/aakit-merge.const" merge || _s1_rc=1
+      _s1b_aapin "$1" "$_S1B_KVERDICT_NAME" "$d/s1b/aakit-verdict.const" verdict || _s1_rc=1
+      if ! _s1b_aastep "$1" "$_S1B_KVERDICT_NAME" | awk -v k="$_S1B_KITENV" '/^        env:[ \t]*$/ { e = 1; next } /^        [^ ]/ { e = 0 } e && $0 == k { f = 1 } END { exit !f }'; then echo "FAIL: aa-kit — the verdict step must bind [$_S1B_KITENV] in its own step-level env:"; _s1_rc=1; fi
+      _s1_kn=$(printf '%s\n' "$_s1_s" | grep -c 'kit_aa' || :)
+      if [ "$_s1_kn" != 2 ]; then echo "FAIL: aa-kit — aa-undef-proof names kit_aa on $_s1_kn line(s), want 2 (the merge step's one write of PASS and the verdict step's binding)"; _s1_rc=1; fi
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos AA-KIT "the real ci.yml: aa-undef-proof needs guard-battery-shard, downloads this run's workspace shard records into a directory of their own, joins them with verify.sh --merge --battery, sets kit_aa only on PASS, and the verdict step binds KIT_AA in its own env: and accepts only PASS" _s1b_aakit_shape
+    sed 's# --battery "[$]RUNNER_TEMP/aa-recs"##' "$_gt_real" > "$d/s1b/m84.yml"
+    sed 's#pattern: aa-shard-workspace-[*]#pattern: aa-shard-*#' "$_gt_real" > "$d/s1b/m85.yml"
+    sed 's# || [[] "[$]row" != "1 PASS 3" []]##' "$_gt_real" > "$d/s1b/m87.yml"
+    _s1b_mut AA-KIT-M84 "--battery dropped from the merge (the kit side runs a second whole battery)" "aa-kit" "$d/s1b/m84.yml" _s1b_aakit_shape
+    _s1b_mut AA-KIT-M85 "the download pattern widened to aa-shard-* (the tmpclone records join too)" "aa-kit" "$d/s1b/m85.yml" _s1b_aakit_shape
+    _s1b_mut AA-KIT-M87 "the merge step's row test dropped (a row other than PASS no longer stops the job)" "aa-kit" "$d/s1b/m87.yml" _s1b_aakit_shape
+    # HP-BIND (M13, M14): both jobs in the aggregator's needs:, in PG_NEEDED (right after plant-proof) and in the light step's RESULTS, as E57 binds the A1 jobs and plant-proof
+    _s1b_bnd=$(grep -E '^ *needs: \[.*\]$' "$_gt_real" || :)
+    _s1b_pg=$(grep -E "^PG_NEEDED='" "$_a1_cls" || :)
+    _s1_ok=1
+    for _s1_j in $_S1B_JOBS; do
+      if ! _has "$_s1b_bnd" ", $_s1_j" || ! _has "$_s1b_pg" " $_s1_j " || ! grep -qF "\${{ needs.$_s1_j.result }}" "$_gt_real"; then _s1_ok=0; fi
+    done
+    if [ "$_s1_ok" = 1 ]; then echo "selftest PASS: HP-BIND — both S1b jobs are in the aggregator's needs:, in PG_NEEDED and in the light step's RESULTS"
+    else echo "selftest FAIL: HP-BIND — an S1b job is missing from the aggregator's needs:, from PG_NEEDED or from the light step's RESULTS"; sf=1; fi
+    for _s1_j in $_S1B_JOBS; do
+      sed "s/ $_s1_j / /" "$_a1_cls" > "$d/s1b/cls-m13-$_s1_j.sh"
+      sed -e "s/, $_s1_j,/,/" -e "/^  $_s1_j:\$/,/^    timeout-minutes/ s/^\\(    if: .*\\)\$/\\1   # not a required check -> a job-level skip is safe/" "$_gt_real" > "$d/s1b/m13-$_s1_j.yml"
+      sed "s/ [\$]{{ needs\\.$_s1_j\\.result }}//" "$_gt_real" > "$d/s1b/m14-$_s1_j.yml"
+      if cmp -s "$_a1_cls" "$d/s1b/cls-m13-$_s1_j.sh"; then echo "selftest FAIL: HP-BIND-M13 [$_s1_j] — the classifier mutant equals the original (the PG_NEEDED edit applied to nothing)"; sf=1; fi
+      _ppb_case "HP-BIND-M13 [$_s1_j]" "$_s1_j dropped from needs: and PG_NEEDED with the marker restored" "AGG-S1B" "$d/s1b/m13-$_s1_j.yml" lock "$d/s1b/cls-m13-$_s1_j.sh"
+      _ppb_case "HP-BIND-M14 [$_s1_j]" "$_s1_j's result dropped from RESULTS" "RESULTS must be written out" "$d/s1b/m14-$_s1_j.yml" gate
+    done
+    # HP-TREE (M50, M54, M55; erratum E2 item 3.7): the planted tree crosses jobs by one uploader, by exact name, within one run only
+    _s1b_tree_recs() {  # <yml> -> UP~job~name or DL~job~name~pattern~run-id~github-token~repository, one per upload- or download-artifact step
+      awk '
+        function flush() { if (kind == "UP") print "UP~" job "~" nm; else if (kind == "DL") print "DL~" job "~" nm "~" pat "~" rid "~" tok "~" rep; kind = ""; nm = ""; pat = ""; rid = ""; tok = ""; rep = "" }
+        function val(re) { v = $0; sub(re, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v); return v }
+        /^[ \t]*#/ { next }
+        /^jobs:[ \t]*$/ { inj = 1; next }
+        inj && /^  [A-Za-z0-9_-]+:[ \t]*$/ { flush(); job = $1; sub(/:$/, "", job); st = 0; next }
+        /^    steps:[ \t]*$/ { st = 1; next }
+        st && /^      - / { flush() }
+        st && /^(      - |        )uses: actions\/upload-artifact@/ { kind = "UP" }
+        st && /^(      - |        )uses: actions\/download-artifact@/ { kind = "DL" }
+        st && /^          name:/ { nm = val("^          name:[ \t]*") }
+        st && /^          pattern:/ { pat = val("^          pattern:[ \t]*") }
+        st && /^          run-id:/ { rid = val("^          run-id:[ \t]*") }
+        st && /^          github-token:/ { tok = val("^          github-token:[ \t]*") }
+        st && /^          repository:/ { rep = val("^          repository:[ \t]*") }
+        END { flush() }' "$1"
+    }
+    _s1b_tree_shape() {  # <yml> -> rc 0 iff HP-TREE legs (i) to (iv) hold
+      _s1_r=$(_s1b_tree_recs "$1"); _s1_rc=0
+      _s1_up=$(printf '%s\n' "$_s1_r" | awk -F'~' -v t="$_S1B_TREE" '$1 == "UP" && $3 == t { n++; j = $2 } END { print n + 0, j }')
+      if [ "$_s1_up" != "1 artifact-gate-brownfield" ]; then echo "FAIL: hp-tree (i) — exactly one upload-artifact step must upload $_S1B_TREE, in the job artifact-gate-brownfield (found: $_s1_up)"; _s1_rc=1; fi
+      for _s1_j in $_S1B_JOBS; do
+        _s1_dn=$(printf '%s\n' "$_s1_r" | awk -F'~' -v j="$_s1_j" -v t="$_S1B_TREE" '$1 == "DL" && $2 == j && $3 == t { n++ } END { print n + 0 }')
+        if [ "$_s1_dn" -lt 1 ]; then echo "FAIL: hp-tree (ii) — $_s1_j has no download-artifact step taking $_S1B_TREE by an exact name: (found $_s1_dn)"; _s1_rc=1; fi
+      done
+      while IFS='~' read -r _s1_k _s1_jb _s1_nm _s1_pt _s1_ri _s1_tk _s1_rp; do
+        if [ "$_s1_k" != DL ]; then continue; fi
+        if [ -n "$_s1_pt" ]; then
+          # shellcheck disable=SC2254 # the workflow's pattern: value is a glob and is matched as one
+          case $_S1B_TREE in
+            $_s1_pt) echo "FAIL: hp-tree (iii) — a download in $_s1_jb uses pattern: $_s1_pt, which matches $_S1B_TREE"; _s1_rc=1 ;;
+          esac
+        fi
+        if [ -n "$_s1_ri$_s1_tk$_s1_rp" ]; then echo "FAIL: hp-tree (iv) — a download in $_s1_jb carries run-id:, github-token: or repository:"; _s1_rc=1; fi
+      done <<S1B_TREE_EOF
+$_s1_r
+S1B_TREE_EOF
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos HP-TREE "the real ci.yml: one uploader of $_S1B_TREE in the brownfield join, exact-name consumers in both S1b jobs, no pattern: that matches it and no run-id:, github-token: or repository: on any download" _s1b_tree_shape
+    awk '/^        uses: actions\/download-artifact@/ { dl = 1 } { print } dl && /^        with:$/ && !done { print "          run-id: ${{ github.event.workflow_run.id }}"; done = 1 }' "$_gt_real" > "$d/s1b/m50.yml"
+    { cat "$_gt_real"; printf '  extra-uploader:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n        with:\n          name: plant-proof-bf-tree\n          path: x\n'; } > "$d/s1b/m54.yml"
+    awk '/^  shape-c-proof:$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^          name: plant-proof-bf-tree$/ { print "          pattern: plant-proof-*"; next } { print }' "$_gt_real" > "$d/s1b/m55.yml"
+    _s1b_mut HP-TREE-M50 "a run-id: added to a download" "hp-tree (iv)" "$d/s1b/m50.yml" _s1b_tree_shape
+    _s1b_mut HP-TREE-M54 "a second uploader of the name in another job" "hp-tree (i)" "$d/s1b/m54.yml" _s1b_tree_shape
+    _s1b_mut HP-TREE-M55 "a consumer's name: turned into pattern: plant-proof-*" "hp-tree (iii)" "$d/s1b/m55.yml" _s1b_tree_shape
+    # AA-UP (E7, M88 M89): the twin of HP-TREE leg (i) for the shard records: exactly one upload step, in guard-battery-shard, has a with: name: input (the 10-space indent _s1b_tree_recs reads) beginning aa-shard-, and it is exactly the shard job's templated name
+    _S1B_AAUP='aa-shard-${{ matrix.variant }}-${{ matrix.shard }}'
+    _s1b_aaup_shape() {  # <yml> -> rc 0 iff HP-TREE's reader finds one upload named aa-shard-..., in guard-battery-shard, with exactly the templated name
+      _s1_r=$(_s1b_tree_recs "$1"); _s1_rc=0
+      _s1_n=$(printf '%s\n' "$_s1_r" | grep -c '^UP~[^~]*~aa-shard-' || :)
+      _s1_x=$(printf '%s\n' "$_s1_r" | grep -Fxc -- "UP~guard-battery-shard~$_S1B_AAUP" || :)
+      if [ "$_s1_n" != 1 ] || [ "$_s1_x" != 1 ]; then echo "FAIL: aa-up — exactly one upload-artifact step may take a name beginning aa-shard-, in guard-battery-shard, and the name must be exactly $_S1B_AAUP (found $_s1_n such upload(s), $_s1_x exact)"; _s1_rc=1; fi
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos AA-UP "the real ci.yml: one upload names an artifact aa-shard-..., in guard-battery-shard, with exactly the templated name, so no other job feeds the consumer's pattern: aa-shard-workspace-*" _s1b_aaup_shape
+    { cat "$_gt_real"; printf '  extra-aa-uploader:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n        with:\n          name: aa-shard-workspace-x\n          path: x\n'; } > "$d/s1b/m88.yml"
+    { cat "$_gt_real"; printf '  extra-aa-uploader:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n        with:\n          name: aa-shard-${{ matrix.variant }}-${{ matrix.shard }}\n          path: x\n'; } > "$d/s1b/m89.yml"
+    _s1b_mut AA-UP-M88 "a second job uploading an artifact named aa-shard-workspace-x" "aa-up" "$d/s1b/m88.yml" _s1b_aaup_shape
+    _s1b_mut AA-UP-M89 "a second job uploading with the shard job's own templated name" "aa-up" "$d/s1b/m89.yml" _s1b_aaup_shape
+    # HP-DISPATCH legs (a) to (d) (M44, M46, M47, M56; M45 is held by SA1's no-inputs leg below): the dispatch is twinned at every schedule site, and no ref expression reaches a shell
+    _s1b_disp() {  # <yml> -> rc 0 iff legs (a) to (d) hold
+      _s1_rc=0
+      _s1_al=$(_sa_job "$1" changes | grep -F 'a1_full=true' | grep -F 'EVENT' || :)
+      case $_s1_al in
+        *'[ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ]; then echo "a1_full=true"'*) : ;;
+        *) echo "FAIL: hp-dispatch (a) — the changes job's non-pull-request arm must test schedule and workflow_dispatch in one condition and set a1_full=true for both (found: ${_s1_al:-none})"; _s1_rc=1 ;;
+      esac
+      if ! sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$1" | awk '/^on:[ \t]*$/ { on = 1; next } on && /^[^ \t]/ { on = 0 } on && !/^[ \t]*$/ { print }' | grep -Fxq '  workflow_dispatch:'; then echo "FAIL: hp-dispatch (b) — the on: block must carry workflow_dispatch:"; _s1_rc=1; fi
+      _s1_c=$(awk '
+        /^[ \t]*#/ { next }
+        /^jobs:[ \t]*$/ { inj = 1; next }
+        inj && /^  [A-Za-z0-9_-]+:[ \t]*(#.*)?$/ { job = $1; sub(/:$/, "", job); next }
+        {
+          sel = 0
+          if ($0 ~ /\047schedule\047/ || $0 ~ /"schedule"/) sel = 1
+          else if ($0 ~ /^[ \t]*(-[ \t]*)?([A-Za-z_|]*[|])?schedule([|][A-Za-z_|]*)?\)/) sel = 1
+          else if (!inj && $0 ~ /^  schedule:[ \t]*(#.*)?$/) sel = 1
+          if (!sel) next
+          txt = $0; sub(/[ \t]+#.*$/, "", txt)
+          if (txt ~ /workflow_dispatch/) next
+          if (!inj && txt == "  schedule:") next
+          if (job == "nightly-report" && txt == "    if: always() && github.event_name == \047schedule\047") next
+          print "FAIL: hp-dispatch (c) — " (inj ? job : "on:") " names schedule with no workflow_dispatch twin and no allow-list entry: " txt
+        }' "$1")
+      if [ -n "$_s1_c" ]; then printf '%s\n' "$_s1_c"; _s1_rc=1; fi
+      _s1_d=$(awk '
+        /^(        |      - )run:/ { v = $0; sub(/^(        |      - )run:[ \t]*/, "", v); if (v ~ /^[|>]/) { blk = 1; next } if (v ~ /[$][{][{][ \t]*github[.](ref_name|ref|head_ref)[ \t]*[}][}]/) print NR; next }
+        blk { match($0, /^ */); if (RLENGTH >= 10) { if ($0 ~ /[$][{][{][ \t]*github[.](ref_name|ref|head_ref)[ \t]*[}][}]/) print NR; next } blk = 0 }' "$1")
+      if [ -n "$_s1_d" ]; then echo "FAIL: hp-dispatch (d) — a run: block holds a github.ref_name, github.ref or github.head_ref expression (a dispatcher picks the ref; it reaches a shell only through env:), line(s) $(printf '%s' "$_s1_d" | tr '\n' ' ')"; _s1_rc=1; fi
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos HP-DISPATCH "the real ci.yml: the changes arm and the on: block carry the dispatch, every schedule site is twinned or allow-listed with its reason, and no run: block holds a ref expression" _s1b_disp
+    sed 's/then echo "a1_full=true"/then echo "a1_full=false"/' "$_gt_real" > "$d/s1b/m44.yml"
+    awk '/^  artifact-gate-brownfield-shard:$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^    runs-on:/ { sub(/ [|][|] github[.]event_name == .workflow_dispatch./, "") } { print }' "$_gt_real" > "$d/s1b/m46.yml"
+    { cat "$_gt_real"; printf "  extra-sched:\n    runs-on: ubuntu-24.04\n    if: github.event_name == 'schedule'\n    steps:\n      - run: echo x\n"; } > "$d/s1b/m47.yml"
+    awk '{ print } index($0, "rm -f \042$RUNNER_TEMP/gate-pr.json\042") { print "          echo \042${{ github.ref_name }}\042" }' "$_gt_real" > "$d/s1b/m56.yml"
+    _s1b_mut HP-DISPATCH-M44 "the dispatch arm giving the out-of-scope a1_full" "hp-dispatch (a)" "$d/s1b/m44.yml" _s1b_disp
+    _s1b_mut HP-DISPATCH-M46 "the twin dropped from the brownfield shard's runs-on:" "hp-dispatch (c)" "$d/s1b/m46.yml" _s1b_disp
+    _s1b_mut HP-DISPATCH-M47 "a new schedule test with no twin and no allow-list entry" "hp-dispatch (c)" "$d/s1b/m47.yml" _s1b_disp
+    _s1b_mut HP-DISPATCH-M56 "a github.ref_name expression in a run: block" "hp-dispatch (d)" "$d/s1b/m56.yml" _s1b_disp
+    # HP-DREF (M57, M58, M59 x7, M60; erratum E2 item 4, layers 1 and 3): the inline main-only check before the non-PR decider and grader calls, and the seven PR-scoped jobs failing off main
+    _s1b_dref_step() {  # <label> <step block> <call needle> -> prints a FAIL per break; rc 0 iff the inline check is bound and comes first
+      _s1d_x=$2
+      if [ -z "$_s1d_x" ]; then echo "FAIL: hp-dref — the $1 step was not found"; return 1; fi
+      _s1d_rc=0
+      if ! printf '%s\n' "$_s1d_x" | grep -Fxq -- '          REF: ${{ github.ref }}'; then echo "FAIL: hp-dref — the $1 step does not bind REF: \${{ github.ref }} in its env:"; _s1d_rc=1; fi
+      _s1d_gl=$(printf '%s\n' "$_s1d_x" | awk -v g="$_S1B_GUARD" '$0 == g && !n { n = NR } END { print n + 0 }')
+      _s1d_cl=$(printf '%s\n' "$_s1d_x" | awk -v c="$3" 'index($0, c) && !n { n = NR } END { print n + 0 }')
+      if [ "$_s1d_gl" = 0 ]; then echo "FAIL: hp-dref — the $1 step lacks the inline refs/heads/main check line"; _s1d_rc=1
+      elif [ "$_s1d_cl" = 0 ] || [ "$_s1d_gl" -gt "$_s1d_cl" ]; then echo "FAIL: hp-dref — in the $1 step the inline check must come before the non-pull-request ci-gate-state.sh call (check at $_s1d_gl, call at $_s1d_cl)"; _s1d_rc=1; fi
+      [ "$_s1d_rc" = 0 ]
+    }
+    _s1b_dref() {  # <yml> -> rc 0 iff the two inline checks and the seven jobs' clause, first step and position legs hold
+      _s1_rc=0
+      _s1_ds=$(_sa_job "$1" gate | awk '/^      - name: Decide the gate mode/ { on = 1; print; next } on && /^      - / { exit } on')
+      _s1b_dref_step decide "$_s1_ds" 'sh conformance/ci-gate-state.sh --decide --event "$EVENT"' || _s1_rc=1
+      if ! printf '%s\n' "$_s1_ds" | grep -F -- '--decide' | grep -Fq -- '--ref "$REF"'; then echo "FAIL: hp-dref — the decide step's non-pull-request call does not pass --ref \"\$REF\""; _s1_rc=1; fi
+      _s1_ls=$(_sa_job "$1" conformance | awk '/^      - / { if (!found && buf ~ /\n        id: lane\n/) { printf "%s", buf; found = 1 } buf = $0 "\n"; next } { buf = buf $0 "\n" } END { if (!found && buf ~ /\n        id: lane\n/) printf "%s", buf }')
+      _s1b_dref_step lane "$_s1_ls" 'sh conformance/ci-gate-state.sh --aggregate "$RUNNER_TEMP/needs.json" "$EVENT"' || _s1_rc=1
+      for _s1_j in $_S1B_DREF_JOBS; do
+        if ! _s1b_hdr "$1" "$_s1_j" | grep -Fxq -- "$_S1B_PRIF"; then echo "FAIL: hp-dref — $_s1_j's job-level if: is not exactly the two-clause PR-scoped form"; _s1_rc=1; fi
+        _s1_f=$(_s1b_stp "$1" "$_s1_j" | awk '/^      - / { n++ } n == 1')
+        if ! printf '%s\n' "$_s1_f" | grep -Fxq -- '      - name: Dispatch refusal' || ! printf '%s\n' "$_s1_f" | grep -Fxq -- '          EVENT: ${{ github.event_name }}' || ! printf '%s\n' "$_s1_f" | grep -Fxq -- "$_S1B_REFUSE"; then
+          echo "FAIL: hp-dref — $_s1_j's first step is not the Dispatch refusal (name, EVENT env and the exact run line)"; _s1_rc=1
+        fi
+        _s1_p=$(_s1b_stp "$1" "$_s1_j" | awk 'function fl() { if (st ~ /(uses: actions\/checkout|secrets[.])/ && st ~ /\n        if:[^\n]*(always\(\)|!cancelled\(\)|failure\(\))/) bad++; st = "" } /^      - / { fl(); st = $0 "\n"; next } { st = st $0 "\n" } END { fl(); print bad + 0 }')
+        if [ "$_s1_p" != 0 ]; then echo "FAIL: hp-dref — in $_s1_j a checkout or secret step carries always(), !cancelled() or failure() ($_s1_p step(s)), so it could run after the refusal"; _s1_rc=1; fi
+      done
+      [ "$_s1_rc" = 0 ]
+    }
+    _s1b_pos HP-DREF "the real ci.yml: the decide and lane steps run the inline refs/heads/main check before their non-PR calls, and the seven PR-scoped jobs carry the two-clause if: and the Dispatch refusal as step one with no later checkout or secret step that outlives it" _s1b_dref
+    awk -v g="$_S1B_GUARD" '/^  gate:$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && $0 == g { next } { print }' "$_gt_real" > "$d/s1b/m57.yml"
+    awk -v g="$_S1B_GUARD" '/^  conformance:$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && $0 == g { next } { print }' "$_gt_real" > "$d/s1b/m58.yml"
+    _s1b_mut HP-DREF-M57 "the inline check deleted from the decide step" "hp-dref" "$d/s1b/m57.yml" _s1b_dref
+    _s1b_mut HP-DREF-M58 "the inline check deleted from the lane step" "hp-dref" "$d/s1b/m58.yml" _s1b_dref
+    for _s1_j in $_S1B_DREF_JOBS; do
+      awk -v j="  $_s1_j:" '$0 == j { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^    if: / { sub(/ [|][|] github[.]ref != .refs\/heads\/main.$/, "") } { print }' "$_gt_real" > "$d/s1b/m59-$_s1_j.yml"
+      _s1b_mut "HP-DREF-M59 [$_s1_j]" "the clause deleted from $_s1_j's if:" "hp-dref" "$d/s1b/m59-$_s1_j.yml" _s1b_dref
+    done
+    awk '/^  loop-state:$/ { inj = 1 } inj && /^      - uses: actions\/checkout@/ && !done { print; print "        if: ${{ !cancelled() }}"; done = 1; next } { print }' "$_gt_real" > "$d/s1b/m60.yml"
+    _s1b_mut HP-DREF-M60 "!cancelled() added to a PR-scoped job's checkout if:" "hp-dref" "$d/s1b/m60.yml" _s1b_dref
+    # M78 (erratum E6): the refusal's run: value is a YAML single-quoted scalar (its message holds a colon and a space); the quotes stripped write E2's unquoted form back, and HP-DREF's leg for that job reds
+    for _s1_j in $_S1B_DREF_JOBS; do
+      awk -v j="  $_s1_j:" '$0 == j { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^        run: [\047]if \[ "[$]EVENT" != pull_request \]/ { sub(/run: [\047]/, "run: "); sub(/[\047]$/, "") } { print }' "$_gt_real" > "$d/s1b/m78-$_s1_j.yml"
+      _s1b_mut "HP-DREF-M78 [$_s1_j]" "the quotes stripped from $_s1_j's refusal line (E2's unquoted form)" "hp-dref" "$d/s1b/m78-$_s1_j.yml" _s1b_dref
+    done
+    # PV-CB-FX and M6 (erratum E2 item 2, branch A: the gate refuses a universal CB_DESIGN_GLOB before it reads the working tree, so the cell is a hardening text pin): the one ceremony-binding run in promotion-verify-wired.sh runs in the ledger fixture
+    _s1b_cbfx() {  # <promotion-verify-wired.sh> -> rc 0 iff its one ceremony-binding.sh run has the fixture form
+      _s1_n=$(grep -F '$VSH' "$1" | grep -Fc 'ceremony-binding.sh' || :)
+      if [ "$_s1_n" != 1 ]; then echo "FAIL: pv-cb-fx — promotion-verify-wired.sh must hold exactly one run of ceremony-binding.sh through \$VSH (found $_s1_n)"; return 1; fi
+      if ! grep -Fq -- '( cd "$LF/A" && CB_DESIGN_GLOB='"'*'"' $VSH "$KITROOT/conformance/ceremony-binding.sh" 2>&1 )' "$1"; then echo "FAIL: pv-cb-fx — the one ceremony-binding.sh run is not ( cd \"\$LF/A\" && CB_DESIGN_GLOB='*' \$VSH \"\$KITROOT/conformance/ceremony-binding.sh\" 2>&1 )"; return 1; fi
+      return 0
+    }
+    _s1b_pos PV-CB-FX "promotion-verify-wired.sh's one ceremony-binding.sh run is cd'd into the ledger fixture and names the script by the live root" _s1b_cbfx "$_kr/conformance/promotion-verify-wired.sh"
+    sed -e 's|cd "\$LF/A" && CB_DESIGN_GLOB|cd "$KITROOT" \&\& CB_DESIGN_GLOB|' -e 's|"\$KITROOT/conformance/ceremony-binding.sh"|conformance/ceremony-binding.sh|' "$_kr/conformance/promotion-verify-wired.sh" > "$d/s1b/m6.sh"
+    _s1b_mut PV-CB-FX-M6 "the live-root call restored (cd to the live root, the relative script path)" "pv-cb-fx" "$d/s1b/m6.sh" _s1b_cbfx "$_kr/conformance/promotion-verify-wired.sh"
+    # CC-L1 (SWAS-628, design L1 with the Architect's E20 ruling (A)): cf-claims runs its four claim selftests and the two live verifiers on every run
+    # (no step if:); its live claims-registry.sh runs only under exactly `if: needs.changes.outputs.release_pending != 'false'` and first reds unless
+    # DRIFT_GREEN (bound to needs.changes.outputs.drift_green) is true; cf-claims holds no permissions:, no secret and no job token (R7 for this job, by
+    # name); the drift read and grade sit in the hosted changes job, in the step id: drift, under exactly `if: steps.classify.outputs.release_pending != 'false'`.
+    # HONEST CEILING: line-based over _sa_job's view of each job (full-line comments dropped, trailing comments stripped), not a YAML parser; R7 reads the raw lines.
+    # Ceiling: the guard leg matches the guard line's prefix only, so a guard without its exit 1 would still pass; R7 by name covers cf-claims's secret and token alternatives.
+    _cc_steps() {  # <pin line> ; stdin = one job's lines from _sa_job -> <PIN|OTHER|NOIF><TAB><text> per step line, in order
+      sed 's/[[:space:]]#.*$//; s/[[:space:]]*$//' | awk -v pin="$1" '
+        /^      - / { s++ }
+        s && /^        if:/ { f[s] = ($0 == pin) ? "PIN" : "OTHER"; next }
+        s { x = $0; sub(/^[ \t]+/, "", x); sub(/^- /, "", x); sub(/^run:[ \t]*/, "", x); if (x != "") { n++; st[n] = s; tx[n] = x } }
+        END { for (i = 1; i <= n; i++) print ((st[i] in f) ? f[st[i]] : "NOIF") "\t" tx[i] }'
+    }
+    _cc_l1() {  # <yml> -> rc 0 iff L1 holds; one FAIL line naming cc-l1 per break
+      _cc_b=$(_sa_job "$1" cf-claims); _cc_cb=$(_sa_job "$1" changes)
+      if [ -z "$_cc_b" ] || [ -z "$_cc_cb" ]; then echo "FAIL: cc-l1 — the cf-claims or the changes job is missing"; return 1; fi
+      _cc_tab=$(printf '\t'); _cc_rc=0
+      _cc_t=$(printf '%s\n' "$_cc_b" | _cc_steps "        if: needs.changes.outputs.release_pending != 'false'")
+      _cc_ct=$(printf '%s\n' "$_cc_cb" | _cc_steps "        if: steps.classify.outputs.release_pending != 'false'")
+      # leg 1: the every-run claim lines
+      for _cc_c in 'sh conformance/claim-gate-counts.sh --selftest' 'sh conformance/claims-registry.sh --selftest' 'sh conformance/drift-watch-wired.sh --selftest' 'sh conformance/cost-governance-ready.sh --selftest' 'sh conformance/claim-gate-counts.sh' 'sh conformance/drift-watch-wired.sh'; do
+        _cc_n=$(printf '%s\n' "$_cc_t" | grep -Fxc -- "NOIF$_cc_tab$_cc_c" || :)
+        if [ "$_cc_n" != 1 ]; then echo "FAIL: cc-l1 — cf-claims must run [$_cc_c] exactly once, in a step with no if: (found $_cc_n)"; _cc_rc=1; fi
+      done
+      # leg 2: the live registry, once, pinned, beside its one --selftest line
+      _cc_p=$(printf '%s\n' "$_cc_t" | grep -Fxc -- "PIN${_cc_tab}sh conformance/claims-registry.sh" || :)
+      _cc_a=$(printf '%s\n' "$_cc_t" | grep -Fc -- 'sh conformance/claims-registry.sh' || :)
+      if [ "$_cc_p" != 1 ] || [ "$_cc_a" != 2 ]; then echo "FAIL: cc-l1 — the live claims-registry.sh must run exactly once, in a step whose if: is exactly release_pending != 'false', beside its one --selftest line (found $_cc_p pinned, $_cc_a lines naming it)"; _cc_rc=1; fi
+      # leg 3: the drift guard: one pinned guard line before the registry line, and DRIFT_GREEN bound to the changes job's output
+      _cc_g=$(printf '%s\n' "$_cc_t" | awk -F '\t' -v g='if [ "$DRIFT_GREEN" != true ]; then' '$1 == "PIN" && index($2, g) == 1 { n++; gl = NR } $1 == "PIN" && $2 == "sh conformance/claims-registry.sh" { rl = NR } END { print n + 0, (n == 1 && gl < rl) ? 1 : 0 }')
+      _cc_e=$(printf '%s\n' "$_cc_t" | grep -Fxc -- "PIN${_cc_tab}DRIFT_GREEN: \${{ needs.changes.outputs.drift_green }}" || :)
+      if [ "$_cc_g" != "1 1" ] || [ "$_cc_e" != 1 ]; then echo "FAIL: cc-l1 — the live registry step must first red unless DRIFT_GREEN (bound to needs.changes.outputs.drift_green) is true: one pinned guard line before the registry line (found [$_cc_g]; bindings $_cc_e)"; _cc_rc=1; fi
+      # leg 4: cf-claims holds no permissions:, no secret, no job token and no drift read (the read is the hosted changes job's, E20 (A))
+      if printf '%s\n' "$_cc_b" | grep -Eiq 'permissions[[:space:]]*:|secrets[[:space:]]*[.[]|github[.]token|drift-watch[.]yml/runs|--drift-green'; then echo "FAIL: cc-l1 — cf-claims must hold no permissions:, no secret, no job token and no drift read (the drift read is the changes job's)"; _cc_rc=1; fi
+      # leg 5: the drift read and grade in the changes job, step id: drift, under exactly steps.classify.outputs.release_pending != 'false', feeding the job output
+      for _cc_k in 'ci-classify-changes.sh --drift-green' 'actions/workflows/drift-watch.yml/runs' 'id: drift'; do
+        _cc_p=$(printf '%s\n' "$_cc_ct" | grep -F -- "$_cc_k" | grep -c "^PIN$_cc_tab" || :)
+        _cc_o=$(printf '%s\n' "$_cc_ct" | grep -F -- "$_cc_k" | grep -vc "^PIN$_cc_tab" || :)
+        if [ "$_cc_p" != 1 ] || [ "$_cc_o" != 0 ]; then echo "FAIL: cc-l1 — in the changes job [$_cc_k] must sit once, in a step whose if: is exactly steps.classify.outputs.release_pending != 'false' (found $_cc_p pinned, $_cc_o not)"; _cc_rc=1; fi
+      done
+      if ! printf '%s\n' "$_cc_cb" | grep -Fxq '      drift_green: ${{ steps.drift.outputs.drift_green }}'; then echo "FAIL: cc-l1 — the changes job's outputs must carry drift_green: \${{ steps.drift.outputs.drift_green }}"; _cc_rc=1; fi
+      [ "$_cc_rc" = 0 ]
+    }
+    _s1b_pos CC-L1 "the real ci.yml: cf-claims runs the four claim selftests and the two live verifiers with no if:, its live registry only under exactly release_pending != 'false' and after the drift_green guard, with no permissions: and no token; the drift read and grade sit in the changes job's step id: drift" _cc_l1
+    sed "s/release_pending != 'false'/release_pending == 'true'/" "$_gt_real" > "$d/s1b/cc-m1.yml"
+    awk '{ print } /^      - name: Gate-counts live/ { print "        if: needs.changes.outputs.release_pending != '\''false'\''" }' "$_gt_real" > "$d/s1b/cc-m2.yml"
+    awk '/^      - name: Claims registry/ { r = 1 } r && /^        if: / { r = 0; next } { print }' "$_gt_real" > "$d/s1b/cc-m3.yml"
+    awk 'index($0, "if [ \"$DRIFT_GREEN\" != true ]; then") { next } { print }' "$_gt_real" > "$d/s1b/cc-m4.yml"
+    awk '/^  cf-claims:/ { j = 1 } { print } j && /^    runs-on:/ { print "    permissions: { actions: read }"; j = 0 }' "$_gt_real" > "$d/s1b/cc-m5.yml"
+    awk '$0 == "        if: steps.classify.outputs.release_pending != '\''false'\''" { next } { print }' "$_gt_real" > "$d/s1b/cc-m6.yml"
+    _s1b_mut CC-L1-M1 "the release-pending if: lines made == 'true' (a missing output would then skip the registry and the drift read)" "cc-l1" "$d/s1b/cc-m1.yml" _cc_l1
+    _s1b_mut CC-L1-M2 "an if: given to the live gate-counts step" "cc-l1" "$d/s1b/cc-m2.yml" _cc_l1
+    _s1b_mut CC-L1-M3 "the live registry step's if: dropped (it would run on every PR)" "cc-l1" "$d/s1b/cc-m3.yml" _cc_l1
+    _s1b_mut CC-L1-M4 "the drift_green guard dropped from the registry step (a red drift-watch would no longer block)" "cc-l1" "$d/s1b/cc-m4.yml" _cc_l1
+    _s1b_mut CC-L1-M5 "permissions: { actions: read } planted in cf-claims (the RS0 m15 shape)" "cc-l1" "$d/s1b/cc-m5.yml" _cc_l1
+    _s1b_mut CC-L1-M6 "the changes job's drift step made unconditional" "cc-l1" "$d/s1b/cc-m6.yml" _cc_l1
+    awk '$0 == "          DRIFT_GREEN: ${{ needs.changes.outputs.drift_green }}" { next } { print }' "$_gt_real" > "$d/s1b/cc-m7.yml"
+    awk '$0 == "      drift_green: ${{ steps.drift.outputs.drift_green }}" { next } { print }' "$_gt_real" > "$d/s1b/cc-m8.yml"
+    _s1b_mut CC-L1-M7 "the DRIFT_GREEN binding dropped from the registry step" "cc-l1" "$d/s1b/cc-m7.yml" _cc_l1
+    _s1b_mut CC-L1-M8 "the changes job's drift_green output dropped" "cc-l1" "$d/s1b/cc-m8.yml" _cc_l1
+    # SA1's no-inputs leg (M45) and SA6's stray-PR-clause leg (M61, M62), erratum E2 item 4 layer 4 and the moved-lock table: each needle is the leg's own text, so the cell reds on the base
+    awk '$0 == "  workflow_dispatch:" { next } { print } /^    - cron: / { print "  workflow_dispatch:"; print "    inputs:" }' "$_gt_real" > "$d/sa/m45.yml"
+    _sa_case SA1-M45 m45 "workflow_dispatch must carry no inputs" "a dispatch input added (no line may sit under workflow_dispatch: in the on: block)"
+    { cat "$_gt_real"; printf "  stray-old:\n    runs-on: ubuntu-24.04\n    if: github.event_name == 'pull_request'\n    steps:\n      - run: echo x\n"; } > "$d/sa/m61.yml"
+    { cat "$_gt_real"; printf "  stray-expr:\n    runs-on: ubuntu-24.04\n    if: \${{ github.event_name == 'pull_request' }}\n    steps:\n      - run: echo x\n"; } > "$d/sa/m62.yml"
+    _sa_case SA6-M61 m61 "names pull_request but is not the exact two-clause form" "a job with the old one-clause PR-event if: appended"
+    _sa_case SA6-M62 m62 "names pull_request but is not the exact two-clause form" "a job with a \${{ }}-wrapped PR-event if: appended"
   fi
   _st_mark SA
 
@@ -8115,7 +9058,7 @@ _unv_end() {
 _st_begin() {  # first statement of selftest(): state reset with no conditions (an inherited _st_done=1 must not survive), then the traps
   d=$(mktemp -d)
   _st_done=0 _st_seen='' _st_last=''
-  _ST_SECTIONS='SEAMS OT DQ RP KIT AGG LS BP TT TF ST TB SJ LB SCP RS CS GT YF SA'
+  _ST_SECTIONS='SEAMS OT DQ RP KIT AGG LS BP TT TF ST TB SJ LB PPC SCP RS CS GT YF SA'
   trap '_st_rc=$?; rm -rf "$d"; if [ "$_st_done" != 1 ]; then echo "FAIL: ci-gates selftest ended before its end marker (last section: ${_st_last:-none}, rc $_st_rc)" >&2; exit 1; fi; exit "$_st_rc"' EXIT
   trap 'exit 130' INT TERM
 }

@@ -154,23 +154,67 @@ case "$TOOL" in
     # spellings through guard_check_read (the same read-half-of-exfil deny the Read arm uses): a
     # path OR glob NAMING a secret file/pattern (.env, *.env, *.pem, …) is denied. HONEST RESIDUAL
     # (design §4 ★): guard_check_read matches secret FILENAMES, while Grep's `path` is a search ROOT —
-    # so a directory- or cwd-rooted content Grep (no path, or path:".") is NOT backstopped here; it is
+    # so a directory-rooted content Grep (a path naming no secret) is NOT backstopped for SECRETS here; it is
     # a DISCLOSED residual, marked residual-family in sanctioned-commands.tsv and handed off to the
     # platform egress/FS boundary (docs/operations/runtime-guards.md). An empty field is SKIPPED so an
     # ordinary directory/cwd search stays ALLOW — only a NAMED secret target denies. Glob returns
     # filenames not content, so guarding its path/glob is defense-in-depth, not a content-exfil fix.
+    # SWAS-1175 errata 8 and 9: the cwd gap is CLOSED for the SESSION STORE (not for secrets). `cwd` is a top-level
+    # field of every file-tool hook input too; it is read below and forwarded, and the core judges the effective root
+    # (the path, or the cwd when the path is empty), joins a relative path to the cwd as text, and refuses when the cwd is unknown.
+    # SWAS-1175 task 5: the tool kind (grep or glob) is guard_check_read's third argument; Glob's `pattern` is read (Grep's is a regex and stays
+    # unread); the joined path-and-glob form goes through ONE core entry, guard_check_search_join, only when the glob or pattern is non-empty. A
+    # keep (the memory-root keep) is decided inside the core and only skips the store refusal: nothing here allows because of one (E2).
+    case $TOOL in
+      Glob) _gs_kind=glob ;;
+      *) _gs_kind=grep ;;
+    esac
     _guard_read grep-path-read '.tool_input.path // ""'
     RGPATH=$_GR
     _guard_read grep-glob-read '.tool_input.glob // ""'
     RGGLOB=$_GR
-    if [ -n "$RGPATH" ] && ! reason=$(guard_check_read "$RGPATH" "$PROTECTED_ROOT"); then emit_deny "$reason"; fi
-    if [ -n "$RGGLOB" ] && ! reason=$(guard_check_read "$RGGLOB" "$PROTECTED_ROOT"); then emit_deny "$reason"; fi
+    RGPAT=''
+    if [ "$_gs_kind" = glob ]; then
+      _guard_read glob-pattern-read '.tool_input.pattern // ""'; RGPAT=$_GR   # 1175-MG3p
+    fi
+    # The hook input's top-level cwd, read as the Bash arm reads it (no deny logic here: the core decides). Absent => empty => the core refuses a relative input.
+    _guard_read grep-cwd-read '.cwd // ""'
+    _gs_cwd=$_GR   # 1175-MN4a
+    # An EMPTY path searches the cwd: the effective root is judged as a given path is (a Glob whose pattern is absolute or ~-led ignores the cwd: the core says so).
+    if [ -z "$RGPATH" ] && ! reason=$(guard_check_search_root "$_gs_cwd" "$PROTECTED_ROOT" "$_gs_kind" "$RGPAT"); then emit_deny "$reason"; fi   # 1175-MN4c
+    if [ -n "$RGPATH" ] && ! reason=$(guard_check_read "$RGPATH" "$PROTECTED_ROOT" "$_gs_kind" "$_gs_cwd"); then emit_deny "$reason"; fi   # 1175-MN4d
+    # Erratum 11 S8: a core call with no --caller gets the hook rules, so the lone glob call carries the cwd too (a relative glob is joined to it as text; an empty cwd refuses, as the root call above already did).
+    if [ -n "$RGGLOB" ] && ! reason=$(guard_check_read "$RGGLOB" "$PROTECTED_ROOT" "$_gs_kind" "$_gs_cwd"); then emit_deny "$reason"; fi   # 1175-MS8e
+    # An absolute or ~-led Glob pattern: its root is the text up to the last "/" before the first glob character (trailing "/" stripped by the
+    # core), judged by guard_check_read with kind glob; the rest is the remainder joined to that root. A relative pattern joins path + "/" + pattern.
+    _gs_jroot=$RGPATH; _gs_jpat=$RGPAT; _gs_soft=''
+    case $RGPAT in
+      /*|'~'|'~'/*)
+        _gs_pre=${RGPAT%%[*?[{!]*}
+        case $_gs_pre in
+          */*) _gs_praw=${_gs_pre%/*} ;;
+          *) _gs_praw=$_gs_pre ;;
+        esac
+        _gs_prem=${RGPAT#"$_gs_praw"}
+        _gs_prem=${_gs_prem#/}
+        case $_gs_praw in
+          '') _gs_proot=/ ;;
+          *) _gs_proot=$_gs_praw ;;
+        esac
+        _gs_soft=soft   # the tool ignores the cwd for this pattern: a cwd that is not absolute is not a refusal here (the core reads the fifth argument)
+        if ! reason=$(guard_check_read "$_gs_proot" "$PROTECTED_ROOT" glob "$_gs_cwd" "$_gs_soft"); then emit_deny "$reason"; fi   # 1175-MG3r
+        _gs_jroot=$_gs_proot; _gs_jpat=$_gs_prem ;;
+    esac
+    if [ -n "$_gs_jpat" ] && ! reason=$(guard_check_search_join "$_gs_jroot" "$_gs_jpat" "$_gs_kind" "$_gs_cwd" "$_gs_soft"); then emit_deny "$reason"; fi   # 1175-MJ2
+    if [ -n "$RGGLOB" ] && ! reason=$(guard_check_search_join "$RGPATH" "$RGGLOB" "$_gs_kind" "$_gs_cwd"); then emit_deny "$reason"; fi   # 1175-MJ1
     allow ;;
   Read)
     _guard_read file-path-read '.tool_input.file_path // ""'
     FP=$_GR
+    # SWAS-1175 errata 8 and 9: the hook input's top-level cwd, forwarded as the fourth argument (a relative or ~-led file_path is joined to it as text).
+    _guard_read read-cwd-read '.cwd // ""'
     # MEDIUM-1: pass PROTECTED_ROOT so the read-side hardlink-alias check uses the authoritative root.
-    if reason=$(guard_check_read "$FP" "$PROTECTED_ROOT"); then allow; else emit_deny "$reason"; fi ;;
+    if reason=$(guard_check_read "$FP" "$PROTECTED_ROOT" read "$_GR"); then allow; else emit_deny "$reason"; fi ;;   # 1175-MN4b
   mcp__*)
     POL="$(dirname "$0")/../mcp-policy.json"
     AL=""; OV=""

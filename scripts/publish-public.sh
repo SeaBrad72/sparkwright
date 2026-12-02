@@ -252,20 +252,53 @@ _pnr_export_ignored() {
   awk -F '\t' 'NR == FNR { st[$0] = 1; next } $1 == "T" && ($2 in st) { printf "[export-ignored] CHANGELOG.md:%s [%s]\n", $3, $4 }' "$1/setfile" "$1/raw" > "$1/exfound"   # PNK-ex
 }
 
+# SWAS-1050 S3 — release_body <export-tree> <notes-file>: the GitHub Release body. It opens with the two sha256 values of the
+# release manifest, conformance/kit-release.sha256, computed from THE EXPORT the publish just generated (the dev tree holds no
+# copy of it), then a blank line and the curated note. `kit manifest sha256:` is the whole file; it can differ from an adopter
+# tree's, whose re-export writes its own commit into the header. `kit manifest body sha256:` is lines 2 onward, which is the
+# same bytes in both trees: an adopter compares that one. The hasher is the one adopter-export.sh and verify.sh choose
+# (shasum -a 256, else sha256sum). An export with no manifest, or no hasher, is REFUSED (rc 1, a reason on stderr): a release that
+# could not be compared with anything would be the stale-proof shape, so it is never silent.
+release_body() {
+  _rb_m="$1/conformance/kit-release.sha256"
+  if [ ! -f "$_rb_m" ] || [ -L "$_rb_m" ]; then
+    echo "publish-public: the generated export has no conformance/kit-release.sha256 as a regular file (no map, no shasum/sha256sum on this machine, or a symlink), so the release body cannot state the manifest sha256 values. Nothing published." >&2
+    return 1   # PNL-M22
+  fi
+  if command -v shasum >/dev/null 2>&1; then _rb_h='shasum -a 256'
+  elif command -v sha256sum >/dev/null 2>&1; then _rb_h=sha256sum
+  else echo "publish-public: no shasum or sha256sum on this machine, so the release body cannot state the manifest sha256 values. Nothing published." >&2; return 1
+  fi
+  _rb_t=$(mktemp "$(dirname -- "$2")/sw-rb.XXXXXX") || { echo "publish-public: mktemp failed (release body)" >&2; return 1; }
+  if ! sed 1d "$_rb_m" > "$_rb_t"; then rm -f "$_rb_t"; echo "publish-public: could not read the manifest body" >&2; return 1; fi
+  _rb_o=$($_rb_h < "$_rb_m") || _rb_o=''
+  _rb_whole=${_rb_o%% *}
+  _rb_o=$($_rb_h < "$_rb_t") || _rb_o=''
+  _rb_body=${_rb_o%% *}
+  rm -f "$_rb_t"
+  case "$_rb_whole$_rb_body" in *[!0-9a-f]*|'') echo "publish-public: the manifest could not be hashed. Nothing published." >&2; return 1 ;; esac
+  [ "${#_rb_whole}" -eq 64 ] && [ "${#_rb_body}" -eq 64 ] || { echo "publish-public: the manifest hash is not 64 hex digits. Nothing published." >&2; return 1; }
+  printf 'kit manifest sha256: %s\n' "$_rb_whole"   # PNL-M20
+  printf 'kit manifest body sha256: %s\n' "$_rb_body"   # PNL-M21
+  printf '\n'
+  cat "$2" || return 1
+}
+
 # --- PUB-CHANGELOG — create the GitHub Release from the (already-scanned) curated note ---------------
 # Idempotent + best-effort, and called on BOTH the publish path AND the noop path — so a re-run
 # CONVERGES a Release that a prior `gh` failure left missing (the noop path exits before the publish
 # block, so without this a missing Release would only ever be fixable by hand). The tag IS the release;
-# a gh failure degrades LOUD, never as a publish failure. Uses $NOTE_DIR/release-notes.md (scanned clean
-# in step 2b) and runs inside $MIRROR so gh targets the public remote.
+# a gh failure degrades LOUD, never as a publish failure. Uses $NOTE_DIR/release-body.md (the manifest
+# sha256 lines, then the note scanned clean in step 2b; composed by release_body) and runs inside $MIRROR
+# so gh targets the public remote. An existing Release is left as it is (it is never edited).
 ensure_release() {
-  command -v gh >/dev/null 2>&1 || { say "WARNING: gh not installed — $TAG has no GitHub Release. Install gh and create it from the CHANGELOG public block."; return 0; }
+  command -v gh >/dev/null 2>&1 || { say "WARNING: gh not installed — $TAG has no GitHub Release. Install gh and create it by hand: the release body must open with the two 'kit manifest' sha256 lines printed above, then the CHANGELOG public block."; return 0; }
   if command -v kit_gh_tls_pin >/dev/null 2>&1; then kit_gh_tls_pin; fi   # SWAS-945: the probe, before the first gh call
   ( cd "$MIRROR" && gh release view "$TAG" >/dev/null 2>&1 ) && return 0   # already exists -> idempotent
-  if ( cd "$MIRROR" && gh release create "$TAG" --title "$TAG" --notes-file "$NOTE_DIR/release-notes.md" >/dev/null 2>&1 ); then
+  if ( cd "$MIRROR" && gh release create "$TAG" --title "$TAG" --notes-file "$NOTE_DIR/release-body.md" >/dev/null 2>&1 ); then
     say "      created GitHub Release $TAG with the curated public notes"
   else
-    say "WARNING: could not create GitHub Release $TAG (it IS tagged/published). Create it by hand: (cd <clone of $REMOTE> && gh release create $TAG --title $TAG --notes-file notes.md)"
+    say "WARNING: could not create GitHub Release $TAG (it IS tagged/published). Create it by hand: (cd <clone of $REMOTE> && gh release create $TAG --title $TAG --notes-file notes.md), where notes.md opens with the two 'kit manifest' sha256 lines printed above, then the CHANGELOG public block"
   fi
 }
 die()   { echo "publish-public: $*" >&2; exit 1; }
@@ -1406,6 +1439,77 @@ EOF
     *) echo "  FAIL PNM   M-PUB: the real scan did not name the fragment, so the pair proves nothing"; _fail=$((_fail+1)) ;;
   esac
 
+  # --- SWAS-1050 S3: the release body states the release manifest's two sha256 values -----------------------
+  # release_body <export-tree> <notes-file> composes the GitHub Release body from the EXPORT the publish just generated: the
+  # whole-file sha256 of conformance/kit-release.sha256, its body sha256 (lines 2 onward), then the curated note. An export
+  # with no manifest is refused (rc 1, a reason on stderr). Fixtures only: no network, no push, no release. Each mutant is the
+  # function text with the lines ending `# PNL-M20`, `# PNL-M21` or `# PNL-M22` changed (a `cmp -s` guard proves it differs),
+  # sourced in a subshell (the PNM2 idiom).
+  echo "publish-public --selftest: the release body carries the manifest sha256 values (SWAS-1050 S3)"
+  if command -v shasum >/dev/null 2>&1; then _rbt_h='shasum -a 256'; else _rbt_h=sha256sum; fi
+  _rbt_c=$(printf '%040d' 0 | tr 0 a); _rbt_x=$(printf '%064d' 0 | tr 0 b); _rbt_y=$(printf '%064d' 0 | tr 0 c)
+  mkdir -p "$_t/rb-ok/conformance" "$_t/rb-none/conformance"
+  printf '# kit-release v9.9.9 %s\n%s  conformance/verify.sh\n%s  scripts/x.sh\n' "$_rbt_c" "$_rbt_x" "$_rbt_y" > "$_t/rb-ok/conformance/kit-release.sha256"
+  printf 'Public summary for the fixture.\n' > "$_t/rb-notes.md"
+  _rbt_o=$($_rbt_h < "$_t/rb-ok/conformance/kit-release.sha256"); _rbt_whole=${_rbt_o%% *}
+  sed 1d "$_t/rb-ok/conformance/kit-release.sha256" > "$_t/rb-body.txt"
+  _rbt_o=$($_rbt_h < "$_t/rb-body.txt"); _rbt_body=${_rbt_o%% *}
+  if [ -z "$_rbt_whole" ] || [ -z "$_rbt_body" ] || [ "$_rbt_whole" = "$_rbt_body" ]; then
+    echo "  FAIL PN    PN-SHA setup: the whole-file and body sha256 values must both exist and differ"; _fail=$((_fail+1))
+  fi
+  _rbt_run() {  # <function-source-or-empty> <export-tree> -> _rbt_rc, _rbt_out, _rbt_err
+    _rbt_rc=0
+    # shellcheck source=/dev/null  # the lifted release_body text, a scratch file the selftest just wrote (the PNM2 idiom)
+    if [ -n "$1" ]; then _rbt_out=$( . "$1"; release_body "$2" "$_t/rb-notes.md" 2>"$_t/rb.err" ) || _rbt_rc=$?
+    else _rbt_out=$( release_body "$2" "$_t/rb-notes.md" 2>"$_t/rb.err" ) || _rbt_rc=$?; fi
+    _rbt_err=$(cat "$_t/rb.err" 2>/dev/null || true)
+  }
+  _rbt_mut_ok() {  # <label> -> 0 when the mutant differs from the function text (else a FAIL line and 1)
+    if cmp -s "$_t/rb-fn.orig" "$_t/rb-fn.mut"; then echo "  FAIL PNM   $1: the mutant is identical to the original, so it proves nothing"; _fail=$((_fail+1)); return 1; fi
+    return 0
+  }
+  sed -n '/^release_body() {/,/^}/p' "$ROOT/scripts/publish-public.sh" > "$_t/rb-fn.orig"
+
+  # PN-SHA: both lines open the body, equal to the hash of the file and of its lines 2 onward, then the note follows.
+  _rbt_run '' "$_t/rb-ok"
+  _rbt_l1=$(printf '%s\n' "$_rbt_out" | sed -n 1p); _rbt_l2=$(printf '%s\n' "$_rbt_out" | sed -n 2p)
+  if [ "$_rbt_rc" -eq 0 ] && [ "$_rbt_l1" = "kit manifest sha256: $_rbt_whole" ] && [ "$_rbt_l2" = "kit manifest body sha256: $_rbt_body" ] \
+     && printf '%s\n' "$_rbt_out" | grep -qxF 'Public summary for the fixture.'; then
+    echo "  ok   PN    PN-SHA  the release body opens with the manifest's whole-file and body sha256, then the note"
+  else echo "  FAIL PN    PN-SHA: want both sha256 lines (rc 0) then the note, got rc $_rbt_rc"; _fail=$((_fail+1)); fi
+  # PN-NOMAN: an export with no manifest is refused, with a reason and no body.
+  _rbt_run '' "$_t/rb-none"
+  if [ "$_rbt_rc" -eq 1 ] && [ -z "$_rbt_out" ] && printf '%s\n' "$_rbt_err" | grep -qF 'kit-release.sha256'; then
+    echo "  ok   PN    PN-NOMAN  an export with no manifest -> rc 1, the reason printed, no body"
+  else echo "  FAIL PN    PN-NOMAN: want rc 1, a reason naming kit-release.sha256 and no body, got rc $_rbt_rc"; _fail=$((_fail+1)); fi
+  # M20: the whole-file line dropped -> the body has no `kit manifest sha256:` line.
+  grep -v '# PNL-M20$' "$_t/rb-fn.orig" > "$_t/rb-fn.mut" || true   # rc 1 on an empty function text: the guard below then names it, instead of the selftest aborting
+  if _rbt_mut_ok "PNL-M20"; then
+    _rbt_run "$_t/rb-fn.mut" "$_t/rb-ok"
+    if [ "$_rbt_rc" -eq 0 ] && ! printf '%s\n' "$_rbt_out" | grep -qF 'kit manifest sha256: '; then
+      echo "  ok   PNM   PNL-M20  with the whole-file line dropped the body lacks it (PN-SHA is load-bearing)"
+    else echo "  FAIL PNM   PNL-M20: the mutant still states the whole-file sha256 (or did not run, rc $_rbt_rc)"; _fail=$((_fail+1)); fi
+  fi
+  # M21: the two values swapped -> the whole-file slot no longer holds the whole-file sha256.
+  awk '/# PNL-M2[01]$/ { gsub("_rb_whole", "_rb_TMP"); gsub("_rb_body", "_rb_whole"); gsub("_rb_TMP", "_rb_body") } { print }' "$_t/rb-fn.orig" > "$_t/rb-fn.mut"
+  if _rbt_mut_ok "PNL-M21"; then
+    _rbt_run "$_t/rb-fn.mut" "$_t/rb-ok"
+    _rbt_l1=$(printf '%s\n' "$_rbt_out" | sed -n 1p)
+    case "$_rbt_rc:$_rbt_l1" in
+      0:"kit manifest sha256: $_rbt_whole") echo "  FAIL PNM   PNL-M21: the mutant still puts the whole-file sha256 in its slot"; _fail=$((_fail+1)) ;;
+      0:"kit manifest sha256: "*) echo "  ok   PNM   PNL-M21  with the two values swapped the whole-file slot is wrong (PN-SHA is load-bearing)" ;;
+      *) echo "  FAIL PNM   PNL-M21: the mutant did not run to a swapped line (rc $_rbt_rc)"; _fail=$((_fail+1)) ;;
+    esac
+  fi
+  # M22: the refusal replaced by `none` and carry on -> an export with no manifest is no longer refused.
+  RB_REPL='    echo "kit manifest sha256: none"; return 0' awk '/# PNL-M22$/ { print ENVIRON["RB_REPL"]; next } { print }' "$_t/rb-fn.orig" > "$_t/rb-fn.mut"
+  if _rbt_mut_ok "PNL-M22"; then
+    _rbt_run "$_t/rb-fn.mut" "$_t/rb-none"
+    if [ "$_rbt_rc" -eq 0 ] && printf '%s\n' "$_rbt_out" | grep -qF 'none'; then
+      echo "  ok   PNM   PNL-M22  with the refusal turned into 'none' an export with no manifest goes on (PN-NOMAN is load-bearing)"
+    else echo "  FAIL PNM   PNL-M22: the mutant still refuses or did not run (rc $_rbt_rc)"; _fail=$((_fail+1)); fi
+  fi
+
   # PNST: the selftest fails CLOSED. A scratch copy whose selftest aborts before its first section (the line
   # ending `# PNST-DIE` deleted, so the next line reads an unbound variable under set -u) must exit NON-zero and
   # never print "all passed"; this is the old fail-open (an abort exited 0). PNM6 deletes the sentinel clause
@@ -1530,6 +1634,11 @@ NOTE_REFS=$(public_note_refs "$ROOT/CHANGELOG.md" "$VERSION" 2>"$NOTE_DIR/refs.e
 gitleaks detect --source "$NOTE_DIR" --no-git --redact --exit-code 1 >/dev/null 2>&1 \
   || die "ABORT — gitleaks found a secret in the release note for $VERSION. Nothing published."
 say "      release note: scanned clean"
+# SWAS-1050 S3: the Release body opens with the manifest's two sha256 values, from THE EXPORT generated above (never the dev
+# tree). An export with no manifest is refused here, before the mirror, the tag or any push, so a release is never silent.
+release_body "$TREE" "$NOTE_DIR/release-notes.md" > "$NOTE_DIR/release-body.md" || die "ABORT — the release body could not state the manifest sha256 values. Nothing published."
+say "      release body: manifest sha256 values stated:"
+head -n 2 "$NOTE_DIR/release-body.md" | sed 's/^/publish-public:         /'
 
 # --- 3. MIRROR — full sync incl. deletes, so the public tree == the export exactly ---------------
 say "[3/5] mirror — full sync into the public repo (adds, updates, DELETES)"

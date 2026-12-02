@@ -2,12 +2,17 @@
 # Kit-authored and shipped. Lines are `<row><TAB><path or glob>`; a glob's `*` is any run of characters, `/` included, and a path
 # holds only letters, digits and `. _ / * + -`. Three more forms: `@all<TAB><path>` (an edit to that file runs every row);
 # `<row><TAB>!<path>` (one exact path left out of that row's inputs, agent-autonomy's alone); a `#` line is a comment.
+# Three more forms: `<row><TAB>@hermetic<TAB><record>` (the record grades the row HERMETIC and cites its proof run; that the run was green is conduct, not enforced), `<row><TAB>@scheduled<TAB><record>`
+# (SWAS-1152: the record grades the row HEAD-SEEDED or LIVE-TREE and gives the reason it is scheduled; the row is N-A on an accepted pull request or push when its mapped files match the release manifest, and runs
+# on the schedule, the first push and a hand run: deferred, not proven) and `<row><TAB>?<path>` (an exact path that must be ABSENT for the row to be skipped; if it is present the row runs).
 # The exporter writes conformance/kit-release.sha256 from these lines: the sha256 of every shipped file one of them matches.
-# Nothing skips a row because of this file yet: that needs an `@hermetic` line, which a later PR adds per row after its plant cell.
+# A row is skipped only through an `@hermetic` line (SWAS-1050 S4b: fifteen rows, each graded HERMETIC in the record with its proof run linked), and deferred only through an `@scheduled` line on a row the census's closed list names (SWAS-1152: two rows); either one needs the row's input lines. A row with no lines here is on the census ledger in verify.sh and is never skipped or deferred through this file (it runs on any run the manifest branch decides). (Under --kit-selftests-by-manifest an app-only change that names no path here still skips every row by the on-change rule.)
 # KEPT CURRENT by the census in `verify.sh --selftest`: every row here is a registry row; every --kitselftest row has lines or is on
 # that census's ledger (with its reason); a row's own script is one of its inputs; every glob matches a file the default export ships;
 # agent-autonomy's lines equal aa_input_list on the tracked files; no line reaches profiles/ (the manifest is profile-independent);
-# scripts/ lines are exact paths (incept adds files there). It cannot see a row that starts reading a file listed nowhere (SWAS-1014).
+# scripts/ lines are exact paths (incept adds files there); a row with input lines carries exactly one marker line, `@hermetic` or `@scheduled`; an `@hermetic` line's record lists
+# the row HERMETIC with a plant cell and a run link; a row the record grades otherwise has no lines unless it is `@scheduled` on a census-listed row; no `?` path is in the default export's manifest scope; a `?` line is only on
+# a row with `@hermetic`. It cannot see a row that starts reading a file listed nowhere (SWAS-1014).
 #
 # Edits to these files run every row, so a PR cannot drop a line here, or edit the files that decide the skip, unseen.
 @all	conformance/verify.sh
@@ -16,6 +21,10 @@
 @all	conformance/union-lib.sh
 @all	conformance/backlog-lib.sh
 @all	conformance/obligation-lib.sh
+@all	conformance/wf-helpers.sh
+@all	conformance/surface-lib.sh
+@all	conformance/version-helpers.sh
+@all	scripts/gh-tls.sh
 #
 # agent-autonomy: exactly aa_input_list (conformance/agent-autonomy.sh): every file under .claude/, every .kit/*.conf but six that
 # are export-ignored (incept stamps two of them, so they must not read as inputs), every adapters/*/adapter.json, and eight scripts.
@@ -36,36 +45,82 @@ agent-autonomy	conformance/branch-protection.sh
 agent-autonomy	conformance/union-lib.sh
 agent-autonomy	conformance/backlog-lib.sh
 agent-autonomy	conformance/verify.sh
+agent-autonomy	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 #
 # The rows whose selftest the inventory (docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md) read in full and found to read
 # only these kit files and its own temp fixtures. Every shared library a row sources is an @all line above.
-harness-adapter-selftest	conformance/harness-adapter.sh
 dep-scan-visibility-selftest	conformance/dep-scan-visibility.sh
+dep-scan-visibility-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 license-check(selftest)	scripts/license-check.sh
 license-check(selftest)	scripts/fixtures/sbom/sample-cyclonedx.json
+license-check(selftest)	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 ci-classify	conformance/ci-classify-changes.sh
+ci-classify	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 adopter-export-claims-selftest	conformance/adopter-export-claims.sh
+adopter-export-claims-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 a11y-obligation-selftest	conformance/a11y-obligation.sh
 a11y-obligation-selftest	conformance/obligation-lib.sh
 a11y-obligation-selftest	templates/A11Y-SIGNOFF-TEMPLATE.md
+a11y-obligation-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 non-vacuity	conformance/non-vacuity.sh
 non-vacuity	conformance/*.sh
 non-vacuity	conformance/nv-coverage.tsv
+non-vacuity	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 release-tag-selftest	scripts/release-tag.sh
 release-tag-selftest	scripts/gh-tls.sh
 release-tag-selftest	conformance/ci-gates.sh
 release-tag-selftest	conformance/version-tag-coherent.sh
 release-tag-selftest	conformance/meta-control-fresh.sh
+release-tag-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 runaway-killswitch	conformance/runaway-killswitch-wired.sh
 runaway-killswitch	scripts/runaway-guard.sh
 runaway-killswitch	scripts/orchestrator-run.sh
 runaway-killswitch	.kit/budget.conf
+runaway-killswitch	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 promotion-actuate-run	conformance/promotion-actuate-wired.sh
 promotion-actuate-run	scripts/promotion-verify.sh
 promotion-actuate-run	.claude/hooks/guard-core.sh
+promotion-actuate-run	?conformance/promotion-verify.sh
+promotion-actuate-run	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
+#
+# harness-adapter-selftest, promotion-verify and ci-gates-selftest carry no lines (SWAS-1050 S4b): none printed a green PLANT-PROOF on the
+# gating run 46326557900 (promotion-verify read DIFFER), so each is on the census ledger in conformance/verify.sh and is never skipped through this file (it runs on any run the manifest branch decides).
 go-toolchain-coherent-selftest	conformance/go-toolchain-coherent.sh
+go-toolchain-coherent-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 script-disclosure	conformance/script-disclosure.sh
 script-disclosure	conformance/fixtures/script-disclosure/*
+script-disclosure	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 shell-parse-lint	conformance/shell-parse-lint.sh
+shell-parse-lint	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 owner-step-markers-selftest	conformance/owner-step-markers.sh
+owner-step-markers-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
 security-channel-live-selftest	conformance/security-channel-live.sh
+security-channel-live-selftest	@hermetic	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
+#
+# DEFERRED, NOT PROVEN (SWAS-1152, D-241129-1): the two rows below are HEAD-SEEDED (each clones the adopter's HEAD), so no manifest proves them. They are deferred to the scheduled run: N-A on an
+# accepted pull request or push while the files listed here match the release manifest, and run on the schedule, the first push, a hand run and any unknown. The lines below are the kit files
+# read from the regions the inventory read (the head :1-70 and the entry and selftest start :2598-2641, :3805-3939 source no library and resolve no kit file from the script's own directory); the unread ranges (inventory rows) and a profile file prepush-lane reads (profiles/typescript-node/ci.yml, which no map line can name: E8) are not covered.
+# prepush-lane: its own script, the twin table and the kit inputs the registry and the inventory name (verify.sh registry comment, inventory row prepush-lane :6431-6446, :6657).
+prepush-lane	conformance/prepush-lane.sh
+prepush-lane	conformance/prepush-twins.tsv
+prepush-lane	conformance/tracker-contract.sh
+prepush-lane	conformance/shellcheck.sh
+prepush-lane	conformance/ci-classify-changes.sh
+prepush-lane	scripts/tracker-cred.sh
+prepush-lane	scripts/tracker-conf.sh
+prepush-lane	@scheduled	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md
+# inception-done-surface: its own script. Its sourced libraries (scripts/fail-annotate.sh :39-41, conformance/backlog-lib.sh :48, wf-helpers.sh :51, surface-lib.sh :54, scripts/gh-tls.sh :72-74, version-helpers.sh :2058) are the @all lines above (version-helpers.sh was read only by the retired cell ab4, SWAS-1019, but stays listed as the safe direction).
+# The kit files it resolves or runs, from the regions read (the inventory's, plus :330-1000 and :1960-2150, read at the SWAS-1152 review; the residual text below and in D-241129-1 and T27 cites the inventory's ranges, the graded record): ci-gates.sh (:60, :782), decision-integrity.sh (:63, :356, :833), waivers-valid.sh (:69, :678), branch-protection.sh (:628, :657),
+# the adapter's guard check (conformance/guard-wired.sh, named by adapters/*/adapter.json: :536-540, :584), hooks/pre-push (:458, :492) and scripts/incept.sh (read only by the retired cell ab4, SWAS-1019; the :125 map line stays as the safe direction).
+# Not covered (residual): what guard-wired.sh and branch-protection.sh read in turn; templates/PROJECT-CLAUDE-TEMPLATE.md (:1990, :2044), START-HERE.md and DEVELOPMENT-PROCESS.md, which incept edits in place (scripts/incept.sh:1133, :1131, :1113-1115; erratum E34 keeps the template off the map, and a mapped copy would differ from the manifest on every incepted tree);
+# templates/RUNBOOK-TEMPLATE.md (read by cell s2e; not mapped in this slice, and mapping it is a narrowing left for the inception-done-surface follow-up, design section 10); VERSION (an adopter's own; it was read only by the retired cell ab4, SWAS-1019, so no cell reads it now); and the unread ranges.
+inception-done-surface	conformance/inception-done.sh
+inception-done-surface	conformance/ci-gates.sh
+inception-done-surface	conformance/decision-integrity.sh
+inception-done-surface	conformance/waivers-valid.sh
+inception-done-surface	conformance/branch-protection.sh
+inception-done-surface	conformance/guard-wired.sh
+inception-done-surface	adapters/*/adapter.json
+inception-done-surface	hooks/pre-push
+inception-done-surface	scripts/incept.sh
+inception-done-surface	@scheduled	docs/reviews/2026-11-23-selftest-hermetic-inventory-1008.md

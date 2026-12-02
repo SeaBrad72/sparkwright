@@ -76,8 +76,10 @@ Declare the 8 ids however the platform names units of work (job, stage, step, ta
 | `scripts/agent-trace.sh` | `gh pr view --json number,url,reviews,state` to trace a PR's review record | Adopter-owned: re-derive from the platform's MR/PR review API. |
 | `scripts/branch-protection-apply.sh` | `gh api` (read + apply) and `gh repo view` against branch protection | Adopter-owned: apply the equivalent protected-branch/MR-approval rule on your platform. |
 | `scripts/preflight.sh` | `gh repo view` and `gh auth status` to check repo class + auth | Adopter-owned: skips this leg off GitHub rather than fabricating a result. |
-| `scripts/promotion-verify.sh` | `gh api` / `gh pr view` for the review-and-actuate flow, `gh pr merge` by default on `actuate` | Adopter-owned: swap the merge command via `--merge-cmd`; the read legs are GitHub-only. |
+| `scripts/promotion-verify.sh` | `gh api` / `gh pr view` for the review-and-actuate flow, `gh pr merge` by default on `actuate` | Adopter-owned: swap the merge command via `--merge-cmd`; the command must carry `--match-head-commit <approved-sha>` (a wrapper can map it to your forge's own head pin), pass the shape check (no parenthesis), and name no other repo (`--repo…`, a single-dash flag with `R`), no `--auto…` and no `NAME=value`; for a `gh pr merge`, nothing before `gh` and the PR number right after `merge`, and, for a `gh` command, only `gh pr merge` (gh, pr, merge as the first three words). The read legs are GitHub-only. |
 | `scripts/release-tag.sh` | `gh run list` / `gh run view` to confirm CI status before tagging | Adopter-owned: re-derive from the platform's own pipeline-status API. |
+
+An agent cannot pass `--merge-cmd`: the guard refuses it (escape card R41 merge-route). On a forge that needs a custom merge command, a person runs `land` (or `actuate`) with it.
 
 This is the same honesty discipline as the three-state conformance model (`conformance/verify.sh`): **green ≠ verified** — an unverifiable control reports UNVERIFIED, never a silent pass. Porting these 10 scripts to GitLab/ADO APIs is deliberately out of scope (adopter-owned, named here) rather than faked.
 

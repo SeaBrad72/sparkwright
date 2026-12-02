@@ -52,9 +52,14 @@ _s6_admin_reason() {
 # alternative (the template file) so the pointer does not contradict the reason's own advice; `truncation` (the Write tool
 # creates or replaces a file) and `push-main` (push a feature branch and open a PR) do the same for the two matrix reasons
 # whose old text already named a sanctioned alternative that no escape-card row carries.
-_GUARD_STOP_FAMILIES=' human-gated hooks-path mcp adapter unresolvable-path kit-base-replace clone-object-links secret-read secret-write truncation push-main '
+_GUARD_STOP_FAMILIES=' human-gated hooks-path mcp adapter unresolvable-path kit-base-replace clone-object-links secret-read secret-write truncation push-main session-store '
 # The 278a dev-clone note (R29) starts empty at load, so an inherited environment value can never suppress the R30 pointer.
 _CP8B_G_NOTE=''
+# SWAS-1087 (docs/architecture/2026-11-27-preflight-tilde-refusal-1087-design.md section 2): two more per-walk facts for the H10 advice text, empty at load for the same reason
+# (an inherited environment value must never seed them). `_CP8B_CD_LOST` is the first `cd` segment, as typed, that this walk could not follow; `_CP8B_H10_SEG` is the segment a
+# target-arm trigger (pathhit, token, composed) refused, so H10 speaks only for that arm's own refusal.
+_CP8B_CD_LOST=''
+_CP8B_H10_SEG=''
 _guard_stop_pointer() {
   case "$_GUARD_STOP_FAMILIES" in
     *" ${1:-} "*) : ;;
@@ -74,6 +79,15 @@ _guard_stop_pointer() {
   esac
 }
 
+
+# SWAS-1175 (design section 2.3) - the session-store refusal. `_ss_refuse <matched>` prints the reason and the generic stop pointer (the family
+# is on the no-retry list above) and returns 1, so a caller may write `_ss_refuse "$m"; return 1`. <matched> is sanitised as `_h3a_match_clause` does:
+# control bytes removed, every non-ASCII byte shown as `?`, at most 80 bytes, under LC_ALL=C. It runs only on the deny path.
+_ss_refuse() {
+  _ss_rf_m=$(printf '%s' "${1-}" | LC_ALL=C tr -d '\000-\037\177' | LC_ALL=C tr -c '\040-\176' '?' | LC_ALL=C cut -c1-80)
+  printf '13: reading the harness session store (%s) is never an agent act: it holds session transcripts and tool results; memory is read with the Read tool in the memory directory - refused fail-closed, human-gated (trigger=session-store).%s' "$_ss_rf_m" "$(_guard_stop_pointer session-store)"
+  return 1
+}
 
 # control-plane paths an agent must never silently modify (guard integrity + gates).
 # scanner-config allowlists/ignores — an edit here can silently narrow a required gate (KW10):
@@ -703,6 +717,2441 @@ _is_secret_path() {
   return 1
 }
 
+# =============================================================================================
+# SWAS-1175 - the session-store predicate helpers (design 2026-11-29-session-store-read-guard-1175, errata 1-5). NOTHING here is wired:
+# guard_check_read, guard.sh and guard_check_command call these in later tasks. Conventions:
+#   * every helper is fork-free except where its comment says so, and none uses `eval`, `sh -c`, IFS or `set -f` (a segment split is a
+#     parameter-expansion loop, so a `*` or `$(...)` segment is only ever text; see the 1175-NOTE on _ss_collapse);
+#   * a string result goes to the global `_ss_r` (a `$(...)` would fork); a predicate returns 0 = hit/yes, 1 = no, except _ss_cap
+#     (0 = within the cap) and _ss_prescan (0 = clean);
+#   * a helper that needs LC_ALL=C saves it with the `${LC_ALL+x}` form and restores it, so an unset LC_ALL is restored as unset (B6);
+#   * every variable is `_ss_<fn>_...`, so a helper never collides with another function's names. A caller caps its inputs (_ss_cap) first.
+# =============================================================================================
+
+# _SS_SCAN_T: the memory-root pre-scan's own budget in seconds. Worst case is two guard_check_read calls per Grep, each with the R34 find
+# (KIT_HL_FIND_BUDGET, 10 s) plus one pre-scan: 2 x (10 + 5) = 30 s = _CP8B_HOOK_T / 2 (D-241128-5). _SS_SCAN_OK is the sentinel line.
+_SS_SCAN_T=5
+_SS_SCAN_OK='ss-prescan-clean'
+# The anchors start empty at load (an inherited value must never seed them); _ss_anchors sets them per call.
+_ss_anc_h=''
+_ss_anc_c=''
+
+# _ss_cap "<path>": F1 / G1 step 1. rc 0 = within the cap, rc 1 = over (more than 1024 bytes, or more than 256 separators); _ss_r then names the length.
+# The byte count is taken under LC_ALL=C (restored, unset state included, right after). 1175-NOTE: "segments" is counted as "/" separators.
+_ss_cap() {
+  _ss_cap_lset=${LC_ALL+x}; _ss_cap_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_cap_n=${#1}
+  if [ -n "$_ss_cap_lset" ]; then LC_ALL=$_ss_cap_lval; else unset LC_ALL; fi
+  _ss_cap_s=0
+  if [ "$_ss_cap_n" -le 1024 ]; then
+    _ss_cap_t=$1
+    while :; do
+      case $_ss_cap_t in
+        */*) _ss_cap_t=${_ss_cap_t#*/}; _ss_cap_s=$((_ss_cap_s + 1)) ;;
+        *) break ;;
+      esac
+    done
+  fi
+  if [ "$_ss_cap_n" -gt 1024 ] || [ "$_ss_cap_s" -gt 256 ]; then   # 1175-MT2
+    _ss_r="over-long path ($_ss_cap_n bytes)"
+    return 1
+  fi
+  _ss_r=''
+  return 0
+}
+
+# _ss_strip "<path>": E1 / F6. Every trailing "/" removed in one expansion; "/" (or a run of slashes) strips to "/", never to empty. Result in _ss_r.
+_ss_strip() {
+  _ss_st_t=${1##*[!/]}
+  _ss_st_p=${1%"$_ss_st_t"}   # 1175-MH1a
+  case $_ss_st_p in
+    '')
+      case $1 in
+        /*) _ss_st_p=/ ;;
+      esac ;;
+  esac
+  _ss_r=$_ss_st_p
+}
+
+# _ss_collapse "<path>": E1 form 2 / G4. One left-to-right pass: empty and "." segments dropped, "seg/.." removed with ${acc%/*}; a leading ".."
+# of an absolute path is dropped (the kernel does the same), of a relative path kept. Result in _ss_r. Add-only: the result is one more form to judge.
+# 1175-NOTE: the plan says "IFS=/ split under set -f". This build splits with ${rest%%/*} / ${rest#*/} instead: an IFS assignment would trip the
+# repository's semgrep ifs-tampering rule and need a suppression marker, and a parameter-expansion split has no glob expansion to guard against, so
+# there is no `set -f` line. The plan's mutant MR6a ("set -f dropped in the collapse") therefore has no line to address; MR6b's eval stack is aimed at
+# the push line below.
+_ss_collapse() {
+  _ss_cl_rest=$1; _ss_cl_acc=''; _ss_cl_abs=0
+  case $_ss_cl_rest in
+    /*) _ss_cl_abs=1 ;;
+  esac
+  while [ -n "$_ss_cl_rest" ]; do
+    case $_ss_cl_rest in
+      */*) _ss_cl_seg=${_ss_cl_rest%%/*}; _ss_cl_rest=${_ss_cl_rest#*/} ;;
+      *) _ss_cl_seg=$_ss_cl_rest; _ss_cl_rest='' ;;
+    esac
+    case $_ss_cl_seg in
+      ''|.) : ;;
+      ..)
+        case $_ss_cl_acc in
+          '') [ "$_ss_cl_abs" = 1 ] || _ss_cl_acc='..' ;;
+          ..|*/..) _ss_cl_acc=$_ss_cl_acc/.. ;;
+          */*) _ss_cl_acc=${_ss_cl_acc%/*} ;;
+          *) _ss_cl_acc='' ;;
+        esac ;;
+      *) if [ -n "$_ss_cl_acc" ]; then _ss_cl_acc=$_ss_cl_acc/$_ss_cl_seg; else _ss_cl_acc=$_ss_cl_seg; fi ;;   # 1175-MR6b
+    esac
+  done
+  if [ "$_ss_cl_abs" = 1 ]; then _ss_r=/$_ss_cl_acc; else _ss_r=$_ss_cl_acc; fi
+}
+
+# _ss_home_expand "<path>": design 2.2 item 1. A leading "~", "$HOME" or "${HOME}" (alone, or followed by "/") is replaced from the guard's own HOME;
+# nothing is expanded when HOME is unset or not absolute. rc 0 = expanded, rc 1 = not; _ss_r holds the (possibly unchanged) path either way.
+# It feeds only the new predicate (E2): the existing arms keep reading the original value.
+_ss_home_expand() {
+  _ss_r=$1
+  case ${HOME-} in
+    /*) : ;;
+    *) return 1 ;;   # 1175-MG8
+  esac
+  _ss_he_h=${HOME%/}
+  _ss_he_a='~/'; _ss_he_b="\$HOME/"; _ss_he_c="\${HOME}/"
+  case $1 in
+    '~'|"\$HOME"|"\${HOME}") _ss_r=${_ss_he_h:-/}; return 0 ;;
+    "$_ss_he_a"*) _ss_r=$_ss_he_h/${1#"$_ss_he_a"}; return 0 ;;
+    "$_ss_he_b"*) _ss_r=$_ss_he_h/${1#"$_ss_he_b"}; return 0 ;;
+    "$_ss_he_c"*) _ss_r=$_ss_he_h/${1#"$_ss_he_c"}; return 0 ;;   # 1175-MV5
+  esac
+  return 1
+}
+
+# _ss_s3_value: design 2.1 S3 (Q3 a). The normalised $CLAUDE_CONFIG_DIR, in the pinned order: the RAW value must be absolute, trailing "/" stripped,
+# then ONE test that the stripped value is non-empty. Never resolved. rc 0 = usable (value in _ss_r), rc 1 = not (unset, relative, or "/" alone).
+_ss_s3_value() {
+  _ss_r=''
+  case ${CLAUDE_CONFIG_DIR-} in
+    /*) : ;;
+    *) return 1 ;;   # 1175-MC4
+  esac
+  _ss_s3_t=${CLAUDE_CONFIG_DIR##*[!/]}
+  _ss_s3_v=${CLAUDE_CONFIG_DIR%"$_ss_s3_t"}   # 1175-MC1b
+  [ -n "$_ss_s3_v" ] || return 1   # 1175-MC2
+  _ss_r=$_ss_s3_v
+  return 0
+}
+
+# _ss_store_hit "<path>": design 2.1 S1 and S3, a byte-literal arm and a case-folded arm each (bracket-class patterns, no fork), run on ONE form of
+# the path. rc 0 = hit; _ss_h1 / _ss_h3 say which predicate hit (a keep under one never clears a hit under the other, E3); _ss_r = the path (for _ss_refuse).
+# S1 is the FIRST ".claude/projects" segment, followed by anything (the store root itself included); E3's "no earlier .claude/projects/ segment" is
+# enforced in the memory shapes below. The S3 folded arm forks `tr` twice, only when the path or the value holds an upper-case letter and S3 is active.
+_ss_store_hit() {
+  _ss_sh_p=$1; _ss_h1=0; _ss_h3=0; _ss_r=''
+  case $_ss_sh_p in
+    .claude/projects|.claude/projects/*|*/.claude/projects|*/.claude/projects/*) _ss_h1=1 ;;   # 1175-SHB
+  esac
+  case $_ss_sh_p in
+    .[Cc][Ll][Aa][Uu][Dd][Ee]/[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]|.[Cc][Ll][Aa][Uu][Dd][Ee]/[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]/*|*/.[Cc][Ll][Aa][Uu][Dd][Ee]/[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]|*/.[Cc][Ll][Aa][Uu][Dd][Ee]/[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]/*) _ss_h1=1 ;;   # 1175-MR1f
+  esac
+  if _ss_s3_value; then   # 1175-MC1a
+    _ss_sh_b=$_ss_r
+    case $_ss_sh_p in
+      "$_ss_sh_b/projects"|"$_ss_sh_b/projects/"*) _ss_h3=1 ;;
+    esac
+    if [ "$_ss_h3" = 0 ]; then
+      case $_ss_sh_p$_ss_sh_b in
+        *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*)
+          _ss_sh_fp=$(printf '%s' "$_ss_sh_p" | LC_ALL=C tr 'A-Z' 'a-z')
+          _ss_sh_fb=$(printf '%s' "$_ss_sh_b" | LC_ALL=C tr 'A-Z' 'a-z')
+          if [ -n "$_ss_sh_p" ] && { [ -z "$_ss_sh_fp" ] || [ -z "$_ss_sh_fb" ]; }; then _ss_h3=1; fi   # a failed fold refuses (fail-closed)
+          case $_ss_sh_fp in
+            "$_ss_sh_fb/projects"|"$_ss_sh_fb/projects/"*) _ss_h3=1 ;;
+          esac ;;
+      esac
+    fi
+  fi
+  _ss_r=''
+  if [ "$_ss_h1" = 1 ] || [ "$_ss_h3" = 1 ]; then _ss_r=$_ss_sh_p; return 0; fi
+  return 1
+}
+
+# _ss_joined_hit "<root>" "<glob>": design 2.2 (the whole joined glob). rc 0 = hit: the joined text "<root>/<glob>" holds a segment folding to
+# ".claude" and, at ANY later depth, one folding to "projects". A plain "projects" with no ".claude" before it is not a hit. _ss_r = the joined text.
+# Both inputs are capped by the caller (at most about 2,050 bytes joined).
+_ss_joined_hit() {
+  _ss_jh_rest=$1/$2; _ss_jh_c=0; _ss_r=''
+  while [ -n "$_ss_jh_rest" ]; do
+    case $_ss_jh_rest in
+      */*) _ss_jh_seg=${_ss_jh_rest%%/*}; _ss_jh_rest=${_ss_jh_rest#*/} ;;
+      *) _ss_jh_seg=$_ss_jh_rest; _ss_jh_rest='' ;;
+    esac
+    if [ "$_ss_jh_c" = 1 ]; then   # 1175-MG6a
+      case $_ss_jh_seg in
+        [Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]) _ss_r=$1/$2; return 0 ;;
+      esac
+    fi
+    case $_ss_jh_seg in
+      [.][Cc][Ll][Aa][Uu][Dd][Ee]) _ss_jh_c=1 ;;
+    esac
+  done
+  return 1
+}
+
+# _ss_nonascii_beside "<path>": E5 / B6. rc 0 = hit: a segment holding a byte outside printable ASCII sits NEXT TO (before or after) a segment folding
+# to ".claude". Run under LC_ALL=C (saved and restored, unset state included). _ss_r = the path.
+# 1175-NOTE: "outside printable ASCII" is a superset of E5's "0x80 or above": a control byte (or DEL) beside ".claude" refuses too (fail-closed).
+_ss_nonascii_beside() {
+  _ss_na_lset=${LC_ALL+x}; _ss_na_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_na_rest=$1; _ss_na_pc=0; _ss_na_pb=0; _ss_na_rc=1
+  while [ -n "$_ss_na_rest" ]; do
+    case $_ss_na_rest in
+      */*) _ss_na_seg=${_ss_na_rest%%/*}; _ss_na_rest=${_ss_na_rest#*/} ;;
+      *) _ss_na_seg=$_ss_na_rest; _ss_na_rest='' ;;
+    esac
+    _ss_na_c=0; _ss_na_b=0
+    case $_ss_na_seg in
+      [.][Cc][Ll][Aa][Uu][Dd][Ee]) _ss_na_c=1 ;;
+    esac
+    case $_ss_na_seg in
+      *[![:print:]]*) _ss_na_b=1 ;;
+    esac
+    if [ "$_ss_na_c$_ss_na_pb" = 11 ] || [ "$_ss_na_b$_ss_na_pc" = 11 ]; then _ss_na_rc=0; break; fi   # 1175-MA5
+    _ss_na_pc=$_ss_na_c; _ss_na_pb=$_ss_na_b
+  done
+  if [ -n "$_ss_na_lset" ]; then LC_ALL=$_ss_na_lval; else unset LC_ALL; fi
+  _ss_r=''
+  if [ "$_ss_na_rc" = 0 ]; then _ss_r=$1; fi
+  return "$_ss_na_rc"
+}
+
+# _ss_rem_after "<path>" <s1|s3>: the part of an ABSOLUTE literal path after the store root's "projects/" (S1: after the FIRST "/.claude/projects/";
+# S3: after "<normalised CLAUDE_CONFIG_DIR>/projects/"), in _ss_r. rc 1 when the path is relative, does not match, or the predicate is unknown.
+# Byte-literal, never folded (never fold an allow matcher). Shared by the two memory shapes; it is an internal helper, not a predicate.
+_ss_rem_after() {
+  _ss_ra_p=$1; _ss_r=''
+  case $_ss_ra_p in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  case ${2-} in
+    s1)
+      case $_ss_ra_p in
+        */.claude/projects/*) : ;;
+        *) return 1 ;;
+      esac
+      _ss_r=${_ss_ra_p#*/.claude/projects/} ;;
+    s3)
+      _ss_s3_value || return 1
+      _ss_ra_b=$_ss_r/projects/
+      case $_ss_ra_p in
+        "$_ss_ra_b"*) : ;;
+        *) return 1 ;;
+      esac
+      _ss_r=${_ss_ra_p#"$_ss_ra_b"} ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# _ss_memory_shape "<literal>" <s1|s3>: E3 test 1, per predicate (B8). rc 0 = the byte-literal path is "<store>/projects/<seg>/memory/<name>": <seg> and
+# <name> each exactly one non-empty segment, not "." or "..", with no glob character (* ? [ { !). Shape only: the resolve tests (2, 3), the link
+# count and the fall-through to today's checks are the caller's.
+_ss_memory_shape() {
+  _ss_rem_after "$1" "${2-}" || return 1
+  _ss_ms_rem=$_ss_r
+  case $_ss_ms_rem in
+    */*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_ms_seg=${_ss_ms_rem%%/*}
+  _ss_ms_rest=${_ss_ms_rem#*/}
+  case $_ss_ms_rest in
+    memory/*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_ms_name=${_ss_ms_rest#memory/}
+  case $_ss_ms_seg in
+    ''|.|..) return 1 ;;   # 1175-ML1
+  esac
+  case $_ss_ms_seg in
+    *\**|*\?*|*\[*|*\{*|*\!*) return 1 ;;
+  esac
+  case $_ss_ms_name in
+    ''|*/*) return 1 ;;
+  esac
+  case $_ss_ms_name in
+    .|..) return 1 ;;   # 1175-MR3
+  esac
+  case $_ss_ms_name in
+    *\**|*\?*|*\[*|*\{*|*\!*) return 1 ;;
+  esac
+  return 0
+}
+
+# _ss_memroot_shape "<root>" <s1|s3> ["<remainder>"]: the memory-root keep's shape, per predicate (E3, B8). rc 0 = the root (trailing "/" stripped) is exactly
+# "<store>/projects/<seg>/memory" with <seg> as above, and the optional Grep glob / Glob pattern remainder holds no "/" and no ".." (substring).
+_ss_memroot_shape() {
+  _ss_strip "$1"
+  _ss_rem_after "$_ss_r" "${2-}" || return 1
+  _ss_mr_rem=$_ss_r
+  case $_ss_mr_rem in
+    */*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_mr_seg=${_ss_mr_rem%%/*}
+  [ "${_ss_mr_rem#*/}" = memory ] || return 1
+  case $_ss_mr_seg in
+    ''|.|..) return 1 ;;
+  esac
+  case $_ss_mr_seg in
+    *\**|*\?*|*\[*|*\{*|*\!*) return 1 ;;
+  esac
+  case ${3-} in
+    */*|*..*) return 1 ;;
+  esac
+  return 0
+}
+
+# _ss_anchors: E5. Once per guard_check_read call (the caller calls it once and then _ss_anchor_walk per form): sets _ss_anc_h to "$HOME/.claude/projects"
+# and _ss_anc_c to "<normalised CLAUDE_CONFIG_DIR>/projects", each ONLY if it exists (else empty). rc 0 = at least one anchor exists. Textual paths
+# only: the walk below compares by identity (-ef), so no resolve is needed here.
+_ss_anchors() {
+  _ss_anc_h=''; _ss_anc_c=''
+  case ${HOME-} in
+    /*)
+      _ss_an_h=${HOME%/}
+      if [ -e "$_ss_an_h/.claude/projects" ]; then _ss_anc_h=$_ss_an_h/.claude/projects; fi ;;
+  esac
+  if _ss_s3_value; then
+    if [ -e "$_ss_r/projects" ]; then _ss_anc_c=$_ss_r/projects; fi
+  fi
+  [ -n "$_ss_anc_h" ] || [ -n "$_ss_anc_c" ]
+}
+
+# _ss_anchor_walk "<form>": F4, G2, B7. Needs _ss_anchors run first. rc 0 = a hit, with _ss_aw_kind (under | ancestor | bound), _ss_aw_anchor (the
+# anchor that hit; the caller's F3 equality uses it) and _ss_r = the form. Two identity (-ef) walks, so case and the U+017F spelling cannot slip past:
+#   under:    every textual prefix of the form, cut with ${a%/*}, at most 257 prefixes (a form under F1's cap has at most 257); a prefix -ef an anchor
+#             means the form lies at or under it. 1175-NOTE: the plan says "at most 256 tests"; with two anchors that could stop short of the shallow
+#             prefix where an anchor sits, so the bound is on prefixes, and running out of bound is itself a hit (fail-closed).
+#   ancestor: the anchor's own ancestors (and "/"), cut with ${b%/*}, each tested -ef against the form (the form is an ancestor of an anchor).
+_ss_anchor_walk() {
+  _ss_aw_kind=''; _ss_aw_anchor=''; _ss_r=''
+  [ -n "$1" ] || return 1
+  _ss_aw_a=$1; _ss_aw_n=0
+  while [ -n "$_ss_aw_a" ]; do
+    if [ "$_ss_aw_n" -ge 257 ]; then _ss_aw_kind=bound; _ss_r=$1; return 0; fi
+    _ss_aw_n=$((_ss_aw_n + 1))
+    for _ss_aw_anc in "$_ss_anc_h" "$_ss_anc_c"; do
+      [ -n "$_ss_aw_anc" ] || continue
+      if [ "$_ss_aw_a" -ef "$_ss_aw_anc" ]; then   # 1175-MA3
+        _ss_aw_kind=under; _ss_aw_anchor=$_ss_aw_anc; _ss_r=$1; return 0
+      fi
+    done
+    case $_ss_aw_a in
+      */*) _ss_aw_a=${_ss_aw_a%/*} ;;
+      *) break ;;
+    esac
+  done
+  for _ss_aw_anc in "$_ss_anc_h" "$_ss_anc_c"; do   # 1175-MA2
+    [ -n "$_ss_aw_anc" ] || continue
+    _ss_aw_b=$_ss_aw_anc; _ss_aw_k=0
+    while [ "$_ss_aw_k" -lt 257 ]; do
+      _ss_aw_k=$((_ss_aw_k + 1))
+      if [ "$1" -ef "${_ss_aw_b:-/}" ]; then   # 1175-MA8
+        _ss_aw_kind=ancestor; _ss_aw_anchor=$_ss_aw_anc; _ss_r=$1; return 0
+      fi
+      [ -n "$_ss_aw_b" ] || break
+      _ss_aw_b=${_ss_aw_b%/*}
+    done
+  done
+  return 1
+}
+
+# _ss_prescan "<physical-root>": E4, F6, G5, B5. A PARAMETERISED SIBLING of _hl_find_inode's watchdog (which stays byte-unchanged): one background
+# `find <root> ! -type d ( -type l -o -links +1 ) -print` (no -quit: M1 is [E], so the safe fallback applies) into a temp file; a disarm-flag watchdog
+# kills it after _SS_SCAN_T seconds. The sentinel line is appended ONLY after find returned rc 0; cat's rc is checked; the result is clean only when
+# the file holds exactly the sentinel line. rc 0 = clean. rc 1 = refuse: any link found, an overrun, a nonzero rc, 127, a mktemp or fork failure, a
+# vanished temp file, a missing or partial sentinel. The temp files are removed on every path.
+_ss_prescan() {
+  _ss_ps_root=$1
+  _ss_ps_tmp=$(mktemp 2>/dev/null) || return 1
+  _ss_ps_arm="$_ss_ps_tmp.arm"
+  : > "$_ss_ps_arm" 2>/dev/null || { rm -f "$_ss_ps_tmp"; return 1; }
+  # Both background jobs detach every inherited fd, as _hl_find_inode does: a job holding the caller's capture pipe would block `$(...)` for the budget.
+  find "$_ss_ps_root" ! -type d \( -type l -o -links +1 \) -print > "$_ss_ps_tmp" 2>/dev/null </dev/null &   # 1175-MK2
+  _ss_ps_fpid=$!
+  ( sleep "$_SS_SCAN_T" 2>/dev/null; [ -f "$_ss_ps_arm" ] && kill "$_ss_ps_fpid" 2>/dev/null ) </dev/null >/dev/null 2>&1 &   # 1175-MK3
+  _ss_ps_wpid=$!
+  if wait "$_ss_ps_fpid" 2>/dev/null; then _ss_ps_rc=0; else _ss_ps_rc=1; fi
+  rm -f "$_ss_ps_arm"
+  kill "$_ss_ps_wpid" 2>/dev/null || :
+  wait "$_ss_ps_wpid" 2>/dev/null || :
+  if [ "$_ss_ps_rc" -ne 0 ]; then rm -f "$_ss_ps_tmp"; return 1; fi
+  printf '%s\n' "$_SS_SCAN_OK" >> "$_ss_ps_tmp" 2>/dev/null || { rm -f "$_ss_ps_tmp"; return 1; }
+  _ss_ps_catrc=0; _ss_ps_out=$(cat "$_ss_ps_tmp" 2>/dev/null) || _ss_ps_catrc=$?
+  rm -f "$_ss_ps_tmp"
+  [ "$_ss_ps_catrc" -eq 0 ] || return 1
+  [ "$_ss_ps_out" = "$_SS_SCAN_OK" ] || return 1
+  return 0
+}
+
+# =============================================================================================
+# SWAS-1175 task 6 - SS1, the Bash leg: the view helpers and the legs. Wired by one block in guard_check_command (after the kit-base-replace arm,
+# before the CP-8b block). Conventions as above, plus: NO `set --`, NO IFS, NO `set -f`, NO `eval`, NO `sh -c`: the quote deletion, the collapse and
+# the token split are parameter-expansion loops that treat every byte as text. Variables are `_ss_b<x>_` (bd = the deleter, bc = the collapse, bv =
+# the view, bt = the tokenizer, bj = the join, bq = the folded compare, bl = the legs). The caller's own positional parameters are never touched.
+# A marker `# 1175-<TAG>` ends its line; the mutant seds address it.
+# =============================================================================================
+
+# _ss_bdel "<string>" "<char>": the string with every <char> deleted, into _ss_bd_r. One loop pass per maximal run of non-<char> bytes plus one cut per
+# run of <char> bytes, so a long run of one quote costs one expansion, not one per byte. Fork-free up to 16 occurrences of the character. From the 17th it
+# makes one `tr -d` fork (_ss_bdtr, erratum 16), because the loop is quadratic on a giant command; on any fork failure the loop continues, so the result is the same.
+# _ss_bdtr <string> <char>: <string> with every <char> deleted by one LC_ALL=C tr -d, into _ss_bd_t; rc 1 (and no change) on any doubt. erratum 16.
+_ss_bdtr() {
+  case $2 in
+    '\') _ss_bdt_s='\\' ;;
+    '"'|"'") _ss_bdt_s=$2 ;;
+    *) return 1 ;;
+  esac
+  _ss_bd_t=$(printf '%s.' "$1" | LC_ALL=C tr -d "$_ss_bdt_s") || return 1
+  case $_ss_bd_t in
+    *.) _ss_bd_t=${_ss_bd_t%.} ;;
+    *) return 1 ;;
+  esac
+}
+_ss_bdel() {
+  _ss_bd_rest=$1; _ss_bd_out=''; _ss_bd_k=0
+  while :; do
+    case $_ss_bd_rest in
+      *"$2"*) : ;;
+      *) break ;;
+    esac
+    _ss_bd_k=$((_ss_bd_k + 1))
+    if [ "$_ss_bd_k" = 17 ] && _ss_bdtr "$_ss_bd_rest" "$2"; then _ss_bd_rest=$_ss_bd_t; break; fi
+    _ss_bd_chunk=${_ss_bd_rest%%"$2"*}
+    _ss_bd_out=$_ss_bd_out$_ss_bd_chunk
+    _ss_bd_rest=${_ss_bd_rest#"$_ss_bd_chunk"}
+    _ss_bd_run=${_ss_bd_rest%%[!"$2"]*}
+    if [ -z "$_ss_bd_run" ]; then
+      _ss_bd_rest=${_ss_bd_rest#?}   # progress guard: a run is never empty here, so this line is a belt against a non-terminating loop
+    else
+      _ss_bd_rest=${_ss_bd_rest#"$_ss_bd_run"}
+    fi
+  done
+  _ss_bd_r=$_ss_bd_out$_ss_bd_rest
+}
+
+# _ss_bcoll "<string>": the string with every "//" run and every "/./" collapsed to "/", in ONE left-to-right pass over its segments, into _ss_bc_out.
+# A "." segment is dropped only when a "/" stands on both sides of it; a leading "/" stays one "/"; a trailing "/" stays one "/". Never a rewrite loop
+# (a crafted run of slashes would make that quadratic). Fork-free.
+_ss_bcoll() {
+  _ss_bc_rest=$1; _ss_bc_out=''; _ss_bc_lft=0; _ss_bc_tr=0
+  case $_ss_bc_rest in
+    /*)
+      _ss_bc_out=/
+      _ss_bc_lft=1
+      _ss_bc_run=${_ss_bc_rest%%[!/]*}
+      _ss_bc_rest=${_ss_bc_rest#"$_ss_bc_run"} ;;
+  esac
+  while [ -n "$_ss_bc_rest" ]; do
+    case $_ss_bc_rest in
+      */*)
+        _ss_bc_seg=${_ss_bc_rest%%/*}
+        _ss_bc_rest=${_ss_bc_rest#*/}
+        _ss_bc_run=${_ss_bc_rest%%[!/]*}
+        _ss_bc_rest=${_ss_bc_rest#"$_ss_bc_run"}
+        _ss_bc_more=1 ;;
+      *)
+        _ss_bc_seg=$_ss_bc_rest
+        _ss_bc_rest=''
+        _ss_bc_more=0 ;;
+    esac
+    _ss_bc_tr=$_ss_bc_more
+    if [ "$_ss_bc_seg" = . ] && [ "$_ss_bc_more" = 1 ] && [ "$_ss_bc_lft" = 1 ]; then
+      :
+    else
+      case $_ss_bc_out in
+        '') _ss_bc_out=$_ss_bc_seg ;;
+        /) _ss_bc_out=/$_ss_bc_seg ;;
+        *) _ss_bc_out=$_ss_bc_out/$_ss_bc_seg ;;
+      esac
+    fi
+    _ss_bc_lft=1
+  done
+  if [ "$_ss_bc_tr" = 1 ]; then
+    case $_ss_bc_out in
+      ''|*/) : ;;
+      *) _ss_bc_out=$_ss_bc_out/ ;;
+    esac
+  fi
+}
+
+# _ss_bview "<command>": SS1's view of a command, into _ss_bv_v: the double quote, the single quote and the backslash deleted, then "//" and "/./"
+# collapsed to "/" in one pass, and only when the view holds one (design 2.2 item 2). The case fold is NOT applied here: every test below matches
+# with bracket-class patterns, so the view stays byte-literal. Fork-free.
+_ss_bview() {
+  _ss_bv_v=$1
+  _ss_bdel "$_ss_bv_v" '"'
+  _ss_bv_v=$_ss_bd_r   # 1175-MB2
+  _ss_bdel "$_ss_bv_v" "'"
+  _ss_bv_v=$_ss_bd_r
+  _ss_bdel "$_ss_bv_v" '\'
+  _ss_bv_v=$_ss_bd_r   # 1175-MV3
+  case $_ss_bv_v in
+    *//*|*/./*)   # 1175-MV2
+      _ss_bcoll "$_ss_bv_v"   # 1175-MT1
+      _ss_bv_v=$_ss_bc_out ;;
+  esac
+}
+
+# _ss_btok_init "<view>" / _ss_btok_next: the token iterator over a view. Tokens are split on whitespace and on ; & | ( ) < > by parameter expansions
+# (the leading run of delimiters is cut with one expansion, the token is the text before the next delimiter): no word splitting, no IFS. A token that
+# starts "--" and holds "=" is returned whole and then its value is returned as the NEXT token (an --opt=value contributes its value). rc 0 = a token
+# in _ss_bt_tok, rc 1 = none left. The delimiter classes are patterns held in variables, so they are written once.
+_ss_btok_init() {
+  _ss_bt_rest=$1; _ss_bt_pend=''; _ss_bt_tok=''
+  _ss_bt_d='[[:space:];&|()<>]'
+  _ss_bt_n='[![:space:];&|()<>]'
+}
+_ss_btok_next() {
+  if [ -n "$_ss_bt_pend" ]; then
+    _ss_bt_tok=$_ss_bt_pend
+    _ss_bt_pend=''
+    return 0
+  fi
+  _ss_bt_lead=${_ss_bt_rest%%$_ss_bt_n*}
+  _ss_bt_rest=${_ss_bt_rest#"$_ss_bt_lead"}
+  [ -n "$_ss_bt_rest" ] || return 1
+  _ss_bt_tok=${_ss_bt_rest%%$_ss_bt_d*}
+  _ss_bt_rest=${_ss_bt_rest#"$_ss_bt_tok"}
+  case $_ss_bt_tok in
+    --*=*) _ss_bt_pend=${_ss_bt_tok#*=} ;;
+  esac
+  return 0
+}
+
+# _ss_bjoin "<token>" "<cwd>": leg (e)'s joined form, as TEXT, into _ss_bj_j. A leading ~, $HOME or ${HOME} is expanded from the guard's own HOME; an
+# absolute token stands; a relative token is joined to <cwd> (no stat, no resolve). rc 1 = not testable (a relative token and an empty <cwd>).
+_ss_bjoin() {
+  _ss_bj_j=''
+  if _ss_home_expand "$1"; then   # 1175-MB6h
+    _ss_bj_j=$_ss_r
+    return 0
+  fi
+  case $1 in
+    /*) _ss_bj_j=$1; return 0 ;;
+  esac
+  [ -n "$2" ] || return 1
+  case $2 in
+    */) _ss_bj_j=$2$1 ;;
+    *) _ss_bj_j=$2/$1 ;;
+  esac
+  return 0
+}
+
+# _ss_bfeq "<a>" "<b>": rc 0 = the two strings are equal byte for byte, or equal after an ASCII case fold. The fold forks `tr` only when the two have
+# the same length and hold an upper-case letter; a failed fold counts as equal (fail-closed).
+_ss_bfeq() {
+  [ -n "$1" ] || return 1
+  [ "$1" = "$2" ] && return 0
+  [ "${#1}" = "${#2}" ] || return 1
+  case $1$2 in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_bq_a=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
+  _ss_bq_b=$(printf '%s' "$2" | LC_ALL=C tr 'A-Z' 'a-z')
+  if [ -z "$_ss_bq_a" ] || [ -z "$_ss_bq_b" ]; then return 0; fi
+  [ "$_ss_bq_a" = "$_ss_bq_b" ]
+}
+
+# =============================================================================================
+# SWAS-1175 SS1 part 1 of 2 - the LEXER and the second VIEW (errata 13 U1, U2, U3, U7; erratum 14 V1, V3, V5; the vet's build notes 1, 4, 5 and Minor 2).
+# ONE awk fork per Bash call (the design's "fork-free" is superseded, vet Minor 2). The program is a single-quoted literal; the command is its STDIN and
+# is never part of the program text. awk is trusted through PATH, as jq is. It runs under LC_ALL=C (bytes), splits the text into characters ONCE
+# (split(s, a, "") and never substr in a loop: in the UTF-8 BWK awk a substr call costs O(i)), walks them once with a context stack, and prints records.
+# The family of every marker of this part is MZ (the family ML already holds ML1).
+# THE OUTPUT (what part 2 consumes): records ended by RS (0x1e), fields joined by US (0x1f); a command holding either byte is refused first.
+#   V <view>              the second view: the text with every quote, backslash, "\<NL>" pair and "$" before a quote deleted (not collapsed here)
+#   W <pos> <depth> <flags> <text> <raw>   a word: <text> is the word with quotes and escapes removed ONCE (never again), <raw> the source slice.
+#       <pos>: c command word, a assignment prefix, k keyword, g argument, e element of an argument group, r redirect target, d here-doc delimiter, h here-string word
+#       <flags>: q quote or escape removed, s holds a $( ), backtick or <( ) span (raw text kept), v holds a ${ } , m holds an arithmetic span or a
+#       subscript, g holds a glued group, n holds an ANSI-C numeric or \c escape (class 1)
+#   O <kind> <depth> / X <kind> <depth>   a span or group opens or closes: S $( ), K backtick, Y <( ) >( ) =( ), U subshell, B brace group, G argument group, C a -c body
+#   S <op>                a separator: ; ;; ;& && || | & NL
+#   R <k>                 the word just before was a shell -c body; it is lexed as body k, between "O C k" and "X C k" records at the END of the stream
+#   E <reason>            a refusal (the first one); Z <n>  the sentinel: the count of characters awk consumed (must equal the shell's byte count, else a fault)
+# A span's inner words come BEFORE the outer word that holds it (words are emitted when they end). Brace expansion, the = : , pieces, bases and the
+# directory verbs are part 2; this part only cuts words and fails closed.
+# THE INTERFACE: _ss_lex "<command>" -> rc 0 ok (_ss_lx_out holds the records, _ss_lx_view the second view); rc 1 = refuse (the reason is in _ss_lx_why;
+# the caller prints it with _ss_refuse); rc 2 = a fault (awk absent or failed, no or wrong sentinel). Then _ss_lexw_init and _ss_lexw_next walk the
+# records after V: rc 0 = a record in _ss_lw_k (W O X S R) with _ss_lw_a (pos or kind or op), _ss_lw_d (depth), _ss_lw_f, _ss_lw_t (text), _ss_lw_w (raw); rc 1 = the end.
+# Measure at build [M] (the conductor): the three awks (BWK, gawk, mawk) on the same inputs, the time of a 64 KiB command, and SS-T4's legs.
+# =============================================================================================
+_SS_LX_RS=$(printf '\036')   # 1175-MZ2a
+_SS_LX_US=$(printf '\037')   # 1175-MZ2b
+
+_ss_lex() {
+  _ss_lx_out=''; _ss_lx_view=''; _ss_lx_why=''
+  if [ -z "$_SS_LX_RS" ] || [ -z "$_SS_LX_US" ]; then return 2; fi   # a failed fork at load leaves a separator empty: a fault, never a pass
+  case $1 in
+    *"$_SS_LX_RS"*|*"$_SS_LX_US"*) _ss_lx_why='a control byte (0x1e or 0x1f) in the command'; return 1 ;;   # 1175-MZ2c
+  esac
+  _ss_lx_lset=${LC_ALL+x}; _ss_lx_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_lx_n=${#1}
+  if [ -n "$_ss_lx_lset" ]; then LC_ALL=$_ss_lx_lval; else unset LC_ALL; fi
+  if [ "$_ss_lx_n" -gt 65536 ]; then _ss_lx_why="over-long command ($_ss_lx_n bytes)"; return 1; fi   # 1175-MZ2d
+  _ss_lx_rc=0
+  _ss_lx_out=$(printf '%s' "$1" | LC_ALL=C awk '
+function err(m) { if (!ef) { ef = 1; em = m } }
+function wbr(t) { return (t == "T" || t == "S" || t == "K" || t == "U" || t == "Y" || t == "B" || t == "G") }
+function cfr(t) { return (t == "T" || t == "S" || t == "K" || t == "U" || t == "Y" || t == "B") }
+function target(   t) {
+  t = sp
+  while (t > 1 && ft[t] == "D") t--
+  if (wbr(ft[t])) return t
+  return 0
+}
+function badd(t, s) { btl[t] = btl[t] s; if (length(btl[t]) > 255) { buf[t] = buf[t] btl[t]; btl[t] = "" } }   # 1175-MR7a
+function fadd(t, s) { wtl[t] = wtl[t] s; if (length(wtl[t]) > 255) { wfl[t] = wfl[t] wtl[t]; wtl[t] = "" } }   # 1175-MR7b
+function wflush(t) {   # 1175-MR7c
+  if (btl[t] != "") { buf[t] = buf[t] btl[t]; btl[t] = "" }   # 1175-MR7d
+  if (wtl[t] != "") { wfl[t] = wfl[t] wtl[t]; wtl[t] = "" }   # 1175-MR7e
+}   # 1175-MR7f
+function wident(t) {   # 1175-MR7g
+  if (buf[t] != "" && buf[t] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0   # 1175-MR7h
+  return ((buf[t] btl[t]) ~ /^[A-Za-z_][A-Za-z0-9_]*$/)   # 1175-MR7i
+}   # 1175-MR7j
+function wbeg(t) { inw[t] = 1; buf[t] = ""; wfl[t] = ""; btl[t] = ""; wtl[t] = ""; wst[t] = i }   # 1175-MR7k
+function push(t, s0) {
+  sp++
+  if (t != "D" && t != "H") { dp++; if (dp > 16) err("nesting too deep") }   # 1175-MZ3s
+  ft[sp] = t; fst[sp] = s0; inw[sp] = 0; buf[sp] = ""; wfl[sp] = ""; btl[sp] = ""; wtl[sp] = ""; wst[sp] = 0   # 1175-MR7l
+  cp[sp] = (cfr(t) ? 1 : 0); rdp[sp] = 0; rdash[sp] = 0; pat[sp] = 0; cnt[sp] = 0; cs[sp] = 0
+  wm[sp] = 0; sk[sp] = 0; pw[sp] = ""; pc[sp] = 0; fcl[sp] = ""; fesc[sp] = 0; fgl[sp] = 0; fpd[sp] = 0
+  if (index("SKYUBG", t)) printf "%s", "O" US t US dp RSo
+}
+function popf(   t) {
+  t = ft[sp]
+  if (index("SKYUBG", t)) printf "%s", "X" US t US dp RSo
+  if (t != "D" && t != "H") dp--
+  sp--
+}
+function rawcap(s0, e, fl,   tg, k) {
+  tg = target()
+  if (tg && inw[tg]) {
+    badd(tg, substr(lxsrc, s0, e - s0 + 1))   # 1175-MR3d 1175-MR7m
+    fadd(tg, fl)   # 1175-MR7n
+  }
+}
+function dadd(ch,   tg) {
+  tg = target()
+  if (tg) badd(tg, ch)   # 1175-MR7o
+}
+function emitw(ps, tx, fl, rw) {
+  nw++
+  if (nw + nv > 4096) err("too many words")   # 1175-MZ3t
+  printf "%s", "W" US ps US dp US fl US tx US rw RSo
+}
+function kwd(x) { return (index("|if|then|elif|else|fi|do|done|while|until|for|select|case|esac|function|time|!|{|}|", "|" x "|") > 0) }
+function setcmd(t, tx,   bn) {
+  bn = tx
+  sub(/^.*\//, "", bn)
+  wm[t] = 0; sk[t] = 0
+  if (index("|sh|bash|zsh|dash|ksh|mksh|", "|" bn "|") > 0) wm[t] = 2
+  else if (index("|sudo|env|exec|nice|nohup|timeout|command|xargs|builtin|", "|" bn "|") > 0) wm[t] = 1
+}
+function argw(t, tx) {
+  if (wm[t] == 1) {
+    if (sk[t]) { sk[t] = 0; return }
+    if (tx ~ /^-/) { if (index("|-u|-g|-h|-p|-C|-U|-r|-t|-S|-D|", "|" tx "|") > 0) sk[t] = 1; return }
+    if (tx ~ /^[A-Za-z_][A-Za-z0-9_]*=/) return
+    if (tx ~ /^[0-9.]+[smhd]?$/) return
+    setcmd(t, tx)
+    return
+  }
+  if (wm[t] == 2) {
+    if (sk[t]) { sk[t] = 0; return }
+    if (tx ~ /^-[A-Za-z]*c[A-Za-z]*$/) { wm[t] = 3; return }
+    if (tx ~ /^[-+]/) { if (index("|-o|+o|-O|+O|", "|" tx "|") > 0) sk[t] = 1; return }
+    wm[t] = 0
+    return
+  }
+  if (wm[t] == 3) {
+    if (tx ~ /^-/) return
+    nb++; bd[nb] = tx; bl[nb] = lvl + 1; wm[t] = 0   # 1175-MZ3r
+    printf "%s", "R" US nb RSo
+    if (lvl + 1 > 16) err("nesting too deep")
+  }
+}
+function kact(t, tx, fl, rw) {
+  emitw("k", tx, fl, rw)
+  pw[t] = tx
+  if (tx == "{") { cp[t] = 0; push("B", i); return }
+  if (tx == "}") { cp[t] = 0; if (ft[t] == "B" && t == sp) { popf(); cp[sp] = 0 }; return }
+  if (tx == "case") { cnt[t]++; cs[t] = 1; cp[t] = 0; return }
+  if (tx == "esac") { if (cnt[t] > 0) cnt[t]--; pat[t] = 0; cp[t] = 0; return }
+  if (tx == "fi" || tx == "done" || tx == "for" || tx == "select" || tx == "function") cp[t] = 0
+}
+function wend(t,   tx, fl, rw, k, ps, isq, ty) {
+  if (!inw[t]) return
+  inw[t] = 0
+  wflush(t)   # 1175-MR7p
+  tx = buf[t]; fl = wfl[t]; isq = (index(fl, "q") > 0)
+  if (rdp[t] == 0 && !isq && tx ~ /^[0-9]+$/ && (c[i] == "<" || c[i] == ">") && cfr(ft[t])) return
+  rw = substr(lxsrc, wst[t], i - wst[t])   # 1175-MR3b
+  ty = ft[t]
+  if (rdp[t] != 0) {
+    ps = "h"
+    if (rdp[t] == 2) ps = "r"
+    if (rdp[t] == 3) { ps = "d"; nh++; hdl[nh] = tx; hq[nh] = isq; hdash[nh] = rdash[t] }
+    rdp[t] = 0
+    emitw(ps, tx, fl, rw)
+    return
+  }
+  if (ty == "G") { emitw("e", tx, fl, rw); return }
+  if (pat[t]) {
+    if (tx == "esac" && !isq && cnt[t] > 0) { cnt[t]--; pat[t] = 0; cp[t] = 0; emitw("k", tx, fl, rw); return }
+    emitw("g", tx, fl, rw)
+    return
+  }
+  if (cp[t] == 1) {
+    if (tx ~ /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=/) { emitw("a", tx, fl, rw); return }
+    if (!isq && kwd(tx)) { kact(t, tx, fl, rw); return }
+    emitw("c", tx, fl, rw); cp[t] = 0; setcmd(t, tx); pw[t] = tx
+    return
+  }
+  if (cs[t] == 1) { cs[t] = 2; emitw("g", tx, fl, rw); pw[t] = tx; return }
+  if (cs[t] == 2 && tx == "in" && !isq) { cs[t] = 0; pat[t] = 1; emitw("k", tx, fl, rw); return }
+  emitw("g", tx, fl, rw)
+  argw(t, tx)
+  pw[t] = tx
+}
+function ansi(t,   j, y, z, tx, nm, tt) {   # 1175-MR7q
+  j = i + 2; tx = ""; nm = 0; tt = ""   # 1175-MR7r
+  while (j <= n) {
+    y = c[j]
+    if (y == sq) break
+    if (y == bs && j < n) {
+      z = c[j + 1]
+      if (z == sq || z == "\"" || z == bs) { tt = tt z; j += 2; if (length(tt) > 255) { tx = tx tt; tt = "" } continue }   # 1175-MZ3n 1175-MR7s
+      if (z ~ /[0-7xuUc]/) nm = 1
+      tt = tt y z; j += 2   # 1175-MR7t
+      if (length(tt) > 255) { tx = tx tt; tt = "" }   # 1175-MR7u
+      continue
+    }
+    tt = tt y; j++   # 1175-MR7v
+    if (length(tt) > 255) { tx = tx tt; tt = "" }   # 1175-MR7w
+  }
+  tx = tx tt   # 1175-MR7x
+  if (j > n) { err("unterminated quote"); return }
+  badd(t, tx); fadd(t, "q" (nm ? "n" : ""))   # 1175-MR7y
+  i = j + 1
+}
+function dollar(   y, tg) {
+  y = c[i + 1]
+  if (y != "(" && y != "{" && y != "[") return 0
+  tg = target()
+  if (tg && !inw[tg]) wbeg(tg)
+  if (y == "(") {
+    if (c[i + 2] == "(") { push("A", i); fcl[sp] = ")"; i += 3 }
+    else { push("S", i); i += 2 }
+  } else if (y == "{") {   # 1175-MZ3f
+    push("P", i); fpd[sp] = (ft[sp - 1] == "D"); i += 2
+  } else { push("A", i); fcl[sp] = "]"; i += 2 }
+  return 1
+}
+function wchar(x,   t, y, j, k) {
+  t = sp
+  if (!inw[t]) wbeg(t)
+  if (x == sq) {
+    j = i + 1
+    while (j <= n && c[j] != sq) j++
+    if (j > n) { err("unterminated quote"); return }   # 1175-MZ3x
+    badd(t, substr(lxsrc, i + 1, j - i - 1))   # 1175-MR3c 1175-MR7za
+    fadd(t, "q")   # 1175-MR7zb
+    i = j + 1
+    return
+  }
+  if (x == "\"") { fadd(t, "q"); push("D", i); i++; return }   # 1175-MR7zc
+  if (x == bs) {
+    if (i == n) { badd(t, x); i++; return }   # 1175-MR7zd
+    y = c[i + 1]
+    if (y == bq && ft[t] == "K" && !fesc[t]) { push("K", i); fesc[sp] = 1; i += 2; return }
+    badd(t, y); fadd(t, "q"); i += 2   # 1175-MR7ze
+    return
+  }
+  if (x == "$") {
+    y = c[i + 1]
+    if (y == sq) { ansi(t); return }
+    if (y == "\"") { fadd(t, "q"); i++; push("D", i); i++; return }   # 1175-MR7zf
+    if (dollar()) return
+    badd(t, x); i++   # 1175-MR7zg
+    return
+  }
+  if (x == bq) { push("K", i); fesc[sp] = 0; i++; return }
+  badd(t, x); i++   # 1175-MR7zh
+}
+function kclose(t, x) {
+  if (fesc[t]) return (x == bs && c[i + 1] == bq)
+  return (x == bq)
+}
+function hstep(   dl, q, ds, ls, lend, ln, tmp, found, lim) {
+  while (hp < nh) {
+    hp++
+    dl = hdl[hp]; q = hq[hp]; ds = hdash[hp]
+    lim = n
+    if (hdep > 0) lim = hlimit[hdep]
+    ls = hpos; found = 0
+    while (ls <= lim) {
+      lend = ls
+      while (lend <= lim && c[lend] != "\n") lend++   # 1175-MR7zi
+      ln = substr(lxsrc, ls, lend - ls)   # 1175-MR7zj
+      tmp = ln
+      if (ds) sub(/^\t+/, "", tmp)
+      if (tmp == dl) { found = 1; break }
+      ls = lend + 1
+    }
+    if (!found) { err("unterminated here-doc"); return 0 }   # 1175-MZ3u
+    if (q) { hpos = lend + 1; continue }   # 1175-MZ3m
+    push("H", 0); hdep++; hlimit[hdep] = ls - 1; fhaft[sp] = lend + 1
+    i = hpos
+    return 1
+  }
+  return 0
+}
+function mkview(   k, x, inb) {
+  printf "%s", "V" US
+  inb = 1; nv = 0
+  for (k = 1; k <= n; k++) {
+    x = c[k]
+    if (x == bs) { if (c[k + 1] == "\n") k++; continue }   # 1175-MZ3a
+    if (x == sq || x == "\"") continue
+    if (x == "$" && (c[k + 1] == sq || c[k + 1] == "\"")) continue   # 1175-MZ3b
+    printf "%s", x
+    if (x == " " || x == "\t" || x == "\n" || x == ";" || x == "&" || x == "|" || x == "(" || x == ")" || x == "<" || x == ">") inb = 1
+    else if (inb) { inb = 0; nv++ }
+  }
+  printf "%s", RSo
+}
+function step(   t, ty, x, y, j, e, s0, op) {
+  if (hdep > 0 && i > hlimit[hdep]) {
+    if (ft[sp] == "H") {
+      i = fhaft[sp]; hpos = i; sp--; hdep--
+      if (hstep()) return
+      i = hpos; cp[sp] = 1
+      return
+    }
+    err("unterminated substitution")
+    return
+  }
+  t = sp; ty = ft[t]; x = c[i]
+  if (ty == "D") {
+    if (x == "\"") { popf(); i++; return }
+    if (x == bs) {
+      y = c[i + 1]
+      if (y == "\n") { i += 2; return }   # 1175-MZ3e
+      if (y == "$" || y == bq || y == "\"" || y == bs) { dadd(y); i += 2; return }
+      dadd(x); i++
+      return
+    }
+    if (x == "$") { if (dollar()) return; dadd(x); i++; return }
+    if (x == bq) { push("K", i); fesc[sp] = 0; i++; return }
+    dadd(x); i++
+    return
+  }
+  if (ty == "P") {
+    if (x == "}") { s0 = fst[t]; e = i; popf(); rawcap(s0, e, "v"); i++; return }
+    if (x == bs) { i += 2; return }
+    if (x == sq && !fpd[t]) {
+      j = i + 1
+      while (j <= n && c[j] != sq) j++
+      if (j > n) { err("unterminated quote"); return }
+      i = j + 1
+      return
+    }
+    if (x == "\"") { push("D", i); i++; return }
+    if (x == "$") { if (dollar()) return; i++; return }
+    if (x == bq) { push("K", i); fesc[sp] = 0; i++; return }
+    i++
+    return
+  }
+  if (ty == "A") {
+    if (x == "\n") { err("newline in arithmetic"); return }   # 1175-MZ3j
+    if (x == bs) { i += 2; return }
+    if (x == sq) {
+      j = i + 1
+      while (j <= n && c[j] != sq) j++
+      if (j > n) { err("unterminated quote"); return }
+      i = j + 1
+      return
+    }
+    if (x == "\"") { push("D", i); i++; return }
+    if (x == "$") { if (dollar()) return; i++; return }
+    if (x == bq) { push("K", i); fesc[sp] = 0; i++; return }
+    if (fcl[t] == ")") {
+      if (x == "(") { pc[t]++; i++; return }
+      if (x == ")") {
+        if (pc[t] > 0) { pc[t]--; i++; return }
+        if (c[i + 1] == ")") {
+          s0 = fst[t]; e = i + 1; popf(); rawcap(s0, e, "m")
+          if (cfr(ft[sp]) && !inw[sp]) cp[sp] = 0
+          i += 2
+          return
+        }
+        err("unterminated substitution")
+        return
+      }
+    } else {
+      if (x == "[") { pc[t]++; i++; return }
+      if (x == "]") {
+        if (pc[t] > 0) { pc[t]--; i++; return }
+        s0 = fst[t]; e = i; popf(); rawcap(s0, e, "m"); i++
+        return
+      }
+    }
+    i++
+    return
+  }
+  if (ty == "H") {
+    if (x == bs) {
+      y = c[i + 1]
+      if (y == "$" || y == bq || y == bs || y == "\n") i += 2
+      else i++
+      return
+    }
+    if (x == "$") { if (dollar()) return; i++; return }
+    if (x == bq) { push("K", i); fesc[sp] = 0; i++; return }
+    i++
+    return
+  }
+  if (x == bs && c[i + 1] == "\n") { i += 2; return }   # 1175-MZ3d
+  if (inw[t]) {
+    if (ty == "K" && kclose(t, x)) { wend(t); return }
+    if (x == " " || x == "\t" || x == "\n") { wend(t); return }   # 1175-MZ3p
+    if (ty == "G") {
+      if (x == ")") { wend(t); return }
+      if (x == "(") { push("G", i); fgl[sp] = 1; i++; return }
+      if ((x == "<" || x == ">") && c[i + 1] == "(") { push("Y", i); i += 2; return }
+      wchar(x)
+      return
+    }
+    if (pat[t] && x == "|") { wchar(x); return }
+    if (x == ";" || x == "&" || x == "|" || x == ")") { wend(t); return }
+    if (x == "<" || x == ">") {
+      if (c[i + 1] == "(") { push("Y", i); i += 2; return }
+      wend(t)
+      return
+    }
+    if (x == "(") {
+      y = c[i - 1]
+      if (y == "=") { wend(t); return }
+      if (y == "@" || y == "?" || y == "*" || y == "+" || y == "!") { push("G", i); fgl[sp] = 1; i++; return }
+      wend(t)
+      return
+    }
+    if (x == "[" && cp[t] == 1 && wident(t)) { push("A", i); fcl[sp] = "]"; i++; return }   # 1175-MZ3i 1175-MR7zk
+    wchar(x)
+    return
+  }
+  if (x == " " || x == "\t") { i++; return }
+  if (ty == "G") {
+    if (x == "\n") { i++; return }
+    if (x == ")") { s0 = fst[t]; e = i; popf(); if (fgl[t]) rawcap(s0, e, "g"); i++; return }
+    if (x == "#") { err("ambiguous comment"); return }   # 1175-MZ3k
+    if (x == "(") { push("G", i); i++; return }
+    if ((x == "<" || x == ">") && c[i + 1] == "(") { wbeg(t); push("Y", i); i += 2; return }
+    wchar(x)
+    return
+  }
+  if (x == "\n") {
+    printf "%s", "S" US "NL" RSo
+    i++
+    if (nh > hp) { hpos = i; if (hstep()) return; i = hpos }
+    cp[t] = 1
+    return
+  }
+  if (x == "#") {   # 1175-MZ3c
+    while (i <= n && c[i] != "\n") i++   # 1175-MZ3q
+    return
+  }
+  if (ty == "K" && kclose(t, x)) {
+    if (fesc[t]) { e = i + 1; s0 = fst[t]; popf(); rawcap(s0, e, "s"); i += 2 }
+    else { e = i; s0 = fst[t]; popf(); rawcap(s0, e, "s"); i++ }
+    return
+  }
+  if (x == ")") {
+    if (pat[t]) { pat[t] = 0; cp[t] = 1; i++; return }
+    if (ty == "S" || ty == "Y" || ty == "U") {
+      e = i; s0 = fst[t]; popf()
+      if (ty == "U") cp[sp] = 0
+      else rawcap(s0, e, "s")
+      i++
+      return
+    }
+    i++
+    return
+  }
+  if (x == ";") {
+    if (c[i + 1] == ";") {
+      if (c[i + 2] == "&") i += 3
+      else i += 2
+      printf "%s", "S" US ";;" RSo
+      if (cnt[t] > 0) pat[t] = 1
+      else cp[t] = 1
+      return
+    }
+    if (c[i + 1] == "&" && cnt[t] > 0) { i += 2; printf "%s", "S" US ";&" RSo; pat[t] = 1; return }
+    i++
+    printf "%s", "S" US ";" RSo
+    cp[t] = 1
+    return
+  }
+  if (x == "&") {
+    if (c[i + 1] == ">") { i += 2; if (c[i] == ">") i++; rdp[t] = 2; return }
+    if (c[i + 1] == "&") { i += 2; op = "&&" }
+    else { i++; op = "&" }
+    printf "%s", "S" US op RSo
+    cp[t] = 1
+    return
+  }
+  if (x == "|" && !pat[t]) {
+    if (c[i + 1] == "|") { i += 2; op = "||" }
+    else if (c[i + 1] == "&") { i += 2; op = "|" }
+    else { i++; op = "|" }
+    printf "%s", "S" US op RSo
+    cp[t] = 1
+    return
+  }
+  if (x == "<" || x == ">") {
+    if (c[i + 1] == "(") { wbeg(t); push("Y", i); i += 2; return }
+    if (x == "<" && c[i + 1] == "<") {
+      if (c[i + 2] == "<") { rdp[t] = 4; i += 3; return }
+      if (c[i + 2] == "-") { rdp[t] = 3; rdash[t] = 1; i += 3; return }
+      rdp[t] = 3; rdash[t] = 0; i += 2
+      return
+    }
+    if (c[i + 1] == ">" || c[i + 1] == "&" || c[i + 1] == "|") i += 2
+    else i++
+    rdp[t] = 2
+    return
+  }
+  if (x == "(") {
+    if (pat[t]) { i++; return }
+    if (i > 1 && c[i - 1] == "=") { push("G", i); i++; return }
+    if (cp[t] == 1) {
+      if (c[i + 1] == "(") { push("A", i); fcl[sp] = ")"; i += 2; return }   # 1175-MZ3y
+      push("U", i); i++
+      return
+    }
+    j = i + 1
+    while (c[j] == " " || c[j] == "\t") j++
+    if (c[j] == ")") { i = j + 1; cp[t] = 1; return }
+    if (pw[t] == "for" && c[i + 1] == "(") { push("A", i); fcl[sp] = ")"; i += 2; return }   # 1175-MZ3z
+    push("G", i); i++
+    return
+  }
+  if (x == "=" && c[i + 1] == "(") { wbeg(t); push("Y", i); i += 2; return }   # 1175-MZ3o
+  wchar(x)   # 1175-MZ3g
+}
+function fin(   ty) {
+  while (sp > 1 && ft[sp] == "H" && hdep > 0 && i > hlimit[hdep]) { sp--; hdep-- }
+  if (inw[sp]) wend(sp)   # 1175-MR1a
+  if (sp > 1) {
+    ty = ft[sp]
+    if (ty == "D") { err("unterminated quote"); return }   # 1175-MZ3v
+    if (ty == "U" || ty == "B" || ty == "G") { err("unterminated group"); return }   # 1175-MZ3h
+    err("unterminated substitution")   # 1175-MZ3w
+    return
+  }
+  wend(1)
+  if (nh > hp) err("unterminated here-doc")   # 1175-MZ5a
+}
+function lexrun(txt, lv) {
+  lvl = lv
+  lxsrc = txt   # 1175-MR3a
+  n = split(txt, c, "")
+  if (lv == 0) { n0 = n; mkview() }
+  sp = 0; dp = 0; hdep = 0; nh = 0; hp = 0; hpos = 1; i = 1
+  push("T", 1)
+  dp = 0
+  while (i <= n && !ef) step()
+  if (!ef) fin()
+}
+BEGIN {
+  RS = "\037"; US = "\037"; RSo = "\036"
+  sq = sprintf("%c", 39); bq = sprintf("%c", 96); bs = "\\"
+  txt = ""; first = 1
+  while ((getline ln) > 0) { if (first) { txt = ln; first = 0 } else txt = txt "\037" ln }
+  lexrun(txt, 0)
+  for (b = 1; b <= nb && !ef; b++) {
+    printf "%s", "O" US "C" US b RSo
+    lexrun(bd[b], bl[b])
+    printf "%s", "X" US "C" US b RSo
+  }
+  if (ef) printf "%s", "E" US em RSo
+  printf "%s", "Z" US n0 RSo
+}
+') || _ss_lx_rc=$?   # 1175-MZ2f
+  [ "$_ss_lx_rc" -eq 0 ] || return 2
+  _ss_lx_body=${_ss_lx_out%"$_SS_LX_RS"}
+  _ss_lx_last=${_ss_lx_body##*"$_SS_LX_RS"}
+  [ "$_ss_lx_last" = "Z$_SS_LX_US$_ss_lx_n" ] || return 2   # 1175-MZ2e
+  case $_ss_lx_out in
+    "V$_SS_LX_US"*) : ;;
+    *) return 2 ;;
+  esac
+  _ss_lx_v=${_ss_lx_out#"V$_SS_LX_US"}
+  _ss_lx_view=${_ss_lx_v%%"$_SS_LX_RS"*}
+  case $_ss_lx_out in
+    *"${_SS_LX_RS}E${_SS_LX_US}"*)
+      _ss_lx_e=${_ss_lx_out#*"${_SS_LX_RS}E${_SS_LX_US}"}
+      _ss_lx_why=${_ss_lx_e%%"$_SS_LX_RS"*}
+      return 1 ;;   # 1175-MZ2g
+  esac
+  return 0
+}
+
+# _ss_lwskip <string> <head> <sep>: <string> with <head> and the first <sep> after it cut, in blocks of 64 bytes, then one #*sep (erratum 16, about n²/64: each 64-byte cut copies the rest, a 64-fold cut of the old quadratic cost). The head holds no <sep>, so a block cut never passes it; the 64 ? are a literal pattern on purpose.
+_ss_lwskip() {
+  _ss_lwk_r=$1
+  case $_ss_lwk_r in
+    *"$3"*) : ;;
+    *) return 0 ;;
+  esac
+  _ss_lwk_n=$((${#2} / 64))
+  while [ "$_ss_lwk_n" -gt 0 ]; do
+    _ss_lwk_r=${_ss_lwk_r#????????????????????????????????????????????????????????????????}
+    _ss_lwk_n=$((_ss_lwk_n - 1))
+  done
+  _ss_lwk_r=${_ss_lwk_r#*"$3"}
+}
+
+# _ss_lexw_init / _ss_lexw_next: the record walk over _ss_lx_out (after V). rc 1 at the Z record or the end.
+_ss_lexw_init() {
+  _ss_lw_rest=${_ss_lx_out#*"$_SS_LX_RS"}
+}
+_ss_lexw_next() {
+  [ -n "$_ss_lw_rest" ] || return 1
+  _ss_lw_c=0; _ss_lw_rc=0
+  if [ "${#_ss_lw_rest}" -ge 4096 ]; then _ss_lw_c=1; _ss_lw_lset=${LC_ALL+x}; _ss_lw_lval=${LC_ALL-}; LC_ALL=C; fi
+  _ss_lw_rec=${_ss_lw_rest%%"$_SS_LX_RS"*}
+  case $_ss_lw_rest in
+    *"$_SS_LX_RS"*) _ss_lwskip "$_ss_lw_rest" "$_ss_lw_rec" "$_SS_LX_RS"; _ss_lw_rest=$_ss_lwk_r ;;
+    *) _ss_lw_rest='' ;;
+  esac
+  _ss_lw_k=${_ss_lw_rec%%"$_SS_LX_US"*}
+  _ss_lw_a=''; _ss_lw_d=''; _ss_lw_f=''; _ss_lw_t=''; _ss_lw_w=''
+  _ss_lw_x=${_ss_lw_rec#*"$_SS_LX_US"}
+  case $_ss_lw_k in
+    Z|E) _ss_lw_rc=1 ;;
+    W)
+      _ss_lw_a=${_ss_lw_x%%"$_SS_LX_US"*}; _ss_lw_x=${_ss_lw_x#*"$_SS_LX_US"}
+      _ss_lw_d=${_ss_lw_x%%"$_SS_LX_US"*}; _ss_lw_x=${_ss_lw_x#*"$_SS_LX_US"}
+      _ss_lw_f=${_ss_lw_x%%"$_SS_LX_US"*}; _ss_lwskip "$_ss_lw_x" "$_ss_lw_f" "$_SS_LX_US"; _ss_lw_x=$_ss_lwk_r
+      _ss_lw_t=${_ss_lw_x%%"$_SS_LX_US"*}; _ss_lwskip "$_ss_lw_x" "$_ss_lw_t" "$_SS_LX_US"; _ss_lw_w=$_ss_lwk_r ;;
+    O|X)
+      _ss_lw_a=${_ss_lw_x%%"$_SS_LX_US"*}; _ss_lw_d=${_ss_lw_x#*"$_SS_LX_US"} ;;
+    *)
+      _ss_lw_a=$_ss_lw_x ;;
+  esac
+  if [ "$_ss_lw_c" = 1 ]; then
+    if [ -n "$_ss_lw_lset" ]; then LC_ALL=$_ss_lw_lval; else unset LC_ALL; fi
+  fi
+  return "$_ss_lw_rc"
+}
+
+# _ss_bnaf "<collapsed path>": U3, the half that stays (V6): rc 0 = a segment holding a byte outside printable ASCII follows a ".claude" segment directly
+# (it can match "projects" on a filesystem that folds it). Run under LC_ALL=C (saved and restored, unset state included).
+_ss_bnaf() {
+  _ss_nf_lset=${LC_ALL+x}; _ss_nf_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_nf_rest=$1; _ss_nf_pc=0; _ss_nf_rc=1
+  while [ -n "$_ss_nf_rest" ]; do
+    case $_ss_nf_rest in
+      */*) _ss_nf_seg=${_ss_nf_rest%%/*}; _ss_nf_rest=${_ss_nf_rest#*/} ;;
+      *) _ss_nf_seg=$_ss_nf_rest; _ss_nf_rest='' ;;
+    esac
+    if [ "$_ss_nf_pc" = 1 ]; then
+      case $_ss_nf_seg in
+        *[![:print:]]*) _ss_nf_rc=0; break ;;   # 1175-MZ4b
+      esac
+    fi
+    _ss_nf_pc=0
+    case $_ss_nf_seg in
+      [.][Cc][Ll][Aa][Uu][Dd][Ee]) _ss_nf_pc=1 ;;
+    esac
+  done
+  if [ -n "$_ss_nf_lset" ]; then LC_ALL=$_ss_nf_lval; else unset LC_ALL; fi
+  return "$_ss_nf_rc"
+}
+
+# _ss_bword "<token>" "<cwd>" <free|stat>: leg (e) on ONE token, fed by the lexer's words and by the second view's tokens (add-only: the old pass over the
+# first view stays as it is). free = the stat-free tests (the home form with no usable HOME, the joined form against $HOME/.claude and the S3 value, the
+# over-cap refusal, U3's non-ASCII half); stat = the existence test of "<joined>/projects". rc 0 = REFUSED (the reason is already printed), rc 1 = no.
+# Reads _ss_bl_hp and _ss_bl_s3n, which _ss_blegs set before it calls this.
+_ss_bword() {
+  _ss_bw_t=$1
+  case $_ss_bw_t in
+    '~'|'~/'*|'$HOME'|'$HOME/'*|'${HOME}'|'${HOME}/'*)
+      case ${HOME-} in
+        /*) : ;;
+        *)
+          case $_ss_bw_t in
+            *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) _ss_refuse "$_ss_bw_t"; return 0 ;;   # 1175-MZ4a
+          esac ;;
+      esac ;;
+  esac
+  _ss_bjoin "$_ss_bw_t" "$2" || return 1
+  _ss_bw_j=$_ss_bj_j
+  _ss_bw_hold=0
+  case $_ss_bw_j in
+    *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) _ss_bw_hold=1 ;;
+  esac
+  if [ "$3" = free ]; then
+    if [ "$_ss_bw_hold" = 1 ] || [ -n "$_ss_bl_s3n" ]; then
+      if _ss_cap "$_ss_bw_j"; then
+        _ss_collapse "$_ss_bw_j"
+        _ss_bw_n=$_ss_r
+        if [ -n "$_ss_bl_hp" ] && _ss_bfeq "$_ss_bw_n" "$_ss_bl_hp"; then _ss_refuse "$_ss_bw_t"; return 0; fi
+        if [ -n "$_ss_bl_s3n" ] && _ss_bfeq "$_ss_bw_n" "$_ss_bl_s3n"; then _ss_refuse "$_ss_bw_t"; return 0; fi
+        if [ "$_ss_bw_hold" = 1 ] && _ss_bnaf "$_ss_bw_n"; then _ss_refuse "$_ss_bw_t"; return 0; fi
+      elif [ "$_ss_bw_hold" = 1 ]; then
+        _ss_refuse "$_ss_bw_t"; return 0
+      fi
+    fi
+    return 1
+  fi
+  [ "$_ss_bw_hold" = 1 ] || return 1
+  _ss_cap "$_ss_bw_j" || return 1
+  _ss_collapse "$_ss_bw_j"
+  _ss_bw_n=$_ss_r
+  case ${_ss_bw_n##*/} in
+    [.][Cc][Ll][Aa][Uu][Dd][Ee])
+      if [ -d "$_ss_bw_n/projects" ]; then _ss_refuse "$_ss_bw_t"; return 0; fi ;;
+  esac
+  return 1
+}
+
+# _ss_blega "<second view>": leg (a) on the second view (the same three tests and the S3 test as leg (a) on the first view). rc 0 = REFUSED, rc 1 = no.
+_ss_blega() {
+  case $1 in
+    *.claude/projects*) _ss_refuse '.claude/projects'; return 0 ;;
+  esac
+  case $1 in
+    *[.][Cc][Ll][Aa][Uu][Dd][Ee]/[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]*) _ss_refuse '.claude/projects'; return 0 ;;
+  esac
+  case $1 in
+    *'$CLAUDE_CONFIG_DIR/'[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]*|*'${CLAUDE_CONFIG_DIR}/'[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]*) _ss_refuse 'CLAUDE_CONFIG_DIR/projects'; return 0 ;;
+  esac
+  if [ -n "$_ss_bl_s3n" ]; then
+    case $1 in
+      *"$_ss_bl_s3n/projects"*) _ss_refuse "$_ss_bl_s3n/projects"; return 0 ;;
+    esac
+    case $1$_ss_bl_s3n in
+      *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*)
+        _ss_ga_fv=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
+        _ss_ga_fs=$(printf '%s' "$_ss_bl_s3n" | LC_ALL=C tr 'A-Z' 'a-z')
+        if [ -n "$1" ] && { [ -z "$_ss_ga_fv" ] || [ -z "$_ss_ga_fs" ]; }; then _ss_refuse "$_ss_bl_s3n/projects"; return 0; fi
+        case $_ss_ga_fv in
+          *"$_ss_ga_fs/projects"*) _ss_refuse "$_ss_bl_s3n/projects"; return 0 ;;
+        esac ;;
+    esac
+  fi
+  return 1
+}
+
+# =============================================================================================
+# SWAS-1175 SS1 part 2 of 2 - the BASES, the DIRECTORY VERBS, leg (g), the glob-option legs, the groups and the climb (errata 10 P1 to P4 as kept; 11 S1, S2, S4 to S6, S8; 12 T1, T2, T4
+# to T8; 13 U4, U5; 14 V2, V4 as widened by the vet's note 2, V6; the vet's build notes 2 and 3). The family of every marker of this part is MY. It consumes part 1's records: the -c bodies
+# are stitched back at their R record (the child inherits the cwd), then ONE walk judges each word. Conventions as above: no IFS, no set -f, no eval, no sh -c, every case multi-line, no new
+# fork (every existence test is a builtin). Variables are prefixed with their function's own name; the shared state is _ss_p2_*. A refusal prints its reason with _ss_refuse and returns 0.
+# THE STATE: bl = the join bases, one raw text each, every entry ended by US (at most 8); unk = a base the guard cannot place; nt = existence tests so far (at most 4096); nseg = tokens judged
+# (at most 4096); arm = leg (b) armed; as = the cwd is a store's parent (armed from the start); rd = the zsh (D) relaxed-dot flag; wunp = the word being judged holds a span or a ${ }.
+# =============================================================================================
+
+# _ss_pseg "<segment>": T1, T6, the literal-dot rule. Sets _ss_p2_sc (can name the store directory ".claude") and _ss_p2_pc (can match "projects"). A segment with no glob character is
+# compared folded (T6). A glob segment keeps the case-sensitive case match, needs a literal leading dot to name ".claude" (the relaxed flag rd drops that), and is bounded: a segment past 64
+# bytes, or with a bracket class or a range, counts as able to match; a segment with more than 8 atoms cannot match a 7- or 8-byte name, so no case runs (S1's atom filter).
+_ss_pseg() {
+  _ss_p2_sc=0; _ss_p2_pc=0
+  case $1 in
+    *[*?]*|*'['*) : ;;
+    *)
+      case $1 in
+        [.][Cc][Ll][Aa][Uu][Dd][Ee]) _ss_p2_sc=1 ;;   # 1175-MY1a
+      esac
+      case $1 in
+        [Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]) _ss_p2_pc=1 ;;   # 1175-MY1b
+      esac
+      return 0 ;;
+  esac
+  _ss_pseg_dot=0
+  case $1 in
+    .*|'[.'*) _ss_pseg_dot=1 ;;   # 1175-MY1d
+  esac
+  if [ "$_ss_p2_rd" = 1 ]; then _ss_pseg_dot=1; fi   # 1175-MY1e
+  if [ "${#1}" -gt 64 ]; then _ss_p2_sc=$_ss_pseg_dot; _ss_p2_pc=1; return 0; fi   # 1175-MY1f
+  case $1 in
+    *'[:'*|*'[='*|*'[.'*|*'['*-*) _ss_p2_sc=$_ss_pseg_dot; _ss_p2_pc=1; return 0 ;;   # 1175-MY1g
+  esac
+  _ss_pseg_u=$1; _ss_pseg_a=0
+  while [ -n "$_ss_pseg_u" ]; do
+    case $_ss_pseg_u in
+      '*'*) _ss_pseg_u=${_ss_pseg_u#?} ;;
+      '['*)
+        _ss_pseg_v=${_ss_pseg_u#?}
+        case $_ss_pseg_v in
+          '!'*|'^'*) _ss_pseg_v=${_ss_pseg_v#?} ;;
+        esac
+        case $_ss_pseg_v in
+          ']'*) _ss_pseg_v=${_ss_pseg_v#?} ;;
+        esac
+        case $_ss_pseg_v in
+          *']'*) _ss_pseg_u=${_ss_pseg_v#*']'} ;;
+          *) _ss_pseg_u=${_ss_pseg_u#?} ;;
+        esac
+        _ss_pseg_a=$((_ss_pseg_a + 1)) ;;
+      *) _ss_pseg_u=${_ss_pseg_u#?}; _ss_pseg_a=$((_ss_pseg_a + 1)) ;;
+    esac
+  done
+  if [ "$_ss_pseg_a" -gt 8 ]; then return 0; fi   # 1175-MY1h
+  _ss_pseg_p=$1
+  while :; do
+    case $_ss_pseg_p in
+      *'[^'*) _ss_pseg_p=${_ss_pseg_p%%'[^'*}'[!'${_ss_pseg_p#*'[^'} ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_ss_pseg_dot" = 1 ]; then
+    case .claude in
+      $_ss_pseg_p) _ss_p2_sc=1 ;;   # 1175-MY1i
+    esac
+  fi
+  case projects in
+    $_ss_pseg_p) _ss_p2_pc=1 ;;   # 1175-MY1j
+  esac
+  return 0
+}
+
+# _ss_pdt "<path>": one existence test, counted against T7's budget of 4096 per call. Past the budget the answer is "exists" (so the caller refuses) and _ss_p2_over says why.
+_ss_pdt() {
+  _ss_p2_nt=$((_ss_p2_nt + 1))
+  if [ "$_ss_p2_nt" -gt 4096 ]; then _ss_p2_over=1; return 0; fi   # 1175-MY2a
+  [ -d "$1" ]
+}
+
+# _ss_pref "<token>": the refusal, with the budget's own reason when the budget ran out.
+_ss_pref() {
+  if [ "$_ss_p2_over" = 1 ]; then
+    _ss_refuse "existence-test budget (4096) exceeded at $1"
+  else
+    _ss_refuse "$1"
+  fi
+}
+
+# _ss_pempty "<segment>": erratum 17 W1b. The segment with every reference removed, as if each expanded to nothing: ${...} and $(...) through their matching close (depth-aware;
+# unclosed removes the rest), $name, $<digit> (one digit), $ with one special character, any other $ alone (fail-closed), and a backquoted span. Result in _ss_pempty_r. One pass, no fork.
+# The second argument is the brace reading: b = bash (inside a ${ frame only a nested ${ raises the depth), z = zsh (every plain { raises the depth). _ss_pjudge runs both, since the shell is not known.
+_ss_pempty() {
+  _ss_pempty_u=$1; _ss_pempty_r=''; _ss_pempty_m=$2
+  while [ -n "$_ss_pempty_u" ]; do
+    case $_ss_pempty_u in
+      '${'*|'$('*)   # 1175-MR8h
+        case $_ss_pempty_u in
+          '${'*) if [ "$_ss_pempty_m" = z ]; then _ss_pempty_o='{'; else _ss_pempty_o='${'; fi; _ss_pempty_c='}' ;;
+          *) _ss_pempty_o='('; _ss_pempty_c=')' ;;
+        esac
+        _ss_pempty_u=${_ss_pempty_u#??}; _ss_pempty_d=1
+        while [ -n "$_ss_pempty_u" ] && [ "$_ss_pempty_d" -gt 0 ]; do
+          case $_ss_pempty_u in
+            "$_ss_pempty_o"*) _ss_pempty_d=$((_ss_pempty_d + 1)) ;;   # 1175-MR8e
+            "$_ss_pempty_c"*) _ss_pempty_d=$((_ss_pempty_d - 1)) ;;
+          esac
+          _ss_pempty_u=${_ss_pempty_u#?}
+        done ;;
+      '$'[A-Za-z_]*)
+        _ss_pempty_u=${_ss_pempty_u#?}
+        _ss_pempty_u=${_ss_pempty_u#"${_ss_pempty_u%%[!A-Za-z0-9_]*}"} ;;
+      '$'[0-9]*) _ss_pempty_u=${_ss_pempty_u#??} ;;   # 1175-MR8g
+      '$@'*|'$*'*|'$#'*|'$?'*|'$!'*|'$-'*|'$$'*) _ss_pempty_u=${_ss_pempty_u#??} ;;
+      '$'*) _ss_pempty_u=${_ss_pempty_u#?} ;;
+      '`'*)
+        _ss_pempty_u=${_ss_pempty_u#?}
+        case $_ss_pempty_u in
+          *'`'*) _ss_pempty_u=${_ss_pempty_u#*'`'} ;;
+          *) _ss_pempty_u='' ;;
+        esac ;;
+      *) _ss_pempty_r=$_ss_pempty_r${_ss_pempty_u%"${_ss_pempty_u#?}"}; _ss_pempty_u=${_ss_pempty_u#?} ;;
+    esac
+  done
+}
+
+# _ss_pnona "<segment>": erratum 18 (S-M1). rc 0 = the segment holds a byte outside printable ASCII. Run under LC_ALL=C (saved and restored, unset state included),
+# with the same [:print:] test as _ss_nonascii_beside. Fork-free; it reads only the segment's own bytes.
+_ss_pnona() {
+  _ss_pn_lset=${LC_ALL+x}; _ss_pn_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_pn_rc=1
+  case $1 in
+    *[![:print:]]*) _ss_pn_rc=0 ;;
+  esac
+  if [ -n "$_ss_pn_lset" ]; then LC_ALL=$_ss_pn_lval; else unset LC_ALL; fi
+  return "$_ss_pn_rc"
+}
+
+# _ss_pjudge "<path>" <unplaceable 0|1> "<token>": leg (g) on ONE form of ONE joined path, segment by segment. rc 0 = REFUSED. A store-capable segment directly followed by one that can
+# match "projects" refuses with NO existence test (T2: S4's gate is gone). A store-capable LAST segment refuses when a glob, a "$" or an unplaceable prefix stands before it (T1), else when
+# "<path>/projects" is a directory (a glob last segment tests "<prefix>/.claude/projects"). A segment that holds a "$" or a backquote is also judged by its empty form, every reference removed (_ss_pempty; erratum 17 W1b, which replaces erratum 15 W1),
+# under BOTH brace readings (bash and zsh), the flags ORed. A store-capable segment followed by a segment holding a byte outside printable ASCII refuses (erratum 18, MR9a, _ss_pnona).
+_ss_pjudge() {
+  _ss_strip "$1"
+  _ss_pjudge_rest=$_ss_r
+  _ss_pjudge_gl=$2; _ss_pjudge_prev=0; _ss_pjudge_acc=''; _ss_pjudge_abs=0
+  case $_ss_pjudge_rest in
+    /*) _ss_pjudge_abs=1; _ss_pjudge_rest=${_ss_pjudge_rest#/} ;;
+  esac
+  while :; do
+    case $_ss_pjudge_rest in
+      */*) _ss_pjudge_seg=${_ss_pjudge_rest%%/*}; _ss_pjudge_rest=${_ss_pjudge_rest#*/}; _ss_pjudge_more=1 ;;
+      *) _ss_pjudge_seg=$_ss_pjudge_rest; _ss_pjudge_rest=''; _ss_pjudge_more=0 ;;
+    esac
+    _ss_pseg "$_ss_pjudge_seg"
+    case $_ss_pjudge_seg in
+      *'$'*|*'`'*)   # 1175-MR8f
+        _ss_pjudge_sc=$_ss_p2_sc; _ss_pjudge_pc=$_ss_p2_pc
+        _ss_pempty "$_ss_pjudge_seg" b   # 1175-MR8a
+        _ss_pseg "$_ss_pempty_r"
+        _ss_pjudge_sc2=$_ss_p2_sc; _ss_pjudge_pc2=$_ss_p2_pc
+        _ss_pempty "$_ss_pjudge_seg" z   # 1175-MR8p
+        _ss_pseg "$_ss_pempty_r"
+        if [ "$_ss_pjudge_sc" = 1 ] || [ "$_ss_pjudge_sc2" = 1 ]; then _ss_p2_sc=1; fi
+        if [ "$_ss_pjudge_pc" = 1 ] || [ "$_ss_pjudge_pc2" = 1 ]; then _ss_p2_pc=1; fi ;;   # 1175-MR8b
+    esac
+    if [ "$_ss_pjudge_prev" = 1 ] && [ "$_ss_p2_pc" = 1 ]; then _ss_refuse "$3"; return 0; fi   # 1175-MY2b
+    if [ "$_ss_pjudge_prev" = 1 ] && _ss_pnona "$_ss_pjudge_seg"; then _ss_refuse "$3"; return 0; fi   # 1175-MR9a
+    if [ -n "$_ss_pjudge_acc" ] || [ "$_ss_pjudge_abs" = 1 ]; then _ss_pjudge_nx=$_ss_pjudge_acc/$_ss_pjudge_seg; else _ss_pjudge_nx=$_ss_pjudge_seg; fi
+    if [ "$_ss_p2_sc" = 1 ] && [ "$_ss_pjudge_more" = 0 ]; then
+      if [ "$_ss_pjudge_gl" = 1 ]; then _ss_refuse "$3"; return 0; fi   # 1175-MY2c
+      case $_ss_pjudge_seg in
+        *[*?]*|*'['*)
+          if [ -n "$_ss_pjudge_acc" ] || [ "$_ss_pjudge_abs" = 1 ]; then _ss_pjudge_t=$_ss_pjudge_acc/.claude/projects; else _ss_pjudge_t=.claude/projects; fi ;;   # 1175-MY2e
+        *) _ss_pjudge_t=$_ss_pjudge_nx/projects ;;   # 1175-MY2d
+      esac
+      if _ss_pdt "$_ss_pjudge_t"; then _ss_pref "$3"; return 0; fi
+    fi
+    _ss_pjudge_prev=$_ss_p2_sc   # 1175-MY2l
+    case $_ss_pjudge_seg in
+      *[*?]*|*'['*) _ss_pjudge_gl=1 ;;
+    esac
+    _ss_pjudge_acc=$_ss_pjudge_nx
+    if [ "$_ss_pjudge_more" = 0 ]; then break; fi
+  done
+  return 1
+}
+
+# _ss_pjj "<joined path>" <unplaceable 0|1> "<token>": T4 and U7. The joined path is judged RAW (the kernel resolves ".." through a link in the existence test) and COLLAPSED (G3), then U3's
+# non-ASCII half. A text with no "." and no "[" cannot hold a store-capable segment (unless rd), so it is dropped at once. A path past the cap refuses only when it holds ".claude" (U7).
+_ss_pjj() {
+  if [ "$_ss_p2_rd" != 1 ]; then
+    case $1 in
+      *[.]*|*'['*) : ;;
+      *) return 1 ;;   # 1175-MY2g
+    esac
+  fi
+  if ! _ss_cap "$1"; then
+    case $1 in
+      *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) _ss_refuse "$3"; return 0 ;;   # 1175-MY2h
+    esac
+    return 1
+  fi
+  if _ss_pjudge "$1" "$2" "$3"; then return 0; fi   # 1175-MY2i
+  _ss_collapse "$1"
+  _ss_pjj_c=$_ss_r
+  if [ "$_ss_pjj_c" != "$1" ]; then
+    if _ss_pjudge "$_ss_pjj_c" "$2" "$3"; then return 0; fi   # 1175-MY2j
+  fi
+  case $_ss_pjj_c in
+    *[.][Cc][Ll][Aa][Uu][Dd][Ee]*)
+      if _ss_bnaf "$_ss_pjj_c"; then _ss_refuse "$3"; return 0; fi ;;   # 1175-MY2k
+  esac
+  return 1
+}
+
+# _ss_pbadd "<base>": S1. Adds a join base (raw text, trailing "/" stripped) unless it is already there; a ninth distinct base makes the base unknown for the rest of the command.
+_ss_pbadd() {
+  _ss_strip "$1"
+  _ss_pbadd_b=$_ss_r
+  case $_ss_p2_bl in
+    *"$_SS_LX_US$_ss_pbadd_b$_SS_LX_US"*|"$_ss_pbadd_b$_SS_LX_US"*) return 0 ;;   # 1175-MY4g
+  esac
+  if [ "$_ss_p2_nb" -ge 8 ]; then _ss_p2_unk=1; return 0; fi   # 1175-MY4h
+  _ss_p2_bl=$_ss_p2_bl$_ss_pbadd_b$_SS_LX_US
+  _ss_p2_nb=$((_ss_p2_nb + 1))
+  return 0
+}
+
+# _ss_ptok "<token>": ONE path token, judged against EVERY join base (P1; a union, so add-only). Home forms expand first (S2); a "$", a "~name" or an unusable HOME makes the prefix
+# unplaceable (T1, U2); against an unknown base a relative token whose first segment can match "projects" refuses, and the token is judged alone as unplaceable. rc 0 = REFUSED.
+_ss_ptok() {
+  _ss_ptok_t=$1
+  [ -n "$_ss_ptok_t" ] || return 1
+  _ss_p2_nseg=$((_ss_p2_nseg + 1))
+  if [ "$_ss_p2_nseg" -gt 4096 ]; then _ss_refuse 'more than 4096 path segments in the command'; return 0; fi   # 1175-MY3a
+  _ss_ptok_unp=0
+  case $_ss_ptok_t in
+    '~'|'~/'*|'$HOME'|'$HOME/'*|'${HOME}'|'${HOME}/'*)
+      if _ss_home_expand "$_ss_ptok_t"; then
+        _ss_ptok_t=$_ss_r   # 1175-MY3b
+      else
+        _ss_ptok_unp=1   # 1175-MY3c
+        case $_ss_ptok_t in
+          */*) _ss_ptok_t=${_ss_ptok_t#*/} ;;
+          *) _ss_ptok_t='' ;;
+        esac
+      fi ;;
+    '~'*) _ss_ptok_unp=1 ;;   # 1175-MY3d
+  esac
+  [ -n "$_ss_ptok_t" ] || return 1
+  case $_ss_ptok_t in
+    *'$'*) _ss_ptok_unp=1 ;;   # 1175-MY3e
+  esac
+  if [ "$_ss_p2_wunp" = 1 ]; then _ss_ptok_unp=1; fi
+  case $_ss_ptok_t in
+    /*)
+      if _ss_pjj "$_ss_ptok_t" "$_ss_ptok_unp" "$1"; then return 0; fi   # 1175-MY3f
+      return 1 ;;
+  esac
+  _ss_ptok_it=$_ss_p2_bl
+  while [ -n "$_ss_ptok_it" ]; do
+    _ss_ptok_b=${_ss_ptok_it%%"$_SS_LX_US"*}
+    _ss_ptok_it=${_ss_ptok_it#*"$_SS_LX_US"}
+    case $_ss_ptok_b in
+      /) _ss_ptok_j=/$_ss_ptok_t ;;
+      *) _ss_ptok_j=$_ss_ptok_b/$_ss_ptok_t ;;
+    esac
+    if _ss_pjj "$_ss_ptok_j" "$_ss_ptok_unp" "$1"; then return 0; fi   # 1175-MY3g
+  done
+  if [ "$_ss_p2_unk" = 1 ]; then
+    _ss_pseg "${_ss_ptok_t%%/*}"
+    if [ "$_ss_p2_pc" = 1 ]; then _ss_refuse "$1"; return 0; fi   # 1175-MY3h
+    if _ss_pjj "$_ss_ptok_t" 1 "$1"; then return 0; fi   # 1175-MY3i
+  fi
+  return 1
+}
+
+# _ss_ppe "<raw word>" "<decoded word>": sets _ss_p2_pe to 1 when every "${" of the decoded word is an unescaped "$" outside single quotes in the raw word, so each is a parameter expansion and opens no
+# brace group (MR2); else 0, and every "{" stays a brace group (fail-closed: "\${" and a quoted "$" before a group).
+_ss_ppe() {
+  _ss_p2_pe=0
+  case $2 in
+    *'${'*) : ;;
+    *) return 0 ;;
+  esac
+  if [ "${#1}" -gt 1024 ]; then return 0; fi   # 1175-MR2s
+  _ss_ppe_r=$1; _ss_ppe_s=0; _ss_ppe_k=0; _ss_ppe_d=0; _ss_ppe_x=$2
+  while [ -n "$_ss_ppe_r" ]; do   # 1175-MR2t
+    _ss_ppe_c=${_ss_ppe_r%"${_ss_ppe_r#?}"}
+    _ss_ppe_r=${_ss_ppe_r#?}
+    case $_ss_ppe_s$_ss_ppe_c in
+      1"'") _ss_ppe_s=0 ;;
+      1*) : ;;
+      0"'") _ss_ppe_s=1 ;;
+      0'"') _ss_ppe_s=2 ;;
+      2'"') _ss_ppe_s=0 ;;
+      [02]'\') _ss_ppe_r=${_ss_ppe_r#?} ;;   # 1175-MR2u
+      [02]'$')
+        case $_ss_ppe_r in
+          '{'*) _ss_ppe_k=$((_ss_ppe_k + 1)) ;;   # 1175-MR2v
+        esac ;;
+    esac
+  done
+  while :; do   # 1175-MR2w
+    case $_ss_ppe_x in
+      *'${'*) : ;;
+      *) break ;;
+    esac
+    _ss_ppe_d=$((_ss_ppe_d + 1)); _ss_ppe_x=${_ss_ppe_x#*'${'}   # 1175-MR2x
+  done
+  if [ "$_ss_ppe_k" -eq "$_ss_ppe_d" ]; then _ss_p2_pe=1; fi   # 1175-MR2y
+  return 0
+}
+
+# _ss_pbrace_more "<text>": rc 0 when the text holds a "{" that does not follow a "$" directly (a "${" opens a parameter expansion, not a brace group; MR2).
+_ss_pbrace_more() {
+  _ss_pbrace_more_r=$1
+  while :; do   # 1175-MR2l
+    case $_ss_pbrace_more_r in
+      *'{'*) : ;;
+      *) return 1 ;;   # 1175-MR2m
+    esac
+    _ss_pbrace_more_p=${_ss_pbrace_more_r%%'{'*}   # 1175-MR2n
+    _ss_pbrace_more_r=${_ss_pbrace_more_r#*'{'}   # 1175-MR2o
+    case $_ss_pbrace_more_p in
+      *'$') if [ "$_ss_p2_pe" != 1 ]; then return 0; fi ;;   # 1175-MR2p
+      *) return 0 ;;   # 1175-MR2q
+    esac
+  done
+}
+
+# _ss_pbrace_lit "<word>": erratum 18-era fix for main's SWAS-1151 GraphQL pin: a word that holds none of . / [ $ backquote ~, on a known, unarmed, non-(D) base, is one segment that cannot name the store,
+# so a literal brace group in it is kept as text rather than refused (MU2c still refuses every other word). rc 0 = keep the word as text.
+_ss_pbrace_lit() {
+  case $1 in
+    *[./~]*|*'['*|*'$'*|*'`'*)
+      return 1 ;;
+  esac
+  [ "$_ss_p2_rd" = 0 ] && [ "$_ss_p2_arm" = 0 ] && [ "$_ss_p2_unk" = 0 ]
+}
+
+# _ss_pbrace "<word>": S5, T7. The word with every brace group of a comma list or a sequence expanded, into _ss_p2_bx (every entry ended by US). A group with no top-level comma that is not a
+# sequence, or with no closing brace, is literal text, as in bash. The count of words is checked arithmetically BEFORE any is made (a sequence counts as |y - x| + 1); past 32 words, or
+# an integer of more than 6 digits, or a three-part sequence, rc 1 (refuse) (an all-integer x..y..z, each part digits only, is read as x..y). A word past 1024 bytes that holds a "{" is "cannot expand" (rc 1, refuse; MU1a), and so is a literal group followed by another "{" in the same word (MU2a-c), except a word `_ss_pbrace_lit` keeps as text (MU2d): fail closed, erratum 11 S5 and 13 U0.
+_ss_pbrace() {
+  _ss_p2_bx=$1$_SS_LX_US
+  case $1 in
+    *'{'*) : ;;
+    *) return 0 ;;
+  esac
+  if [ "${#1}" -gt 1024 ]; then return 1; fi   # 1175-MU1a
+  _ss_pbrace_in=$1$_SS_LX_US; _ss_pbrace_out=''; _ss_pbrace_n=1; _ss_pbrace_it=0
+  while [ -n "$_ss_pbrace_in" ]; do
+    _ss_pbrace_it=$((_ss_pbrace_it + 1))
+    if [ "$_ss_pbrace_it" -gt 200 ]; then return 1; fi   # 1175-MY3k
+    _ss_pbrace_w=${_ss_pbrace_in%%"$_SS_LX_US"*}
+    _ss_pbrace_in=${_ss_pbrace_in#*"$_SS_LX_US"}
+    _ss_pbrace_pre=''; _ss_pbrace_r=$_ss_pbrace_w; _ss_pbrace_g=0   # 1175-MR2a
+    while :; do   # 1175-MR2b
+      case $_ss_pbrace_r in
+        *'{'*) : ;;
+        *) break ;;
+      esac
+      _ss_pbrace_pre=$_ss_pbrace_pre${_ss_pbrace_r%%'{'*}   # 1175-MR2c
+      _ss_pbrace_r=${_ss_pbrace_r#*'{'}   # 1175-MR2d
+      case $_ss_pbrace_pre in
+        *'$')
+          if [ "$_ss_p2_pe" != 1 ]; then _ss_pbrace_g=1; break; fi   # 1175-MR2r
+          _ss_pbrace_pre=$_ss_pbrace_pre'{' ;;   # 1175-MR2e
+        *) _ss_pbrace_g=1; break ;;   # 1175-MR2f
+      esac
+    done
+    if [ "$_ss_pbrace_g" -eq 0 ]; then _ss_pbrace_out=$_ss_pbrace_out$_ss_pbrace_w$_SS_LX_US; continue; fi   # 1175-MR2g
+    _ss_pbrace_rest=$_ss_pbrace_r   # 1175-MR2h
+    _ss_pbrace_d=1; _ss_pbrace_cur=''; _ss_pbrace_alts=''; _ss_pbrace_na=0; _ss_pbrace_ok=0
+    while [ -n "$_ss_pbrace_r" ]; do
+      _ss_pbrace_c=${_ss_pbrace_r%"${_ss_pbrace_r#?}"}
+      _ss_pbrace_r=${_ss_pbrace_r#?}
+      case $_ss_pbrace_c in
+        '{')
+          _ss_pbrace_d=$((_ss_pbrace_d + 1))
+          _ss_pbrace_cur=$_ss_pbrace_cur$_ss_pbrace_c ;;
+        '}')
+          _ss_pbrace_d=$((_ss_pbrace_d - 1))
+          if [ "$_ss_pbrace_d" -eq 0 ]; then _ss_pbrace_ok=1; break; fi
+          _ss_pbrace_cur=$_ss_pbrace_cur$_ss_pbrace_c ;;
+        ',')
+          if [ "$_ss_pbrace_d" -eq 1 ]; then
+            _ss_pbrace_alts=$_ss_pbrace_alts$_ss_pbrace_cur$_SS_LX_US
+            _ss_pbrace_cur=''
+            _ss_pbrace_na=$((_ss_pbrace_na + 1))
+          else
+            _ss_pbrace_cur=$_ss_pbrace_cur$_ss_pbrace_c
+          fi ;;
+        *) _ss_pbrace_cur=$_ss_pbrace_cur$_ss_pbrace_c ;;
+      esac
+    done
+    if [ "$_ss_pbrace_ok" -ne 1 ]; then
+      if _ss_pbrace_more "$_ss_pbrace_rest"; then return 1; fi   # 1175-MU2a 1175-MR2i
+      _ss_pbrace_out=$_ss_pbrace_out$_ss_pbrace_w$_SS_LX_US; continue
+    fi
+    _ss_pbrace_post=$_ss_pbrace_r
+    if [ "$_ss_pbrace_na" -gt 0 ]; then
+      _ss_pbrace_alts=$_ss_pbrace_alts$_ss_pbrace_cur$_SS_LX_US
+      _ss_pbrace_k=$((_ss_pbrace_na + 1))
+      if [ $((_ss_pbrace_n - 1 + _ss_pbrace_k)) -gt 32 ]; then return 1; fi   # 1175-MY3l
+    else
+      case $_ss_pbrace_cur in
+        *..*..*)   # an all-integer x..y..z reads as x..y (a superset of its values); every other three-part form still refuses at the MY3p arm below
+          _ss_pbrace_z=${_ss_pbrace_cur##*..}; _ss_pbrace_z=${_ss_pbrace_z#-}
+          _ss_pbrace_xy=${_ss_pbrace_cur%..*}
+          _ss_pbrace_x3=${_ss_pbrace_xy%%..*}; _ss_pbrace_x3=${_ss_pbrace_x3#-}
+          _ss_pbrace_y3=${_ss_pbrace_xy#*..}; _ss_pbrace_y3=${_ss_pbrace_y3#-}
+          _ss_pbrace_ok3=1
+          case $_ss_pbrace_x3 in
+            ''|*[!0-9]*) _ss_pbrace_ok3=0 ;;
+          esac
+          case $_ss_pbrace_y3 in
+            ''|*[!0-9]*) _ss_pbrace_ok3=0 ;;
+          esac
+          case $_ss_pbrace_z in
+            ''|*[!0-9]*) _ss_pbrace_ok3=0 ;;   # 1175-MY3u
+          esac
+          if [ "$_ss_pbrace_ok3" = 1 ]; then
+            _ss_pbrace_cur=$_ss_pbrace_xy   # 1175-MY3r
+          fi ;;
+      esac
+      case $_ss_pbrace_cur in
+        *..*..*) return 1 ;;   # 1175-MY3p
+        *..*)
+          _ss_pbrace_x=${_ss_pbrace_cur%%..*}; _ss_pbrace_y=${_ss_pbrace_cur#*..}
+          _ss_pbrace_xn=${_ss_pbrace_x#-}; _ss_pbrace_yn=${_ss_pbrace_y#-}
+          _ss_pbrace_int=1
+          case $_ss_pbrace_xn in
+            ''|*[!0-9]*) _ss_pbrace_int=0 ;;
+          esac
+          case $_ss_pbrace_yn in
+            ''|*[!0-9]*) _ss_pbrace_int=0 ;;
+          esac
+          if [ "$_ss_pbrace_int" = 1 ]; then
+            if [ "${#_ss_pbrace_xn}" -gt 6 ] || [ "${#_ss_pbrace_yn}" -gt 6 ]; then return 1; fi   # 1175-MY3m
+            while :; do
+              case $_ss_pbrace_xn in
+                0?*) _ss_pbrace_xn=${_ss_pbrace_xn#0} ;;
+                *) break ;;
+              esac
+            done
+            while :; do
+              case $_ss_pbrace_yn in
+                0?*) _ss_pbrace_yn=${_ss_pbrace_yn#0} ;;
+                *) break ;;
+              esac
+            done
+            _ss_pbrace_xv=$_ss_pbrace_xn; _ss_pbrace_yv=$_ss_pbrace_yn
+            case $_ss_pbrace_x in
+              -*) _ss_pbrace_xv=-$_ss_pbrace_xn ;;
+            esac
+            case $_ss_pbrace_y in
+              -*) _ss_pbrace_yv=-$_ss_pbrace_yn ;;
+            esac
+            if [ "$_ss_pbrace_xv" -le "$_ss_pbrace_yv" ]; then
+              _ss_pbrace_k=$((_ss_pbrace_yv - _ss_pbrace_xv + 1)); _ss_pbrace_sp=1
+            else
+              _ss_pbrace_k=$((_ss_pbrace_xv - _ss_pbrace_yv + 1)); _ss_pbrace_sp=-1
+            fi
+            if [ $((_ss_pbrace_n - 1 + _ss_pbrace_k)) -gt 32 ]; then return 1; fi   # 1175-MY3n
+            _ss_pbrace_i=$_ss_pbrace_xv; _ss_pbrace_j=0
+            while [ "$_ss_pbrace_j" -lt "$_ss_pbrace_k" ]; do
+              _ss_pbrace_alts=$_ss_pbrace_alts$_ss_pbrace_i$_SS_LX_US
+              _ss_pbrace_i=$((_ss_pbrace_i + _ss_pbrace_sp))
+              _ss_pbrace_j=$((_ss_pbrace_j + 1))
+            done
+          else
+            _ss_pbrace_al=''
+            case $_ss_pbrace_x$_ss_pbrace_y in
+              [abcdefghijklmnopqrstuvwxyz][abcdefghijklmnopqrstuvwxyz]) _ss_pbrace_al=abcdefghijklmnopqrstuvwxyz; _ss_pbrace_rv=zyxwvutsrqponmlkjihgfedcba ;;
+              [ABCDEFGHIJKLMNOPQRSTUVWXYZ][ABCDEFGHIJKLMNOPQRSTUVWXYZ]) _ss_pbrace_al=ABCDEFGHIJKLMNOPQRSTUVWXYZ; _ss_pbrace_rv=ZYXWVUTSRQPONMLKJIHGFEDCBA ;;
+            esac
+            if [ -z "$_ss_pbrace_al" ]; then
+              if _ss_pbrace_more "$_ss_pbrace_rest"; then return 1; fi   # 1175-MU2b 1175-MR2j
+              _ss_pbrace_out=$_ss_pbrace_out$_ss_pbrace_w$_SS_LX_US; continue
+            fi
+            _ss_pbrace_px=${_ss_pbrace_al%%"$_ss_pbrace_x"*}; _ss_pbrace_py=${_ss_pbrace_al%%"$_ss_pbrace_y"*}
+            if [ "${#_ss_pbrace_px}" -le "${#_ss_pbrace_py}" ]; then
+              _ss_pbrace_k=$((${#_ss_pbrace_py} - ${#_ss_pbrace_px} + 1)); _ss_pbrace_sq=$_ss_pbrace_al
+            else
+              _ss_pbrace_k=$((${#_ss_pbrace_px} - ${#_ss_pbrace_py} + 1)); _ss_pbrace_sq=$_ss_pbrace_rv
+            fi
+            if [ $((_ss_pbrace_n - 1 + _ss_pbrace_k)) -gt 32 ]; then return 1; fi   # 1175-MY3o
+            _ss_pbrace_t=${_ss_pbrace_sq#*"$_ss_pbrace_x"}
+            _ss_pbrace_alts=$_ss_pbrace_x$_SS_LX_US; _ss_pbrace_j=1
+            while [ "$_ss_pbrace_j" -lt "$_ss_pbrace_k" ]; do
+              _ss_pbrace_ch=${_ss_pbrace_t%"${_ss_pbrace_t#?}"}
+              _ss_pbrace_t=${_ss_pbrace_t#?}
+              _ss_pbrace_alts=$_ss_pbrace_alts$_ss_pbrace_ch$_SS_LX_US
+              _ss_pbrace_j=$((_ss_pbrace_j + 1))
+            done
+          fi ;;
+        *)
+          if _ss_pbrace_lit "$_ss_pbrace_w"; then _ss_pbrace_out=$_ss_pbrace_out$_ss_pbrace_w$_SS_LX_US; continue; fi   # 1175-MU2d
+          if _ss_pbrace_more "$_ss_pbrace_rest"; then return 1; fi   # 1175-MU2c 1175-MR2k
+          _ss_pbrace_out=$_ss_pbrace_out$_ss_pbrace_w$_SS_LX_US
+          continue ;;
+      esac
+    fi
+    _ss_pbrace_n=$((_ss_pbrace_n - 1 + _ss_pbrace_k))
+    _ss_pbrace_a=$_ss_pbrace_alts
+    while [ -n "$_ss_pbrace_a" ]; do
+      _ss_pbrace_alt=${_ss_pbrace_a%%"$_SS_LX_US"*}
+      _ss_pbrace_a=${_ss_pbrace_a#*"$_SS_LX_US"}
+      _ss_pbrace_in=$_ss_pbrace_in$_ss_pbrace_pre$_ss_pbrace_alt$_ss_pbrace_post$_SS_LX_US   # 1175-MY3q
+    done
+  done
+  _ss_p2_bx=$_ss_pbrace_out
+  return 0
+}
+
+# _ss_pt2 "<value>": T2. The value of a glob-taking option (rg and ag -g, --glob, --iglob; grep --include, --include-dir; find -path, -ipath, -wholename, -iwholename, -name, -iname; fd -g) is
+# matched against a root the guard cannot place, so ANY segment that can name the store refuses, with no existence test and no next-segment test. rc 0 = REFUSED.
+_ss_pt2() {
+  if ! _ss_pbrace "$1"; then _ss_refuse "$1"; return 0; fi
+  _ss_pt2_l=$_ss_p2_bx
+  while [ -n "$_ss_pt2_l" ]; do
+    _ss_pt2_w=${_ss_pt2_l%%"$_SS_LX_US"*}
+    _ss_pt2_l=${_ss_pt2_l#*"$_SS_LX_US"}
+    _ss_pt2_r=$_ss_pt2_w
+    while :; do
+      case $_ss_pt2_r in
+        */*) _ss_pt2_s=${_ss_pt2_r%%/*}; _ss_pt2_r=${_ss_pt2_r#*/}; _ss_pt2_m=1 ;;
+        *) _ss_pt2_s=$_ss_pt2_r; _ss_pt2_r=''; _ss_pt2_m=0 ;;
+      esac
+      _ss_pseg "$_ss_pt2_s"
+      if [ "$_ss_p2_sc" = 1 ]; then _ss_refuse "$_ss_pt2_w"; return 0; fi   # 1175-MY4c
+      if [ "$_ss_pt2_m" = 0 ]; then break; fi
+    done
+  done
+  return 1
+}
+
+# _ss_pt2v "<value>": a glob-option value, with U4's exemption: a value that starts with "!" (an rg or fd exclusion) only takes entries away.
+_ss_pt2v() {
+  case $1 in
+    '!'*)
+      if [ "$_ss_p2_vx" = 1 ]; then return 1; fi ;;   # 1175-MY4d
+  esac
+  _ss_pt2 "$1"
+}
+
+# _ss_pword "<text>": one word's tokens (V2, errata 13 U1's splits). Braces expand FIRST; each expanded word is a token, then each piece split at "=", ":" and "," is a token, then a short
+# option's glued value (-<letter><rest> as <rest>). Home forms and T1's "$" rule apply to each token (_ss_ptok). rc 0 = REFUSED.
+_ss_pword() {
+  if ! _ss_pbrace "$1"; then _ss_refuse "$1"; return 0; fi
+  _ss_pword_l=$_ss_p2_bx
+  while [ -n "$_ss_pword_l" ]; do
+    _ss_pword_w=${_ss_pword_l%%"$_SS_LX_US"*}
+    _ss_pword_l=${_ss_pword_l#*"$_SS_LX_US"}
+    if _ss_ptok "$_ss_pword_w"; then return 0; fi
+    case $_ss_pword_w in
+      *[,:=]*)
+        _ss_pword_r=$_ss_pword_w
+        while [ -n "$_ss_pword_r" ]; do
+          case $_ss_pword_r in
+            *[,:=]*) _ss_pword_p=${_ss_pword_r%%[,:=]*}; _ss_pword_r=${_ss_pword_r#*[,:=]} ;;
+            *) _ss_pword_p=$_ss_pword_r; _ss_pword_r='' ;;
+          esac
+          if [ -n "$_ss_pword_p" ]; then
+            if _ss_ptok "$_ss_pword_p"; then return 0; fi   # 1175-MY4a
+          fi
+        done ;;
+    esac
+    case $_ss_pword_w in
+      --*) : ;;
+      -[A-Za-z]?*)
+        if _ss_ptok "${_ss_pword_w#-?}"; then return 0; fi ;;   # 1175-MY4b
+    esac
+  done
+  return 1
+}
+
+# _ss_pcd1 "<operand>" <force unknown 0|1> [c]: one directory change (S1, S2, T5, T8). An empty operand is a bare cd (HOME). The base is UNKNOWN for "-", "-N", "+N", a "~name", a "$", a glob
+# or a brace, a cd with several operands, and (cd, pushd, chdir only) a relative operand when the command names CDPATH or cdpath (or the guard's own CDPATH is set), or when "<base>/<operand>"
+# is a directory at NO base. An absolute operand adds one base; a relative one adds its join to every base where it is a directory. Leg (b) is armed when the operand's last segment can
+# name the store: armed on an unknown base REFUSES the command, armed on a known one arms P2's "$" rule. rc 0 = REFUSED.
+_ss_pcd1() {
+  _ss_pcd1_op=$1; _ss_pcd1_u=$2; _ss_pcd1_before=$_ss_p2_unk
+  if [ -z "$_ss_pcd1_op" ]; then
+    if _ss_home_expand '~'; then _ss_pcd1_op=$_ss_r; else _ss_pcd1_u=1; fi   # 1175-MY5a
+  else
+    case $_ss_pcd1_op in
+      -|[-+][0-9]*) _ss_pcd1_u=1 ;;   # 1175-MY5b
+    esac
+    if _ss_home_expand "$_ss_pcd1_op"; then
+      _ss_pcd1_op=$_ss_r
+    else
+      case $_ss_pcd1_op in
+        '~'*) _ss_pcd1_u=1 ;;   # 1175-MY5c
+        *'$'*|*[*?]*|*'['*|*'{'*) _ss_pcd1_u=1 ;;   # 1175-MY5d
+      esac
+    fi
+  fi
+  _ss_collapse "$_ss_pcd1_op"
+  _ss_pseg "${_ss_r##*/}"
+  _ss_pcd1_sc=$_ss_p2_sc
+  if [ "$_ss_pcd1_u" = 0 ]; then
+    case $_ss_pcd1_op in
+      /*)
+        _ss_pbadd "$_ss_pcd1_op" ;;   # 1175-MY5f
+      *)
+        if [ "${3-}" != c ] && [ "$_ss_p2_cdp" = 1 ]; then
+          _ss_pcd1_u=1   # 1175-MY5e
+        else
+          _ss_pcd1_n=0; _ss_pcd1_it=$_ss_p2_bl; _ss_pcd1_add=''
+          while [ -n "$_ss_pcd1_it" ]; do
+            _ss_pcd1_b=${_ss_pcd1_it%%"$_SS_LX_US"*}
+            _ss_pcd1_it=${_ss_pcd1_it#*"$_SS_LX_US"}
+            case $_ss_pcd1_b in
+              /) _ss_pcd1_j=/$_ss_pcd1_op ;;
+              *) _ss_pcd1_j=$_ss_pcd1_b/$_ss_pcd1_op ;;
+            esac
+            if _ss_pdt "$_ss_pcd1_j"; then   # 1175-MY5g
+              _ss_pcd1_add=$_ss_pcd1_add$_ss_pcd1_j$_SS_LX_US
+              _ss_pcd1_n=$((_ss_pcd1_n + 1))
+            fi
+          done
+          if [ "$_ss_pcd1_n" -eq 0 ]; then
+            _ss_pcd1_u=1   # 1175-MY5h
+          else
+            while [ -n "$_ss_pcd1_add" ]; do
+              _ss_pcd1_a=${_ss_pcd1_add%%"$_SS_LX_US"*}
+              _ss_pcd1_add=${_ss_pcd1_add#*"$_SS_LX_US"}
+              _ss_pbadd "$_ss_pcd1_a"
+            done
+          fi
+        fi ;;
+    esac
+  fi
+  if [ "$_ss_pcd1_u" = 1 ]; then _ss_p2_unk=1; fi
+  if [ "$_ss_pcd1_sc" = 1 ]; then   # 1175-MY5i
+    if [ "$_ss_pcd1_u" = 1 ] || [ "$_ss_pcd1_before" = 1 ]; then _ss_refuse "cd into the session store on a base the guard cannot place: $1"; return 0; fi   # 1175-MY5j
+    _ss_p2_arm=1   # 1175-MY5k
+  fi
+  return 1
+}
+
+# _ss_pcdop "<word>" <pos>: one more word after a directory verb. Flags (-L -P -e -@ -q -s -n and clusters) are skipped until "--"; "-", "-N" and "+N" are operands; a redirect target is not.
+_ss_pcdop() {
+  case $2 in
+    r|h) return 0 ;;
+  esac
+  if [ "$_ss_p2_cdnf" = 0 ]; then
+    case $1 in
+      --) _ss_p2_cdnf=1; return 0 ;;   # 1175-MY5m
+      -[A-Za-z@]*) return 0 ;;   # 1175-MY5l
+    esac
+  fi
+  _ss_p2_cdn=$((_ss_p2_cdn + 1))   # 1175-MY5n
+  if [ "$_ss_p2_cdn" -eq 1 ]; then _ss_p2_cd1=$1; fi
+  _ss_p2_cdl=$1
+  return 0
+}
+
+# _ss_pcdfin: the directory verb's operands are complete (the next separator, the end of the stream, or the close of a span the verb stood in). rc 0 = REFUSED, rc 1 = nothing.
+_ss_pcdfin() {
+  [ "$_ss_p2_cdm" = 1 ] || return 1
+  _ss_p2_cdm=0
+  case $_ss_p2_cdn in
+    0) _ss_pcd1 '' "$_ss_p2_cdu" ;;   # 1175-MY5o
+    1) _ss_pcd1 "$_ss_p2_cd1" "$_ss_p2_cdu" ;;
+    *) _ss_pcd1 "$_ss_p2_cdl" 1 ;;
+  esac
+}
+
+# _ss_pclu "<-letters>": the vet's note 3. In a short-option cluster -<l1 ... lk>[rest], a C (the T8 verbs: git, make, gmake, tar, bsdtar, env, ninja) or a T2 glob letter g (rg, ag, fd) at any
+# position takes the rest of the word, or the next word when it is last, as its value; a glued T2 value is a T2 value. rc 0 = REFUSED.
+_ss_pclu() {
+  _ss_pclu_c=${1#-}
+  while [ -n "$_ss_pclu_c" ]; do
+    _ss_pclu_l=${_ss_pclu_c%"${_ss_pclu_c#?}"}
+    _ss_pclu_c=${_ss_pclu_c#?}
+    case $_ss_pclu_l in
+      C)
+        if [ "$_ss_p2_vc" = 1 ]; then
+          if [ -z "$_ss_pclu_c" ]; then _ss_p2_cpend=1; return 1; fi   # 1175-MY4e
+          if _ss_pcd1 "$_ss_pclu_c" 0 c; then return 0; fi
+          return 1
+        fi ;;
+      g)
+        if [ "$_ss_p2_vg" = 1 ]; then
+          if [ -z "$_ss_pclu_c" ]; then _ss_p2_nx=1; return 1; fi   # 1175-MY4f
+          if _ss_pt2v "$_ss_pclu_c"; then return 0; fi
+          return 1
+        fi ;;
+      [A-Za-z]) : ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+# _ss_pw: ONE word of the walk (_ss_lw_a pos, _ss_lw_f flags, _ss_lw_t text). rc 0 = REFUSED. In order: the word after --exclude or --exclude-dir is exempt (U4), the word after a T2 glob option is a
+# T2 value, the word after a lone -C is a base; the word is a directory verb when its quote-removed text is cd, pushd or chdir (the vet's note 2, errata 10 P1: wherever it appears); the
+# command's verb is noted (it decides what -C and -g mean); the option words; P2's "$" rule when armed; then the word's tokens.
+_ss_pw() {
+  _ss_pw_t=$_ss_lw_t
+  case $_ss_lw_a in
+    d|k) return 1 ;;
+  esac
+  case $_ss_pw_t in
+    */*|.|..|'~'*|'$'*) _ss_p2_xp=1 ;;
+  esac
+  _ss_pw_ex=0
+  if [ "$_ss_p2_nx" = 2 ]; then _ss_p2_nx=0; _ss_pw_ex=1; fi   # 1175-MY6a
+  if [ "$_ss_pw_t" = -- ]; then _ss_p2_dd=1; fi   # 1175-MU3b
+  if [ "$_ss_p2_nx" = 1 ]; then
+    _ss_p2_nx=0
+    if _ss_pt2v "$_ss_pw_t"; then return 0; fi   # 1175-MY6b
+    return 1
+  fi
+  if [ "$_ss_p2_cpend" = 1 ]; then
+    _ss_p2_cpend=0
+    if _ss_pcd1 "$_ss_pw_t" 0 c; then return 0; fi   # 1175-MY6c
+  fi
+  if [ "$_ss_p2_cdm" = 1 ]; then _ss_pcdop "$_ss_pw_t" "$_ss_lw_a"; fi
+  case $_ss_pw_t in
+    cd|pushd|chdir)   # 1175-MY6d
+      if [ "$_ss_p2_cdm" = 0 ]; then
+        _ss_p2_cdm=1; _ss_p2_cdn=0; _ss_p2_cd1=''; _ss_p2_cdl=''; _ss_p2_cdu=0; _ss_p2_cdd=0; _ss_p2_cdnf=0   # 1175-MY6o
+      fi ;;
+  esac
+  _ss_p2_cvn=$((_ss_p2_cvn + 1))
+  if [ "$_ss_p2_cvn" -le 6 ]; then
+    case ${_ss_pw_t##*/} in
+      git|make|gmake|tar|bsdtar|env|ninja) _ss_p2_vc=1 ;;   # 1175-MY6e
+      rg|ag|fd) _ss_p2_vg=1 ;;
+    esac
+    case ${_ss_pw_t##*/} in
+      rg|fd) _ss_p2_vx=1 ;;
+    esac
+    case ${_ss_pw_t##*/} in
+      grep|egrep|fgrep|rg|ag|fd|tar|bsdtar|rsync) _ss_p2_ve=1 ;;   # 1175-MU3a
+    esac
+  fi
+  if [ "$_ss_pw_ex" = 0 ]; then   # 1175-MU3c
+    case $_ss_pw_t in
+      --exclude|--exclude-dir)
+        if [ "$_ss_p2_ve" = 1 ] && [ "$_ss_p2_dd" = 0 ]; then _ss_p2_nx=2; return 1; fi ;;   # 1175-MY6g
+      --glob|--iglob|--include|--include-dir|-path|-ipath|-wholename|-iwholename|-name|-iname) _ss_p2_nx=1; return 1 ;;   # 1175-MY6f
+      -g)
+        if [ "$_ss_p2_vg" = 1 ]; then _ss_p2_nx=1; return 1; fi ;;
+      --glob=*|--iglob=*|--include=*|--include-dir=*)
+        if _ss_pt2v "${_ss_pw_t#*=}"; then return 0; fi   # 1175-MY6h
+        return 1 ;;
+    esac
+    case $_ss_pw_t in
+      --*) : ;;
+      -?*)
+        if _ss_pclu "$_ss_pw_t"; then return 0; fi ;;
+    esac
+  fi
+  if [ "$_ss_p2_arm" = 1 ]; then
+    case $_ss_pw_t in
+      '$'*) _ss_refuse "$_ss_pw_t"; return 0 ;;   # 1175-MY6i
+    esac
+    case $_ss_lw_f in
+      *s*) _ss_refuse "$_ss_pw_t"; return 0 ;;
+    esac
+  fi
+  _ss_p2_wunp=0
+  case $_ss_lw_f in
+    *s*|*v*) _ss_p2_wunp=1 ;;   # 1175-MY6j
+  esac
+  _ss_ppe "$_ss_lw_w" "$_ss_pw_t"   # 1175-MR5a
+  _ss_pword "$_ss_pw_t"; _ss_pw_rc=$?   # 1175-MR5b
+  _ss_p2_pe=0   # 1175-MR5c
+  return "$_ss_pw_rc"
+}
+
+# _ss_pclimb "<cwd>": P4 and S6, leg (c)'s physical walk. A builtin -ef climb of the harness cwd ("$c", "$c/..", "$c/../.." and so on) against each existing anchor, until a step is -ef "/": a
+# step that IS an anchor means the cwd lies at or under the store. It stops when [ -d "$c/.." ] fails (refusing "cwd not climbable") and is bounded at 64 steps. Only the "at or under" half.
+# A cwd -ef a store's parent ($HOME/.claude, or the S3 directory) arms leg (b) from the start (_ss_p2_as). rc 0 = REFUSED. Every test counts against T7's budget.
+_ss_pclimb() {
+  _ss_anchors || return 1
+  case $1 in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_pclimb_c=$1; _ss_pclimb_k=0
+  while :; do
+    for _ss_pclimb_a in "$_ss_anc_h" "$_ss_anc_c"; do
+      _ss_p2_nt=$((_ss_p2_nt + 1))
+      if [ -n "$_ss_pclimb_a" ] && [ "$_ss_pclimb_c" -ef "$_ss_pclimb_a" ]; then _ss_refuse "$1"; return 0; fi   # 1175-MY6k
+    done
+    if [ "$_ss_pclimb_c" -ef / ]; then break; fi
+    if [ ! -d "$_ss_pclimb_c/.." ]; then _ss_refuse "cwd not climbable: $1"; return 0; fi   # 1175-MY6l
+    _ss_pclimb_k=$((_ss_pclimb_k + 1))
+    if [ "$_ss_pclimb_k" -gt 64 ]; then _ss_refuse "cwd not climbable: $1"; return 0; fi   # 1175-MY6m
+    _ss_pclimb_c=$_ss_pclimb_c/..
+  done
+  for _ss_pclimb_a in "$_ss_anc_h" "$_ss_anc_c"; do
+    if [ -n "$_ss_pclimb_a" ] && [ "$1" -ef "$_ss_pclimb_a/.." ]; then _ss_p2_arm=1; _ss_p2_as=1; fi   # 1175-MY6n
+  done
+  return 1
+}
+
+# _ss_pstitch: the stream the walk reads, in _ss_p2_str. Part 1 emits each shell -c body at the END, between "O C k" and "X C k" records; each "R k" record is replaced by body k's records, so
+# the body is judged where it runs and inherits the bases. Records are held with a leading RS each. rc 1 = more than 256 bodies (refuse).
+_ss_pstitch() {
+  _ss_pstitch_all=$_SS_LX_RS${_ss_lx_out#*"$_SS_LX_RS"}
+  _ss_p2_str=${_ss_pstitch_all%%"${_SS_LX_RS}O${_SS_LX_US}C${_SS_LX_US}1${_SS_LX_RS}"*}
+  _ss_pstitch_k=0
+  while :; do
+    case $_ss_p2_str in
+      *"${_SS_LX_RS}R${_SS_LX_US}"*) : ;;
+      *) break ;;
+    esac
+    _ss_pstitch_k=$((_ss_pstitch_k + 1))
+    if [ "$_ss_pstitch_k" -gt 256 ]; then return 1; fi   # 1175-MY7a
+    _ss_pstitch_pre=${_ss_p2_str%%"${_SS_LX_RS}R${_SS_LX_US}"*}
+    _ss_pstitch_rest=${_ss_p2_str#*"${_SS_LX_RS}R${_SS_LX_US}"}
+    _ss_pstitch_n=${_ss_pstitch_rest%%"$_SS_LX_RS"*}
+    _ss_pstitch_post=${_ss_pstitch_rest#"$_ss_pstitch_n"}
+    _ss_pstitch_b=${_ss_pstitch_all#*"${_SS_LX_RS}O${_SS_LX_US}C${_SS_LX_US}${_ss_pstitch_n}${_SS_LX_RS}"}
+    case $_ss_pstitch_b in
+      "X${_SS_LX_US}C${_SS_LX_US}${_ss_pstitch_n}${_SS_LX_RS}"*) _ss_pstitch_b='' ;;
+      *) _ss_pstitch_b=${_ss_pstitch_b%%"${_SS_LX_RS}X${_SS_LX_US}C${_SS_LX_US}${_ss_pstitch_n}${_SS_LX_RS}"*} ;;
+    esac
+    if [ -n "$_ss_pstitch_b" ]; then
+      _ss_p2_str=$_ss_pstitch_pre$_SS_LX_RS$_ss_pstitch_b$_ss_pstitch_post
+    else
+      _ss_p2_str=$_ss_pstitch_pre$_ss_pstitch_post
+    fi
+  done
+  return 0
+}
+
+# _ss_pgrp "<chunk>": a glued or leading group of the second view, read as the design's "( )" view reads it (errata 12 T3 as kept by 13 U1 and 14 V2): every balanced ( ... ) is "*", or ".*" when an
+# alternative starts with a dot (it counts as a leading literal dot), and "(D)" only sets the relaxed-dot flag (zsh's D turns dot matching on). An extglob "@(", "!(" or "+(" drops its
+# lead character. The result is in _ss_pgrp_o. rc 1 = no group, or an unbalanced one.
+_ss_pgrp() {
+  _ss_pgrp_r=$1; _ss_pgrp_o=''; _ss_pgrp_n=0
+  while [ -n "$_ss_pgrp_r" ]; do
+    case $_ss_pgrp_r in
+      *'('*) : ;;
+      *) break ;;
+    esac
+    _ss_pgrp_o=$_ss_pgrp_o${_ss_pgrp_r%%'('*}
+    _ss_pgrp_r=${_ss_pgrp_r#*'('}
+    _ss_pgrp_d=1; _ss_pgrp_in=''
+    while [ -n "$_ss_pgrp_r" ] && [ "$_ss_pgrp_d" -gt 0 ]; do
+      _ss_pgrp_c=${_ss_pgrp_r%"${_ss_pgrp_r#?}"}
+      _ss_pgrp_r=${_ss_pgrp_r#?}
+      case $_ss_pgrp_c in
+        '(')
+          _ss_pgrp_d=$((_ss_pgrp_d + 1))
+          _ss_pgrp_in=$_ss_pgrp_in$_ss_pgrp_c ;;
+        ')')
+          _ss_pgrp_d=$((_ss_pgrp_d - 1))
+          if [ "$_ss_pgrp_d" -gt 0 ]; then _ss_pgrp_in=$_ss_pgrp_in$_ss_pgrp_c; fi ;;
+        *) _ss_pgrp_in=$_ss_pgrp_in$_ss_pgrp_c ;;
+      esac
+    done
+    if [ "$_ss_pgrp_d" -gt 0 ]; then return 1; fi
+    _ss_pgrp_n=$((_ss_pgrp_n + 1))
+    case $_ss_pgrp_in in
+      D) _ss_p2_rd=1 ;;
+      .*|*'|.'*|*'(.'*)   # 1175-MY7h
+        case $_ss_pgrp_o in
+          *[@!+]) _ss_pgrp_o=${_ss_pgrp_o%?} ;;
+        esac
+        _ss_pgrp_o=$_ss_pgrp_o'.*' ;;
+      *)
+        case $_ss_pgrp_o in
+          *[@!+]) _ss_pgrp_o=${_ss_pgrp_o%?} ;;
+        esac
+        _ss_pgrp_o=$_ss_pgrp_o'*' ;;
+    esac
+  done
+  _ss_pgrp_o=$_ss_pgrp_o$_ss_pgrp_r
+  [ "$_ss_pgrp_n" -gt 0 ]
+}
+
+# _ss_pgchunks "<second view>": the chunks of the second view cut at blanks and operators only (a parenthesis stays), each chunk that holds a balanced group judged as a word with its groups read
+# by _ss_pgrp. A chunk holding a substitution or process-substitution opener is left to the lexer. rc 0 = REFUSED.
+_ss_pgchunks() {
+  _ss_pgch_r=$1
+  _ss_pgch_d='[[:space:];&<>]'; _ss_pgch_n='[![:space:];&<>]'   # 1175-MR4a
+  while :; do
+    _ss_pgch_l=${_ss_pgch_r%%$_ss_pgch_n*}
+    _ss_pgch_r=${_ss_pgch_r#"$_ss_pgch_l"}
+    [ -n "$_ss_pgch_r" ] || break
+    _ss_pgch_c=${_ss_pgch_r%%$_ss_pgch_d*}
+    _ss_pgch_r=${_ss_pgch_r#"$_ss_pgch_c"}
+    case $_ss_pgch_c in
+      *'$('*|*'<('*|*'>('*|*'=('*) continue ;;
+    esac
+    case $_ss_pgch_c in
+      *'('*')'*) : ;;
+      *) continue ;;
+    esac
+    _ss_p2_rd=0; _ss_p2_wunp=0
+    if _ss_pgrp "$_ss_pgch_c"; then
+      if _ss_pword "$_ss_pgrp_o"; then _ss_p2_rd=0; return 0; fi
+    fi
+    _ss_p2_rd=0
+  done
+  return 1
+}
+
+# _ss_bpart2 "<cwd>": the whole of part 2, called by _ss_blegs after every earlier test. rc 0 = REFUSED (the reason is printed), rc 1 = nothing. The bases start as the harness cwd (an empty cwd is
+# an unknown base, S8); leg (c)'s climb runs; the stream is stitched; the walk judges every word; a store-parent cwd with no path word in the command refuses; the groups of the second view
+# are judged last.
+_ss_bpart2() {
+  _ss_p2_bl=''; _ss_p2_nb=0; _ss_p2_unk=0; _ss_p2_nt=0; _ss_p2_over=0; _ss_p2_nseg=0; _ss_p2_arm=0; _ss_p2_as=0; _ss_p2_rd=0; _ss_p2_wunp=0
+  _ss_p2_cdm=0; _ss_p2_cdn=0; _ss_p2_cd1=''; _ss_p2_cdl=''; _ss_p2_cdu=0; _ss_p2_cdd=0; _ss_p2_cdnf=0; _ss_p2_cdp=0
+  _ss_p2_vc=0; _ss_p2_vg=0; _ss_p2_vx=0; _ss_p2_ve=0; _ss_p2_dd=0; _ss_p2_cvn=0; _ss_p2_nx=0; _ss_p2_cpend=0; _ss_p2_xp=0; _ss_p2_bx=''; _ss_p2_pe=0   # 1175-MR5d
+  if [ -z "$1" ]; then
+    _ss_p2_unk=1
+  else
+    _ss_pbadd "$1"
+  fi
+  if [ -n "$1" ]; then
+    if _ss_pclimb "$1"; then return 0; fi
+  fi
+  case $_ss_lx_out in
+    *[Cc][Dd][Pp][Aa][Tt][Hh]*) _ss_p2_cdp=1 ;;   # 1175-MY7b
+  esac
+  if [ -n "${CDPATH-}" ]; then _ss_p2_cdp=1; fi
+  if ! _ss_pstitch; then _ss_refuse 'more than 256 shell -c bodies'; return 0; fi
+  _ss_lw_rest=${_ss_p2_str#"$_SS_LX_RS"}
+  while _ss_lexw_next; do
+    case $_ss_lw_k in
+      S)
+        if [ "$_ss_p2_cdm" = 1 ] && [ "$_ss_p2_cdd" -gt 0 ]; then
+          :
+        else
+          if _ss_pcdfin; then return 0; fi   # 1175-MY7c
+          _ss_p2_vc=0; _ss_p2_vg=0; _ss_p2_vx=0; _ss_p2_ve=0; _ss_p2_dd=0; _ss_p2_cvn=0; _ss_p2_nx=0; _ss_p2_cpend=0
+        fi ;;
+      O)
+        if [ "$_ss_p2_cdm" = 1 ]; then _ss_p2_cdu=1; _ss_p2_cdd=$((_ss_p2_cdd + 1)); fi ;;   # 1175-MY7d
+      X)
+        if [ "$_ss_p2_cdm" = 1 ]; then
+          if [ "$_ss_p2_cdd" -gt 0 ]; then
+            _ss_p2_cdd=$((_ss_p2_cdd - 1))
+          else
+            if _ss_pcdfin; then return 0; fi   # 1175-MY7e
+          fi
+        fi ;;
+      W)
+        if _ss_pw; then return 0; fi ;;
+    esac
+  done
+  if _ss_pcdfin; then return 0; fi
+  if [ "$_ss_p2_as" = 1 ] && [ "$_ss_p2_xp" = 0 ]; then _ss_refuse "the working directory is the session store's parent and the command names no path"; return 0; fi   # 1175-MY7f
+  if _ss_pgchunks "$_ss_bl_vb"; then return 0; fi   # 1175-MY7g
+  return 1
+}
+
+# _ss_btrace "<token>": leg (f), the trace-script token (errata 6 and 7; the owner's ruling "GO 1175 STOP 2 (a)"). rc 0 = the token's FINAL path segment, folded, is the trace script's name as a WHOLE
+# segment (not a prefix, not a suffix); a token with no "/" is its own final segment. The fold is the bracket classes of the arm, a byte-literal view being the input (as legs (a) to (e)). Fork-free.
+_ss_btrace() {
+  _ss_btrace_s=${1##*/}   # 1175-MAT5
+  case $_ss_btrace_s in
+    [Aa][Gg][Ee][Nn][Tt]-[Tt][Rr][Aa][Cc][Ee][.][Ss][Hh]) return 0 ;;   # 1175-MAT2 1175-MAT3 1175-MAT4
+  esac
+  return 1
+}
+
+# _ss_blegs "<command>" "<cwd>": SS1, legs (a), (b), (c) and (e). rc 0 = REFUSED (the reason is already printed, by _ss_refuse), rc 1 = no leg fires,
+# rc 2 = a fault (the caller faults). Ungated. No memory carve-out (Q4 a). The order: the view; leg (a) on the view; one pass over the tokens for leg
+# (b) and leg (e)'s stat-free tests (nothing here stats); leg (c); then leg (e)'s stat pass. So no agent-chosen path is stat'ed before every
+# stat-free test has run (B3). A token over the cap is refused only when it holds a folded ".claude" (G3); any other long token is left to today's arms.
+_ss_blegs() {
+  _ss_bl_cwd=${2:-}
+  _ss_bl_s3n=''
+  _ss_bl_hp=''
+  # S3 (Q3 a): the value of CLAUDE_CONFIG_DIR, normalised as the view is (quotes deleted, // and /./ collapsed, . and .. segments, trailing "/").
+  # 1175-NOTE: a value over the cap (1024 bytes) is treated as unset here; it is the harness's own environment, never the agent's input.
+  if _ss_s3_value; then
+    _ss_bl_t=$_ss_r
+    if _ss_cap "$_ss_bl_t"; then
+      _ss_bview "$_ss_bl_t"
+      _ss_strip "$_ss_bv_v"
+      _ss_collapse "$_ss_r"
+      case $_ss_r in
+        ''|/) : ;;
+        *) _ss_bl_s3n=$_ss_r ;;
+      esac
+    fi
+  fi
+  # the expanded $HOME/.claude, for leg (e)'s stat-free pass (only when HOME is absolute; _ss_home_expand makes the same test)
+  case ${HOME-} in
+    /*)
+      if _ss_cap "$HOME"; then
+        _ss_collapse "${HOME%/}/.claude"
+        _ss_bl_hp=$_ss_r
+      fi ;;
+  esac
+  _ss_bview "$1"
+  _ss_bl_view=$_ss_bv_v
+  # --- leg (a): the view holds .claude/projects (byte, then folded), the literal $CLAUDE_CONFIG_DIR/projects forms, or the S3 value plus /projects ---
+  case $_ss_bl_view in
+    *.claude/projects*) _ss_refuse '.claude/projects'; return 0 ;;   # 1175-MB5
+  esac
+  case $_ss_bl_view in
+    *[.][Cc][Ll][Aa][Uu][Dd][Ee]/[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]*) _ss_refuse '.claude/projects'; return 0 ;;   # 1175-MV1
+  esac
+  case $_ss_bl_view in
+    *'$CLAUDE_CONFIG_DIR/'[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]*|*'${CLAUDE_CONFIG_DIR}/'[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]*) _ss_refuse 'CLAUDE_CONFIG_DIR/projects'; return 0 ;;   # 1175-MV4
+  esac
+  if [ -n "$_ss_bl_s3n" ]; then
+    case $_ss_bl_view in
+      *"$_ss_bl_s3n/projects"*) _ss_refuse "$_ss_bl_s3n/projects"; return 0 ;;   # 1175-MC3
+    esac
+    case $_ss_bl_view$_ss_bl_s3n in
+      *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*)
+        _ss_bl_fv=$(printf '%s' "$_ss_bl_view" | LC_ALL=C tr 'A-Z' 'a-z')
+        _ss_bl_fs=$(printf '%s' "$_ss_bl_s3n" | LC_ALL=C tr 'A-Z' 'a-z')
+        if [ -n "$_ss_bl_view" ] && { [ -z "$_ss_bl_fv" ] || [ -z "$_ss_bl_fs" ]; }; then _ss_refuse "$_ss_bl_s3n/projects"; return 0; fi   # a failed fold refuses
+        case $_ss_bl_fv in
+          *"$_ss_bl_fs/projects"*) _ss_refuse "$_ss_bl_s3n/projects"; return 0 ;;
+        esac ;;
+    esac
+  fi
+  # --- SWAS-1175 SS1 part 1 (ADD-ONLY: the first view, its tokens and every test above and below stay as they are): the lexer (errata 13 U1, 14 V1 to V5) and
+  # the second view. A lexer refusal (an open quote or span, an unclosed group or here-doc, nesting past 16, past 4096 words, a command past 64 KiB) refuses
+  # here with its own reason; a lexer fault (rc 2) faults the caller. The second view then goes through leg (a). The words and the second view's tokens go
+  # through leg (e) below (the same test as the first view's tokens, one more pass each, stat-free before the stat pass). ---
+  _ss_bl_lrc=0
+  _ss_lex "$1" || _ss_bl_lrc=$?   # 1175-MZ1a
+  case $_ss_bl_lrc in
+    0) : ;;
+    1) _ss_refuse "$_ss_lx_why"; return 0 ;;   # 1175-MZ1b
+    *) return 2 ;;
+  esac
+  _ss_bl_vb=$_ss_lx_view
+  case $_ss_bl_vb in
+    *//*|*/./*)
+      _ss_bcoll "$_ss_bl_vb"
+      _ss_bl_vb=$_ss_bc_out ;;
+  esac
+  if _ss_blega "$_ss_bl_vb"; then return 0; fi   # 1175-MZ1c
+  # --- pass 1: leg (b) and leg (e)'s stat-free tests, one token at a time ---
+  _ss_bl_barm=0
+  _ss_bl_cdp=0
+  _ss_btok_init "$_ss_bl_view"
+  while _ss_btok_next; do
+    _ss_bl_tok=$_ss_bt_tok
+    # leg (b), the later token: once armed, a RELATIVE token whose first segment folds to "projects" refuses
+    if [ "$_ss_bl_barm" = 1 ]; then
+      case $_ss_bl_tok in
+        /*|'~'*|'$'*) : ;;
+        [Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]|[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]/*|./[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]|./[Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]/*)   # 1175-MB8
+          _ss_refuse "$_ss_bl_tok"; return 0 ;;   # 1175-MB3
+      esac
+    fi
+    # leg (b), the operand: the token after cd, pushd or -C (an option of cd or pushd, such as -P, is skipped) arms leg (b) when its normalised last
+    # segment folds to ".claude". An operand over the cap that holds ".claude" arms it too (fail-closed).
+    if [ "$_ss_bl_cdp" = 1 ]; then
+      case $_ss_bl_tok in
+        -*) : ;;
+        *)
+          _ss_bl_cdp=0
+          case $_ss_bl_tok in
+            *[.][Cc][Ll][Aa][Uu][Dd][Ee]*)
+              if _ss_cap "$_ss_bl_tok"; then
+                _ss_collapse "$_ss_bl_tok"
+                case ${_ss_r##*/} in
+                  [.][Cc][Ll][Aa][Uu][Dd][Ee]) _ss_bl_barm=1 ;;   # 1175-MB7
+                esac
+              else
+                _ss_bl_barm=1
+              fi ;;
+          esac ;;
+      esac
+    else
+      case $_ss_bl_tok in
+        cd|pushd|-C) _ss_bl_cdp=1 ;;   # 1175-MV6
+      esac
+    fi
+    # leg (e), the stat-free pass (B3): the joined form is built as text, capped (B2: the cap and the .claude test read the JOINED form), normalised in
+    # one pass (G3), and compared with the expanded $HOME/.claude and the normalised S3 value, byte or folded, before any stat.
+    if _ss_bjoin "$_ss_bl_tok" "$_ss_bl_cwd"; then
+      _ss_bl_j=$_ss_bj_j   # 1175-MB10
+      _ss_bl_hold=0
+      case $_ss_bl_j in
+        *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) _ss_bl_hold=1 ;;
+      esac
+      if [ "$_ss_bl_hold" = 1 ] || [ -n "$_ss_bl_s3n" ]; then
+        if _ss_cap "$_ss_bl_j"; then
+          _ss_collapse "$_ss_bl_j"
+          _ss_bl_n=$_ss_r
+          if [ -n "$_ss_bl_hp" ] && _ss_bfeq "$_ss_bl_n" "$_ss_bl_hp"; then   # 1175-MB11
+            _ss_refuse "$_ss_bl_tok"; return 0
+          fi
+          if [ -n "$_ss_bl_s3n" ] && _ss_bfeq "$_ss_bl_n" "$_ss_bl_s3n"; then
+            _ss_refuse "$_ss_bl_tok"; return 0
+          fi
+        elif [ "$_ss_bl_hold" = 1 ]; then
+          _ss_refuse "$_ss_bl_tok"; return 0
+        fi
+      fi
+    fi
+  done
+  # --- SWAS-1175 SS1 part 1: leg (e)'s stat-free test on the lexer's words, then on the second view's tokens (add-only; see above) ---
+  _ss_lexw_init
+  while _ss_lexw_next; do
+    case $_ss_lw_k in
+      W)
+        if _ss_bword "$_ss_lw_t" "$_ss_bl_cwd" free; then return 0; fi ;;   # 1175-MZ1d
+    esac
+  done
+  _ss_btok_init "$_ss_bl_vb"
+  while _ss_btok_next; do
+    if _ss_bword "$_ss_bt_tok" "$_ss_bl_cwd" free; then return 0; fi   # 1175-MZ1f
+  done
+  # --- leg (c): the harness cwd is in the store. The literal tests come first and fork-free (S1 and S3, byte and folded, on the literal and on its
+  # collapsed form); _resolve_physical forks, so it runs only when the literal holds .claude or the S3 value. A failed resolve refuses; rc >= 2 faults. ---
+  if [ -n "$_ss_bl_cwd" ]; then   # 1175-MB4
+    if _ss_cap "$_ss_bl_cwd"; then
+      if _ss_store_hit "$_ss_bl_cwd"; then _ss_refuse "$_ss_bl_cwd"; return 0; fi
+      _ss_collapse "$_ss_bl_cwd"
+      _ss_bl_cn=$_ss_r
+      if _ss_store_hit "$_ss_bl_cn"; then _ss_refuse "$_ss_bl_cwd"; return 0; fi
+      _ss_bl_cres=0
+      case $_ss_bl_cwd in
+        *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) _ss_bl_cres=1 ;;
+      esac
+      if [ -n "$_ss_bl_s3n" ]; then
+        case $_ss_bl_cwd in
+          *"$_ss_bl_s3n"*) _ss_bl_cres=1 ;;
+        esac
+      fi
+      if [ "$_ss_bl_cres" = 1 ]; then
+        _ss_bl_crc=0
+        _ss_bl_rp=$(_resolve_physical "$_ss_bl_cwd") || _ss_bl_crc=$?   # 1175-MB4l
+        [ "$_ss_bl_crc" -le 1 ] || return 2
+        if [ "$_ss_bl_crc" = 1 ] || [ -z "$_ss_bl_rp" ]; then _ss_refuse "$_ss_bl_cwd"; return 0; fi
+        if _ss_store_hit "$_ss_bl_rp"; then _ss_refuse "$_ss_bl_cwd"; return 0; fi
+      fi
+    else
+      case $_ss_bl_cwd in
+        *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) _ss_refuse "$_ss_bl_cwd"; return 0 ;;
+      esac
+    fi
+  fi
+  # --- leg (e), the stat pass: a token whose joined, normalised final segment folds to ".claude" refuses when "<it>/projects" is a directory. A token
+  # over the cap was already judged above. _resolve_physical is NEVER called per token (a few hundred .claude tokens must not run the hook out of time). ---
+  _ss_btok_init "$_ss_bl_view"
+  while _ss_btok_next; do   # 1175-MB6
+    _ss_bl_tok=$_ss_bt_tok
+    _ss_bjoin "$_ss_bl_tok" "$_ss_bl_cwd" || continue
+    _ss_bl_j=$_ss_bj_j
+    case $_ss_bl_j in
+      *[.][Cc][Ll][Aa][Uu][Dd][Ee]*) : ;;
+      *) continue ;;
+    esac
+    _ss_cap "$_ss_bl_j" || continue
+    _ss_collapse "$_ss_bl_j"   # 1175-MB6e
+    _ss_bl_n=$_ss_r   # 1175-MB6d
+    case ${_ss_bl_n##*/} in
+      [.][Cc][Ll][Aa][Uu][Dd][Ee])   # 1175-MB9
+        if [ -d "$_ss_bl_n/projects" ]; then _ss_refuse "$_ss_bl_tok"; return 0; fi   # 1175-MT3
+        ;;
+    esac
+  done
+  # --- SWAS-1175 SS1 part 1: leg (e)'s stat pass on the lexer's words, then on the second view's tokens (add-only) ---
+  _ss_lexw_init
+  while _ss_lexw_next; do
+    case $_ss_lw_k in
+      W)
+        if _ss_bword "$_ss_lw_t" "$_ss_bl_cwd" stat; then return 0; fi ;;   # 1175-MZ1e
+    esac
+  done
+  _ss_btok_init "$_ss_bl_vb"
+  while _ss_btok_next; do
+    if _ss_bword "$_ss_bt_tok" "$_ss_bl_cwd" stat; then return 0; fi   # 1175-MZ1g
+  done
+  # --- SWAS-1175 SS1 part 2 (ADD-ONLY, after every test above): the join bases and the directory verbs, leg (g), the glob-option legs, the groups, leg (c)'s climb ---
+  if _ss_bpart2 "$_ss_bl_cwd"; then return 0; fi   # 1175-MY8a
+  # --- SWAS-1175 SS1 leg (f), the trace-script token (errata 6 and 7, task 13; ADD-ONLY, ungated, whatever the verb): one more pass over the tokens of both views (the first view, then the second), judged by _ss_btrace. The refusal is reason 13, stop=session-store. ---
+  _ss_btok_init "$_ss_bl_view $_ss_bl_vb"
+  while _ss_btok_next; do
+    if _ss_btrace "$_ss_bt_tok"; then _ss_refuse "$_ss_bt_tok"; return 0; fi   # 1175-MAT1
+  done
+  return 1
+}
+
 # _is_secret_hit "<path>" — the secret classifier the INODE check uses. Same as _is_secret_path but
 # with the TEMPLATE-NAME EXEMPTION (BUILD CONDITION A, vet round 2): the inode wrapper has no allowlist
 # in front of it, so without this a hardlinked `.env.example` whose only sibling is a benign file would
@@ -970,7 +3419,366 @@ _hardlink_root_alias_hit() (
 _hardlink_alias_hit_cp()     { _hardlink_alias_hit "$1" "$2" is_control_plane_path; }
 _hardlink_alias_hit_secret() { _hardlink_alias_hit "$1" "$2" _is_secret_hit; }
 
-# guard_check_read "<file>": deny reading SECRET material into the agent's context (the read half of
+# =============================================================================================
+# SWAS-1175 task 4 - guard_check_read's session-store check (design 2.1-2.2; errata 1-4, precedence 4 > 3 > 2 > 1). Add-only: every function below
+# either refuses (prints the reason through _ss_refuse and returns 1) or returns 0 and lets guard_check_read carry on. A KEEP (the memory carve-out and
+# the memory-root keep) only skips the store refusal: it NEVER returns 0 from guard_check_read, so today's secret checks always run after it (E2).
+# Every variable is _ss_gcr_...; the state is reset per call by _ss_gcr_front. Order, in guard_check_read: front (G1 steps 1-2, B3, B8), today's
+# resolve (unchanged), back (G1 step 3: the second resolve, the failed-resolve refusal, the resolved and physical forms, then the keep), today's checks.
+# =============================================================================================
+
+# _ss_cjoin "<input>" "<cwd>": errata 8 and 9 N1. The cwd-join of a RELATIVE file-tool input (a relative path, or the literal of a home-expanded path such
+# as ~/x, which is a relative name when read literally), as TEXT: no stat, no resolve. The join goes to _ss_cj_r; it is empty for an empty or an
+# absolute input (nothing to join). rc 0 = done. rc 1 = a relative input and a cwd that is empty or not absolute: the refusal is already printed
+# (fail-closed; the refusal names what it judged, so the agent knows to pass an absolute path). The joined text is capped too (F1 applied to the cwd).
+# 1175-NOTE: only a caller that was GIVEN a cwd argument calls this (a caller with no cwd argument keeps today's behaviour, so the kit-guard CLI is unchanged).
+_ss_cjoin() {
+  _ss_cj_r=''
+  case $1 in
+    ''|/*) return 0 ;;
+  esac
+  case $2 in
+    /*) : ;;
+    *) _ss_refuse 'search root unknown; pass an absolute path'; return 1 ;;   # 1175-MN1a
+  esac
+  _ss_strip "$2"
+  case $_ss_r in
+    /) _ss_cj_r=/$1 ;;
+    *) _ss_cj_r=$_ss_r/$1 ;;
+  esac
+  if ! _ss_cap "$_ss_cj_r"; then _ss_refuse "$_ss_r"; return 1; fi   # 1175-MN1b
+  return 0
+}
+
+# _ss_ddglob "<pattern>": erratum 9 N2. rc 0 = the pattern holds a ".." segment AFTER a segment that holds a glob character (* ? [ { !), as in
+# **/../.c?aude/p*: a "**" may match zero directories, so the text collapse cannot place the real root. A ".." before any glob character (../lib/**) is
+# not a hit. Fork-free.
+# Erratum 12 (MW8b to MW8e): $2 selects the rule set. Empty or 1 (the default, and a Glob pattern) = every rule; 0 (a Grep glob) = the brace rules only (MW8a to MW8e), NOT the ".. after a
+# glob segment" rule above, which is not ruled for Grep. A segment also counts as holding a ".." alternative, so the flat refusal applies, when it holds more than one brace group, a nested group,
+# a sequence expression ({x..y}: a group with ".." and no comma; a comma list is judged by MW8a's alternative test alone), or a group that spans a "/" (an unmatched "{" or "}" in the split segment).
+_ss_ddglob() {
+  _ss_dg_rest=$1; _ss_dg_g=0; _ss_dg_full=${2:-1}
+  while [ -n "$_ss_dg_rest" ]; do
+    case $_ss_dg_rest in
+      */*) _ss_dg_seg=${_ss_dg_rest%%/*}; _ss_dg_rest=${_ss_dg_rest#*/} ;;
+      *) _ss_dg_seg=$_ss_dg_rest; _ss_dg_rest='' ;;
+    esac
+    if [ "$_ss_dg_full" = 1 ] && [ "$_ss_dg_g" = 1 ] && [ "$_ss_dg_seg" = .. ]; then return 0; fi   # 1175-MN2e
+    # Erratum 10 R8: a brace-spelled ".." ({..,z}) hides a ".." from the text collapse, so it counts. Braces are expanded first, ONE level (erratum 10's rule; erratum 11 S5's every-group rule is held with the Bash leg).
+    case $_ss_dg_seg in
+      *\{*\}*)
+        _ss_dg_pre=${_ss_dg_seg%%\{*}
+        _ss_dg_in=${_ss_dg_seg#*\{}
+        _ss_dg_post=${_ss_dg_in#*\}}
+        _ss_dg_in=${_ss_dg_in%%\}*},
+        while [ -n "$_ss_dg_in" ]; do
+          _ss_dg_alt=${_ss_dg_in%%,*}; _ss_dg_in=${_ss_dg_in#*,}
+          if [ "$_ss_dg_pre$_ss_dg_alt$_ss_dg_post" = .. ]; then return 0; fi   # 1175-MW8a
+        done ;;
+    esac
+    # Erratum 12: what the one-level test above cannot place counts as a ".." alternative (T1's reading). Unmatched braces first (a group that spans a "/" shows as an unmatched "{" or "}" in the split segment).
+    case $_ss_dg_seg in
+      *\{*|*\}*)
+        _ss_dg_hd=${_ss_dg_seg%%\{*}
+        _ss_dg_tl=${_ss_dg_seg#*\{}
+        _ss_dg_bad=0
+        case $_ss_dg_hd in
+          *\}*) _ss_dg_bad=1 ;;
+        esac
+        case $_ss_dg_seg in
+          *\{*)
+            case $_ss_dg_tl in
+              *\}*) : ;;
+              *) _ss_dg_bad=1 ;;
+            esac ;;
+        esac
+        if [ "$_ss_dg_bad" = 1 ]; then return 0; fi   # 1175-MW8e
+        case $_ss_dg_seg in
+          *\{*)
+            _ss_dg_gi=${_ss_dg_tl%%\}*}
+            _ss_dg_rs=${_ss_dg_tl#*\}}
+            case $_ss_dg_rs in
+              *\{*) return 0 ;;   # 1175-MW8b
+            esac
+            case $_ss_dg_gi in
+              *\{*) return 0 ;;   # 1175-MW8c
+            esac
+            case $_ss_dg_gi in
+              *,*) : ;;
+              *..*) return 0 ;;   # 1175-MW8d
+            esac ;;
+        esac ;;
+    esac
+    case $_ss_dg_seg in
+      *\**|*\?*|*\[*|*\{*|*\!*) _ss_dg_g=1 ;;
+    esac
+  done
+  return 1
+}
+
+# _ss_pregob "<collapsed path>": erratum 9 N2. The leading segments of the path up to (not including) the first segment that holds a glob character
+# (* ? [ { !), into _ss_r: "/" when nothing precedes it in an absolute path, empty for a relative path that starts with a glob. Fork-free.
+_ss_pregob() {
+  _ss_pg_rest=$1; _ss_pg_out=''; _ss_pg_abs=0
+  case $_ss_pg_rest in
+    /*) _ss_pg_abs=1 ;;
+  esac
+  while [ -n "$_ss_pg_rest" ]; do
+    case $_ss_pg_rest in
+      */*) _ss_pg_seg=${_ss_pg_rest%%/*}; _ss_pg_rest=${_ss_pg_rest#*/} ;;
+      *) _ss_pg_seg=$_ss_pg_rest; _ss_pg_rest='' ;;
+    esac
+    case $_ss_pg_seg in
+      '') continue ;;
+      *\**|*\?*|*\[*|*\{*|*\!*) break ;;
+    esac
+    if [ -n "$_ss_pg_out" ]; then _ss_pg_out=$_ss_pg_out/$_ss_pg_seg; else _ss_pg_out=$_ss_pg_seg; fi
+  done
+  if [ "$_ss_pg_abs" = 1 ]; then _ss_r=/$_ss_pg_out; else _ss_r=$_ss_pg_out; fi
+}
+
+# _ss_gcr_shape "<stripped literal>" <s1|s3>: does the BYTE-LITERAL path match this predicate's memory shape (E3 test 1, B8)? rc 0 = yes; _ss_gcr_st
+# is file (a memory file) or root (the memory directory itself, Grep and Glob kinds only: an unknown or missing kind is read, F6).
+_ss_gcr_shape() {
+  _ss_gcr_st=''
+  if _ss_memory_shape "$1" "$2"; then _ss_gcr_st=file; return 0; fi   # 1175-MR2
+  if [ "$_ss_gcr_kind" != read ] && _ss_memroot_shape "$1" "$2"; then _ss_gcr_st=root; return 0; fi   # 1175-MD1
+  return 1
+}
+
+# _ss_gcr_judge "<form>": the fork-free store tests on ONE form. rc 0 = a hit: _ss_r = the matched text, _ss_gcr_h1 / _ss_gcr_h3 = which of S1 / S3
+# hit (both 0 for the joined, non-ASCII and re-root tests). 1175-NOTE: for a Grep or Glob kind the joined test runs on this one input joined to an
+# empty remainder, so a `.claude` segment followed at any depth by `projects` is a hit on a lone path or a lone glob; the whole path-and-glob join
+# (design 2.2) is a separate caller. The re-root rule (design 2.2 item 1): a form whose final segment folds to `.claude` is a hit when `<it>/projects`
+# is a directory (a builtin test, no fork).
+_ss_gcr_judge() {
+  _ss_gcr_h1=0; _ss_gcr_h3=0
+  if _ss_store_hit "$1"; then _ss_gcr_h1=$_ss_h1; _ss_gcr_h3=$_ss_h3; _ss_r=$1; return 0; fi   # 1175-MR1c  # 1175-MG1
+  # 1175-NOTE: the lone-path joined test is not run here (design :67: the joined test applies only when the Grep glob or Glob pattern is non-empty); the join lives in guard_check_search_join.   # 1175-MG11
+  if _ss_nonascii_beside "$1"; then _ss_r=$1; return 0; fi
+  case $1 in
+    .[Cc][Ll][Aa][Uu][Dd][Ee]|*/.[Cc][Ll][Aa][Uu][Dd][Ee])   # 1175-MG5
+      if [ -d "$1/projects" ]; then _ss_r=$1; return 0; fi ;;   # 1175-MG7
+  esac
+  return 1
+}
+
+# _ss_gcr_defer "<matched>" <h1> <h3>: a hit is DEFERRED to the keep only when the byte-literal path matches a memory shape for each predicate that hit
+# (a keep under one never clears a hit under the other, E3); a hit of another kind (joined, non-ASCII, re-root, anchor) needs a shape for either
+# predicate. Anything else refuses here, before any further work. rc 0 = deferred (_ss_gcr_keep=1), rc 1 = refused (printed).
+# 1175-NOTE: the shape test reads the HOME-EXPANDED literal (design 2.2 item 1, :65: expanded before any test), so a `~`-led memory path is judged on its expansion.
+_ss_gcr_defer() {
+  _ss_gcr_dok=1
+  if [ "$2" = 1 ] && [ "$_ss_gcr_sh1" = 0 ]; then _ss_gcr_dok=0; fi
+  if [ "$3" = 1 ] && [ "$_ss_gcr_sh3" = 0 ]; then _ss_gcr_dok=0; fi
+  if [ "$2$3" = 00 ] && [ "$_ss_gcr_sh1$_ss_gcr_sh3" = 00 ]; then _ss_gcr_dok=0; fi
+  if [ "$_ss_gcr_dok" = 1 ]; then _ss_gcr_keep=1; return 0; fi
+  _ss_refuse "$1"
+}
+
+# _ss_gcr_scan "<form>": judge one form and defer or refuse a hit. rc 0 = no hit or deferred, rc 1 = refused.
+_ss_gcr_scan() {
+  [ -n "$1" ] || return 0
+  if _ss_gcr_judge "$1"; then
+    _ss_gcr_defer "$_ss_r" "$_ss_gcr_h1" "$_ss_gcr_h3" || return 1
+  fi
+  return 0
+}
+
+# _ss_gcr_anchor "<form>": the physical-anchor leg (E5, F4, G2, B7) on one form. Only a form AT or UNDER an anchor can be cleared, and only by the keep's
+# F3 equality (recorded in _ss_gcr_ah / _ss_gcr_ac, checked in _ss_gcr_keep_one); an ancestor-of-anchor or bound-exhausted hit has no keep. With no
+# anchor present the walk cannot hit, so it is skipped (its bound would otherwise read a deep path as a hit). rc 0 = no hit or deferred, rc 1 = refused.
+_ss_gcr_anchor() {
+  [ -n "$_ss_anc_h$_ss_anc_c" ] || return 0
+  if _ss_anchor_walk "$1"; then   # 1175-MA1
+    case $_ss_aw_kind in
+      under) : ;;
+      *) _ss_refuse "$1"; return 1 ;;
+    esac
+    if [ "$_ss_aw_anchor" = "$_ss_anc_h" ]; then _ss_gcr_ah=1; else _ss_gcr_ac=1; fi
+    _ss_gcr_defer "$1" 0 0 || return 1
+  fi
+  return 0
+}
+
+# _ss_gcr_front "<file>": G1 steps 1-2 (B3, B8), before today's resolve and fork-free (bar _ss_store_hit's S3 case fold and a refusal's own forks). The cap first (F1); then the stripped
+# literal, its text-collapsed form and, when the home expansion changed it, the expanded forms, each judged; the anchor walk on the collapsed forms (B3).
+_ss_gcr_front() {
+  _ss_gcr_keep=0; _ss_gcr_ah=0; _ss_gcr_ac=0; _ss_gcr_sh1=0; _ss_gcr_sh3=0; _ss_gcr_st1=''; _ss_gcr_st3=''; _ss_gcr_pf=''
+  _ss_gcr_jlit=''; _ss_gcr_jcol=''
+  if ! _ss_cap "$1"; then _ss_refuse "$_ss_r"; return 1; fi
+  _ss_strip "$1"; _ss_gcr_lit=$_ss_r
+  # Errata 8 and 9 N1: with a cwd argument, a RELATIVE input (or the literal of a home-expanded path) is joined to the cwd as text; an empty or relative cwd refuses.
+  if [ "${_ss_gcr_cset:-0}" = 1 ]; then
+    _ss_cjoin "$_ss_gcr_lit" "$_ss_gcr_cwd" || return 1   # 1175-MN1c
+    _ss_gcr_jlit=$_ss_cj_r
+  fi
+  _ss_collapse "$_ss_gcr_lit"; _ss_gcr_col=$_ss_r
+  _ss_gcr_hlit=$_ss_gcr_lit; _ss_gcr_hcol=$_ss_gcr_col; _ss_gcr_hx=0
+  if _ss_home_expand "$_ss_gcr_lit"; then
+    _ss_gcr_hlit=$_ss_r; _ss_gcr_hx=1
+    _ss_collapse "$_ss_gcr_hlit"; _ss_gcr_hcol=$_ss_r
+  fi
+  _ss_anchors || :
+  if _ss_gcr_shape "$_ss_gcr_hlit" s1; then _ss_gcr_sh1=1; _ss_gcr_st1=$_ss_gcr_st; fi   # 1175-MR1h
+  if _ss_gcr_shape "$_ss_gcr_hlit" s3; then _ss_gcr_sh3=1; _ss_gcr_st3=$_ss_gcr_st; fi
+  # guard_check_read judges a relative grep or glob join with the memory-root keep on the joined form (SWAS-1175 ruling, SS-E3)
+  # The root is the joined input itself (a relative Grep path that is the memory root) or the cwd with the input as the remainder (a relative Grep glob or Glob pattern, no "/" and no "..");
+  # the shape and the keep then run on that root exactly as for an absolute memory root (the scans below still hit the join; _ss_gcr_defer and _ss_gcr_keep_one decide).
+  if [ "$_ss_gcr_kind" != read ] && [ -n "$_ss_gcr_jlit" ] && [ "$_ss_gcr_hx" = 0 ] && [ "$_ss_gcr_sh1$_ss_gcr_sh3" = 00 ]; then   # 1175-MPd
+    _ss_strip "$_ss_gcr_cwd"; _ss_gcr_jcw=$_ss_r
+    _ss_gcr_jrt=''
+    for _ss_gcr_jp in s1 s3; do
+      [ -z "$_ss_gcr_jrt" ] || break
+      if _ss_memroot_shape "$_ss_gcr_jlit" "$_ss_gcr_jp"; then _ss_strip "$_ss_gcr_jlit"; _ss_gcr_jrt=$_ss_r   # 1175-MPe
+      elif _ss_memroot_shape "$_ss_gcr_jcw" "$_ss_gcr_jp" "$_ss_gcr_lit"; then _ss_gcr_jrt=$_ss_gcr_jcw; fi   # 1175-MPf
+    done
+    if [ -n "$_ss_gcr_jrt" ]; then
+      _ss_gcr_hlit=$_ss_gcr_jrt   # 1175-MPg
+      if _ss_gcr_shape "$_ss_gcr_hlit" s1; then _ss_gcr_sh1=1; _ss_gcr_st1=$_ss_gcr_st; fi   # 1175-MPh
+      if _ss_gcr_shape "$_ss_gcr_hlit" s3; then _ss_gcr_sh3=1; _ss_gcr_st3=$_ss_gcr_st; fi
+    fi
+  fi
+  _ss_gcr_scan "$_ss_gcr_lit" || return 1
+  _ss_gcr_scan "$_ss_gcr_col" || return 1   # 1175-MR5
+  _ss_gcr_anchor "$_ss_gcr_col" || return 1   # 1175-MA6
+  # A relative input (no home expansion) is judged in its cwd-joined text form, collapsed, and by the anchor walk. The old $(pwd)-based resolve (today's
+  # _rres, scanned in _ss_gcr_back) stays as one more form. A home-expanded literal is judged by the differential in _ss_gcr_back instead.
+  if [ -n "$_ss_gcr_jlit" ] && [ "$_ss_gcr_hx" = 0 ]; then
+    _ss_collapse "$_ss_gcr_jlit"; _ss_gcr_jcol=$_ss_r
+    _ss_gcr_scan "$_ss_gcr_jlit" || return 1   # 1175-MN1d
+    _ss_gcr_scan "$_ss_gcr_jcol" || return 1
+    _ss_gcr_anchor "$_ss_gcr_jcol" || return 1
+  fi
+  if [ "$_ss_gcr_hx" = 1 ]; then
+    _ss_gcr_scan "$_ss_gcr_hlit" || return 1
+    _ss_gcr_scan "$_ss_gcr_hcol" || return 1
+    _ss_gcr_anchor "$_ss_gcr_hcol" || return 1
+  fi
+  return 0
+}
+
+# _ss_gcr_keep_one <s1|s3> <file|root>: the keep for ONE predicate whose memory shape matched (test 1 is the shape, already tested). By disqualification:
+#   file: test 2 (no leaf link: resolve(literal) equals resolve(dirname)/basename), test 3 (an EQUALITY: resolve(dirname) equals
+#         resolve(<store root>)/<seg>/memory), E4 (link count 1; a count that cannot be read disqualifies);
+#   root: test 3 on the PHYSICAL form of the root (E3), then the find pre-scan (E4, F6).
+# Then F3 for each anchor that hit: the same directory must equal resolve(<anchor>)/<seg>/memory exactly. rc 0 = the keep passes (it only skips the store
+# refusal); rc 1 = disqualified.
+_ss_gcr_keep_one() {
+  _ss_rem_after "$_ss_gcr_hlit" "$1" || return 1
+  _ss_gcr_krem=$_ss_r
+  _ss_gcr_kseg=${_ss_gcr_krem%%/*}
+  _ss_gcr_kroot=${_ss_gcr_hlit%"/$_ss_gcr_krem"}
+  _ss_gcr_kbase=$(_resolve_physical "$_ss_gcr_kroot") || return 1
+  _ss_gcr_kwant=$_ss_gcr_kbase/$_ss_gcr_kseg/memory
+  case $2 in
+    file)
+      _ss_gcr_kdir=$(_resolve_physical "${_ss_gcr_hlit%/*}") || return 1
+      _ss_gcr_kres=$(_resolve_physical "$_ss_gcr_hlit") || return 1
+      [ "$_ss_gcr_kres" = "$_ss_gcr_kdir/${_ss_gcr_hlit##*/}" ] || return 1   # 1175-MR4
+      _ss_gcr_kn=$(_nlink_of "$_ss_gcr_hlit") || return 1
+      [ "$_ss_gcr_kn" = 1 ] || return 1   # 1175-MK1
+      ;;
+    root)   # 1175-MG4
+      [ -n "$_ss_gcr_pf" ] || return 1
+      _ss_gcr_kdir=$_ss_gcr_pf   # 1175-MH1d
+      ;;
+    *) return 1 ;;
+  esac
+  [ "$_ss_gcr_kdir" = "$_ss_gcr_kwant" ] || return 1
+  case $2 in
+    root) _ss_prescan "$_ss_gcr_pf" || return 1 ;;
+  esac
+  if [ "$_ss_gcr_ah" = 1 ]; then
+    _ss_gcr_kan=$(_resolve_physical "$_ss_anc_h") || return 1
+    [ "$_ss_gcr_kdir" = "$_ss_gcr_kan/$_ss_gcr_kseg/memory" ] || return 1   # 1175-MA7
+  fi
+  if [ "$_ss_gcr_ac" = 1 ]; then
+    _ss_gcr_kan=$(_resolve_physical "$_ss_anc_c") || return 1
+    [ "$_ss_gcr_kdir" = "$_ss_gcr_kan/$_ss_gcr_kseg/memory" ] || return 1
+  fi
+  return 0
+}
+
+# _ss_gcr_back "<file>": G1 step 3 and the keep (step 4), between today's unresolvable-path deny and the secret-hardlink check. Needs today's _rres and
+# _rrok. (1) The resolved form: today's own, unless the strip or the home expansion changed the path (B1), when a second resolve runs on the stripped,
+# EXPANDED literal for the new predicate alone. (2) For a root that is an existing directory, its physical form (cd -P). (3) A failed resolve refuses
+# when the collapsed, folded literal holds a `.claude` segment: ungated, so it holds under selfedit too (E1, L2). (4) The store tests and the anchor walk
+# on the resolved and physical forms. (5) The keep, per predicate whose memory shape matched; a failed keep refuses. A passed keep returns 0 here and
+# guard_check_read carries on into today's checks (E2).
+_ss_gcr_back() {
+  if [ "$_ss_gcr_hlit" != "$1" ]; then   # 1175-MH1c
+    _ss_gcr_rfok=0
+    _ss_gcr_rf=$(_resolve_physical "$_ss_gcr_hlit") && _ss_gcr_rfok=1   # 1175-MG10
+  else
+    _ss_gcr_rf=$_rres; _ss_gcr_rfok=$_rrok
+  fi
+  _ss_gcr_pf=''
+  if [ -d "$_ss_gcr_hlit" ]; then _ss_gcr_pf=$(CDPATH='' cd -P "$_ss_gcr_hlit" 2>/dev/null && pwd -P) || _ss_gcr_pf=''; fi   # 1175-MH1b  # 1175-MA8s
+  if [ "$_ss_gcr_rfok" = 0 ]; then
+    case "/$_ss_gcr_col/$_ss_gcr_hcol/" in
+      */[.][Cc][Ll][Aa][Uu][Dd][Ee]/*) _ss_refuse "$_ss_gcr_col"; return 1 ;;   # 1175-ML2
+    esac
+  fi
+  if [ "$_ss_gcr_rfok" = 1 ]; then
+    _ss_gcr_scan "$_ss_gcr_rf" || return 1   # 1175-MG3l
+    _ss_gcr_anchor "$_ss_gcr_rf" || return 1
+  fi
+  if [ -n "$_ss_gcr_pf" ]; then
+    _ss_gcr_scan "$_ss_gcr_pf" || return 1
+    _ss_gcr_anchor "$_ss_gcr_pf" || return 1
+  fi
+  # Errata 8 and 9 N1, a relative input (no home expansion): its cwd-joined form resolved as the kernel does (the resolved and the physical forms).
+  # The physical resolve of a missing leaf re-appends the tail with rc 0, so a failed resolve here is a real failure.
+  if [ -n "$_ss_gcr_jlit" ] && [ "$_ss_gcr_hx" = 0 ]; then
+    _ss_gcr_jrfok=0
+    _ss_gcr_jrf=$(_resolve_physical "$_ss_gcr_jlit") && _ss_gcr_jrfok=1
+    if [ "$_ss_gcr_jrfok" = 1 ]; then
+      _ss_gcr_scan "$_ss_gcr_jrf" || return 1   # 1175-MN1e
+      _ss_gcr_anchor "$_ss_gcr_jrf" || return 1
+    else
+      case "/$_ss_gcr_jcol/" in
+        */[.][Cc][Ll][Aa][Uu][Dd][Ee]/*) _ss_refuse "$_ss_gcr_jcol"; return 1 ;;
+      esac
+    fi
+    _ss_gcr_jpf=''
+    if [ -d "$_ss_gcr_jlit" ]; then _ss_gcr_jpf=$(CDPATH='' cd -P "$_ss_gcr_jlit" 2>/dev/null && pwd -P) || _ss_gcr_jpf=''; fi
+    if [ -n "$_ss_gcr_jpf" ]; then
+      _ss_gcr_scan "$_ss_gcr_jpf" || return 1
+      _ss_gcr_anchor "$_ss_gcr_jpf" || return 1
+    fi
+  fi
+  # Errata 8 M2 and 9 N1, the expansion differential: the path was home-expanded and a cwd was given, so the LITERAL (the name read as a relative name
+  # in the cwd) may be a different file. 1175-NOTE: it "exists" when -e holds for a Read, or -d for a root (Grep or Glob kind): -d stands in for cd -P
+  # succeeding, with no fork. A literal that does not exist is no hit and no constraint. Equality compares the physical resolve of the cwd-joined
+  # literal with the expanded form's resolve (_ss_gcr_rf), never today's _rres (which is anchored at the hook's own pwd).
+  #   (ii) a keep is in play: it is honoured only when the two resolves are equal, whatever the literal's resolve is named;
+  #   (i)  no keep is in play: a store hit on the literal's resolved form refuses.
+  if [ "$_ss_gcr_hx" = 1 ] && [ -n "$_ss_gcr_jlit" ]; then
+    # Erratum 10 R1 (and erratum 11 S7, SS-X2d): ONE existence test for every kind and every input: the literal exists when -e holds or it is a link (a dangling link counts, the leaf
+    # loop of _resolve_physical follows it). A file-valued Grep path is tested like a Read. cd -P never decides existence.
+    _ss_gcr_lex=0
+    if [ -e "$_ss_gcr_jlit" ] || [ -L "$_ss_gcr_jlit" ]; then _ss_gcr_lex=1; fi   # 1175-MW1a
+    if [ "$_ss_gcr_lex" = 1 ]; then   # 1175-MX1a
+      _ss_gcr_xok=0
+      _ss_gcr_xrf=$(_resolve_physical "$_ss_gcr_jlit") && _ss_gcr_xok=1
+      if [ "$_ss_gcr_xok" = 0 ]; then _ss_refuse "$_ss_gcr_lit"; return 1; fi
+      if [ "$_ss_gcr_keep" = 1 ]; then
+        if [ "$_ss_gcr_rfok" != 1 ] || [ "$_ss_gcr_xrf" != "$_ss_gcr_rf" ]; then _ss_refuse "$_ss_gcr_lit"; return 1; fi   # 1175-MX1b
+      else
+        _ss_gcr_scan "$_ss_gcr_xrf" || return 1   # 1175-MX1c
+        _ss_gcr_anchor "$_ss_gcr_xrf" || return 1
+      fi
+    fi
+  fi
+  if [ "$_ss_gcr_keep" = 1 ]; then
+    if [ "$_ss_gcr_sh1" = 1 ] && ! _ss_gcr_keep_one s1 "$_ss_gcr_st1"; then _ss_refuse "$_ss_gcr_lit"; return 1; fi
+    if [ "$_ss_gcr_sh3" = 1 ] && ! _ss_gcr_keep_one s3 "$_ss_gcr_st3"; then _ss_refuse "$_ss_gcr_lit"; return 1; fi
+  fi
+  return 0
+}
+
+# guard_check_read "<file>" ["<root>"] ["<kind>"] ["<cwd>" ["soft"] | --caller cli] (SWAS-1175: kind is read, grep or glob; default read; cwd and soft: errata 8 and 9): deny reading SECRET material into the agent's context (the read half of
 # exfil, A8 family 6) — the secret then reaches the model provider / logs / a PR. Symmetric with the
 # secret-WRITE deny in guard_check_path but NARROWER: it does NOT deny control-plane reads (reading the
 # guard/CI to understand it is legitimate). Template env files (.env.example/.sample/.template/.dist)
@@ -982,6 +3790,38 @@ guard_check_read() {
   # secret-inode check uses the AUTHORITATIVE, unsteerable root instead of always deriving (closes the
   # live-read planted-`sub/.git` steer). Empty $2 (kit-guard CLI) keeps the nearest-derive fallback.
   _gcr_root=${2:-}
+  # SWAS-1175 (F6): $3 is the tool kind, grep or glob; a missing or unknown kind is read, so the memory-root keep never applies by accident.
+  _ss_gcr_kind=read
+  case ${3-} in
+    grep|glob) _ss_gcr_kind=$3 ;;
+  esac
+  # SWAS-1175 errata 8 and 9: $4 is the hook input's top-level cwd, GIVEN only by the adapter (given but empty is a value: "search root unknown"). A call with no $4
+  # gets the hook rules (a relative input refuses); only "--caller cli" (see below) keeps the pwd rule. $5 = soft: the input is the root of an absolute or ~-led Glob pattern, which the tool
+  # resolves without the cwd, so a cwd that is not absolute is then treated as not given (no refusal; the differential still runs on an absolute cwd).
+  # Erratum 11 S8 and erratum 12 T8: the kit-guard CLI and the pre-push callers pass an explicit "--caller cli" as the fourth and fifth arguments; only that spelling keeps today's no-cwd
+  # rule. The core never infers the caller from an empty or absent cwd: a call with no --caller gets the hook rules, so a relative input with an empty or absent cwd refuses (N1).
+  _ss_gcr_cset=1; _ss_gcr_cwd=''
+  if [ "${4-}" = --caller ]; then
+    case ${5-} in
+      cli) _ss_gcr_cset=0 ;;   # 1175-MS8b
+    esac
+  elif [ "${4+x}" = x ]; then
+    _ss_gcr_cwd=$4
+    case ${5-} in
+      soft)
+        case $_ss_gcr_cwd in
+          /*) : ;;
+          *)
+            # Erratum 10 R9: a ~-led root's LITERAL (the same text read as a relative name) still needs the cwd; with none it refuses (the expanded form is all that N2 exempts).
+            case $1 in
+              '~'|'~'/*) _ss_refuse 'search root unknown; pass an absolute path'; return 1 ;;   # 1175-MW9a
+            esac
+            _ss_gcr_cset=0 ;;
+        esac ;;
+    esac
+  fi
+  # SWAS-1175 step 1 (G1 steps 1-2): the cap and the fork-free store tests, BEFORE today's resolve. It only ever adds a refusal.
+  _ss_gcr_front "$fp" || return 1
   base=$(basename "$fp" 2>/dev/null || printf '%s' "$fp")
   # GUARD-PATH-ALIAS-BYPASS (P0): the read half was the variant proven reachable end to end — a
   # renamed symlink returned a planted secret's contents through the real Read tool. Same union
@@ -994,6 +3834,11 @@ guard_check_read() {
   if ! selfedit_allowed && [ "$_rrok" = 0 ]; then
     printf '13: path (%s) could not be resolved - refusing to read a target that cannot be identified.%s' "$fp" "$(_guard_stop_pointer unresolvable-path)"; return 1
   fi
+  # SWAS-1175 steps 3-4 (G1 steps 3-4): the second resolve, the failed-resolve refusal, the resolved and physical forms, the anchor walk and the keep.
+  # Ungated (no selfedit test): it only adds a refusal. A passed keep falls through to today's checks below (E2); the next line is a no-op that
+  # exists so a mutant can turn that fall-through into an early return.
+  _ss_gcr_back "$fp" || return 1
+  [ "$_ss_gcr_keep" = 0 ] || :   # 1175-MS1  # 1175-MS2  # 1175-MS4
   # GUARD-CP-HARDLINK-ALIAS (§2b): the secret-INODE check goes BEFORE the template allowlist (vet
   # HIGH-1) — a single end-of-function placement would be dead code for the flagship cloak (a hardlink
   # named `.env.example` onto a real `.env` satisfies the conjunctive allowlist and returns ALLOW
@@ -1035,6 +3880,153 @@ guard_check_read() {
     fi
   fi
   return 0
+}
+
+# guard_check_search_join "<path>" "<glob-or-pattern>" "<kind>" (SWAS-1175 task 5, design 2.2 "the whole joined glob"): the Grep path-and-glob join and
+# the Glob path-and-pattern join, one entry so the adapter (guard.sh) holds no deny logic. Called only when the glob or pattern is non-empty (design :67).
+# Prints the reason and returns 1 on a refusal; returns 0 when there is no hit OR a hit the memory-root keep clears. rc 0 is NOT an allow (E2): the
+# adapter still runs the ordinary checks. The kind is grep or glob; any other kind gets no keep (fail-closed).
+#   1. The cap on the path and on the glob, each (F1), before anything else.
+#   2. The joined text "<root>/<glob>" is tested by _ss_joined_hit on the literal root (trailing "/" stripped), its text-collapsed form, its home-expanded
+#      form, that expanded form collapsed, and its physical form (cd -P) when it is an existing directory: a segment folding to .claude, then at any
+#      depth one folding to projects.
+#   3. A hit is kept only when the HOME-EXPANDED literal root (the literal itself when nothing expanded) has the memory-root shape for the predicate, the glob holds no "/" and no "..", the physical root
+#      equals resolve(<store root>)/<seg>/memory and the find pre-scan is clean: task 4's _ss_gcr_keep_one root arm, reused as it stands.
+# 1175-NOTE: the keep is judged without the anchor equality of F3 (no anchor flag is set for the reused arm). The adapter has already run guard_check_read
+# on the same root with this kind, which clears any anchor hit by F3 or refuses, so a root that reaches here under an anchor has passed it.
+# 1175-NOTE: the physical form of the root is an addition to the literal and collapsed or expanded forms the task names: a root that is a link whose
+# target holds .claude would otherwise hide the first half of the join. It costs one subshell, only for an existing directory root.
+# Errata 8 and 9 (the cwd, optional 4th argument; "soft" as the 5th): with a cwd argument GIVEN, (a) an empty root is the cwd (the tool searches the cwd
+# when path is empty), the old empty-root join "/" + glob stays as one more form; (b) a RELATIVE root is joined to the cwd as text, and judged in that
+# joined form, collapsed and physical, as one more form beside the old ones; (c) a home-expanded root (~/x) is also judged by the expansion differential
+# (N1: the literal root's cd -P against the expanded root's: (ii) when a keep is in play the two must be equal, (i) otherwise a joined hit on the
+# literal root's physical form refuses); (d) a Glob pattern with a ".." after a glob-bearing segment refuses (N2); (e) the ancestor-of-anchor test also runs
+# on the pre-glob prefix of the collapsed join (N2), so "<root>/../**" cannot reach an ancestor of the store. An empty or relative cwd with a relative
+# non-empty root refuses (search root unknown). With NO cwd argument the function is today's, plus (d) and (e).
+guard_check_search_join() {
+  _ss_gsj_root=${1-}; _ss_gsj_glob=${2-}
+  _ss_gsj_ks=0; _ss_gsj_kg=0
+  case ${3-} in
+    grep|glob) _ss_gsj_ks=1 ;;
+  esac
+  case ${3-} in
+    glob) _ss_gsj_kg=1 ;;
+  esac
+  _ss_gsj_cset=0; _ss_gsj_cwd=''
+  if [ "${4+x}" = x ]; then
+    _ss_gsj_cwd=$4; _ss_gsj_cset=1
+    case ${5-} in
+      soft)
+        case $_ss_gsj_cwd in
+          /*) : ;;
+          *) _ss_gsj_cset=0 ;;
+        esac ;;
+    esac
+  fi
+  [ -n "$_ss_gsj_glob" ] || return 0
+  _ss_gsj_old=0
+  if [ "$_ss_gsj_cset" = 1 ] && [ -z "$_ss_gsj_root" ]; then
+    case $_ss_gsj_cwd in
+      /*) _ss_gsj_root=$_ss_gsj_cwd; _ss_gsj_old=1 ;;   # 1175-MN3d
+    esac
+  fi
+  if ! _ss_cap "$_ss_gsj_root"; then _ss_refuse "$_ss_r"; return 1; fi
+  if ! _ss_cap "$_ss_gsj_glob"; then _ss_refuse "$_ss_r"; return 1; fi
+  if [ "$_ss_gsj_ks" = 1 ] && _ss_ddglob "$_ss_gsj_glob" "$_ss_gsj_kg"; then _ss_refuse "$_ss_gsj_glob"; return 1; fi   # 1175-MN2a
+  _ss_strip "$_ss_gsj_root"; _ss_gsj_lit=$_ss_r
+  _ss_gsj_jlit=''
+  if [ "$_ss_gsj_cset" = 1 ]; then
+    _ss_cjoin "$_ss_gsj_lit" "$_ss_gsj_cwd" || return 1   # 1175-MN1f
+    _ss_gsj_jlit=$_ss_cj_r
+  fi
+  _ss_collapse "$_ss_gsj_lit"; _ss_gsj_col=$_ss_r
+  _ss_gsj_hlit=$_ss_gsj_lit; _ss_gsj_hcol=$_ss_gsj_col; _ss_gsj_hx=0
+  if _ss_home_expand "$_ss_gsj_lit"; then
+    _ss_gsj_hlit=$_ss_r; _ss_gsj_hx=1
+    _ss_collapse "$_ss_gsj_hlit"; _ss_gsj_hcol=$_ss_r
+  fi
+  _ss_gsj_pf=''
+  if [ -n "$_ss_gsj_hlit" ] && [ -d "$_ss_gsj_hlit" ]; then _ss_gsj_pf=$(CDPATH='' cd -P "$_ss_gsj_hlit" 2>/dev/null && pwd -P) || _ss_gsj_pf=''; fi
+  # The cwd-joined forms of a relative root (no home expansion): the joined text, its collapse and its physical form. The effective root of the whole
+  # join is that joined text, else the (possibly expanded) root itself; its collapsed join "<root>/<glob>" feeds the pre-glob ancestor test below.
+  _ss_gsj_sj=''; _ss_gsj_jcol=''; _ss_gsj_jpf=''; _ss_gsj_er=$_ss_gsj_hlit
+  if [ -n "$_ss_gsj_jlit" ] && [ "$_ss_gsj_hx" = 0 ]; then
+    _ss_gsj_sj=$_ss_gsj_jlit; _ss_gsj_er=$_ss_gsj_jlit
+    _ss_collapse "$_ss_gsj_jlit"; _ss_gsj_jcol=$_ss_r
+    if [ -d "$_ss_gsj_jlit" ]; then _ss_gsj_jpf=$(CDPATH='' cd -P "$_ss_gsj_jlit" 2>/dev/null && pwd -P) || _ss_gsj_jpf=''; fi   # 1175-MN1g
+  fi
+  # Erratum 9 N2: the ancestor-of-anchor test on the pre-glob prefix of the collapsed join. An "under" hit is not refused here (the root's own keep, F3
+  # included, was decided by guard_check_read); an ancestor or an exhausted bound is. Skipped when no anchor exists (its bound would read a deep path as a hit).
+  _ss_anchors || :
+  if [ -n "$_ss_anc_h$_ss_anc_c" ] && [ -n "$_ss_gsj_er" ]; then
+    _ss_collapse "$_ss_gsj_er/$_ss_gsj_glob"
+    _ss_pregob "$_ss_r"
+    _ss_gsj_pg=$_ss_r
+    if [ -n "$_ss_gsj_pg" ] && _ss_anchor_walk "$_ss_gsj_pg"; then   # 1175-MN2b
+      case $_ss_aw_kind in
+        under) : ;;
+        *) _ss_refuse "$_ss_gsj_pg"; return 1 ;;
+      esac
+    fi
+  fi
+  _ss_gsj_hit=0; _ss_gsj_m=''
+  for _ss_gsj_f in "$_ss_gsj_lit" "$_ss_gsj_col" "$_ss_gsj_hlit" "$_ss_gsj_hcol" "$_ss_gsj_pf" "$_ss_gsj_sj" "$_ss_gsj_jcol" "$_ss_gsj_jpf"; do
+    if _ss_joined_hit "$_ss_gsj_f" "$_ss_gsj_glob"; then _ss_gsj_hit=1; _ss_gsj_m=$_ss_r; break; fi   # 1175-MJ3
+  done
+  if [ "$_ss_gsj_hit" = 0 ] && [ "$_ss_gsj_old" = 1 ] && _ss_joined_hit '' "$_ss_gsj_glob"; then _ss_gsj_hit=1; _ss_gsj_m=$_ss_r; fi   # 1175-MN2c
+  # Errata 8 M2 and 9 N1 on the join: a keep is in play when the expanded root hit AND has the memory-root shape for some predicate.
+  # Erratum 10 R1, R12 and R13: the existence test is -e or -L (never cd -P); both sides of the equality are _resolve_physical; and these calls on <cwd>/<literal> run here, AFTER the
+  # fork-free joined-hit tests above. An existing literal whose resolve fails refuses (stricter than "while a keep is in play": add-only).
+  if [ "$_ss_gsj_hx" = 1 ] && [ -n "$_ss_gsj_jlit" ]; then
+    if [ -e "$_ss_gsj_jlit" ] || [ -L "$_ss_gsj_jlit" ]; then   # 1175-MW1b
+      _ss_gsj_xok=0; _ss_gsj_xr=$(_resolve_physical "$_ss_gsj_jlit") && _ss_gsj_xok=1
+      if [ "$_ss_gsj_xok" = 0 ]; then _ss_refuse "$_ss_gsj_lit"; return 1; fi   # 1175-MW1c
+      _ss_gsj_eok=0; _ss_gsj_er2=$(_resolve_physical "$_ss_gsj_hlit") && _ss_gsj_eok=1   # 1175-MW12a
+      _ss_gsj_kip=0
+      if [ "$_ss_gsj_hit" = 1 ] && [ "$_ss_gsj_ks" = 1 ]; then
+        for _ss_gsj_p in s1 s3; do
+          if _ss_memroot_shape "$_ss_gsj_hlit" "$_ss_gsj_p" "$_ss_gsj_glob"; then _ss_gsj_kip=1; fi
+        done
+      fi
+      if [ "$_ss_gsj_kip" = 1 ]; then
+        if [ "$_ss_gsj_eok" != 1 ] || [ "$_ss_gsj_xr" != "$_ss_gsj_er2" ]; then _ss_refuse "$_ss_gsj_lit"; return 1; fi   # 1175-MX2a
+      elif _ss_joined_hit "$_ss_gsj_xr" "$_ss_gsj_glob"; then
+        _ss_refuse "$_ss_r"; return 1   # 1175-MX2b
+      fi
+    fi
+  fi
+  [ "$_ss_gsj_hit" = 1 ] || return 0
+  _ss_gsj_n=0
+  if [ "$_ss_gsj_ks" = 1 ]; then
+    _ss_gcr_lit=$_ss_gsj_hlit; _ss_gcr_hlit=$_ss_gsj_hlit; _ss_gcr_pf=$_ss_gsj_pf; _ss_gcr_ah=0; _ss_gcr_ac=0
+    for _ss_gsj_p in s1 s3; do
+      _ss_memroot_shape "$_ss_gsj_hlit" "$_ss_gsj_p" "$_ss_gsj_glob" || continue   # 1175-MG4j
+      _ss_gsj_n=$((_ss_gsj_n + 1))
+      _ss_gcr_keep_one "$_ss_gsj_p" root || { _ss_refuse "$_ss_gsj_m"; return 1; }
+    done
+  fi
+  if [ "$_ss_gsj_n" = 0 ]; then _ss_refuse "$_ss_gsj_m"; return 1; fi
+  return 0
+}
+
+# guard_check_search_root "<cwd>" ["<root>"] ["<kind>"] ["<glob pattern>"] (errata 8 M1 and 9 N1): a Grep or Glob with an EMPTY path searches the harness cwd,
+# so the cwd is the effective root and is judged exactly as a given path is (S1, S3, the re-root rule, the anchor walk with its ancestor test, and the
+# memory-root keep), by guard_check_read with kind grep or glob. An empty or relative cwd refuses: the root is unknown (rc 1, reason 13, "search root
+# unknown; pass an absolute path"). The one exception: a Glob whose pattern is absolute or ~-led, which the tool resolves without the cwd (design :76-78),
+# so there is no cwd root to judge and no refusal; its own root is judged by the adapter's pattern-root call. The adapter calls this only when path is empty.
+guard_check_search_root() {
+  _ss_sr_cwd=${1-}
+  case ${4-} in
+    /*|'~'|'~'/*)
+      case ${3-} in
+        glob) return 0 ;;   # 1175-MN3a
+      esac ;;
+  esac
+  case $_ss_sr_cwd in
+    /*) : ;;
+    *) _ss_refuse 'search root unknown; pass an absolute path'; return 1 ;;   # 1175-MN3b
+  esac
+  guard_check_read "$_ss_sr_cwd" "${2-}" "${3-}" "$_ss_sr_cwd"   # 1175-MN3c
 }
 
 # --- CP-8a: leading-verb discipline -------------------------------------------------
@@ -1381,11 +4373,33 @@ _cp8b_glob_hits_cp() {
   _cp8b_glob_scan "$(printf '%s' "$_gt" | LC_ALL=C tr 'A-Z' 'a-z')" "$_CP8B_GLOB_LEAVES_LC"
 }
 
+# SWAS-1133: the join mode. `aware` (the default) is the odd-run join below; `blind` is today's count-blind program, byte for byte, and is set only
+# inside the blind pass's subshell (guard_check_command). A plain `=` at load, so an inherited environment value cannot survive; any value other than
+# `blind` reads as `aware`.
+_cp8b_join_mode=aware   # 1133-MODE
+
+# SWAS-1133: the refusal text for a command that holds a # (or names histchars) and a backslash-newline (the disqualifier in guard_check_command).
+# It names its escape-card row, never the override (the NOH locks), and has no `segment: [` so the deny log's read_shaped bit stays 0.
+_CP8B_R39_TIP='13: a command that holds a # (or names histchars) and also a line ending in a backslash is refused: the guard cannot tell a comment from a line continuation without parsing the shell, so it does not guess (trigger=comment-continuation). Put the command on one line, or remove the # or the line continuation, or write the file with the Write tool. (escape card R39 comment-continuation)'
+
+# SWAS-1135: the refusal text for a command that holds escape quoting (and a backslash), or a brace range of characters or a formatted range (the R40 block
+# in guard_check_command). It names its escape-card row, never the override (the NOH locks), and has no `segment: [` so the deny log's read_shaped bit stays 0.
+_CP8B_R40_TIP='13: a command that holds escape quoting (a dollar sign where the shell can join it to a single quote) and also a backslash, or a brace range of characters or a formatted range, is refused: the guard does not judge escape quoting without parsing the shell, so it does not guess (trigger=escape-quoting). Spell the text plainly; for a search pattern, write the pattern to a file and pass it with grep -f; write a file with a file-writing tool; put a message in a file. Another person'\''s words are never re-spelled: they go in a file, or you stop. If the plain spelling is refused too, that refusal governs. (escape card R40 escape-quoting)'
+
 # _cp8b_joinlines: collapse backslash-newline CONTINUATIONS to a space. A continuation is NOT a command
 # separator, and grep is LINE-oriented: `git push \<nl> origin main` puts `push` and `main` on different
 # lines, so the flat push rule's regex matches neither (a pre-existing hole). Join first, split second.
+# SWAS-1133: a line continues only when it ends in an ODD run of backslashes (the shell pairs backslashes from the left, so an even run
+# is a literal backslash and the newline ends the command). The two addresses match an odd run that is the whole line, or an odd run after
+# a byte that is not a backslash. `$b` leaves the LAST line alone before any `N`: BSD sed's `N` on the last line drops it. LC_ALL=C keeps
+# `[^\\]` byte-wise.
 _cp8b_joinlines() {
-  printf '%s\n' "$1" | sed -e :a -e '/\\$/N; s/\\\n/ /; ta'
+  case "$_cp8b_join_mode" in
+    blind)
+      printf '%s\n' "$1" | sed -e :a -e '/\\$/N; s/\\\n/ /; ta' ;;   # 1133-BS (today's program, byte for byte)
+    *)
+      printf '%s\n' "$1" | LC_ALL=C sed -e :a -e '$b' -e '/^\(\\\\\)*\\$/b j' -e '/[^\\]\(\\\\\)*\\$/b j' -e b -e :j -e N -e 's/\\\n/ /' -e ta ;;   # 1133-JS
+  esac
 }
 
 # _cp8b_joinlines_empty: the same collapse, but to NOTHING instead of a space. Both spellings are
@@ -1398,8 +4412,14 @@ _cp8b_joinlines() {
 # (`gh pr merge 5 --ad\<nl>min` and `gh api … pulls/5/me\<nl>rge` both ALLOWED at 35a2032f).
 # The arm therefore reads BOTH views and denies on either — add-only, so no existing deny is lost,
 # and the space-joined view keeps holding the between-token forms the empty-joined one would mangle.
+# SWAS-1133: the same odd-run rule, `$b` and LC_ALL=C as `_cp8b_joinlines` above.
 _cp8b_joinlines_empty() {
-  printf '%s\n' "$1" | sed -e :a -e '/\\$/N; s/\\\n//; ta'
+  case "$_cp8b_join_mode" in
+    blind)
+      printf '%s\n' "$1" | sed -e :a -e '/\\$/N; s/\\\n//; ta' ;;   # 1133-BE (today's program, byte for byte)
+    *)
+      printf '%s\n' "$1" | LC_ALL=C sed -e :a -e '$b' -e '/^\(\\\\\)*\\$/b j' -e '/[^\\]\(\\\\\)*\\$/b j' -e b -e :j -e N -e 's/\\\n//' -e ta ;;   # 1133-JE
+  esac
 }
 
 # _cp8b_strip_subst: remove shell substitutions to a FIXPOINT — `$(…)`, `` `…` `` and `${…}`.
@@ -2170,7 +5190,7 @@ _cp8b_segments() {
 #               it cannot move a span boundary, and the walker needs no rule to handle it correctly.
 #               Only the three pairs above can desynchronise a span-kind walk, and only those decline.
 #               (`$` and backtick still decline the WHOLE string; `\`+newline is already gone at
-#               `_cp8b_joinlines`.) Mutants M-A2 / M-A2b / M-A2c pin the set and each of its members;
+#               `_cp8b_joinlines` for an odd run; an even run keeps its `\\`, which this decline set declines.) Mutants M-A2 / M-A2b / M-A2c pin the set and each of its members;
 #               `K-MASK-BSLASH` pins all three pairs at source level.
 #               ⚠️ AND THE SPELLING IS LOAD-BEARING. Written as a `case` pattern, `*'\\"'*` is TWO
 #               backslashes inside single quotes and matches NOTHING: the decline vanishes silently
@@ -3236,11 +6256,13 @@ _cp8b_pathhit() {
   _fs_case_insensitive && _gmq control-plane-path "$_phl" -Eq "$_CP8B_PATHHIT_T2"
 }
 
-_cp8b_scan_denied() {
-  _ss=$1
-  _pathhit=1
-  if _cp8b_pathhit "$_ss"; then
-    _pathhit=0
+# SWAS-1080 (E7): _cp8b_scan_pathhit "<text>" - 0 iff the path leg of the scan hits the text (_cp8b_pathhit, or a bare control-plane token), else 1.
+# Shared by _cp8b_scan_denied and the record relief's PV-C9, so the two cannot drift.
+_cp8b_scan_pathhit() {
+  _sph_t=$1
+  _sph_hit=1
+  if _cp8b_pathhit "$_sph_t"; then
+    _sph_hit=0
   else
     # bare control-plane DIRECTORY token (the D1 gap): `bash -c "mv conformance /tmp"`.
     _pg=0; case "$-" in
@@ -3248,12 +6270,21 @@ _cp8b_scan_denied() {
       esac
     set -f
     # shellcheck disable=SC2086
-    set -- $_ss
+    set -- $_sph_t
     while [ $# -gt 0 ]; do
-      if _cp8b_tok_is_cp "$1"; then _pathhit=0; break; fi
+      if _cp8b_tok_is_cp "$1"; then _sph_hit=0; break; fi
       shift
     done
     [ "$_pg" = 1 ] || set +f
+  fi
+  return "$_sph_hit"
+}
+
+_cp8b_scan_denied() {
+  _ss=$1
+  _pathhit=1
+  if _cp8b_scan_pathhit "$_ss"; then
+    _pathhit=0
   fi
   [ "$_pathhit" = 0 ] || return 1
   # A2 (case) — the REDIRECT arm is a matcher of its own and was still byte-literal. Measured before
@@ -3279,6 +6310,102 @@ _cp8b_scan_denied() {
     return 0
   fi
   return 1
+}
+
+# SWAS-1080 (D-241128-3): _cp8b_pv_record_seg "<segment>" - 0 iff the segment is exactly `sh scripts/promotion-verify.sh record ...`
+# in the closed shape of design 2026-11-28-record-verb-route-1080 section 5.1; 1 on any doubt. The caller (the old arm's catch-all)
+# skips ONLY its own co-occurrence scan for such a segment; the target arm still judges it. It is fail-by-disqualification
+# (D-240813-3), never a parse: it never decides where a quote ends. It reads its arguments only (the segment, its index in the line, the raw command), no global.
+# DEPENDENCY: criterion 4 reads the segment's true bytes, which are also the masked view only while `sh` stays OUT of
+# _CP8B_MASK_GATE_VERBS. If `sh` is ever added there, re-read criterion 4 and the REVISIT-CONDITION of D-241128-3.
+# PV-C5 is a drift belt, not a boundary (a quote-split `--merge""-cmd` passes it; `record` refuses that as an unknown arg).
+# A backslash-newline continuation is decided by the L3 deleted view in guard_check_command, not by PV-C6c.
+_cp8b_pv_record_seg() {
+  _pv_s=$1; _pv_i=${2:-}; _pv_raw=${3:-}   # the segment, its non-blank index in the line, the raw command (PV-C7)
+  _pv_g=0; case "$-" in
+    *f*) _pv_g=1 ;;
+    esac
+  set -f
+  # shellcheck disable=SC2086
+  set -- $_pv_s
+  _pv_w1=${1:-}; _pv_w2=${2:-}; _pv_w3=${3:-}
+  [ "$_pv_g" = 1 ] || set +f
+  [ "$_pv_w1" = sh ] || return 1                                   # PV-C1
+  [ "$_pv_w2" = scripts/promotion-verify.sh ] || return 1          # PV-C2
+  [ "$_pv_w3" = record ] || return 1                               # PV-C3
+  # PV-C7 (SWAS-1080 E1): the relief applies only to the line's first command: segment 1, or segment 2 right after a literal `cd <abs> &&`.
+  # A segment cut inside a quoted program by the quote-blind splitter is never first, so it never reaches the relief.
+  case "$_pv_i" in
+    1) : ;;                                                          # PV-C7a
+    2) _cp8b_pv_first_move_prefix "$_pv_raw" || return 1 ;;          # PV-C7b
+    *) return 1 ;;                                                   # PV-C7
+  esac
+  # PV-C4: an even count of `"` and of `'` (an odd count means the quote-blind segmenter cut inside a quote).
+  _pv_r=$_pv_s; _pv_n=0
+  while :; do
+    case "$_pv_r" in
+      *'"'*) _pv_r=${_pv_r#*'"'}; _pv_n=$((_pv_n + 1)) ;;
+      *) break ;;
+    esac
+  done
+  [ $((_pv_n % 2)) = 0 ] || return 1                               # PV-C4a
+  _pv_r=$_pv_s; _pv_n=0
+  while :; do
+    case "$_pv_r" in
+      *"'"*) _pv_r=${_pv_r#*"'"}; _pv_n=$((_pv_n + 1)) ;;
+      *) break ;;
+    esac
+  done
+  [ $((_pv_n % 2)) = 0 ] || return 1                               # PV-C4b
+  case "$_pv_s" in
+    *--merge-cmd*) return 1 ;;                                     # PV-C5
+  esac
+  case "$_pv_s" in
+    *'('*) return 1 ;;                                             # PV-C6a
+  esac
+  case "$_pv_s" in
+    *')'*) return 1 ;;                                             # PV-C6b
+  esac
+  case "$_pv_s" in
+    *'\'*) return 1 ;;                                             # PV-C6c
+  esac
+  # PV-C8 (SWAS-1080 E6): a `|` anywhere in the raw command carries the record's stdout into a later command the guard may not judge.
+  case "$_pv_raw" in
+    *'|'*) return 1 ;;                                             # PV-C8
+  esac
+  # PV-C9 (SWAS-1080 E7): the text after `record` (cut from the segment's true bytes) must hold no control-plane path, by the old arm's own path leg.
+  _pv_t=${_pv_s#*scripts/promotion-verify.sh}
+  _pv_t=${_pv_t#"${_pv_t%%[![:space:]]*}"}
+  _pv_t=${_pv_t#record}
+  if _cp8b_scan_pathhit "$_pv_t"; then
+    return 1                                                       # PV-C9
+  fi
+  return 0
+}
+
+# SWAS-1080 (E1): _cp8b_pv_first_move_prefix "<raw>" - 0 iff the raw command, after leading blanks, is `cd <abs operand> && ...` with the operand in the
+# first-move byte set (FM-POSITION, FM-CONNECTOR and the byte set of _cp8b_first_move). It records nothing and resolves no path: the target arm's first
+# move decides whether the operand is the root. Its three sub-tests are belts behind that re-judgement; the helper as a whole is mutated (M16b).
+_cp8b_pv_first_move_prefix() {
+  _pvf_r=$1
+  _pvf_r=${_pvf_r#"${_pvf_r%%[![:space:]]*}"}
+  case "$_pvf_r" in
+    cd[[:space:]]*) _pvf_r=${_pvf_r#cd} ;;
+    *) return 1 ;;
+  esac
+  _cp8b_pop_tok "$_pvf_r"; _pvf_o=$_pt_tok; _pvf_r=$_pt_rest
+  case "$_pvf_r" in
+    '&&'*) : ;;
+    *) return 1 ;;
+  esac
+  case "$_pvf_o" in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  case "$_pvf_o" in
+    *..*|*[!A-Za-z0-9._/@:+,-]*) return 1 ;;
+  esac
+  return 0
 }
 
 # _cp8b_deny_reason "<seg>": print the control-plane deny reason, NAMING the offending segment. Every
@@ -3862,6 +6989,45 @@ _cp8b_h5_text() {
   # the R30 pointer stays beside R4: the guard-delta message half counts it at write-route site E5
   printf ' Next: a $-rooted redirect target cannot be judged; redirect to a literal path (> /private/tmp/<name>). (escape card R4 redir-nonliteral) (escape card R30 cp-write)'
 }
+# SWAS-1087 (docs/architecture/2026-11-27-preflight-tilde-refusal-1087-design.md section 2b): _cp8b_h10_trim "<text>" sets _h10_t to the text without leading or trailing whitespace. Fork-free.
+_cp8b_h10_trim() {
+  _h10_t=$1
+  _h10_t=${_h10_t#"${_h10_t%%[![:space:]]*}"}
+  _h10_t=${_h10_t%"${_h10_t##*[![:space:]]}"}
+}
+# _cp8b_h10_text "<segment>": H10, REASON TEXT ONLY (no verdict moves; the R30 pointer stays, so the deny log's `read_shaped` bit keeps its reading). 0 (and the sentence printed) iff
+# (a) the segment is the one a target-arm trigger refused (the gate), (b) the walk lost its directory at a `cd` it could not follow and no poison closed the line, and (c) the segment,
+# respelled at the confident root, WOULD be a root kit check (the same two recognisers and the same precheck as the walk's root path), so the retry the note names is one that is admitted.
+# The predicate runs in its own subshell with the confident-root state; an ordinary non-zero exit means no H10. What it echoes comes only from a closed byte set with no `=`, so typed text
+# can never forge the `trigger=` the deny log reads off this reason.
+_cp8b_h10_text() {
+  [ -n "${_CP8B_H10_SEG:-}" ] && [ "$1" = "$_CP8B_H10_SEG" ] || return 1
+  [ "${_CP8B_EFF_UNKNOWN:-0}" = 1 ] && [ -n "${_CP8B_CD_LOST:-}" ] || return 1
+  [ "${_CP8B_RES_POISON:-0}" = 0 ] || return 1
+  if (
+    _CP8B_EFF=''; _CP8B_EFF_UNKNOWN=0; _CP8B_CLONE=''
+    case "$1" in
+      */conformance/*|*/scripts/*) _h10k=$(_cp8b_canon_root_script "$1") ;;
+      *) _h10k=$1 ;;
+    esac
+    _cp8b_tad_is_kit_exec "$_h10k" || _cp8b_tad_is_kit_query "$_h10k"   # H10-KITTEST
+  ) >/dev/null 2>&1; then :; else return 1; fi
+  _cp8b_h10_trim "$_CP8B_CD_LOST"; _h10_cd=$_h10_t
+  _cp8b_h10_trim "$1"; _h10_sg=$_h10_t
+  _h10_rest=$(printf '%s' "$_h10_cd" | LC_ALL=C tr -d "A-Za-z0-9._/@:+,~\$'\" -") || return 1
+  if [ -n "$_h10_rest" ] || [ "${#_h10_cd}" -gt 160 ]; then _h10_cd='<the cd you typed>'; fi   # H10-ECHO-CD
+  _h10_rest=$(printf '%s' "$_h10_sg" | LC_ALL=C tr -d 'A-Za-z0-9._/@:+, -') || return 1
+  if [ -n "$_h10_rest" ] || [ "${#_h10_sg}" -gt 160 ]; then _h10_sg='<your command>'; fi
+  _h10_root=${PROTECTED_ROOT:-}
+  case "$_h10_root" in
+    ''|*..*|*[!A-Za-z0-9._/@:+,-]*) _h10_bad=1 ;;
+    *) _h10_bad=0 ;;
+  esac
+  [ "$_h10_bad" = 0 ] || _h10_root='<absolute project root>'   # H10-ROOT
+  printf " Next: the guard could not follow the directory change [%s]: it follows a cd only when the cd opens the line and names this session's project root (or a dev clone) as a literal absolute path (no ~, \$, quote, glob or flag), so this kit script was judged as a control-plane path, not run as a kit check. Retry with this session's project root written out in full: cd %s && %s. That retry runs in this session's project root; to check another directory, start a session there. Row R11 of the escape card explains the rule." "$_h10_cd" "$_h10_root" "$_h10_sg"
+  printf ' (escape card R30 cp-write)'   # H10-R30
+  return 0   # H10-RET
+}
 _cp8b_advice_hint() {
   _cp8b_names_waiver "$1" && return 1
   _cp8b_names_waiver "${2:-}" && return 1
@@ -3875,8 +7041,21 @@ _cp8b_advice_hint() {
     /*) _cp8b_h2_text "$1" && return 0; return 1 ;;   # H2-BRANCH
   esac
   if _cp8b_adv_kitrel "$_al_tok"; then
+    # SWAS-1080 (D-241128-3) H6: a refused `sh scripts/promotion-verify.sh record` run points at R36, never at a dev clone. The lead is read from the
+    # segment itself, because _cp8b_adv_lead strips bash and dash too; no clone test (H1 returned first). The sentence names no bypass route.
+    _cp8b_pop_tok "$1"
+    if [ "$_pt_tok" = sh ]; then   # H6-LEAD
+      if [ "$_al_tok" = scripts/promotion-verify.sh ]; then   # H6-SCRIPT
+        _cp8b_pop_tok "$_al_rest"
+        if [ "$_pt_tok" = record ]; then   # H6-VERB
+          printf '%s' ' Next: `sh scripts/promotion-verify.sh record` is admitted only from the repository root, as the first command of its own call (after nothing, or after `cd <repo root> &&` alone), never from a dev clone, and only in the closed form the R36 row states: balanced quotes; no `$`, backtick, `<`, `>`, `|`, `(`, `)` or `\`; no `--merge-cmd`; no control-plane operand. Remove a substitution, redirect or `--merge-cmd` the command carries, without changing any value'\''s words. If the owner'\''s token needs a quote, `$`, backtick, `<`, `>`, `|`, `(`, `)` or `\`, pass it with `--token-file <file>`; if any other value needs one, or the record needs a control-plane operand, do not drop or edit it: stop and report the refusal. The owner'\''s words go in verbatim; never re-spell them. If none of this applies, stop and report the refusal. (escape card R36 promotion-ledger)'   # H6-BRANCH
+          return 0
+        fi
+      fi
+    fi
     _cp8b_h3_text "${2:-}" && return 0   # H3-BRANCH
     _cp8b_h5_text "$1" && return 0   # H5-BRANCH
+    _cp8b_h10_text "$1" && return 0   # H10-BRANCH
     return 1
   fi
   [ "${_CP8B_EFF_UNKNOWN:-0}" = 1 ] || return 1
@@ -5135,13 +8314,22 @@ _cp8b_subst_denied() {
 
 # _cp8b_sub_reason: SWAS-184 - the refusal text for a substitution deny (escape-card row R28 `substitution-git`).
 _cp8b_sub_reason() {
-  printf '13: after a command substitution ($(...), backtick, <(...)) the command may hold a git command only as a measured read (rev-parse, log, show, diff, status, describe, merge-base, ls-files, rev-list) with no -c/--config-env/--exec-path/--namespace before the subcommand, no GIT_*= assignment, no eval, no program name that is not a plain literal, and an interpreter only with a script path (no -c/-e flag, no stdin) - denied (control-plane integrity; coarse fail-closed). Run the git command as its OWN command, not after a substitution; for a message use git commit -F <file> or gh pr create --body-file <file>; or split the command in two. (escape card R28 substitution-git)'
+  # SWAS-1090 (design 3.1, message only, no verdict moves): when the text before the FIRST opener holds `<<` or a quote byte, one more sentence names the cause and the Write or Edit tool.
+  _s1090_txt=' R28 reads a backtick or $( inside quotes and inside every heredoc body, a quoted delimiter included, as a command (SWAS-946 stop rule); write the text with the Write or Edit tool, or pass a message with -F <file> / --body-file <file>.'   # 1090-R28TXT
+  _s1090_sent=''   # 1090-R28INIT
+  _s1090_p=${_s84dv:-${_cp8b_raw:-}}   # the view R28 judged: a leading NAME=$(date ...) statement is already skipped (SWAS1007)
+  _s1090_p=${_s1090_p%%'$('*}; _s1090_p=${_s1090_p%%'`'*}; _s1090_p=${_s1090_p%%'<('*}; _s1090_p=${_s1090_p%%'>('*}
+  case "$_s1090_p" in
+    *'<<'*|*"'"*|*'"'*) _s1090_sent=$_s1090_txt ;;   # 1090-R28GATE
+  esac
+  printf '%s%s%s' '13: after a command substitution ($(...), backtick, <(...)) the command may hold a git command only as a measured read (rev-parse, log, show, diff, status, describe, merge-base, ls-files, rev-list) with no -c/--config-env/--exec-path/--namespace before the subcommand, no GIT_*= assignment, no eval, no program name that is not a plain literal, and an interpreter only with a script path (no -c/-e flag, no stdin) - denied (control-plane integrity; coarse fail-closed). Run the git command as its OWN command, not after a substitution; for a message use git commit -F <file> or gh pr create --body-file <file>; or split the command in two.' "$_s1090_sent" ' (escape card R28 substitution-git)'
 }
 
 # _cp8b_control_plane_denied "<cmd>": PREDICATE - the CP-8b control-plane decision. Walks the segments
 # and binds each segment's LEADING VERB to that segment's OWN arguments (design section 9.4).
 _cp8b_control_plane_denied() {
   _cp8b_raw=$1   # DRIFT-2: the whole command, for _cp8b_message_tip (the message-body escape hint).
+  _pv_segn=0   # SWAS-1080 (E1): the non-blank segment index for criterion PV-C7; reset on every call (the old arm runs again on the L3 deleted view).
   # GUARD-READ-LANE-2 T1, half 2 (design §5): a pipe into an interpreter forces RAW judgment of every
   # upstream segment before anything below can exempt it as data. Add-only — a miss falls straight
   # through to today's walk.
@@ -5165,6 +8353,7 @@ _cp8b_control_plane_denied() {
       *[![:space:]]*) ;;
       *) continue ;;
     esac
+    _pv_segn=$((_pv_segn + 1))   # SWAS-1080 (E1): count every non-blank segment, before step 1
     # TWO VIEWS OF ONE SEGMENT, and the split is the whole of F-a's blast radius. `$_segm` is the
     # MASKED view and is consulted by exactly the tests whose subject is SHELL METACHARACTER SEMANTICS
     # (here: the `<`/`>` redirect bail). `$_seg` is restored to the command's TRUE BYTES and is what
@@ -5267,6 +8456,7 @@ _cp8b_control_plane_denied() {
       # 5. ANYTHING ELSE - an interpreter, a wrapper, or simply unrecognized. Its arguments may be CODE.
       #    Today's behavior, byte for byte. This is the branch that makes the whole change monotone.
       *)
+        _cp8b_pv_record_seg "$_seg" "$_pv_segn" "$_cp8b_raw" && continue   # SWAS-1080 PV-RECORD
         if _cp8b_scan_denied "$_seg"; then _cp8b_deny_reason "$_seg"; return 0; fi ;;
     esac
   done
@@ -5791,7 +8981,7 @@ _cp8b_tad_is_clone_exec() {
 # =============================================================================================
 # SWAS-278a GUARD-DEV-CLONE-PREPUSH-OVERDENY (design docs/architecture/2026-10-17-guard-dev-clone-prepush-design.md rev 2.2).
 # FIVE closed grammars, consulted ONLY in clone mode at the CLONE-SITE (the walk), after `_cp8b_tad_is_clone_exec` and inside the same
-# line-poison accounting: G1 `sparkwright prepush [--warranted]`, G2 `ci-gates.sh --own-tree [dir]`, G3 `promotion-readiness.sh --class
+# line-poison accounting: G1 `sparkwright prepush [--warranted | --slow]`, G2 `ci-gates.sh --own-tree [dir]`, G3 `promotion-readiness.sh --class
 # --changed <listing>`, G4 `<root>/scripts/board.sh <verb> ...` (the ROOT's code against the clone's data), G5 `pipx run semgrep==X.Y.Z ...`.
 # Each fixes its argv exactly (the generic `_cp8b_clone_args_ok` walk is not reused), peels no wrapper, refuses any earlier environment
 # change on the line, and takes redirect targets only under a temp root and outside the protected root. G4 and G5 reach git in the clone,
@@ -6181,11 +9371,12 @@ _cp8b_g4() {
   return 0
 }
 
-# _cp8b_g1 <args...>: G1, `sparkwright prepush [--warranted]` (design §4.1). The script is the clone's own, by file identity; after `prepush`
-# the argv is exactly empty or exactly `--warranted`.
+# _cp8b_g1 <args...>: G1, `sparkwright prepush [--warranted | --slow]` (design §4.1). The script is the clone's own, by file identity; after `prepush`
+# the argv is exactly empty, exactly `--warranted`, or exactly `--slow` (SWAS-1046).
 _cp8b_g1() {
   [ "$_cx_p" -ef "$_CP8B_CLONE/scripts/sparkwright" ] || return 1   # G1-IDENT
   [ "${1:-}" = prepush ] || return 1
+  [ "$#" = 2 ] && [ "$2" = --slow ] && return 0   # G1-SLOW (SWAS-1046)
   case $# in
     1) return 0 ;;
     2) [ "$2" = --warranted ] ;;   # G1-ARITY
@@ -8762,6 +11953,7 @@ _cp8b_exec_arg_denied() {
 # _cp8b_target_arm_denied "<cmd>": PREDICATE - Parts A+B+C. Prints the reason and returns 0 to deny.
 _cp8b_target_arm_denied() {
   _tad_raw=$1
+  _CP8B_H10_SEG=''   # SWAS-1087 (design 2026-11-27-preflight-tilde-refusal-1087 section 2b): reset before the first reason site; only the three trigger returns below set it
   if _cp8b_exec_arg_denied "$1"; then _cp8b_target_reason "$1" exec-arg; return 0; fi
   if _cp8b_xargs_filefed_denied "$1"; then _cp8b_target_reason "$1" xargs-filefed; return 0; fi
   if _cp8b_xargs_git_denied "$1"; then _cp8b_target_reason "$1" xargs-git; return 0; fi
@@ -8781,6 +11973,7 @@ _cp8b_target_arm_denied() {
   # a segment that can re-route resolution and stays set for the REST of the line.
   _CP8B_RES_POISON=0
   _CP8B_RES_POISON_LEAD=''
+  _CP8B_CD_LOST=''   # SWAS-1087 (design 2026-11-27-preflight-tilde-refusal-1087 section 2a): per LINE, the first `cd` this walk could not follow
   # SWAS-278a (design §3.4, N3): one more fact per LINE. `_CP8B_ENVSET` is set by a segment that changes the environment (any name), and the
   # grammars read `_CP8B_ENVSET_PRIOR`, its value BEFORE the segment being judged. It is tracked only in clone mode (see the walk below).
   _CP8B_ENVSET=0
@@ -8795,6 +11988,7 @@ _cp8b_target_arm_denied() {
     # closed the lane on segment 1 can never be printed against segment 3's deny.
     _CP8B_READ_FLAG_HIT=''
     _CP8B_G_NOTE=''   # SWAS-278a I1: per segment, like the lane advertisements
+    _CP8B_H10_SEG=''   # SWAS-1087 (design 2026-11-27-preflight-tilde-refusal-1087 section 2b): per segment, like the note above
     _CP8B_RES_POISON_HIT=0
     _segm=$_seg                                      # F-a: see the two-views note in the old arm
     case "$_seg" in
@@ -8806,8 +12000,12 @@ _cp8b_target_arm_denied() {
     if [ -n "${_CP8B_CLONE:-}" ] && [ "$_CP8B_ENVSET" = 0 ] && _cp8b_seg_envchange "$_seg"; then _CP8B_ENVSET=1; fi
     # SWAS-77 D1b: ONLY the line's first segment, and only as `cd <abs> &&` (see `_cp8b_first_move`), may restore confidence
     # at the root or enter a dev clone. Every other `cd` falls through to today's handling below, and clears clone mode.
-    if [ "$_cp8b_segn" = 1 ] && _cp8b_first_move "$_seg" "$_lv"; then continue; fi
-    if [ "$_lv" = cd ]; then _cp8b_eff_update "$_seg"; _CP8B_CLONE=''   # CLONE-CLEAR
+    if [ "$_cp8b_segn" = 1 ] && _cp8b_first_move "$_seg" "$_lv"; then continue; fi   # CD-LOST-FIRSTMOVE
+    if [ "$_lv" = cd ]; then
+      # SWAS-1087 (design 2026-11-27-preflight-tilde-refusal-1087 section 2a): record the first cd, as typed, that moved the walk from a known directory to an unknown one
+      _cdl_prev=${_CP8B_EFF_UNKNOWN:-0}
+      _cp8b_eff_update "$_seg"; _CP8B_CLONE=''   # CLONE-CLEAR
+      if [ "$_cdl_prev" = 0 ] && [ "${_CP8B_EFF_UNKNOWN:-0}" = 1 ] && [ -z "${_CP8B_CD_LOST:-}" ]; then _CP8B_CD_LOST=$_seg; fi   # CD-LOST-RECORD
       continue; fi
     # design §14: a glob in a write-verb operand is matched against the on-disk control-plane paths (see the function).
     case "$_lv" in
@@ -8998,9 +12196,10 @@ _cp8b_target_arm_denied() {
       _tad_c=$(_cp8b_mask_remote_urls "$_seg") || _guard_fault remote-url-mask
       _guard_vanished remote-url-mask "$_seg" "$_tad_c"
     fi
-    if _cp8b_tad_pathhit "$_tad_c"; then _cp8b_target_reason "$_seg" pathhit; return 0; fi
-    if _cp8b_tad_literal_tok "$_tad_c"; then _cp8b_target_reason "$_seg" token; return 0; fi
-    if _cp8b_tad_composed_tok "$_tad_c"; then _cp8b_target_reason "$_seg" composed; return 0; fi
+    # SWAS-1087 (design 2026-11-27-preflight-tilde-refusal-1087 section 2b): the next three returns set the H10 gate to the refused segment, on the line before each reason is built, and nowhere else
+    if _cp8b_tad_pathhit "$_tad_c"; then _CP8B_H10_SEG=$_seg; _cp8b_target_reason "$_seg" pathhit; return 0; fi
+    if _cp8b_tad_literal_tok "$_tad_c"; then _CP8B_H10_SEG=$_seg; _cp8b_target_reason "$_seg" token; return 0; fi
+    if _cp8b_tad_composed_tok "$_tad_c"; then _CP8B_H10_SEG=$_seg; _cp8b_target_reason "$_seg" composed; return 0; fi
     if _cp8b_redir_link_denied "$_segm"; then _cp8b_target_reason "$_seg" token; return 0; fi   # GSR C9: a redirect THROUGH a symlink to the control plane
     # GUARD-CP-WRITE-ROUTES Cure 2: last, a reader/kit-exec laundering a non-literal redirect target
     # (no literal CP substring above to catch it — the pure-glob route) denies outright.
@@ -10076,7 +13275,7 @@ guard_log_deny() {
       # `]` is read as reason text and can move the bit. OPEN, boarded as SWAS-331 (design 301 §8 M7); the log is an
       # observation (T5), never a control. The R29 marker is also counted as a write marker unconditionally (review L2).
       case "$_gld_view" in
-        *'escape card R30 cp-write'*|*'escape card R29 dev-clone-grammar'*|*'trigger=cwd-unknown'*) _gld_rs=0 ;;
+        *'escape card R30 cp-write'*|*'escape card R29 dev-clone-grammar'*|*'escape card R36 promotion-ledger'*|*'trigger=cwd-unknown'*) _gld_rs=0 ;;
         *) _gld_rs=1 ;;
       esac
       ;;
@@ -10189,6 +13388,8 @@ _guard_fault() {
   case "${1:-unknown}" in
     command-read-empty|input-read|input-type)
       _gf_msg="agent-guard: internal fault at $1 - the tool input was empty or malformed; denying fail-closed" ;;
+    hl-budget)   # SWAS-1133 1133-HLW: the hardlink watchdog value is not 1 to 9999
+      _gf_msg="agent-guard: internal fault at $1 - the KIT_HL_FIND_BUDGET value is not 1 to 9999; denying fail-closed" ;;
     grep-path-read|grep-glob-read)   # the adapter's input reads for the Grep and Glob tools: a failed fork, not a matcher
       _gf_msg="agent-guard: internal fault at $1 - a command substitution failed (usually the process limit: stop the sibling battery or other heavy job, then retry); denying fail-closed" ;;
     mcp-policy)
@@ -11245,6 +14446,81 @@ _kitbase_ref_denied() {
   return 1
 }
 
+# _h3a_match_clause "<view>": SWAS-1090 - MESSAGE ONLY, no verdict. Prints the substring H3a's path regex matches in the command's path view: the same regex and the same -Ei flags as the path leg in
+# guard_check_command, the first match only, control bytes removed, every non-ASCII byte shown as `?`, at most 80 bytes, under LC_ALL=C. A failed match prints nothing; the caller ignores the status.
+_h3a_match_clause() {
+  _h3a_re='\.env(\.(local|production|development|staging|test|prod|dev|stage|qa|preview|ci|bak|old))?([[:space:];|&*"'\''<>)`${},]|$)|\.(pem|key)([[:space:];|&*"'\''<>)`${},]|$)|id_rsa|(^|[[:space:]/;|&"'\''<>(`{,\*})])secrets?/'   # 1090-RE
+  printf '%s' "$1" | LC_ALL=C grep -Eio "$_h3a_re" 2>/dev/null | LC_ALL=C head -n 1 | LC_ALL=C tr -d '\000-\037\177' | LC_ALL=C tr -c '\040-\176' '?' | LC_ALL=C cut -c1-80   # 1090-MATCH
+}
+
+# _r40_range_hit "<text>" (SWAS-1135 R40, SWAS-1178): PREDICATE. Returns 0 when <text> holds a written-out brace range with a non-digit endpoint (including a
+# one-dot second endpoint) or a formatted range, 1 otherwise. It prints nothing and tests no recursion marker: guard_check_command prints the refusal text.
+# It is called on the command and, when the command holds a brace, a dot and a quote or backslash byte, on the command with its quoting bytes deleted. Every test is a
+# presence test on its argument: none tracks quote state or decodes anything (D-240813-3).
+_r40_range_hit() {
+  case "$1" in
+    *'{'*)   # 1135-RGATE
+      case "$1" in
+        *'..'*)
+          case "$1" in
+    *'{'[!0123456789+'}, '-]'..'[!.'}, '][}%.]*|*'{'[!.'}, ']'..'[!0123456789.+'}, '-][}%.]*) return 0 ;;   # 1135-RANGE1
+    *'{'[!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!0123456789+'}, '-]'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, '][!.'}, ']'..'[!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789.+'}, '-][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789.+'}, '-][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!0123456789+'}, '-][!.'}, '][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!0123456789+'}, '-][!.'}, '][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!0123456789+'}, '-][!.'}, '][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[!.'}, '][!.'}, '][!.'}, '][!0123456789.+'}, '-][}%.]*) return 0 ;;   # 1135-RANGE-MB
+    *'{'[!.'}, ']'...'[}%.]*|*'{'[!.'}, '][!.'}, ']'...'[}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, ']'...'[}%.]*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'...'[}%.]*) return 0 ;;   # 1135-RANGE-DOT
+          esac
+          ;;
+      esac
+      ;;
+  esac   # 1135-RGATEEND
+  case "$1" in
+    *'{'*)
+      case "$1" in
+        *'..'*)
+          case "$1" in
+            *[0123456789]%*) return 0 ;;   # 1135-FMT
+          esac
+          ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+# _r40_ep_hit "<view>" (SWAS-1200 R40): PREDICATE. Returns 0 when <view> (the command with its quote, backslash and dollar bytes deleted) holds a range shape whose endpoint
+# R40's field test cannot hold, 1 otherwise. It prints nothing and tests no recursion marker: guard_check_command prints the refusal text. It is called on the view only.
+# Each shape is a fixed-length glob in R40's own field class (1 to 4 bytes, as 1135-RANGE-MB); the closer is a closing brace or a percent sign. Every test is a presence test
+# on its argument: none tracks quote state or decodes anything (D-240813-3).
+_r40_ep_hit() {
+  case "$1" in
+    *'{''..'[!.'}, '][}%]*|*'{''..'[!.'}, '][!.'}, '][}%]*|*'{''..'[!.'}, '][!.'}, '][!.'}, '][}%]*|*'{''..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%]*) return 0 ;;   # 1200-EPL0
+    *'{'[' ,}']'..'[!.'}, '][}%]*|*'{'[' ,}']'..'[!.'}, '][!.'}, '][}%]*|*'{'[' ,}']'..'[!.'}, '][!.'}, '][!.'}, '][}%]*|*'{'[' ,}']'..'[!.'}, '][!.'}, '][!.'}, '][!.'}, '][}%]*) return 0 ;;   # 1200-EPL1
+    *'{'[!.'}, ']'..}'*|*'{'[!.'}, '][!.'}, ']'..}'*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..}'*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..}'*) return 0 ;;   # 1200-EPT0
+    *'{'[!.'}, ']'..'[' ,}']'}'*|*'{'[!.'}, '][!.'}, ']'..'[' ,}']'}'*|*'{'[!.'}, '][!.'}, '][!.'}, ']'..'[' ,}']'}'*|*'{'[!.'}, '][!.'}, '][!.'}, '][!.'}, ']'..'[' ,}']'}'*) return 0 ;;   # 1200-EPT1
+    *'{..}'*|*'{''..'[' ,}'][}%]*|*'{'[' ,}']'..'[}%]*) return 0 ;;   # 1200-EPB0
+    *'{''...'[}%]*) return 0 ;;   # 1200-EPB0DOT
+    *'{ ..,'[}%]*|*'{ ..}'[}%]*|*'{,.. '[}%]*|*'{,..}'[}%]*|*'{}.. '[}%]*|*'{}..,'[}%]*|*'{ ...'[}%]*|*'{,...'[}%]*|*'{}...'[}%]*|*'{... '[}%]*|*'{...,'[}%]*|*'{...}'[}%]*) return 0 ;;   # 1200-EPB1
+  esac
+  return 1
+}
+
 # guard_check_command "<cmd>" ["<cwd>"]: print reason + return 1 if denied, else return 0.
 # GUARD-CWD-CONFIDENCE-UNKNOWN Face C: the OPTIONAL second argument is the directory the command will
 # run in — the harness's truth, not the model's (the model authors `tool_input`; `cwd` is a sibling of
@@ -11256,10 +14532,90 @@ guard_check_command() {
   # design §15: the glob-walk budget is per COMMAND. Every walk draws on this one count (the target arm that runs them is a
   # single `$(…)` per command, so its segments share the subshell's counter and no per-operand cap is needed).
   _gwq=0
+  # SWAS-1135 (R40, D-241129-7): decline, never parse (D-240813-3). This block is FIRST in this function, ahead of R39's, so a refused command runs no
+  # pass at all. It tests no recursion marker, so it runs at every recursion level, and it runs under the human override too. Every test is a presence
+  # test on the raw command: none tracks quote state or decodes anything, and each refusal names its escape-card row, never the override. The brace
+  # range tests refuse a written-out range that has a non-digit endpoint, including a one-dot second endpoint (1135-RANGE-DOT); an exact digit range
+  # (an optional sign, an optional digit increment) stays allowed. Some endpoint forms and option spellings are not met; they are tracked privately (SWAS-1178, SWAS-1177).
+  :   # 1135-BEGIN
+  case "$cmd" in
+    *"'"*)   # 1135-GATESQ
+      case "$cmd" in
+        *'\'*)   # 1135-GATEBS
+          case "$cmd" in
+    *"\$'"*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-LIT1
+    *'$"'*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-LIT2
+    *'$\'*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-LIT3
+    *'$,'*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-LIT4
+    *'$}'*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-LIT5
+    *'\${'*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-LIT6
+          esac
+          ;;
+      esac
+      ;;
+  esac   # 1135-GATEEND
+  # The range and format tests, in one function (above), judge the command as typed. SWAS-1178: they judge a second view when the command holds a brace, a dot
+  # and a quote or backslash byte: the command with its quote, backslash and dollar bytes deleted (the four bytes the kitbase views delete). The view tracks no
+  # quote state and decodes nothing, so it is a superset of the typed text and a hit on it is the fail-closed direction. A fault denies, with its own tag.
+  if _r40_range_hit "$cmd"; then printf '%s' "$_CP8B_R40_TIP"; return 1; fi
+  case "$cmd" in
+    *'{'*)   # 1178-GATEB
+      case "$cmd" in
+        *'.'*)   # 1178-GATED
+          case "$cmd" in
+            *'"'*|*"'"*|*'\'*)   # 1178-GATEQ
+              :   # 1178-DELBEGIN
+              _r40del=$(printf '%s' "$cmd" | LC_ALL=C tr -d '"''$''\\'"'") || _guard_fault r40-del   # 1178-FAULT
+              case "$cmd" in
+                *[[:alnum:]]*) _guard_vanished r40-del "$cmd" "$_r40del" ;;
+              esac
+              case "$_r40del" in
+                *'..'*) if _r40_range_hit "$_r40del"; then printf '%s' "$_CP8B_R40_TIP"; return 1; fi
+                  if _r40_ep_hit "$_r40del"; then printf '%s' "$_CP8B_R40_TIP"; return 1; fi   # 1200-EPCALL
+                  ;;
+              esac
+              :   # 1178-DEL
+              ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
+  case "$cmd" in
+    *[Bb][Rr][Aa][Cc][Ee][Cc][Cc][Ll]*|*[Bb][Rr][Aa][Cc][Ee][_-][Cc][Cc][Ll]*) printf '%s' "$_CP8B_R40_TIP"; return 1 ;;   # 1135-CCL
+  esac
+  :   # 1135-END
   # design §13 L3: the segmenter maps a backslash-newline to a SPACE but the shell DELETES it (`SKI\<nl>LL.md` is one
   # word). Judge the deleted view too, in a subshell so no state leaks; deny-only (the original is judged below).
+  # SWAS-1133: the joins above now count the trailing run of backslashes (aware), so a denial that rested on today's count-blind join could be lost.
+  # The BLIND pass re-runs this whole function on the raw command with today's joins, deny-only, at the top level only (no recursion re-enters this
+  # block: the blind pass and both L3 views carry a marker in $3). The L3 line below is kept byte for byte, because six existing mutants match its
+  # exact text; it is already true for the main and blind passes and stops at l3-view.
+  # SWAS-1133 disqualifier, after R40's block, so a refused command runs no pass at all. Both tests are presence tests on the raw command: they decide
+  # nothing about quoting, comments or position, because telling a comment from a continuation would need a shell parse (D-240813-3). 1133-HIST is a
+  # belt, not a closer: a spliced or brace-built name does not hold the literal. It applies under selfedit_allowed on purpose (it sits before every
+  # such check, as L3 does). A recursion's text derives from the raw command by deleting or replacing bytes, so it cannot hold either trigger unless
+  # the top level already refused.
   case "$cmd" in
     *'\'"$_cp8b_nl"*)
+      case "$cmd" in
+        *'#'*) printf '%s' "$_CP8B_R39_TIP"; return 1 ;;   # 1133-HASH
+        *[Hh][Ii][Ss][Tt][Cc][Hh][Aa][Rr][Ss]*) printf '%s' "$_CP8B_R39_TIP"; return 1 ;;   # 1133-HIST
+      esac
+      if [ -z "${3:-}" ]; then   # top-level pass only: no recursion re-enters this block
+        # SWAS-1133 find cap: a continued command runs up to four passes, so its secret scans may run fewer hardlink finds each (refuse, never skip).
+        # Lazy, validated first: the watchdog value is read here, never at load, so a bad KIT_HL_FIND_BUDGET faults only a continued Bash command.
+        _cp8b_hlw=${KIT_HL_FIND_BUDGET:-10}
+        case "$_cp8b_hlw" in
+          [123456789]|[123456789][0123456789]|[123456789][0123456789][0123456789]|[123456789][0123456789][0123456789][0123456789]) : ;;
+          *) _guard_fault hl-budget ;;
+        esac   # 1133-HLW: 1 to 9999 only; empty, 0, a leading zero (octal in $(( ))), a sign or a huge value faults (deny)
+        _cp8b_cont=$(( _CP8B_HOOK_T / (2 * _CP8B_PASSES_MAX * _CP8B_SCANS * _cp8b_hlw) ))   # 1133-CAPCONT
+        [ "$_cp8b_cont" -le $(( _SCP_FINDCAP / _CP8B_PASSES_MAX )) ] || _cp8b_cont=$(( _SCP_FINDCAP / _CP8B_PASSES_MAX ))   # never above today's single-line total
+        # the lowered cap is inherited by every pass's subshell (main, blind, both L3 views)
+        _cp8b_findcap=$_cp8b_cont   # 1133-CAP
+        _bpr=$(_cp8b_join_mode=blind; guard_check_command "$cmd" "${2:-}" blind-pass) || { printf '%s' "$_bpr"; return 1; }   # 1133-BLIND
+      fi
       if [ "${3:-}" != l3-view ]; then   # the recursion is marked by a PARAMETER, not an environment-shaped variable
         _l3v=$(_cp8b_joinlines_empty "$cmd") || _guard_fault l3-joinlines
         _guard_vanished l3-joinlines "$cmd" "$_l3v"
@@ -11499,6 +14855,15 @@ guard_check_command() {
     printf '%s%s' "$_kbr_tip" "$(_guard_stop_pointer kit-base-replace)"; return 1
   fi
 
+  # SWAS-1175 SS1 (design 2.2 item 2, errata 1-4 and 7): reading the harness session store is never an agent act. UNGATED (not behind selfedit_allowed:
+  # it only adds denials), and BEFORE the CP-8b arms, so the store refusal is the one the agent sees and its mutants can flip its own cells. No memory
+  # carve-out on Bash (Q4 a). _ss_blegs prints the reason itself and returns 0 when it refuses, 1 when no leg fires, 2 on a fault; rc >= 2 faults here
+  # as at the CP-8b boundary below (a deny predicate's rc is 0 or 1 and nothing else).
+  _ss_bl_prc=0
+  _ss_blegs "$cmd" "${2:-}" || _ss_bl_prc=$?   # 1175-MB1
+  [ "$_ss_bl_prc" -le 1 ] || _guard_fault session-store
+  if [ "$_ss_bl_prc" = 0 ]; then return 1; fi
+
   # CP-8b: the CO-OCCURRENCE block that used to live here matched a mutation verb and a control-plane
   # path ANYWHERE in the flat string, and never asked whether the verb's TARGET was that path — which
   # is both why `cp conformance/x /tmp/b` (copying OUT) was denied and why `git archive -o conformance/x`
@@ -11594,11 +14959,17 @@ guard_check_command() {
   case "$cmd" in
     'grep '*|'egrep '*|'fgrep '*|'rg '*|'git grep '*) _h3a_hint=" If no file you name is a secret and the secret-shaped text is only the search pattern, use the Grep tool where your session has one, or pass the pattern as -e '<pattern>', one quoted word of plain text only, placed before the first file." ;;
   esac
+  # SWAS-1090 (design 3.2, revision 5.2; message only, no verdict moves): the fixed sentence of every H3a refusal. It prints AFTER the lead-verb hint above and before the stop pointer, on this reason only.
+  _h3a_sent=' To search text, use the Grep tool on a file that is not secret-shaped; do not re-spell a command that reads a secret-shaped file to get past this refusal.'   # 1090-SENT
 
   if ! selfedit_allowed \
      && _gmq shell-secret-read "$cmd" -Eiq '(^|[;&|]|[[:space:]])[[:space:]]*((cat|less|more|head|tail|grep|egrep|fgrep|rg|strings|xxd|od|hexdump|base64|nl|tac|diff|cmp|comm|awk|sed|sort|uniq|cut|paste|fold|jq|yq|rev|source|\.|md5|md5sum|shasum|sha1sum|sha224sum|sha256sum|sha384sum|sha512sum|cksum|sum|b2sum|b3sum|rhash|xxhsum|crc32|gpg|digest)[[:space:]<>]|openssl[[:space:]]+(dgst|sha1|sha224|sha256|sha384|sha512|sha3-224|sha3-256|sha3-384|sha3-512|md5|md5sum|rmd160|blake2b512|blake2s256|shake128|shake256)([[:space:]]|$))' \
      && _gmq shell-secret-read "$_h3a_pv" -Eiq '\.env(\.(local|production|development|staging|test|prod|dev|stage|qa|preview|ci|bak|old))?([[:space:];|&*"'\''<>)`${},]|$)|\.(pem|key)([[:space:];|&*"'\''<>)`${},]|$)|id_rsa|(^|[[:space:]/;|&"'\''<>(`{,\*})])secrets?/'; then
-    printf '%s%s%s' '13: reading secret material into context (the read half of exfil -> model/logs/PR) is human-gated.' "$_h3a_hint" "$(_guard_stop_pointer secret-read)"; return 1
+    # SWAS-1090: name what H3a matched. The same regex and the same -Ei flags as the path leg above, run on the same view; the first match only, at most 80 bytes, control bytes removed and every non-ASCII byte shown as `?`,
+    # under LC_ALL=C. The exit status is ignored: a failed match prints no clause and never changes the verdict.
+    _h3a_mt=$(_h3a_match_clause "$_h3a_pv") || _h3a_mt=''   # 1090-CALL
+    _h3a_mc=''; [ -z "$_h3a_mt" ] || _h3a_mc=" (matched: $_h3a_mt)"   # 1090-CLAUSE
+    printf '%s%s%s%s%s' '13: reading secret material into context (the read half of exfil -> model/logs/PR) is human-gated.' "$_h3a_mc" "$_h3a_hint" "$_h3a_sent" "$(_guard_stop_pointer secret-read)"; return 1   # 1090-EMIT
   fi
   # SWAS-332: a copy, move, link, archive or `dd if=` whose SOURCE is a secret is the read half of exfil under another name, and
   # the path-prefixed reader (`/bin/cat .env`) is judged the same way (see _guard_secret_copy_denied, end of file). ADD-ONLY: a
@@ -11607,7 +14978,7 @@ guard_check_command() {
     _scp_rc=0; _scp_out=$(_guard_secret_copy_denied "$cmd" "${2:-}") || _scp_rc=$?
     [ "$_scp_rc" -le 1 ] || _guard_fault secret-copy
     if [ "$_scp_rc" = 1 ] && [ "$_scp_out" != ok ]; then _guard_fault secret-copy; fi
-    if [ "$_scp_rc" = 0 ]; then printf '%s' "$_scp_out"; return 1; fi
+    if [ "$_scp_rc" = 0 ]; then printf '%s' "$_scp_out"; return 1; fi   # 1090-CPY
   fi
   # SWAS-996: a shell WRITE (`>`, `>>`, `tee`, a copy, move or link destination, `dd of=`) into a secret file is refused as the Write
   # tool refuses it (guard_check_path). UNGATED, like that arm (design D6): not behind selfedit_allowed. ADD-ONLY: a no-deny falls
@@ -11615,7 +14986,7 @@ guard_check_command() {
   _scw_rc=0; _scw_out=$(_guard_secret_write_denied "$cmd" "${2:-}") || _scw_rc=$?   # 996-CALL
   [ "$_scw_rc" -le 1 ] || _guard_fault secret-write-shell
   if [ "$_scw_rc" = 1 ] && [ "$_scw_out" != ok ]; then _guard_fault secret-write-shell; fi
-  if [ "$_scw_rc" = 0 ]; then printf '%s' "$_scw_out"; return 1; fi
+  if [ "$_scw_rc" = 0 ]; then printf '%s' "$_scw_out"; return 1; fi   # 1090-WRT
   # --- destructive matrix: moved VERBATIM from the PRE-SPLIT guard.sh (see git history; the line
   #     range that stood here died with the split) ---
   # CP-8a: the leading verb decides whether the ARGUMENTS are code or data. These carry
@@ -11793,9 +15164,10 @@ guard_check_command() {
   #  (ii) The merge bytes living entirely OUTSIDE the command: `sh ./merge.sh` ALLOWs. The command
   #       names a FILE; the guard scans the command string, not the filesystem the command reaches.
   #       (Cell: `T2R3 CEILING (ii)`.)
-  # (iii) GraphQL `mergePullRequest` is NOT a hole and is not listed as one: it HONOURS branch
-  #       protection, which is why the REST endpoint is the interesting one — but that is GitHub-side
-  #       behaviour, not a boundary this guard maintains. (See the same note on `_s6_gh_api_admin`.)
+  # (iii) GraphQL `mergePullRequest` and `enablePullRequestAutoMerge`: the SWAS-1151 arm (MERGE-ROUTE, below the
+  #       K-3b faces) refuses them BY NAME, in any carrier it reaches, as it refuses a raw `gh pr merge`.
+  #       A mutation name assembled from parts, or carried in a file (`-F query=@q.graphql`, `--input`), is a
+  #       NAMED CEILING of that arm, not a closed route.
   # (i) and (ii) are one residual stated twice: the guard reads the bytes it is handed. It does not
   # run the shell, resolve the environment, expand an alias, or open a file. Neither is closed by any
   # amount of further normalisation — which is why round 2 stopped normalising, and why round 3 fixed
@@ -11884,7 +15256,7 @@ guard_check_command() {
   _gmq merge-glue "$cmd" -q '[$`]' && _pgl=1
   _gmqn merge-glue "$cmd" -q '\\$' && _pgl=1
   if [ "$_pms" = 1 ] && [ "$_pgl" = 1 ]; then
-    unset _pj _pe _pn _pne _px _pxe _pv _pms _pgl _pai 2>/dev/null || :
+    unset _pj _pe _pn _pne _px _pxe _pv _pms _pgl _pai _pmr 2>/dev/null || :
     { printf '%s' '13: gh pr merge / merge-endpoint call carries shell substitution or continuation - spell it plainly (no $(...), ${...}, backticks, or line continuation) so the guard can read it; --admin is human-gated. A legitimate merge works with the number and subject written out, or with the body passed via -F file. (escape card R35 admin-merge)'; return 1; }
   fi
   # The incumbent --admin probe, unchanged in shape and now reading all four views. The anchor widens
@@ -11920,25 +15292,34 @@ guard_check_command() {
   # the information a span walk needs. Handing it `$_pn` would hand it a string in which every quoted
   # body has merged with its neighbours and no boundary can be settled.
   if _s6_http_admin "$cmd"; then _pcv=1; fi
+  # SWAS-1151 MERGE-ROUTE flag: one flag over the same four views, kept past the unset below and reported at the end of this function,
+  # after every rule that already has its own reason. Porcelain: R35's own disjunction. GraphQL and --merge-cmd: the core's matchers.
+  _pmr=0
+  for _pv in "$_pn" "$_pne" "$_px" "$_pxe"; do
+    if _gmq merge-shape "$_pv" -Eq '[Gg][Hh][[:space:]]+pr[[:space:]]+merge' \
+       || _cp8b_gh_pr_merge_order "$_pv"; then _pmr=1; break; fi
+    if _gmq merge-route-gql "$_pv" -Eiq 'mergepullrequest|enablepullrequestautomerge|enqueuepullrequest' \
+       || _gmq merge-route-mcmd "$_pv" -Eiq -- '--merge-cmd'; then _pmr=1; break; fi
+  done
   unset _pj _pe _pn _pne _px _pxe _pv _pms _pgl _pai 2>/dev/null || :
   # THE INCUMBENT ARM IS ASKED FIRST, deliberately: anything that already denied keeps the message it
   # already had (`gh alias set -s mm 'gh api -X PUT .../merge'` denies as the REST call it spells out,
   # which is the more specific truth), so the new faces can only ever speak for commands that had NO
   # deny at all. A reason cell would otherwise move without any verdict moving.
   if [ "${_phit:-0}" = 1 ] || _s6_gh_api_admin "$cmd"; then
-    unset _phit _pav _pbv _pcv 2>/dev/null || :
+    unset _phit _pav _pbv _pcv _pmr 2>/dev/null || :
     _s6_admin_reason; return 1
   fi
   if [ "${_pav:-0}" = 1 ]; then
-    unset _phit _pav _pbv _pcv 2>/dev/null || :
+    unset _phit _pav _pbv _pcv _pmr 2>/dev/null || :
     { printf '%s' '13: gh repo edit/delete/archive/unarchive/rename, gh repo deploy-key add/delete and gh ssh-key/gpg-key add/delete are the CLI clients of PATCH/DELETE /repos/:o/:r or of a credential mint (POST /repos/:o/:r/keys, POST /user/keys) - the same Tier-3 act as gh api -X PATCH repos/o/r, which this guard already denies - human-gated (trigger=gh-admin-verb). The owner runs it as a keystroke (!gh repo ...) or in the web UI. Reads (gh repo view/list, deploy-key list, ssh-key list) are untouched. (escape card R15 gh-admin-verb)'; return 1; }
   fi
   if [ "${_pbv:-0}" = 1 ]; then
-    unset _phit _pav _pbv _pcv 2>/dev/null || :
+    unset _phit _pav _pbv _pcv _pmr 2>/dev/null || :
     { printf '%s' "13: gh alias set/import, gh config set and gh auth login/refresh/switch write gh's OWN persistent state, which changes what a LATER gh command runs or which credential it runs under (an alias walks past the --admin arm; a pager value names a program; auth refresh -s delete_repo widens the token the whole boundary rests on) - human-gated (trigger=gh-persist). Type the full gh command instead; the owner sets aliases, config and credentials by keystroke. alias list/delete, config get/list, auth status/setup-git/logout are untouched. (escape card R16 gh-persist)"; return 1; }
   fi
   if [ "${_pcv:-0}" = 1 ]; then
-    unset _phit _pav _pbv _pcv 2>/dev/null || :
+    unset _phit _pav _pbv _pcv _pmr 2>/dev/null || :
     { printf '%s' '13: an HTTP request with a mutating method (or a body, which makes it a POST) to a GitHub admin endpoint - the merge bypass, branch protection, rulesets, git/refs, collaborators or deploy/account keys, the repo root or transfer, the push twins, a forged status - is the same Tier-3 act as gh api -X PUT ..., whatever the client - human-gated (trigger=http-admin). Reads are untouched: GET/HEAD and any request with no body still allow, including a piped authenticated read. The owner runs the write as a keystroke. (escape card R17 http-admin)'; return 1; }
   fi
   unset _phit _pav _pbv _pcv 2>/dev/null || :
@@ -12029,6 +15410,11 @@ guard_check_command() {
      && _gmq production-flag "$cmd" -Eiq '(migrate|deploy|apply|reset|drop|delete|destroy|publish|flush|truncate|prune)'; then
     { printf '%s%s' '13: destructive/deploy command targeting production - human-gated.' "$(_guard_stop_pointer human-gated)"; return 1; }
   fi
+  if [ "${_pmr:-0}" = 1 ]; then   # SWAS-1151 MERGE-ROUTE
+    unset _pmr 2>/dev/null || :
+    { printf '%s' '13: an agent gh pr merge, a GraphQL mergePullRequest / enablePullRequestAutoMerge / enqueuePullRequest, or any agent --merge-cmd merges outside the kit'\''s verbs: no GO record binds it and no overlap or post-merge check runs. Merge through sh scripts/promotion-verify.sh land (control-plane, or every class under GO_ACT=review) or actuate (ordinary, sensitive); to search for the shape, use one plain grep or the Read tool. (escape card R41 merge-route)'; return 1; }
+  fi
+  unset _pmr 2>/dev/null || :
   return 0
 }
 
@@ -13494,6 +16880,13 @@ _SCP_SEGCAP=2000
 _SCP_PIECECAP=2000
 _SCP_RESCAP=256
 _SCP_FINDCAP=8
+# SWAS-1133: the cap on hardlink finds per secret scan. A continued command lowers it (the 1133-CAP branch in guard_check_command); a single-line
+# command keeps _SCP_FINDCAP. The comparison below is fail-closed, so a malformed value refuses rather than lifting the cap.
+# A hook that outlives the harness timeout does not block the command, so the finds a continued command may run are bounded by these constants:
+_CP8B_HOOK_T=60   # 1133-HOOKT: the hook timeout, in seconds, the guard ASSUMES (a conservative floor, owner Q5; runtime-guards.md gives the harness default as 600 s). Adopter assumption: your configured PreToolUse timeout is at least this; if you lower it, lower this. A longer timeout only makes the caps stricter than needed.
+_CP8B_PASSES_MAX=4   # 1133-PASSES: main, main L3, blind, blind L3 - the maximum, a constant, never counted from the input
+_CP8B_SCANS=2   # 1133-SCANS: the secret-copy and secret-write scans, each with its own find count
+_cp8b_findcap=$_SCP_FINDCAP   # 1133-CAPVAR
 # _scp_secretish "<text>": 0 iff the text could name a secret (a superset of _is_secret_path, case-folded, fork-free). It is the
 # cheap pre-check in front of the name classifier.
 _scp_secretish() {
@@ -13661,7 +17054,8 @@ _scp_alias_hit() {
     *"|$_scp_hl_di=1"*) return 1 ;;
   esac
   _scp_nfind=$((_scp_nfind + 1))
-  if [ "$_scp_nfind" -gt "$_SCP_FINDCAP" ]; then _scp_capfire="more than $_SCP_FINDCAP hardlinked sources to search"; return 0; fi
+  # SWAS-1133: fail-closed form: if the cap is empty or not a number, `[` errors and the command is refused (the old -gt form read an error as under the cap).
+  [ "$_scp_nfind" -le "$_cp8b_findcap" ] || { _scp_capfire="more than $_cp8b_findcap hardlinked sources to search"; return 0; }   # 1133-CAPCMP
   _scp_hr=0; _scp_hnm=$(_hardlink_alias_hit_secret "$_scp_res" "${PROTECTED_ROOT:-}") || _scp_hr=$?
   [ "$_scp_hr" -le 1 ] || exit 2
   if [ -n "$_scp_hl_di" ]; then _scp_hcache="$_scp_hcache|$_scp_hl_di=$_scp_hr"; fi
@@ -13825,7 +17219,7 @@ _scp_reason() {
   _scp_rn=$(printf '%s' "$3" | tr -d '\000-\037\177' | cut -c1-80) || exit 2
   case "$1" in
     cap)
-      printf '%s' "13: a command with $_scp_rn is more than the guard will judge ($_SCP_TOKCAP tokens, $_SCP_SEGCAP segments, $_SCP_PIECECAP dollar, open-brace and close-brace bytes, $_SCP_RESCAP resolutions, $_SCP_FINDCAP hardlink searches) while it names a copy or archive verb - refused fail-closed, human-gated (trigger=secret-cap)." ;;
+      printf '%s' "13: a command with $_scp_rn is more than the guard will judge ($_SCP_TOKCAP tokens, $_SCP_SEGCAP segments, $_SCP_PIECECAP dollar, open-brace and close-brace bytes, $_SCP_RESCAP resolutions, $_cp8b_findcap hardlink searches) while it names a copy or archive verb - refused fail-closed, human-gated (trigger=secret-cap)." ;;
     *)
       printf '%s' "13: copying secret material ($_scp_rn) to another name is the read half of exfil: the copy holds the content of the secret whatever it is called - human-gated (trigger=secret-copy)." ;;
   esac

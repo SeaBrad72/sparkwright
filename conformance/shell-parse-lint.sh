@@ -28,7 +28,30 @@
 #   (d) a `${…}` parameter expansion whose content holds an UNQUOTED `<<`, `&` or `;` byte (a
 #       single-quoted occurrence, e.g. `${1%%'<<'*}`, is safe and not flagged);
 #   (e) a `case … in <pattern>)` whose `case`, `in` and the FIRST pattern all share one line
-#       (even when `esac` is on a later line, so rule (a) alone does not catch it).
+#       (even when `esac` is on a later line, so rule (a) alone does not catch it);
+#   (f) a negated compound command: the pipeline-negation word, as a whole word, whose next word opens a
+#       brace group or a compound statement (if, case, for, while, until);
+#   (g) SWAS-1179: a here-document whose FIRST body line starts with an expansion (`$` or a backtick),
+#       after an unquoted opener; after a `<<-` opener the body line's leading tabs are stripped first. The
+#       finding names the body line. Measured on #1160 (semgrep 1.182.1): a `$` at column 0 after `<<X`;
+#       the backtick and `<<-` cases are flagged by inference [E]. The fix is the house form, a line
+#       holding only `\` first (the shell drops it, so the text is unchanged). Knowingly stricter than
+#       semgrep: the same shape parsed whole in another listed file. Only the FIRST `<<` on a line is read
+#       (rule (c)'s convention); it opens only when it is not inside single quotes and is followed, after
+#       an optional `-` and blanks, by a byte in [A-Za-z0-9_]. MISSES: a real opener after a
+#       single-quoted `<<` on the same line; a second opener on one line (`cmd <<A <<B`); a quoted
+#       here-document (its body is literal, not measured); an opener on a line continued with `\`;
+#       an ODD count of single quotes before a real opener that does not come from a single-quoted
+#       opener (an apostrophe inside double quotes, or an escaped single quote) suppresses the flag,
+#       the same convention as rule (c); a `<< -X` (a blank before the dash) is not read as a
+#       tab-strip opener.
+#       ACCEPTED FALSE POSITIVES: a `<<` inside double quotes followed by a delimiter-shaped word; an
+#       arithmetic `$((1<<n))` followed by a column-0 `$` line; an opener-shaped word in a
+#       here-document body line, or in a trailing `#` comment on a code line, followed by a `$` line
+#       (body lines and trailing comments are linted as code, as for every rule). Each costs one `\` line, and CI's
+#       per-file semgrep step stays the net.
+# UNLINTED, suspected on #1160 and not measured as a cause (so no rule): a case pattern with quoted
+#   parentheses; a nested `esac` and `;;` on one line; a comment between two `elif` branches.
 # Fed by a repo-relative FILE LIST (default conformance/sast-parse-files.txt, one path per
 # line, `#`-comments allowed) so every caller (this script, CI's semgrep step, an adapter's own
 # --selftest) reads the SAME set — the list grows monotonically as later slices append files;
@@ -50,8 +73,8 @@ HERE=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 ROOT=$(CDPATH='' cd "$HERE/.." && pwd)
 DEFAULT_LIST="$HERE/sast-parse-files.txt"
 
-# lint_file <file>: the three-rule structural lint. Prints "<file>:<line>: <rule>" per
-# violation, returns 1 if any, else 0. Skips lines whose first non-blank byte is `#`.
+# lint_file <file>: the structural lint, rules (a) to (g). Prints "<file>:<line>: <rule>" per
+# violation, returns 1 if any, else 0. Skips lines whose first non-blank byte is `#` (rule (g)'s body test alone runs before that skip, on the raw line).
 # Self-match trap: every keyword this function searches FOR is assembled from pieces, never
 # spelled out literally in a pattern, so this file's own source — which only ever writes a
 # real multi-line construct (case-on-its-own-line / esac-on-its-own-line) — cannot trip it.
@@ -73,9 +96,36 @@ lint_file() {
   _lf_kw=whi; _lf_kw="${_lf_kw}le"
   _lf_ku=unt; _lf_ku="${_lf_ku}il"
   _lf_nkeys="{ ${_lf_ki} ${_lf_k1} ${_lf_kf} ${_lf_kw} ${_lf_ku}"
+  # rule (g) pieces, assembled (self-match trap): the here-document opener, the backtick and the finding text.
+  _lf_glt='<'; _lf_gop="${_lf_glt}${_lf_glt}"
+  _lf_gbq=$(printf '\140')
+  _lf_gmsg="a here-document's first body line starts with an expansion (semgrep's bundled tree-sitter-bash can mis-parse it); put a line holding only \\ first, the house form"
+  _lf_gpend=''
   _lf_n=0
   while IFS= read -r _lf_line; do
     _lf_n=$((_lf_n + 1))
+    # (g) body test, on the RAW line and BEFORE the comment skip below, so a # first body line clears the
+    # flag too: the line after an opener is flagged when its first byte (after the leading tabs a <<- opener
+    # strips) is $ or a backtick. The flag clears either way.
+    if [ -n "$_lf_gpend" ]; then  # SPLGORD
+      _lf_gb=$_lf_line
+      case "$_lf_gpend" in
+        tab)
+          while :; do
+            case "$_lf_gb" in
+              "$_lf_tab"*) _lf_gb=${_lf_gb#?} ;;  # SPLGTAB
+              *) break ;;
+            esac
+          done
+          ;;
+      esac
+      case "$_lf_gb" in
+        '$'*|"$_lf_gbq"*)
+          printf '%s:%s: %s\n' "$_lf_file" "$_lf_n" "$_lf_gmsg"; _lf_bad=1  # SPLG
+          ;;
+      esac
+      _lf_gpend=''  # SPLGCLR
+    fi
     _lf_t=$_lf_line
     while :; do
       case "$_lf_t" in
@@ -282,6 +332,41 @@ lint_file() {
                 echo "${_lf_file}:${_lf_n}: a heredoc delimiter carries a digit (semgrep's bundled tree-sitter-bash mis-lexes the body as shell)"
                 _lf_bad=1
                 ;;
+            esac
+            ;;
+        esac
+        ;;
+    esac
+    # (g) opener test: the FIRST << on the line (rule (c)'s convention), not inside single quotes (an odd
+    # count of ' before it), whose next byte after an optional - and blanks is in the positive set
+    # [A-Za-z0-9_]. That set alone excludes <<'X', <<"X" and <<\X (literal bodies), a <<< here-string, a <<=,
+    # and a << before , ; or ). A <<- opener makes the body test strip tabs first.
+    case "$_lf_line" in
+      *"$_lf_gop"*)
+        _lf_gpre=${_lf_line%%"$_lf_gop"*}
+        _lf_gq=0
+        while :; do
+          case "$_lf_gpre" in
+            *"$_lf_sq"*) _lf_gq=$((_lf_gq + 1)); _lf_gpre=${_lf_gpre#*"$_lf_sq"} ;;
+            *) break ;;
+          esac
+        done
+        case $((_lf_gq % 2)) in
+          1) : ;;  # SPLGSQ
+          *)
+            _lf_gw=${_lf_line#*"$_lf_gop"}
+            _lf_gm=plain
+            case "$_lf_gw" in
+              '-'*) _lf_gw=${_lf_gw#'-'}; _lf_gm=tab ;;
+            esac
+            while :; do
+              case "$_lf_gw" in
+                ' '*|"$_lf_tab"*) _lf_gw=${_lf_gw#?} ;;
+                *) break ;;
+              esac
+            done
+            case "$_lf_gw" in
+              [A-Za-z0-9_]*) _lf_gpend=$_lf_gm ;;  # SPLGSET
             esac
             ;;
         esac
@@ -747,6 +832,95 @@ selftest() {
   fi
   if [ "$l10allok" -eq 1 ]; then
     echo "PASS: selftest — rule (f): six negated-compound shapes flagged, the false-positive set quiet, and the disabled-rule mutant goes unflagged"
+  fi
+
+  # leg 11 (SWAS-1179): rule (g), an expansion-first here-document body. Every fixture is written by
+  # printf with the opener, the quotes, the backslash, the tab and the backtick held in variables, so this
+  # source holds no literal opener of its own (leg 8 stays clean). Every "not flagged" fixture has a $ line
+  # next, so no leg passes vacuously. The opener sits on line 4 and the first body line on line 5.
+  glt='<'; gop="${glt}${glt}"; gsq="'"; gdq='"'; gbs='\'; gtab=$(printf '\t'); gbq=$(printf '\140')
+  gmsg="a here-document's first body line starts with an expansion"
+  l11allok=1
+  _g_fx() {  # <file> <line 4> <line 5> [<line 6>] -> a fixture in $sd, closed by an EOF_G line
+    {
+      printf '#!/bin/sh\n'
+      printf 'while IFS= read -r x; do\n'
+      printf '  echo "$x"\n'
+      printf '%s\n' "$2" "$3"
+      [ "$#" -lt 4 ] || printf '%s\n' "$4"
+      printf 'EOF_G\n'
+    } > "$sd/$1"
+  }
+  _g_met() {  # <file> <clean|line> -> 0 when the last run is clean (rc 0, no output), or reds naming <file>:<line> and rule (g)
+    if [ "$2" = clean ]; then
+      [ "$_rc" -eq 0 ] && [ -z "$_out" ]
+      return
+    fi
+    case "$_rc:$_out" in
+      1:*"$1:$2: $gmsg"*) return 0 ;;
+    esac
+    return 1
+  }
+  _g_leg() {  # <file> <clean|line> <what> -> lints the fixture; a FAIL line when it does not meet <clean|line>
+    _rc=0; _out=$(run "$sd/$1") || _rc=$?
+    _g_met "$1" "$2" || { echo "FAIL: selftest — leg11 $3: $1 expected $2 (rc=$_rc out='$_out')"; st=1; l11allok=0; }
+  }
+  _g_mutant() {  # <tag> <what> <sed-script> <file> <clean|line> -> the sed-copy mutant must still lint clean.sh clean, and must no longer meet the leg
+    sed "$3" "$HERE/shell-parse-lint.sh" > "$sd/lint-gmut.sh"
+    if cmp -s "$HERE/shell-parse-lint.sh" "$sd/lint-gmut.sh"; then
+      echo "FAIL: selftest — leg11 mutant $1 is unbound: the sed matched nothing"; st=1; l11allok=0; return 0
+    fi
+    _rc=0; _out=$(sh "$sd/lint-gmut.sh" "$sd/clean.sh") || _rc=$?
+    if [ "$_rc" -ne 0 ] || [ -n "$_out" ]; then
+      echo "FAIL: selftest — leg11 mutant $1 does not lint a clean file clean, so it proves nothing (rc=$_rc out='$_out')"; st=1; l11allok=0; return 0
+    fi
+    _rc=0; _out=$(sh "$sd/lint-gmut.sh" "$sd/$4") || _rc=$?
+    if _g_met "$4" "$5"; then
+      echo "FAIL: selftest — leg11 mutant $1 ($2) was NOT caught: $4 still meets $5"; st=1; l11allok=0
+    else
+      echo "PASS: selftest — leg11 mutant $1 ($2) caught"
+    fi
+  }
+  # P1, P2, P3: the measured shape (the #1160 loop form), the house form, the tab-strip and backtick forms [E]
+  _g_fx l11a.sh "done ${gop}EOF_G" '$v'
+  _g_leg l11a.sh 5 "11a the measured shape (an unquoted opener, then a column-0 \$ line)"
+  _g_mutant SPLG "rule (g)'s flag line removed" '/# SPLG$/d' l11a.sh 5
+  _g_fx l11b.sh "done ${gop}EOF_G" "$gbs" '$v'
+  _g_leg l11b.sh clean "11b the house form (a line holding only a backslash first)"
+  _g_fx l11c-tab.sh "done ${gop}-EOF_G" "${gtab}"'$v'
+  _g_leg l11c-tab.sh 5 "11c a tab-strip opener, then a tab-indented \$ line [E]"
+  _g_mutant SPLGTAB "the tab strip removed" '/# SPLGTAB$/d' l11c-tab.sh 5
+  _g_fx l11c-bq.sh "done ${gop}EOF_G" "${gbq}echo hi${gbq}"
+  _g_leg l11c-bq.sh 5 "11c a backtick first body line [E]"
+  # P4: eight lines that open no here-document rule (g) reads, each followed by a $ line
+  _g_fx l11d-q.sh "done ${gop}${gsq}EOF_G${gsq}" '$v'
+  _g_leg l11d-q.sh clean "11d a single-quoted delimiter"
+  _g_mutant SPLGQ "the positive set admits a single quote" "/# SPLGSET\$/s/_]/_${gbs}${gbs}${gsq}]/" l11d-q.sh clean
+  _g_fx l11d-dq.sh "done ${gop}${gdq}EOF_G${gdq}" '$v'
+  _g_leg l11d-dq.sh clean "11d a double-quoted delimiter"
+  _g_fx l11d-bs.sh "done ${gop}${gbs}EOF_G" '$v'
+  _g_leg l11d-bs.sh clean "11d a backslash-quoted delimiter"
+  _g_fx l11d-hs.sh "done ${gop}${glt}x" '$v'
+  _g_leg l11d-hs.sh clean "11d a here-string"
+  _g_mutant SPLGHS "the positive set admits a less-than sign" "/# SPLGSET\$/s/_]/_${gbs}${gbs}${glt}]/" l11d-hs.sh clean
+  _g_fx l11d-sq.sh "echo ${gsq}a ${gop}EOF_G${gsq}" '$v'
+  _g_leg l11d-sq.sh clean "11d an opener inside single quotes"
+  _g_mutant SPLGSQ "rule (g)'s odd-quote skip removed" '/# SPLGSQ$/d' l11d-sq.sh clean
+  _g_fx l11d-eq.sh ": \$((x ${gop}= 1))" '$v'
+  _g_leg l11d-eq.sh clean "11d a shift-assign"
+  _g_fx l11d-cm.sh "# done ${gop}EOF_G" '$v'
+  _g_leg l11d-cm.sh clean "11d a comment line holding an opener"
+  _g_fx l11d-two.sh "done ${gop}${gsq}EOF_G${gsq} ${gop}EOF_H" '$v'
+  _g_leg l11d-two.sh clean "11d two openers on one line, the first quoted (a stated miss)"
+  # P5, P5b: the flag clears after one body line, and a # first body line clears it too
+  _g_fx l11e.sh "done ${gop}EOF_G" 'hello' '$v'
+  _g_leg l11e.sh clean "11e the flag clears after one body line"
+  _g_mutant SPLGCLR "the clear removed" '/# SPLGCLR$/d' l11e.sh clean
+  _g_fx l11f.sh "done ${gop}EOF_G" '# note' '$v'
+  _g_leg l11f.sh clean "11f a # first body line clears the flag"
+  _g_mutant SPLGORD "the body test skipped on a # line (the effect of moving it after the comment skip)" '/# SPLGORD$/s/.*/    if [ -n "$_lf_gpend" ] \&\& [ "${_lf_line%"${_lf_line#?}"}" != "#" ]; then/' l11f.sh clean
+  if [ "$l11allok" -eq 1 ]; then
+    echo "PASS: selftest — rule (g): the measured shape and the tab-strip and backtick forms are flagged on the body line; the house form, eight non-openers, a one-line clear and a # first body line stay quiet; seven sed-copy mutants are caught"
   fi
 
   # leg 5: an empty list -> rc 2, never a vacuous pass.

@@ -37,7 +37,8 @@
 #     a live run does.
 #   * OTHER HOSTS. This file is GitHub Actions. On GitLab or another host no job ships; run the same
 #     check on your trunk yourself:
-#         git fetch origin '+refs/notes/*:refs/notes/*'
+#         git fetch origin refs/notes/promotions:refs/notes/promotions
+#         (if git rejects it, your local ledger holds notes origin lacks: run `sh scripts/promotion-verify.sh sync`)
 #         sh scripts/promotion-verify.sh trace --recent 10 --from refs/remotes/origin/<default-branch>
 #
 # ── THE trunk-trace OBSERVE/ENFORCE DIAL ──

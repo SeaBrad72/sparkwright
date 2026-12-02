@@ -22,6 +22,9 @@
 #          `kit-row:` (derived through git's own trailer parser, never a flag; `(none)` when the
 #          commit carries none, never invented). That projection is what makes `trace` possible.
 #
+#          A merge GO recorded after its merge (the approved sha is already on origin's default branch) is labelled
+#          `order: recorded-after-merge` and is not an approval of that merge (SWAS-1093).
+#
 #   log
 #       -> render refs/notes/promotions as a human-readable trail (a PROJECTION of the notes,
 #          not a second synced surface — replaces the retired docs/governance/promotion-log.md).
@@ -114,7 +117,7 @@
 # SOLO-GO-BOUND (SWAS-901): in a solo-declared repository whose origin tip carries the installed .github/workflows/solo-go.yml, `actuate` and `land` first read
 # the head's `solo-go-bound` check runs (gh api GETs), refuse a run that is not the base's own workflow, and re-run a red one (the one POST: actions/runs/<id>/rerun-failed-jobs) and wait for it.
 # What it changes: `record` binds a GO record as a git NOTE under refs/notes/promotions (tree-invariant — the commit's tree/SHA is unchanged); `actuate` performs a real ordinary/sensitive PR merge (default `gh pr merge --squash --match-head-commit <sha>`, swappable via a vetted, pinned --merge-cmd) bound to the approved SHA, and points a control-plane note at `land`; `sync` reconciles a diverged local ledger with origin's by tree content and publishes it (fast-forward only, never rewriting a published note; it moves refs/notes/promotions and leaves a local refs/kit/promotions-presync-<UTC> backup when it drops local content); `log`, `check`, `trace`, `evidence` and `go-bound` are read-only.
-# Guardrails: `check` asserts shipped==approved by TREE equality (exit 1 on MISMATCH); the approved-by assurance label is DERIVED from the commit's own evidence (never from input) — a note BINDS, it does not AUTHENTICATE. `actuate` fails CLOSED unless a SHA-bound GO exists on origin and the declared merge relationship's bar holds (team, the default: [authenticated: <forge>-review] and approver != author; solo, declared in .kit/dials.conf on origin's default branch: the named, sha- and tree-bound owner GO), rejects `$ref` metacharacters, NEVER emits `--admin`, and re-verifies shipped==approved after the merge. `record` derives `kit-row:` from the approved commit's own trailer (never a flag), records `(none)` rather than inventing one, and sanitises it with every other free-text field; `trace` matches a trunk commit to its note by TREE (never ancestry, which a squash breaks), reds on any recordless commit in a `--recent` window, and fails closed on an empty window. `sync` publishes only local-only notes that re-validate as exactly what `record` would write NOW (never a label it could not derive), never rewrites, forces or merges, refuses a note origin once held and removed (voids visible in origin's history). Operator-only by policy (the script does not detect CI or a subagent): never CI, never a subagent, except the read-only `trace` and `go-bound` (the solo-go-bound workflow runs `go-bound` from the base branch).
+# Guardrails: `check` asserts shipped==approved by TREE equality (exit 1 on MISMATCH); the approved-by assurance label is DERIVED from the commit's own evidence (never from input) — a note BINDS, it does not AUTHENTICATE. `actuate` fails CLOSED unless a SHA-bound GO exists on origin and the declared merge relationship's bar holds (team, the default: [authenticated: <forge>-review] and approver != author; solo, declared in .kit/dials.conf on origin's default branch: the named, sha- and tree-bound owner GO), rejects `$ref` metacharacters, NEVER emits `--admin`, and re-verifies shipped==approved after the merge. `record` derives `kit-row:` from the approved commit's own trailer (never a flag), records `(none)` rather than inventing one, and sanitises it with every other free-text field; `trace` matches a trunk commit to its note by TREE (never ancestry, which a squash breaks), reds on any recordless commit in a `--recent` window, and fails closed on an empty window. `sync` publishes only local-only notes that re-validate as exactly what `record` would write NOW (never a label it could not derive; the `order:` line, SWAS-1093, is grammar-checked, never re-derived), never rewrites, forces or merges, refuses a note origin once held and removed (voids visible in origin's history). Operator-only by policy (the script does not detect CI or a subagent): never CI, never a subagent, except the read-only `trace` and `go-bound` (the solo-go-bound workflow runs `go-bound` from the base branch).
 set -eu
 # A `refs/replace/*` ref can make every object read (tree, blob, trailer, author) of an approved sha return a
 # crafted commit; the metering gate reads the approved commit, so it must read the REAL object.
@@ -643,6 +646,7 @@ usage() {
   echo "          --gate governance --rung integration   (a meta-control panel's GO)" >&2
   echo "          --gate merge --rung integration    (a PR's merge GO)" >&2
   echo "          --gate release-candidate --rung rc (a release-candidate go/no-go)" >&2
+  echo "        a merge GO recorded after its merge is labelled 'order: recorded-after-merge' and is not an approval of that merge." >&2
   echo "  promotion-verify.sh log [--unpushed]" >&2
   echo "        --unpushed lists only the records the remote ledger does not have; it fails CLOSED" >&2
   echo "                   (UNKNOWN, rc 2) when the remote cannot be read — never a silent '0'." >&2
@@ -675,7 +679,8 @@ usage() {
   echo "  promotion-verify.sh check  --ref <merged-ref|tag> [--approved-sha <sha>]" >&2
   echo "  promotion-verify.sh actuate --ref <head-branch> --approved-sha <sha> [--merge-cmd \"<cmd>\"]" >&2
   echo "        --ref is the PR's head branch, fetched, and must equal <sha> (refused before any merge otherwise); a" >&2
-  echo "        caller --merge-cmd is vetted like land's and must pin --match-head-commit <sha>; the GO note is read from" >&2
+  echo "        caller --merge-cmd is vetted like land's, must pin --match-head-commit <sha> and must merge --ref in this repo" >&2
+  echo "        (no other PR, --repo or -R, --auto, NAME=value, a token before gh, or another gh command); the GO note is read from" >&2
   echo "        origin. The real shipped == approved check on the trunk is promotion-verify.sh trace --recent (the kit's CI runs it on every pull request; on GitHub the trunk-trace job in adopter-trunk-trace.yml runs it on every push to your default branch, reporting only until you set TRUNK_TRACE_MODE: enforce; on another host, run it on your trunk yourself)." >&2
   echo "  promotion-verify.sh land --ref <pr|tag|merged-ref> --merge-cmd \"<cmd>\" \\" >&2
   echo "                           --approved-sha <sha> --approved-by <id> --gate <g> --rung <r> \\" >&2
@@ -702,6 +707,7 @@ usage() {
   echo "        origin, land does NOT merge. --no-push is REFUSED (a landing merge must publish the" >&2
   echo "        GO so it reaches origin — landing on a local-only note would reopen #658). Default" >&2
   echo "        merge: gh pr merge <ref> --squash --match-head-commit <sha> — NEVER --admin, NEVER --delete-branch." >&2
+  echo "        A caller --merge-cmd must pin --match-head-commit <the approved sha> and merge --ref in this repo (no other PR, --repo or -R, --auto, NAME=value, a token before gh, or another gh command); a refusal leaves the GO note recorded." >&2
   echo "        land also writes a LAND record beside the GO (one transaction) and refuses a head that origin's default branch is not an" >&2
   echo "        ancestor of (serial land; it assumes the PR targets that branch). Exit 3 = the merge HAPPENED but origin's new tip carries a" >&2
   echo "        tree that is not the landed tree (SHIPPED != APPROVED): never read 3 as 'refused, nothing merged'." >&2
@@ -1217,6 +1223,8 @@ PV_REC_GOACT=""; PV_REC_GOWORDS=""; PV_REC_GOSHA=""
 # then writes the land record beside the GO record in the SAME transaction (one read-modify-write, one push). Plain assignments here at the
 # top of the script, so no environment variable of these names reaches a verb; the public `record` verb leaves both empty.
 PV_REC_LAND=""; PV_LAND_BASE=""
+# THE ORDER TEST'S RESULT (SWAS-1093), set by do_record for `--gate merge` and read by its transaction: the note line (empty when none) and 1 when labelled.
+PV_ORD_LINE=""; PV_ORD_AFTER=0
 # pv_compose_land — sets `lbody`, the land record of a serial land (a batch of one), from do_record's locals (asha, atree, scope, kitrow,
 # nbody, ts) and PV_LAND_BASE. It binds the exact GO by the sha256 of the GO record's bytes as the splitter returns them (the lines of
 # $nbody, each ending in a newline). It is the AUDIT projection of what land landed (no control decision reads it, design 4): `trace`
@@ -1285,6 +1293,128 @@ go-words-sha256: $PV_REC_GOSHA" ;;
       echo "record: unrecognised go-act — nothing was written." >&2
       return 2 ;;
   esac
+  return 0
+}
+
+# THE ORDER TEST (SWAS-1093). A merge GO recorded AFTER the merge it approves is not an approval of that merge, so `record --gate merge`
+# asks whether the approved sha is already on origin's default branch and, when it is, labels the note `order: recorded-after-merge`.
+# Public `record` only (do_record skips it when land sets PV_REC_LAND=1: land records before its own merge). PV_ORD_LINE (the note line,
+# empty when none) and PV_ORD_AFTER (1 when labelled) are reset on entry, so no environment value reaches the note. $asha is never
+# rewritten (cell RI2 pins the typed value): the resolved 40-hex sha is _od_a. An unreadable tip or a failed compare is "order not
+# checked" (a WARN, no label), never read as "before the merge". No origin remote at all: no check, no output.
+_pv_ord_hex40() {
+  case "$1" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#1}" = 40 ]
+}
+# _pv_order_tip — sets _od_br (the default branch), _od_tip (40-hex) and _od_trk (1 when the tip came from the tracking ref). Online it
+# reads origin as pv_merge_relationship does; under --no-push it runs NO ls-remote and reads only refs/remotes/origin/<branch>. Any
+# online read failure, or a tip object that is not local, falls back to the tracking ref (E1). rc 1 (after a WARN): no tip to read.
+_pv_order_tip() {
+  _od_br=""; _od_tip=""; _od_trk=0
+  if [ "$nopush" = 0 ]; then
+    _od_hd="$(GIT_TERMINAL_PROMPT=0 git -C "$ROOT" ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" && $3 == "HEAD" { print $2; exit }' || true)"
+    case "$_od_hd" in
+      refs/heads/?*) _od_br="${_od_hd#refs/heads/}" ;;
+      *)
+        _od_hd="$(git -C "$ROOT" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+        case "$_od_hd" in
+          refs/remotes/origin/?*) _od_br="${_od_hd#refs/remotes/origin/}" ;;
+          *) _od_br=main ;;
+        esac ;;
+    esac
+  else
+    _od_hd="$(git -C "$ROOT" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+    case "$_od_hd" in
+      refs/remotes/origin/?*) _od_br="${_od_hd#refs/remotes/origin/}" ;;
+      *) _od_br=main ;;
+    esac
+  fi
+  case "$_od_br" in
+    *[!A-Za-z0-9._/-]*) _od_br=main ;;
+  esac
+  case "$_od_br" in
+    -*|*..*) _od_br=main ;;
+  esac
+  if [ "$nopush" = 0 ]; then
+    _od_tip="$(pv_remote_ref_sha "refs/heads/$_od_br" || true)"
+    if ! _pv_ord_hex40 "$_od_tip"; then
+      _od_tip=""
+    elif ! git -C "$ROOT" cat-file -e "${_od_tip}^{commit}" 2>/dev/null; then
+      echo "record: origin has moved: the tip of $_od_br ($(printf '%s' "$_od_tip" | cut -c1-12)) is not fetched here; reading the last fetch of origin/$_od_br instead." >&2
+      _od_tip=""
+    fi
+  fi
+  if [ -z "$_od_tip" ]; then
+    _od_trk=1
+    _od_tip="$(git -C "$ROOT" rev-parse -q --verify "refs/remotes/origin/${_od_br}^{commit}" 2>/dev/null || true)"
+    if ! _pv_ord_hex40 "$_od_tip"; then
+      echo "record: WARN — order not checked: no fetched copy of origin/$_od_br (git fetch origin $_od_br)" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+# _pv_order_leg — the three legs, in order; sets _od_leg (ancestry | merge-tree | tree, empty when none matched) and _od_trunk (the
+# 40-hex commit the line names). rc 2 (after a WARN): git could not compare, so the order is not checked.
+_pv_order_leg() {
+  _od_leg=""; _od_trunk=""
+  # ancestry: a merge commit, a fast-forward, or asha equal to the tip. rc 1 is "not by ancestry"; anything above 1 is an error.
+  _od_rc=0; git -C "$ROOT" merge-base --is-ancestor "$_od_a" "$_od_tip" >/dev/null 2>&1 || _od_rc=$?
+  case "$_od_rc" in
+    0) _od_leg=ancestry
+       _od_trunk="$(git -C "$ROOT" rev-list --first-parent --ancestry-path "${_od_a}..${_od_tip}" -- 2>/dev/null | tail -n 1)"
+       _pv_ord_hex40 "$_od_trunk" || _od_trunk="$_od_tip"
+       [ "$(git -C "$ROOT" rev-parse -q --verify "${_od_trunk}^1" 2>/dev/null)" != "$_od_a" ] || _od_trunk="$_od_a"
+       return 0 ;;
+    1) ;;
+    *) echo "record: WARN — order not checked: git could not compare $(printf '%s' "$_od_a" | cut -c1-12) with origin/$_od_br (merge-base exit $_od_rc)" >&2
+       return 2 ;;
+  esac
+  # merge-tree: merging asha into the tip changes nothing, so asha's change is already on trunk (a squash or rebase of a head that was
+  # behind trunk). ANY non-zero exit (129 on git older than 2.38, 1 on a conflict, an error) falls through to the next leg.
+  _od_mt="$(git -C "$ROOT" merge-tree --write-tree "$_od_tip" "$_od_a" 2>/dev/null)" || _od_mt=""
+  _od_mt="$(printf '%s\n' "$_od_mt" | head -n 1)"
+  _od_tt="$(git -C "$ROOT" rev-parse -q --verify "${_od_tip}^{tree}" 2>/dev/null || true)"
+  if [ -n "$_od_mt" ] && [ "$_od_mt" = "$_od_tt" ]; then _od_leg=merge-tree; _od_trunk="$_od_tip"; return 0; fi
+  # tree (fallback): a first-parent trunk commit, since the merge base and within 200 commits, whose tree is the approved tree.
+  # merge-base exit 1 means no merge base (no tree leg); above 1 is an error, so the order is not checked. A failed git log is the same.
+  _od_rc=0; _od_mb="$(git -C "$ROOT" merge-base "$_od_a" "$_od_tip" 2>/dev/null)" || _od_rc=$?
+  if [ "$_od_rc" = 1 ]; then return 0; fi
+  if [ "$_od_rc" != 0 ]; then
+    echo "record: WARN — order not checked: git could not compare $(printf '%s' "$_od_a" | cut -c1-12) with origin/$_od_br (merge-base exit $_od_rc)" >&2
+    return 2
+  fi
+  _pv_ord_hex40 "$_od_mb" || return 0
+  _od_rc=0; _od_lg="$(git -C "$ROOT" log --no-show-signature --first-parent --max-count=200 --format='%H %T' "$_od_tip" "^$_od_mb" -- 2>/dev/null)" || _od_rc=$?
+  if [ "$_od_rc" != 0 ]; then
+    echo "record: WARN — order not checked: git could not compare $(printf '%s' "$_od_a" | cut -c1-12) with origin/$_od_br (log exit $_od_rc)" >&2
+    return 2
+  fi
+  _od_trunk="$(printf '%s\n' "$_od_lg" | awk -v t="$atree" '$2 == t { c = $1 } END { print c }')"
+  if _pv_ord_hex40 "$_od_trunk"; then _od_leg=tree; fi
+  return 0
+}
+_pv_order_test() {
+  PV_ORD_LINE=""; PV_ORD_AFTER=0
+  git -C "$ROOT" config --get remote.origin.url >/dev/null 2>&1 || return 0
+  _od_a="$(git -C "$ROOT" rev-parse -q --verify "${asha}^{commit}" 2>/dev/null || true)"
+  _pv_ord_hex40 "$_od_a" || return 0
+  _pv_order_tip || return 0
+  _pv_order_leg || return 0
+  if [ -z "$_od_leg" ]; then
+    if [ "$_od_trk" = 1 ]; then
+      _od_dt="$(git -C "$ROOT" log -1 --no-show-signature --format=%cI "$_od_tip" -- 2>/dev/null | LC_ALL=C tr -d '[:cntrl:]' || true)"
+      echo "record: order checked against the last fetch of origin/$_od_br ($_od_dt); no merge seen." >&2
+    fi
+    return 0
+  fi
+  PV_ORD_LINE="order: recorded-after-merge $_od_trunk"
+  if [ "$_od_leg" = merge-tree ]; then PV_ORD_LINE="$PV_ORD_LINE (change present)"; fi
+  PV_ORD_AFTER=1
+  _od_fx=""; if [ "$_od_trk" = 1 ]; then _od_fx=" per the last fetch"; fi
+  echo "record: WARN — $(printf '%s' "$_od_a" | cut -c1-12) is already on origin's $_od_br${_od_fx} ($(printf '%s' "$_od_trunk" | cut -c1-12), by $_od_leg). This GO is recorded AFTER the merge it approves; it does not approve that merge." >&2
   return 0
 }
 
@@ -1526,6 +1656,10 @@ do_record() {
   fi
   # SWAS-944: a design GO's basis is checked before anything is derived or written (legs 0-6; every refusal is rc 2, no note, no forge call).
   if [ "$gate" = design ]; then _pv_design_legs || return 2; fi
+  # SWAS-1093: a merge GO is checked against origin's default branch (is the approved sha already merged?). Public `record` only: land
+  # (PV_REC_LAND=1) records before its own merge. PV_ORD_LINE is composed below, after recorded-at; the order test never refuses.
+  PV_ORD_LINE=""; PV_ORD_AFTER=0
+  if [ "$gate" = merge ] && [ "$PV_REC_LAND" != 1 ]; then _pv_order_test; fi
   # The assurance label is DERIVED (below), never accepted from input. Brackets in --approved-by were
   # rejected above, so the id is the caller string verbatim — input can't manufacture assurance.
   aby_id="$aby"
@@ -1570,6 +1704,9 @@ do_record() {
       "recorded-at: $ts")"
   if [ -n "$_rec_extra" ]; then nbody="$nbody
 $_rec_extra"; fi
+  # SWAS-1093: the order line, after recorded-at (never beside a go-act line: only land sets PV_REC_GOACT, and land skips the order test).
+  if [ -n "$PV_ORD_LINE" ]; then nbody="$nbody
+$PV_ORD_LINE"; fi
   # SWAS-323: no composed line but the first may read as a record header, or a note would split inside this record.
   if printf '%s\n' "$nbody" | sed 1d | grep -Eq '^(record|land): promotion '; then
     echo "record: a field line reads as a record header ('record: promotion ' or 'land: promotion ') — refusing to record." >&2
@@ -1608,6 +1745,13 @@ _pv_record_txn() {
     else
       _pv_old=""
     fi
+    # SWAS-1093: a re-record over an UNLABELLED merge record of the same scope, now that the sha is merged, would replace the earlier
+    # record (written before any merge was seen) with a late one: refused, the earlier record stands. A record already labelled may be replaced.
+    if [ "$PV_ORD_AFTER" = 1 ] && _pv_ordpk="$(_pv_note_pick "$_pv_old" "$scope" "$gate")" \
+       && [ -z "$(_pv_rec_field "$_pv_ordpk" order)" ]; then
+      echo "record: REFUSED — $(printf '%s' "$_od_a" | cut -c1-12) already holds an unlabelled merge GO for $scope (no merge was seen when it was written), and the sha is now merged. That record stands; it is the only remedy, and nothing was written." >&2
+      return 2
+    fi
     _pv_new="$(_pv_note_with "$_pv_old")" || return 2
     if ! printf '%s\n' "$_pv_new" \
         | KIT_PROMOTION_FRONT_DOOR=1 git notes --ref="$NOTES_REF" add -f -F - "$asha" >/dev/null 2>&1; then
@@ -1618,12 +1762,14 @@ _pv_record_txn() {
     # value. An empty one would turn the CAS into an unconditional write — the single most dangerous
     # thing in this file — so refuse here rather than carry an unusable old-value operand forward.
     [ -n "$_post" ] || { echo "record: could not read the ledger ref after the write" >&2; return 2; }
+    _pv_ordsfx=""
+    if [ "$PV_ORD_AFTER" = 1 ]; then _pv_ordsfx=" — RECORDED AFTER MERGE"; fi
     if [ "$nopush" = 1 ]; then
-      echo "OK: recorded approval for $scope (approved-sha $asha) -> note refs/notes/$NOTES_REF [$assurance] — UNPUBLISHED (--no-push)"
+      echo "OK: recorded approval for $scope (approved-sha $asha) -> note refs/notes/$NOTES_REF [$assurance] — UNPUBLISHED (--no-push)$_pv_ordsfx"
       return 0
     fi
     if pout="$(git push origin "refs/notes/$NOTES_REF" 2>&1)"; then
-      echo "OK: recorded approval for $scope (approved-sha $asha) -> note refs/notes/$NOTES_REF [$assurance] — published"
+      echo "OK: recorded approval for $scope (approved-sha $asha) -> note refs/notes/$NOTES_REF [$assurance] — published$_pv_ordsfx"
       return 0
     fi
     # WHICH REJECTIONS ROUTE HERE (security vet M2, CORRECTED BY MEASUREMENT at build time). The vet
@@ -1792,7 +1938,7 @@ do_trace() {
   # and be credited with a GO nobody gave it — which is precisely the recordless merge this leg
   # exists to catch, wearing the costume of the merge before it. Within a `--recent` window we can
   # refuse it: each annotated sha may be claimed ONCE, and a second claimant reds by name.
-  _tr_claimed=""
+  _tr_claimed=""; _tr_aft=0
   # trace_one <commit> — print the recovered record, or rc 1 with a reason naming the commit.
   trace_one() {
     _tc="$(git rev-parse -q --verify "$1^{commit}" 2>/dev/null)" || {
@@ -1869,6 +2015,11 @@ do_trace() {
       _tlb="$(printf '%s' "$(_pv_rec_field "$_tland" batch)" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-80)"
       _tgx="$_tgx  land: $_tlb (bound)"
     fi
+    # SWAS-1093: a note that carries an `order: recorded-after-merge` line says so, appended after any land/GO suffix (prefix byte-stable) and counted.
+    if [ -n "$(printf '%s\n' "$_tn" | sed -n '/^order: recorded-after-merge/p' | head -1)" ]; then
+      _tgx="$_tgx  order: recorded-after-merge"
+      _tr_aft=$((${_tr_aft:-0} + 1))
+    fi
     printf '%s  kit-row: %s  approved-sha: %s  gate: %s  scope: %s  approved-by: %s  go-by: %s%s\n' \
       "$(printf '%s' "$_tc" | cut -c1-12)" "$_trow" "$(printf '%s' "$_ta" | cut -c1-12)" \
       "${_tgate:-"(none)"}" "${_tscope:-"(none)"}" "${_taby:-"(none)"}" "${_tgo:-"(none recorded)"}" "$_tgx"
@@ -1888,7 +2039,7 @@ do_trace() {
   fi
   git rev-parse -q --verify "$from^{commit}" >/dev/null 2>&1 || {
     echo "trace: --from '$from' is not a commit in this repository" >&2; return 2; }
-  _tr_rc=0; _tr_n=0; _tr_miss=0; _tr_pre=0; _tr_base=0
+  _tr_rc=0; _tr_n=0; _tr_miss=0; _tr_pre=0; _tr_base=0; _tr_aft=0
   # THE INCEPTION BASELINE (SWAS-943). Inception commits the incepted baseline as the trunk's FIRST commit, before any GO can exist
   # (the Inception exception, CLAUDE.md section 1), so no adopter can have recorded it. In THIS walk only, a commit reads as the baseline
   # when ALL hold: the trunk has exactly ONE root and it is this commit (a property of the whole trunk history, never of the window, so a
@@ -1998,8 +2149,10 @@ do_trace() {
     fi
     echo "    of those, $((_tr_bound - _tr_pre)) carry a projected board row; $_tr_pre predate the kit-row projection"
     echo "    (bound and recoverable, NOT verified-correct: this inherits the GO record's assurance exactly.)"
+    echo "    of those, $_tr_aft were recorded after their merge"
   else
     echo "FAIL: trace — $_tr_miss of $_tr_n commit(s) on $from have no recoverable board row (see above)." >&2
+    echo "    of those, $_tr_aft were recorded after their merge" >&2
   fi
   return "$_tr_rc"
 }
@@ -2158,7 +2311,8 @@ do_check() {
 
 # actuate --ref <head-branch> --approved-sha <sha> [--merge-cmd "<cmd>"]
 #   --ref is the PR's head branch at the approved sha (step 0 refuses anything else before a merge); a caller
-#   --merge-cmd is vetted like land's and must pin --match-head-commit <sha>; the GO note is read from ORIGIN;
+#   --merge-cmd is vetted like land's, must pin --match-head-commit <sha> and must merge --ref in this repo (no other PR,
+#   --repo or -R, --auto, NAME=value, a token before gh, or another gh command); the GO note is read from ORIGIN;
 #   the post-check repeats step 0 and the real shipped == approved check is CI's `trace --recent` (SWAS-207a; the kit's ci.yml, and an adopter's `trunk-trace` job).
 #   The ORDINARY/SENSITIVE actuation GATE (control-plane is a pointer at `land`, step 1b). Fails CLOSED unless a
 #   recorded, SHA-bound GO exists on origin and the bar for the declared MERGE RELATIONSHIP holds — TEAM (the
@@ -2674,20 +2828,27 @@ pv_merge_cmd_vet() {
   return 0
 }
 
-# pv_actuate_cmd_shape <merge-cmd> -> 0 | 1 REFUSED (already printed). `actuate`'s CALLER-supplied --merge-cmd only
-# (SWAS-207a fix round); `land` and pv_merge_cmd_vet are untouched. The vet and the pin check read the command as
+# pv_actuate_cmd_shape <merge-cmd> [<verb>] -> 0 | 1 REFUSED (already printed). A CALLER-supplied --merge-cmd only
+# (SWAS-207a fix round; SWAS-1153 gives land the same check through the optional verb, default actuate: the lead is the
+# verb upper-cased and the tail says the GO note IS recorded for land); pv_merge_cmd_vet is untouched. The vet and the pin check read the command as
 # tokens, but the eval'd shell reads it as a program, so these shapes let a command pass both textually while the merge
 # runs unpinned: a `#` (the pin sits in a comment), a newline or CR (a second command, or the pin on a dead line), a quote
-# character (a quoted value the tokenizer and the shell read differently), and more than one pin token (the first
+# character (a quoted value the tokenizer and the shell read differently), a parenthesis (a subshell hides a gh command from the route
+# check), and more than one pin token (the first
 # decides, the other is inert — or the reverse). Refuse each, naming itself, before any merge.
 pv_actuate_cmd_shape() {
-  _sh_cmd="$1"; _sh_nl='
+  _sh_cmd="$1"; _sh_verb="${2:-actuate}"; _sh_nl='
 '; _sh_cr="$(printf '\r')"
+  _sh_lp='('; _sh_rp=')'
+  _sh_V="$(printf '%s' "$_sh_verb" | LC_ALL=C tr 'a-z' 'A-Z')"
+  _sh_tail="Nothing was merged."
+  if [ "$_sh_verb" != actuate ]; then _sh_tail="The GO note IS recorded; nothing was merged."; fi
   case "$_sh_cmd" in
-    *'#'*) echo "ACTUATE REFUSED: --merge-cmd carries a '#' — a comment could hide the --match-head-commit pin from the shell. Nothing was merged." >&2; return 1 ;;
-    *"$_sh_nl"*) echo "ACTUATE REFUSED: --merge-cmd carries a newline — a second command line is not one pinned merge. Nothing was merged." >&2; return 1 ;;
-    *"$_sh_cr"*) echo "ACTUATE REFUSED: --merge-cmd carries a carriage return — a line break the tokenizer and the shell read differently. Nothing was merged." >&2; return 1 ;;
-    *"'"* | *'"'*) echo "ACTUATE REFUSED: --merge-cmd carries a quote character — a quoted value is read differently by the pin check and the shell. Write the command without quotes. Nothing was merged." >&2; return 1 ;;
+    *'#'*) echo "$_sh_V REFUSED: --merge-cmd carries a '#' — a comment could hide the --match-head-commit pin from the shell. $_sh_tail" >&2; return 1 ;;
+    *"$_sh_nl"*) echo "$_sh_V REFUSED: --merge-cmd carries a newline — a second command line is not one pinned merge. $_sh_tail" >&2; return 1 ;;
+    *"$_sh_cr"*) echo "$_sh_V REFUSED: --merge-cmd carries a carriage return — a line break the tokenizer and the shell read differently. $_sh_tail" >&2; return 1 ;;
+    *"'"* | *'"'*) echo "$_sh_V REFUSED: --merge-cmd carries a quote character — a quoted value is read differently by the pin check and the shell. Write the command without quotes. $_sh_tail" >&2; return 1 ;;
+    *"$_sh_lp"* | *"$_sh_rp"*) echo "$_sh_V REFUSED: --merge-cmd carries a parenthesis — a subshell would hide a gh command from the route check. $_sh_tail" >&2; return 1 ;;   # MUT-1153-PAREN
   esac
   _sh_n=0
   _sh_oifs=${IFS-__unset__}
@@ -2705,7 +2866,7 @@ pv_actuate_cmd_shape() {
   # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
   if [ "$_sh_oifs" = __unset__ ]; then unset IFS; else IFS=$_sh_oifs; fi
   if [ "$_sh_n" -gt 1 ]; then
-    echo "ACTUATE REFUSED: --merge-cmd carries more than one --match-head-commit token ($_sh_n) — exactly one pin, on the approved sha. Nothing was merged." >&2
+    echo "$_sh_V REFUSED: --merge-cmd carries more than one --match-head-commit token ($_sh_n) — exactly one pin, on the approved sha. $_sh_tail" >&2
     return 1
   fi
   return 0
@@ -2735,6 +2896,99 @@ pv_merge_cmd_pins() {
   # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
   if [ "$_mpoifs" = __unset__ ]; then unset IFS; else IFS=$_mpoifs; fi
   return "$_mppin"
+}
+
+# pv_mr_show <text> -> the text with its control bytes stripped and cut to 60 bytes, for a refusal line (as the --scope refusal prints it).
+pv_mr_show() { printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]' | LC_ALL=C cut -c1-60; }
+
+# pv_merge_cmd_route <verb> <merge-cmd> <ref> -> 0 | 1 REFUSED (already printed). SWAS-1153 (design 4.9): a CALLER-supplied --merge-cmd must be
+# one immediate merge of --ref in THIS repo. The pin check says which commit the merge may take; this says WHICH pull request and WHERE.
+# Refused, first hit in scan order: a token starting --repo (another repo), a token starting --auto (an auto-merge fires later, outside the
+# lease), a single-dash token holding an upper-case R (-R o/r, -Ro/r, -R=o/r, -sR: another repo), and a NAME=value token (GH_REPO=o/r or any
+# environment assignment). Then, after the scan: any command that names gh but is not one gh pr merge (the gh-only rule: gh api, a gh
+# alias or extension, flags between the words); and for a gh pr merge: anything before gh (env, command), no PR operand (gh would merge
+# the current branch's PR), or an operand that is not byte-equal to <ref>. A gh pr merge is the first token whose basename, case-folded,
+# with a trailing .exe ignored, is gh, then pr IMMEDIATELY after it and merge IMMEDIATELY after that (token positions gh, gh+1, gh+2);
+# the operand is the token right after the merge. pr and merge are matched by EXACT bytes, as gh matches its subcommands (so an alias
+# named PR is not gh pr); gh itself is found by basename, case-folded, .exe ignored. This refuses more, never less.
+# WHY THE PREFIX AND SINGLE-DASH R RULES OVER-REFUSE ON PURPOSE (security N1): the check does not depend on the list of flag spellings gh
+# accepts (a glued -Ro/r, -R=o/r, a cluster -sR), so a spelling gh adds later is still refused, at the price of refusing a harmless flag
+# that merely starts that way. The cure is to leave the flag out; a merge never needs one.
+# HONEST CEILING: tokenized, not shell-lexed, at the same ergonomic tier as the vet and the pin check. A gh command that is not gh pr merge
+# (gh api, a gh alias) is refused; a command whose first word is not named gh (a wrapper script, a renamed or symlinked gh) carrying the
+# pin still passes this check; actuate's 0b comment names the same ceiling. An environment the verb inherits (GH_REPO or GH_HOST
+# already exported, or a gh-resolved remote default) is not read by this check (security L5, carded separately). The agent-facing half
+# is the guard (SWAS-1151 PR 2); this is the harness-neutral stop inside the verbs.
+# Each rule is on its OWN line, tagged MUT-1153-<name>, so a mutant can address it. Printed tokens are control-stripped and cut to 60 bytes.
+pv_merge_cmd_route() {
+  _mr_verb="$1"; _mr_cmd="$2"; _mr_ref="$3"
+  _mr_cause=""; _mr_i=0; _mr_gh=0; _mr_pr=0; _mr_merge=0; _mr_opnext=0; _mr_op=""; _mr_first=""
+  _mr_tab="$(printf '\t')"
+  # One token per line: blanks and tabs become line breaks (the shape check has already refused a newline in a caller's command),
+  # and empty lines are skipped. Each line is read by a read whose IFS is scoped to that one command, so the shell's own IFS is never
+  # changed, and no token is expanded unquoted, so nothing can glob. Each tr runs under LC_ALL=C so a byte that is not valid in the caller's
+  # locale cannot cut the token list short (BSD tr stops at one); a split that fails, or yields no token from a non-blank command, refuses.
+  _mr_list="$(printf '%s\n' "$_mr_cmd" | LC_ALL=C tr " $_mr_tab" '\n\n')" || _mr_cause="could not be split into tokens"
+  while IFS= read -r _mr_tok; do
+    [ -n "$_mr_tok" ] || continue
+    _mr_i=$((_mr_i + 1))
+    _mr_norm="$(printf '%s' "$_mr_tok" | LC_ALL=C tr -d "\"'\\\\")"
+    _mr_shown="$(pv_mr_show "$_mr_norm")"
+    if [ "$_mr_i" = 1 ]; then _mr_first="$_mr_shown"; fi
+    _mr_isenv=0
+    case "$_mr_norm" in
+      *=*)
+        _mr_nm="${_mr_norm%%=*}"
+        case "$_mr_nm" in
+          ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) : ;;
+          *) _mr_isenv=1 ;;
+        esac
+        ;;
+    esac
+    case "$_mr_norm" in
+      --repo*) _mr_cause="redirects the repo ($_mr_shown)" ;;   # MUT-1153-REPO
+      --auto*) _mr_cause="asks for an auto-merge (--auto), which fires outside the lease" ;;   # MUT-1153-AUTO
+      --*) : ;;
+      -*R*) _mr_cause="redirects the repo ($_mr_shown)" ;;   # MUT-1153-SDR
+      *) if [ "$_mr_isenv" = 1 ]; then _mr_cause="sets the environment ($_mr_shown)"; fi ;;   # MUT-1153-ENV
+    esac
+    if [ -n "$_mr_cause" ]; then break; fi
+    _mr_base="${_mr_norm##*/}"   # MUT-1153-BASE
+    _mr_lc="$(printf '%s' "$_mr_base" | LC_ALL=C tr 'A-Z' 'a-z')"   # MUT-1153-FOLD
+    _mr_lc="${_mr_lc%.exe}"   # MUT-1153-EXE
+    # The pr adjacency test below is implied by the merge test; it is kept as defence in depth.
+    if [ "$_mr_opnext" = 1 ]; then
+      _mr_op="$_mr_norm"; _mr_opnext=0
+    elif [ "$_mr_merge" = 1 ]; then
+      :
+    elif [ "$_mr_pr" = 1 ] && [ "$_mr_i" = "$((_mr_gh + 2))" ] && [ "$_mr_norm" = merge ]; then   # MUT-1153-ADJ
+      _mr_merge=1; _mr_opnext=1
+    elif [ "$_mr_gh" != 0 ] && [ "$_mr_i" = "$((_mr_gh + 1))" ] && [ "$_mr_norm" = pr ]; then   # MUT-1153-ADJ
+      _mr_pr=1
+    elif [ "$_mr_gh" = 0 ] && [ "$_mr_lc" = gh ]; then
+      _mr_gh="$_mr_i"
+    fi
+  done <<EOF
+\
+$_mr_list
+EOF
+  if [ -z "$_mr_cause" ] && [ "$_mr_i" = 0 ] && [ -n "$(printf '%s' "$_mr_cmd" | LC_ALL=C tr -d " $_mr_tab")" ]; then _mr_cause="could not be split into tokens"; fi
+  if [ -z "$_mr_cause" ] && [ "$_mr_gh" != 0 ] && [ "$_mr_merge" = 0 ]; then _mr_cause="names gh but is not one gh pr merge (gh, then pr, then merge)"; fi   # MUT-1153-GHONLY
+  if [ -z "$_mr_cause" ] && [ "$_mr_merge" = 1 ]; then
+    if [ "$_mr_gh" != 1 ]; then _mr_cause="runs $_mr_first before gh"; fi   # MUT-1153-LEAD
+    case "$_mr_op" in
+      ''|-*) if [ -z "$_mr_cause" ]; then _mr_cause="names no pull request (it would merge the current branch's)"; fi ;;   # MUT-1153-NOOP
+    esac
+    if [ -z "$_mr_cause" ] && [ "$_mr_op" != "$_mr_ref" ]; then _mr_cause="merges $(pv_mr_show "$_mr_op"), not --ref $(pv_mr_show "$_mr_ref")"; fi   # MUT-1153-PR
+  fi
+  if [ -z "$_mr_cause" ]; then return 0; fi
+  _mr_V="$(printf '%s' "$_mr_verb" | LC_ALL=C tr 'a-z' 'A-Z')"
+  if [ "$_mr_verb" = actuate ]; then
+    echo "$_mr_V REFUSED: --merge-cmd $_mr_cause — nothing was merged." >&2
+  else
+    echo "$_mr_V REFUSED: --merge-cmd $_mr_cause. The GO note IS recorded; nothing was merged." >&2
+  fi
+  return 1
 }
 
 # pv_origin_note <verb> <sha> -> prints the GO note bound to <sha> as ORIGIN holds it; rc 0 = printed | 1 = REFUSED
@@ -3074,7 +3328,7 @@ pv_solo_go_ok() {
   case "$_sgate" in
     design*|plan*)
       echo "$_sgV REFUSED (solo bar): gate '$(_sgclean "$_sgate")' is a pre-build gate (design or plan) — a design or plan GO is not a merge GO. Record the" >&2
-      echo "              merge GO at its own gate (for example release-candidate). Nothing was merged." >&2
+      echo "              merge GO at its own gate: --gate merge --rung integration. Nothing was merged." >&2
       return 1 ;;
   esac
   if ! _pv_class_ok "$(_sgf change-class)"; then
@@ -3508,6 +3762,63 @@ do_go_bound() {
   return 0
 }
 
+# pv_owner_session_ok <land|actuate> — V1 (SWAS-1084 C0b). Refuse a merge when the repository's owner, read from the forge API (NEVER from
+# the URL: the URL is what the local remote says, not what the forge holds), is a User whose login is the session's own, outside the
+# fallback. Both reads use the ambient `gh` credential, the one that merges. rc 0 = proceed; rc 1 = refused (nothing recorded or merged).
+# The one pass on a failed `user` read is an App installation token: BOTH `HTTP 403` AND `Resource not accessible by integration`. Any other
+# 403 (a secondary rate limit an agent can provoke with the owner's own token) and any other failed read refuses.
+#   STDOUT AND STDERR ARE READ SEPARATELY (a review finding): a merged capture lets any stderr text (a warning, GH_DEBUG output) make the
+#   login unequal to the owner, which would PASS. The login is stdout only; the installation needles are read from stderr only; a login
+#   that is not one line of [A-Za-z0-9-] (at most 39 bytes) refuses; GH_DEBUG is unset for both reads; the stderr file is removed on every path.
+#   CEILINGS, noted and not fixed here: GH_REPO and GH_HOST are NOT unset, so they steer these reads and the merge together (they sit within the
+#   same env-control ceiling as PATH and the local remote: V1 cannot be split from the merge, and cannot detect a repointing); and there is NO
+#   signal trap for the temp file, so a signal between the mktemp and the rm leaves one empty file behind (it holds only gh's stderr).
+#   A caller --merge-cmd naming another repository (-R or --repo) is not refused by pv_actuate_cmd_shape or pv_merge_cmd_vet, so it is judged
+#   against the repository {owner}/{repo} resolves to, not the one the command names.
+pv_owner_session_ok() {
+  _ov_e="$(mktemp 2>/dev/null)" || { echo "$(printf '%s' "$1" | LC_ALL=C tr 'a-z' 'A-Z') REFUSED: no temporary file for the forge reads, so the session's login cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1; }
+  _ov_r=0; _pv_owner_session_chk "$1" "$_ov_e" || _ov_r=$?
+  rm -f "$_ov_e"
+  return "$_ov_r"
+}
+_pv_owner_session_chk() {   # <verb> <stderr file> — the body of pv_owner_session_ok; the caller removes the file
+  _ov_up="$(printf '%s' "$1" | LC_ALL=C tr 'a-z' 'A-Z')"; _ov_inst=0; _ov_e="$2"
+  if ! _ov_sess="$( unset GH_DEBUG; gh api user --jq .login 2>"$_ov_e" )"; then   # MUT-V1MERGE
+    _ov_err="$(cat "$_ov_e" 2>/dev/null)"
+    case "$_ov_err" in
+      *'HTTP 403'*)
+        case "$_ov_err" in
+          *'Resource not accessible by integration'*) _ov_inst=1 ;;   # MUT-V1ANY403
+        esac ;;
+    esac
+    [ "$_ov_inst" = 1 ] || { echo "$_ov_up REFUSED: the session's login could not be read from the forge (gh api user failed), so it cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1; }
+    _ov_sess=""
+  fi
+  if [ "$_ov_inst" = 0 ]; then
+    case "$_ov_sess" in
+      ''|null|*[!A-Za-z0-9-]*) echo "$_ov_up REFUSED: the session's login is not a single plain login (gh api user answered something else), so it cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1 ;;
+    esac
+    [ "${#_ov_sess}" -le 39 ] || { echo "$_ov_up REFUSED: the session's login is longer than a forge login can be, so it cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1; }
+  fi
+  _ov_rc=0; _ov_own="$( unset GH_DEBUG; gh api "repos/{owner}/{repo}" --jq '.owner.login, .owner.type' 2>/dev/null )" || _ov_rc=1   # MUT-V1URL
+  _ov_ol="$(printf '%s\n' "$_ov_own" | sed -n 1p)"; _ov_ot="$(printf '%s\n' "$_ov_own" | sed -n 2p)"
+  if [ "$_ov_rc" = 1 ] || [ -z "$_ov_ol" ]; then echo "$_ov_up REFUSED: the repository's owner could not be read from the forge (gh api repos/{owner}/{repo} failed), so it cannot be compared with the session's login. Nothing was recorded or merged." >&2; return 1; fi   # MUT-V1OPEN
+  case "$_ov_ol" in
+    *[!A-Za-z0-9-]*) echo "$_ov_up REFUSED: the repository's owner is not a plain login (gh api answered something else), so it cannot be compared with the session's login. Nothing was recorded or merged." >&2; return 1 ;;
+  esac
+  case "$_ov_ot" in
+    User|Organization) ;;
+    *) echo "$_ov_up REFUSED: the repository's owner type is neither User nor Organization (gh api answered something else), so it cannot be judged. Nothing was recorded or merged." >&2; return 1 ;;   # MUT-V1TYPE
+  esac
+  if [ "$_ov_inst" = 1 ]; then echo "$1: NOTICE — the session is an App installation token (gh api user: HTTP 403, Resource not accessible by integration), so its login cannot be compared with the repository's owner." >&2; return 0; fi
+  [ "$_ov_ot" = User ] || return 0
+  [ "$(printf '%s' "$_ov_ol" | LC_ALL=C tr 'A-Z' 'a-z')" = "$(printf '%s' "$_ov_sess" | LC_ALL=C tr 'A-Z' 'a-z')" ] || return 0
+  _ov_ol="$(printf '%s' "$_ov_ol" | LC_ALL=C tr -d '[:cntrl:]')"
+  if [ "${PV_REL:-}" = solo ]; then echo "$1: below the minimum: one account authored and owns this repository (declared one-account fallback)"; return 0; fi
+  echo "$_ov_up REFUSED: '$_ov_ol' owns this repository (read from the forge): an agent session must not run as the repository's owner. Create the repository under the human account (or transfer it) and invite the agent with push only (docs/operations/forge-identity-switch.md). Nothing was recorded or merged." >&2
+  return 1
+}
+
 do_actuate() {
   ref=""; asha=""; merge_cmd=""
   while [ $# -gt 0 ]; do
@@ -3570,6 +3881,8 @@ do_actuate() {
   #     different binary carrying the pin token (a no-op, say) passes the textual check, because a tokenized string
   #     cannot prove what the eval'd shell will execute. The pin binds the forge's merge only when the command really
   #     is the forge's merge; the server-side `--match-head-commit` and CI's `trace --recent` are what bind.
+  #     SWAS-1153: after the pin, a caller's command also faces pv_merge_cmd_route (the same check land runs): it must merge --ref
+  #     in this repo, with no repo redirect, auto-merge, environment assignment, leading token or another gh command.
   if [ "$_act_caller" = 1 ]; then pv_actuate_cmd_shape "$merge_cmd" || return 1; fi
   pv_merge_cmd_vet actuate "$merge_cmd" || return 1
   if ! pv_merge_cmd_pins "$merge_cmd" "$asha"; then
@@ -3577,6 +3890,7 @@ do_actuate() {
     echo "                 Without the pin a head pushed after the GO would merge under a note bound to the older sha." >&2
     return 1
   fi
+  if [ "$_act_caller" = 1 ]; then pv_merge_cmd_route actuate "$merge_cmd" "$ref" || return 1; fi   # MUT-1153-ACTROUTE
 
   # 1. A GO note must bind EXACTLY this sha, as ORIGIN holds it (A3): a local-only or hand-written note is not what
   #    CI's recordless-merge backstop reads. Same read-back `land` makes; a fetch that fails refuses too.
@@ -3623,6 +3937,7 @@ do_actuate() {
   # 1c. THE MERGE RELATIONSHIP (D-241014-1), read from origin's default branch and said in ONE line before anything merges.
   pv_merge_relationship actuate
   pv_handover actuate   # MUT-HO-REL
+  pv_owner_session_ok actuate || return 1   # V1 (SWAS-1084): before any note or merge   # MUT-V1ACTCALL
   #     SWAS-727: the merge GO's act. In REVIEW mode `actuate` merges NOTHING: it trusts a label `record` wrote earlier and never re-reads
   #     the forge, so only `land` (which reads it live) can honour a later Request changes as the NO-GO. A design or plan gate stays typed
   #     in every mode, so it is judged as before. SEPARATE adds G1 and G2 below, in the team arm, once the approver id is known.
@@ -4102,6 +4417,7 @@ do_land() {
   #     pin. TEAM (the default, and every undeclared or unreadable case) is exactly what it always was.
   pv_merge_relationship land
   pv_handover land   # MUT-HO-REL
+  pv_owner_session_ok land || return 1   # V1 (SWAS-1084): before any note or merge
   #     SWAS-727: the merge GO's act (GO_ACT / GO_GIVERS), from the same origin tip; absent under solo and for a design or plan gate
   #     (those stay typed in every mode). `_land_mode` is the mode THIS land runs under.
   pv_go_dials land
@@ -4484,11 +4800,25 @@ do_land() {
   # 3. Default merge = the CP-safe direct path, PINNED to the approved sha; never --admin, never
   #    --delete-branch. Swappable via --merge-cmd (tests pass a stub). --match-head-commit binds the
   #    merge to the exact reviewed head, so a race that advanced the PR branch is rejected server-side.
+  #    A CALLER-supplied command faces the extra checks below (SWAS-1153); the default does not need them.
+  _land_caller=0; [ -z "$merge_cmd" ] || _land_caller=1
   [ -n "$merge_cmd" ] || merge_cmd="gh pr merge \"$ref\" --squash --match-head-commit \"$asha\""
 
-  # 3b+4. VET the merge command: the shared helper (metacharacters, branch deletion, --admin), extracted from
-  #     this verb UNCHANGED in SWAS-207a so `actuate` runs the very same vet. See pv_merge_cmd_vet.
+  # 3b+4. CHECK the merge command, in this order. (1) VET: the shared helper (metacharacters, branch deletion, --admin), extracted from
+  #     this verb UNCHANGED in SWAS-207a so actuate runs the very same vet; it runs first, so its texts do not move. See pv_merge_cmd_vet.
+  #     SWAS-1153: a CALLER's command then faces, as actuate's does, (2) the shape check (pv_actuate_cmd_shape: a '#', a line break, a quote,
+  #     a parenthesis, a second pin), (3) the pin on the approved sha (pv_merge_cmd_pins), and (4) the route check (pv_merge_cmd_route: it must merge
+  #     --ref in this repo). Each refusal leaves the GO note recorded and merges nothing.
   pv_merge_cmd_vet land "$merge_cmd" || return 1
+  if [ "$_land_caller" = 1 ]; then
+    pv_actuate_cmd_shape "$merge_cmd" land || return 1   # MUT-1153-LANDSHAPE
+    if ! pv_merge_cmd_pins "$merge_cmd" "$asha"; then   # MUT-1153-LANDPIN
+      echo "LAND REFUSED: --merge-cmd must pin --match-head-commit <approved-sha> ($asha) — the GO note IS recorded; nothing was merged." >&2
+      echo "              Without the pin a head pushed after the GO would merge under a note bound to the older sha." >&2
+      return 1
+    fi
+    pv_merge_cmd_route land "$merge_cmd" "$ref" || return 1
+  fi
 
   # 4c. THE LAND LEASE (SWAS-192 slice B, B7): in a checkout that opted in to the checkout lease, the merge runs under the land lease on origin,
   #     taken here with this process's own pid and the checkout token, and returned after step 6 (and by the EXIT/INT/TERM/HUP trap on any way out).
@@ -4509,10 +4839,11 @@ do_land() {
   #     is the loud SHIPPED != APPROVED line and rc 1, as `actuate`'s post-check prints it, and it never skips step 6 (the merge HAS happened).
   #     When origin's default branch has not moved, the merge result is not visible yet (a forge that merges later, or a stubbed merge command):
   #     that is said as UNVERIFIED, never as a pass, and `trace --recent` checks the trunk commit by tree once it lands.
-  _land_post=0
+  _land_post=0; _land_hl=0
   _land_ntip="$(pv_remote_ref_sha "$_land_bref" || true)"
   if [ -n "$_land_ntip" ] && [ "$_land_ntip" != "$_land_base" ]; then
     if git fetch --refmap= --no-tags origin "$_land_bref" >/dev/null 2>&1 && _land_ntree="$(git rev-parse -q --verify 'FETCH_HEAD^{tree}' 2>/dev/null)"; then
+      _land_hl=1   # the post-merge tip's objects are local now: the guard-paths line below may diff them
       if [ "$_land_ntree" != "$atree" ]; then
         echo "SHIPPED != APPROVED: origin's ${_land_bref#refs/heads/} tree after the merge ($_land_ntree) is not the land record's landed-tree ($atree) — the merge carried something the GO did not approve." >&2
         echo "land: the merge HAPPENED (exit 3 = merged, tree mismatch; it is NOT 'refused, nothing merged')." >&2
@@ -4557,7 +4888,29 @@ do_land() {
   echo "    required review is what binds; the net for a recordless merge is the CI recordless-merge"
   echo "    backstop."
   echo "${PV_BOARD_TAIL:-board: NOT CLOSED — see the WARN above}"
+  # SWAS-1042: when the merge changed .claude/hooks or hooks/pre-push, say so last: the lag line preflight reports for this checkout (judged against origin's tip after this land: the
+  # tracking ref stays put under --refmap=), else a generic line that claims nothing about the checkout. Read-only, local (both commits are here after the fetch), exit unchanged.
+  if [ "$_land_hl" -eq 1 ] && _pv_hl_hex "$_land_base" && _pv_hl_hex "$_land_ntip"; then   # MUT-LANDHEX
+    _land_b=${_land_bref#refs/heads/}; _land_hrc=0; _land_hlo=""
+    GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 git --no-pager -C "$ROOT" diff --quiet --no-ext-diff --no-textconv --no-renames "$_land_base" "$_land_ntip" -- .claude/hooks hooks/pre-push >/dev/null 2>&1 || _land_hrc=$?   # MUT-LANDDIFF
+    if [ "$_land_hrc" -eq 1 ]; then
+      if [ -f "$ROOT/scripts/preflight.sh" ]; then   # MUT-LANDFILE
+        _land_hlo=$(cd "$ROOT" && sh scripts/preflight.sh --hooks-lag-only --against "$_land_ntip" | sed -n '/^  warn hooks: /{p;q;}') || true   # MUT-LANDHL, MUT-LANDAGAINST
+      fi
+      if [ -n "$_land_hlo" ]; then printf '%s\n' "$_land_hlo"
+      else printf '%s\n' "  warn hooks: origin/$_land_b moved from $(printf '%.12s' "$_land_base") to $(printf '%.12s' "$_land_ntip"), and the change touches .claude/hooks or hooks/pre-push; a checkout of $_land_b that has not pulled past it runs the old guard (a hooks/pre-push change also needs a re-install); this checkout's own lag was not reported here"; fi   # MUT-LANDGEN
+    fi
+  fi
   return "$_land_post"
+}
+_pv_hl_hex() {  # <value> -> 0 iff a 40- or 64-character lowercase hex id (the only values that reach the diff and preflight's --against)
+  case "$1" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  case "${#1}" in
+    40|64) return 0 ;;
+  esac
+  return 1
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -4934,19 +5287,20 @@ _pv_vc_fail() { # <field> <why>
   echo "                or re-issue the GO properly with promotion-verify.sh record" >&2
   return 1
 }
-# The keys, in `record`'s order (line 1 is the literal header, checked separately). FOUR SHAPES, because
+# The keys, in `record`'s order (line 1 is the literal header, checked separately). FIVE SHAPES, because
 # GO-IDENTITY-AND-LAND-SOD added `go-by` at line 5 and a ledger holds both: a NEW note is 13 lines
 # (_vc_fmt=13) and a LEGACY note (written before) is 12 lines with no go-by (_vc_fmt=12). SWAS-727 adds two more, each the 13
 # lines plus lines AFTER recorded-at: a ONE-ACT note (_vc_fmt=14, line 14 `go-act: review`) and a HELD-THEN-TYPED note
-# (_vc_fmt=16, `go-act: separate`, `go-words`, `go-words-sha256`). The shape is read from the lines themselves (see
-# _pv_vc_grammar), never guessed from a count alone.
+# (_vc_fmt=16, `go-act: separate`, `go-words`, `go-words-sha256`). SWAS-1093 adds a fifth: the 13 lines plus `order: recorded-after-merge
+# <40-hex>[ (change present)]` (_vc_fmt=15, but FOURTEEN lines: _vc_want is the expected line count, equal to _vc_fmt for every other
+# shape). The shape is read from the lines themselves (see _pv_vc_grammar), never guessed from a count alone.
 _pv_vc_key() {
-  if [ "$_vc_fmt" = 13 ] || [ "$_vc_fmt" = 14 ] || [ "$_vc_fmt" = 16 ]; then
+  if [ "$_vc_fmt" = 13 ] || [ "$_vc_fmt" = 14 ] || [ "$_vc_fmt" = 15 ] || [ "$_vc_fmt" = 16 ]; then
     case "$1" in
       2) echo approved-sha ;; 3) echo approved-tree ;; 4) echo approved-by ;; 5) echo go-by ;;
       6) echo gate ;; 7) echo rung ;; 8) echo change-class ;; 9) echo kit-row ;; 10) echo scope ;;
       11) echo approval-token ;; 12) echo basis ;; 13) echo recorded-at ;;
-      14) if [ "$_vc_fmt" != 13 ]; then echo go-act; fi ;;
+      14) if [ "$_vc_fmt" = 15 ]; then echo order; elif [ "$_vc_fmt" != 13 ]; then echo go-act; fi ;;
       15) if [ "$_vc_fmt" = 16 ]; then echo go-words; fi ;;
       16) if [ "$_vc_fmt" = 16 ]; then echo go-words-sha256; fi ;;
     esac
@@ -4980,8 +5334,12 @@ _pv_vc_grammar() {
       "go-act: review") _vc_fmt=14 ;;
       "go-act: separate") _vc_fmt=16 ;;
       "go-act: "*) _pv_vc_fail grammar "go-act is neither 'review' nor 'separate'"; return 1 ;;
+      "order: recorded-after-merge "*) _vc_fmt=15 ;;
     esac
   fi
+  # SWAS-1093: the expected line count. Every shape's id is its line count except shape 15 (13 lines plus the order line = 14).
+  _vc_want="$_vc_fmt"; if [ "$_vc_fmt" = 15 ]; then _vc_want=14; fi
+  _vc_ord=""
   _vc_goby="(none recorded)"
   _vc_n=0
   # The heredoc's lone `\` first line is dropped by the shell (unquoted heredoc); semgrep's bash grammar needs it to parse this loop whole.
@@ -4997,7 +5355,7 @@ _pv_vc_grammar() {
       continue
     fi
     _vc_k="$(_pv_vc_key "$_vc_n")"
-    [ -n "$_vc_k" ] || { _pv_vc_fail grammar "more than the $_vc_fmt lines record writes"; return 1; }
+    [ -n "$_vc_k" ] || { _pv_vc_fail grammar "more than the $_vc_want lines record writes"; return 1; }
     case "$_vc_l" in
       "$_vc_k: "*) ;;
       *) _pv_vc_fail grammar "line $_vc_n is not '$_vc_k: ...'"; return 1 ;;
@@ -5009,17 +5367,19 @@ _pv_vc_grammar() {
       change-class) _vc_cls="$_vc_v" ;; kit-row) _vc_row="$_vc_v" ;; scope) _vc_scope="$_vc_v" ;;
       approval-token) _vc_tok="$_vc_v" ;; basis) _vc_basis="$_vc_v" ;; recorded-at) _vc_ts="$_vc_v" ;;
       go-act) _vc_goact="$_vc_v" ;; go-words) _vc_gow="$_vc_v" ;; go-words-sha256) _vc_gosha="$_vc_v" ;;
+      order) _vc_ord="$_vc_v" ;;
     esac
   done <<EOF
 \
 $_vc_body
 EOF
-  [ "$_vc_n" = "$_vc_fmt" ] || { _pv_vc_fail grammar "$_vc_n lines, record writes exactly $_vc_fmt for this note's shape (12 legacy, 13 with go-by, 14 one-act review, 16 held-then-typed)"; return 1; }
+  [ "$_vc_n" = "$_vc_want" ] || { _pv_vc_fail grammar "$_vc_n lines, record writes exactly $_vc_want for this note's shape (12 legacy, 13 with go-by, 14 one-act review, 14 with an order line, 16 held-then-typed)"; return 1; }
   for _vc_f in "$_vc_asha" "$_vc_tree" "$_vc_by" "$_vc_goby" "$_vc_gate" "$_vc_rung" "$_vc_cls" "$_vc_row" "$_vc_scope" "$_vc_tok" "$_vc_basis" "$_vc_ts"; do
     [ -n "$_vc_f" ] || { _pv_vc_fail grammar "an empty field"; return 1; }
   done
   _pv_vc_goby || return 1
   _pv_vc_goact || return 1
+  _pv_vc_order || return 1
   # F4(c): recorded-at is what `record` composes: `date -u +%Y-%m-%dT%H:%M:%SZ`, or the literal `unknown`.
   case "$_vc_ts" in
     unknown|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
@@ -5092,6 +5452,15 @@ _pv_vc_goact() {
     *) _pv_vc_fail go-words "not a quoted line"; return 1 ;;
   esac
   [ "$(printf '%s' "$_vc_gow" | wc -c | tr -d ' ')" -le 1002 ] || { _pv_vc_fail go-words "more than 1000 bytes"; return 1; }
+  return 0
+}
+# V1d — the order line (SWAS-1093), shape 15 only: the value is exactly `recorded-after-merge <40 lowercase hex>`, optionally followed by
+# ` (change present)`, nothing else. A one-act or held-then-typed note never carries one (only the public record verb writes it).
+_pv_vc_order() {
+  [ "$_vc_fmt" = 15 ] || return 0
+  _vc_ov="${_vc_ord#recorded-after-merge }"
+  _vc_ov="${_vc_ov%' (change present)'}"
+  _pv_ord_hex40 "$_vc_ov" || { _pv_vc_fail order "not 'recorded-after-merge <40 hex>' (optionally followed by ' (change present)')"; return 1; }
   return 0
 }
 # V6b — template text in angle brackets (SWAS-902). `record` refuses it in eight fields, so a LOCAL-ONLY note holding it is not one

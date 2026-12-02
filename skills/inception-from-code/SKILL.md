@@ -31,12 +31,12 @@ Every draft:
 4. **Starts from its ratified template's headings, and keeps them.** decision-integrity reds a missing `## Fit rationale` or `#### Deploy-target fit rationale`, and a person moving the draft into place should not have to find which one:
    - `ADR-000-stack.md` carries `## Fit rationale`;
    - `RUNBOOK.md` carries `#### Deploy-target fit rationale` (`templates/RUNBOOK-TEMPLATE.md` has it);
-   - `CHARTER.md` carries the `## 1. Overview` heading and the fields it becomes. `inception-done` checks that heading in strict mode, and only WARNs on it until SWAS-1019.
+   - `CHARTER.md` carries the `## 1. Overview` heading and the fields it becomes. `inception-done` checks that heading in strict mode, and fails when it is absent.
 
    A heading with no supporting fact keeps the template's placeholder, as rule 3 says.
 
 ## Greenfield: one draft from the owner's words
-The guard refuses the agent's own write to `CLAUDE.md` (Edit, Write or a shell write); later edits go through a dev clone and a PR (R30, `docs/operations/runtime-guards.md`). The charter, the per-project config and the roles are the owner's decisions in any case. So a greenfield project has one draft, and the person's paste is the ratifying act.
+The guard refuses the agent's own write to `CLAUDE.md` (Edit, Write or a shell write), once the session runs in the project root with the guard loaded; later edits go through a dev clone and a PR (R30, `docs/operations/runtime-guards.md`). The charter, the per-project config and the roles are the owner's decisions in any case. So a greenfield project has one draft, and the person's paste is the ratifying act.
 - **The file:** `docs/inception-draft/PROJECT-CLAUDE.md`, the only file written. It is not control-plane by path, so the guard admits the write.
 - **Its sections** hold every pre-baseline `CLAUDE.md` section the docs send to the agent: §1 Overview (the charter), §3 per-project config (autonomy tiers, review routing, WIP, cost posture, SLO posture, operator fluency) and §4 roles. Fields `incept` already stamped (name, stack, backlog backend) are not drafted. The intent owner stays the person's to name.
 - **The banner:** start with the second fixed line of `templates/INCEPTION-DRAFT-TEMPLATE.md` (`written by an agent from the owner's words in session`), copied exactly. The first banner says "inferred from the repository", which is false here.

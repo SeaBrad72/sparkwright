@@ -51,6 +51,56 @@ Obtain the tree with `sh scripts/adopter-export.sh <dest> --profile <stack> --br
 
   **Once the step is in, `verify-enforced-wired.sh` may also print a `CI-DRIFT:` notice.** It means your pipeline lacks a kit-owned CI capability the stack profile carries (today: `changed-listing`, the changed-path listing that lets an app-only pull request skip the kit's own selftests; without it every PR runs the full battery, which is safe but slow). The notice is about a GitHub pipeline (the GitLab profile carries no listing, so a GitLab pipeline gets no notice). For an adopter-owned pipeline the notice is **disclosure only (exit 0, never a failure)**: it prints the profile lines to adopt (between `# >>> kit:owned changed-listing` and `# <<< kit:owned changed-listing` in `profiles/<stack>/ci.yml`). The check is line-based: it accepts a `verify.sh --require --changed <arg>` line whose variable is assigned elsewhere (or is a runner path such as `$RUNNER_TEMP/list`), but a wrapper script or a `\`-continued invocation reads as lacking. To keep the full battery on every PR instead (or to silence a wrapper's false notice), add the line `# kit-ci-decline: changed-listing` to your pipeline; the decline silences only this notice, never the aggregate check above.
 
+  **If you choose the manifest block instead (an opt-in; the shipped profiles do not use it).** The block is a different version of that same aggregate step. It still lists the changed files, but it also passes `--kit-selftests-by-manifest`, so the kit checks your tree against the digests in `conformance/kit-release.sha256` and skips the kit selftests that the release proved and whose input files are unchanged. An app-only pull request skips them all; a pull request that changes a kit file runs the selftests that read that file, and every row the release did not prove. **Only three texts change, and the rest of your pipeline, the whole listing step included, stays as it is.** Start from the profile's changed-listing block (the one the paragraph above describes; the plain aggregate step has nothing to replace). Replace each "old" line below with its "new" line, byte for byte after the line's leading spaces, keeping your file's own indentation (a new line inside the listing step's `run: |` block stays at that block's indentation) (the same lines are the constant `_KST_MAN_BLOCK` in `conformance/verify-enforced-wired.sh`; the old lines are those of a shipped profile, for example `profiles/typescript-node/ci.yml`).
+
+  1. The clear step's `run:` (the step named "Clear the changed-path listing ..."). Old:
+
+     ```yaml
+           run: echo "KIT_CHANGED=" >> "$GITHUB_ENV"
+     ```
+
+     New:
+
+     ```yaml
+           run: |
+             echo "KIT_CHANGED=" >> "$GITHUB_ENV"
+             echo "KIT_FIRST_PUSH=" >> "$GITHUB_ENV"
+     ```
+
+  2. One line in the listing step's script, the line that ends a run on the all-zero "before" of a first push. Old:
+
+     ```sh
+     case "$base" in *[!0]*|'') : ;; *) exit 0 ;; esac
+     ```
+
+     New:
+
+     ```sh
+     case "$base" in *[!0]*|'') : ;; *) [ "$GITHUB_EVENT_NAME" != push ] || echo "KIT_FIRST_PUSH=1" >> "$GITHUB_ENV"; exit 0 ;; esac
+     ```
+
+  3. The aggregate step's verify line (keep its `env:` as it is). Old:
+
+     ```yaml
+           run: sh conformance/verify.sh --require --kit-selftests-on-change ${KIT_CHANGED:+--changed "$KIT_CHANGED" --summary-file "$GITHUB_STEP_SUMMARY"}
+     ```
+
+     New:
+
+     ```yaml
+           run: sh conformance/verify.sh --require --kit-selftests-by-manifest --event "$GITHUB_EVENT_NAME" ${KIT_FIRST_PUSH:+--first-push} ${KIT_CHANGED:+--changed "$KIT_CHANGED" --summary-file "$GITHUB_STEP_SUMMARY"}
+     ```
+
+  Your live run accepts either block through the aggregate and drift checks. The kit's own CI pins the block's text, and nothing checks that your copy matches it, so compare your three lines with the ones above. Two things to know before you choose it. First, its speed was measured and it missed two of its four targets on GitHub's hosted runner: an adoption pull request's verify step took 1120 s against a 15-minute target, and the first push's did not finish within its 1800 s bound (the figures are in `START-HERE.md`), which is why the profiles still use the changed-path rule. Second, every run the manifest decides prints a notice naming the kit version and the manifest's sha256; a reviewer uses that notice as set out next. (An app-only pull request prints the on-change notice instead, which names no version.)
+
+  **How a reviewer checks a skip.** The mode trusts the pull request's own files, `verify.sh` included. So a pull request can skip any kit selftest and print any notice. Before approving any pull request whose diff touches the manifest, `.kit-source`, or a file the manifest lists (a kit update included), check three things at the pull request's head, in this order:
+
+  1. The version is the release you independently expect (the kit update you asked for), not a value read from the notice, and not older than your tree's base.
+  2. The head's own manifest body equals that release's. Run `tail -n +2 conformance/kit-release.sha256 | shasum -a 256` on the head's copy; run the same command on `conformance/kit-release.sha256` at the release tag in the public repository (not only the text on the release page); the two results must be equal. Do this before step 3, because until it passes the manifest's paths are the pull request's own choice.
+  3. Every listed file matches the manifest. Run `tail -n +2 conformance/kit-release.sha256 | shasum -a 256 -c` at the head and see every line OK.
+
+  If the file that does not match is `verify.sh`, the map or another file every row depends on, nothing the notice says about that run can be trusted, and no skip in it counts. This binds only if your default branch requires a review.
+
 If your repo has its own root `CLAUDE.md`, keep it as your *project* `CLAUDE.md` and bring the kit's principles in as `ENGINEERING-PRINCIPLES.md` (the name the kit uses post-Inception).
 
 ## 2. The `.claude/` MERGE policy (do-no-harm core)
@@ -240,7 +290,7 @@ Every other check gives its real verdict, including `ci`. The notices apply only
 The guard is necessary, not sufficient:
 
 - **superpowers spec-path collision.** If you drive development with the superpowers harness, its brainstorming/writing-plans skills write specs to `docs/superpowers/specs/`, which this kit `.gitignore`s (pre-anonymization scratch). A `git add` there silently no-ops. Put tracked design docs under `docs/architecture/` (referenced by ADR-000), or un-ignore the path for your project.
-- **Pattern coverage.** `guard.sh` matches *common* destructive verbs. Your legacy repo may have **bespoke destructive tooling** (`make nuke-db`, a homegrown deploy/migration script) the patterns don't recognize. To find those targets, run `sh scripts/inception-scan.sh <your-repo>`: it reads the root Makefile and `package.json` scripts as text (it runs no `make` or `npm`), asks your installed guard which recipe lines it would deny, and prints a `GUARD-PROPOSALS.md` to stdout. When it finds a `.kit-digests` (the kit's, else your repository's), it leaves out the kit's own unedited scripts. It proposes and applies nothing, and it sees only the unexpanded text of those two files, so read what it lists as "not scanned" and "not resolved" yourself. Extend `.claude/hooks/guard.sh` with your repo's destructive commands. Then **add a deny case for each new pattern to `conformance/agent-autonomy.sh`** and re-run it: that suite is a **regression guard, not a coverage oracle** — running it as-is only confirms the *existing* cases still pass; it does not validate your new patterns unless you add cases for them.
+- **Pattern coverage.** `guard.sh` matches *common* destructive verbs. Your legacy repo may have **bespoke destructive tooling** (`make nuke-db`, a homegrown deploy/migration script) the patterns don't recognize. To find those targets, run `sh scripts/inception-scan.sh <your-repo>`: it reads the root Makefile and `package.json` scripts as text (it runs no `make` or `npm`), asks your installed guard which recipe lines it would deny, and prints a `GUARD-PROPOSALS.md` to stdout. When it finds a `.kit-digests`, it leaves out a script matching the `.kit-digests` of a separate kit tree it runs from (judged outside your repository by its path); a match against your repository's own file, or a file in a tree that holds your repository by its physical path or sits inside it, is listed, marked unverified, and past 20 of your own scripts it prints how many more it did not list. It proposes and applies nothing, and it sees only the unexpanded text of those two files, so read what it lists as "not scanned" and "not resolved" yourself. Extend `.claude/hooks/guard.sh` with your repo's destructive commands. Then **add a deny case for each new pattern to `conformance/agent-autonomy.sh`** and re-run it: that suite is a **regression guard, not a coverage oracle** — running it as-is only confirms the *existing* cases still pass; it does not validate your new patterns unless you add cases for them.
 - **Runtime scope.** The guard covers only the **Claude Code runtime**. Humans at a shell and other agent runtimes are **not** covered — and a legacy system is more likely to have other automation/people holding prod access. The **platform backstop is Org-owned** and matters *more* here because the blast radius pre-exists: production IAM, separate prod accounts/credentials, and deploy approvals (`../enterprise/README.md` — the human-coverage boundary). The kit's guard reduces agent risk; it does not replace platform controls.
 
 ## 5. Adopting when you already fail the gates

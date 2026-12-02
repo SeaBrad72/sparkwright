@@ -59,7 +59,7 @@ resolve_actionlint() {
   mkdir -p "$_cache"
   _tgz="$_cache/$_asset"
   _url="https://github.com/rhysd/actionlint/releases/download/v$AL_VER/$_asset"
-  if ! curl -sSfL "$_url" -o "$_tgz"; then echo "actionlint-valid: download failed: $_url" >&2; return 2; fi
+  if ! curl -sSfL --retry 3 --retry-delay 5 "$_url" -o "$_tgz"; then echo "actionlint-valid: download failed: $_url" >&2; return 2; fi
   _v=0; verify_sha "$_tgz" "$_sha" || _v=$?
   if [ "$_v" -eq 2 ]; then echo "actionlint-valid: no sha256sum/shasum on PATH — cannot verify the download" >&2; return 2; fi
   if [ "$_v" -ne 0 ]; then echo "actionlint-valid: CHECKSUM MISMATCH for $_asset — refusing to run" >&2; return 2; fi
@@ -69,6 +69,47 @@ resolve_actionlint() {
 }
 
 if [ "${1:-}" = "--selftest" ]; then
+  # AV-RETRY (network-free): the download passes the retry flags, and a persistent failure is rc 2 + "download failed", never a pass.
+  # One subshell, so resolve_actionlint's `set --` and this cell's env changes stay inside. TMPDIR is a fresh dir made BEFORE PATH is
+  # narrowed (no cache can be found); PATH is a stub dir plus /usr/bin:/bin; the stub curl records its arguments on one line and exits 22.
+  _avd=$(mktemp -d); mkdir -p "$_avd/bin" "$_avd/tmp"
+  cat > "$_avd/bin/curl" <<'STUBCURL'
+#!/bin/sh
+printf '%s\n' "$*" > "$AV_ARGS"
+exit 22
+STUBCURL
+  cat > "$_avd/bin/uname" <<'STUBUNAME'
+#!/bin/sh
+case "${1:-}" in
+  -s) echo Linux ;;
+  *) echo x86_64 ;;
+esac
+STUBUNAME
+  chmod +x "$_avd/bin/curl" "$_avd/bin/uname"
+  if ! (
+    TMPDIR="$_avd/tmp"; export TMPDIR
+    unset ACTIONLINT_BIN
+    PATH="$_avd/bin:/usr/bin:/bin"; export PATH
+    AV_ARGS="$_avd/curl-args"; export AV_ARGS
+    rm -f "$AV_ARGS"
+    if _o=$(resolve_actionlint 2>&1); then _rc=0; else _rc=$?; fi
+    if [ "$_rc" -ne 2 ]; then echo "FAIL: selftest AV-RETRY — a failed download was not rc 2 (rc $_rc): $_o"; exit 1; fi
+    case $_o in
+      *"download failed"*) ;;
+      *) echo "FAIL: selftest AV-RETRY — the output lacks 'download failed': $_o"; exit 1 ;;
+    esac
+    _a=$(cat "$AV_ARGS" 2>/dev/null || true)
+    case " $_a " in
+      *" --retry 3 "*) ;;
+      *) echo "FAIL: selftest AV-RETRY — curl was not passed --retry 3: $_a"; exit 1 ;;
+    esac
+    case " $_a " in
+      *" --retry-delay 5 "*) ;;
+      *) echo "FAIL: selftest AV-RETRY — curl was not passed --retry-delay 5: $_a"; exit 1 ;;
+    esac
+    echo "PASS: selftest — the download passes --retry 3 --retry-delay 5 and a persistent failure is rc 2"
+  ); then rm -rf "$_avd"; exit 1; fi
+  rm -rf "$_avd"
   _b=$(resolve_actionlint) || { echo "FAIL: selftest could not acquire actionlint"; exit 1; }
   _d=$(mktemp -d); mkdir -p "$_d/.github/workflows"
   # bad fixture: hashFiles() in a JOB-level if (the exact G1a defect class) → must be rejected.

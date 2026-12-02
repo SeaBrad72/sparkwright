@@ -49,6 +49,7 @@ st_usage() {
   echo "usage: sparkwright start <ROW-ID> [--branch <name>] [--changed <listing>] [--lease-token <sha>]" >&2
   echo "       sparkwright start --selftest" >&2
   echo "       (a project with no remote yet claims locally; after the first push run: sh scripts/board.sh publish)" >&2
+  echo "       (claiming before the PR branch exists? pass --branch <the PR branch> now, or, on a tracker board, re-point later with the same command: sh scripts/board.sh claim <ROW-ID> --branch <the PR branch>)" >&2
 }
 
 # st_besteffort <cmd...> — run a step that MUST NOT change the exit code. THE B2 EXIT-TRAP LESSON:

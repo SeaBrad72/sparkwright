@@ -65,11 +65,18 @@
 #     with its line number — so an off-convention basename lands UNACCOUNTED (named), not invisible.
 #   NUMERATOR: the derived invocations above.
 #   ACCOUNTING: a mention is accounted only if (a) an invocation was DERIVED at that line with that
-#     basename, or (b) a `twin`/`exclude` row of the SAME basename whose `ci-shape` is a SUBSTRING of that
+#     basename, or (b) a `twin`/`exclude`/`ci-copy` row of the SAME basename whose `ci-shape` is a SUBSTRING of that
 #     physical line. Basename alone NEVER accounts (C19); a `heavy` row accounts NOTHING. A stale row
 #     (ci-shape matching no denominator line), a malformed row, or a `heavy` row without an integer
 #     budget-s is a census RED.
 # THE TWIN TABLE: conformance/prepush-twins.tsv — its own header states the column contract.
+#   THE `ci-copy` KIND (SWAS-1050 E5; design §3.2) accounts a CI mention of a script that exists ONLY as a copy CI makes of a real kit
+#   script. Its nine rules, each a row error that reds the census: (1) the copy is absent from the tree (regular files, any entry, HEAD),
+#   and with the listing unbuilt every ci-copy row errors; (2) the source (col 4, [a-z0-9-]+, not col 1) is a regular file; (3) the CI file
+#   has exactly ONE line that makes the copy from the source (cp, or a redirect into it in the SAME command: no ; && || & between) and every
+#   other occurrence of the copy is the script right after sh|bash|dash; (4) the CI file is readable (the census passes its CI file);
+#   (5) cols 5 and 6 empty, col 7 set; (6) off a kit tree a row whose copy the CI file never names is carved; (7) never run locally;
+#   (8) a row accounts only mentions of its own basename; (9) the summary prints `N ci-copy` beside `N exclude`.
 #   `read_twins` grammar-checks EVERY row at read time and exposes the valid rows downstream (task 3's
 #   runner) in the SAME seven tab-separated fields: basename·kind·ci-shape·local-argv·expect-rc·budget-s·
 #   reason. A `twin` row's local-argv is judged by THE SCANNER'S OWN validator (the row is rendered as a
@@ -90,7 +97,7 @@
 #        sh conformance/prepush-lane.sh --refresh-times [--ci-file <path>]         # pull CI step/job times and 30-day reds with gh (read-only)
 #        sh conformance/prepush-lane.sh --log-report [--base <ref>]                # read-only: the run log's wall times and the merged-PR share; executes nothing, no network
 # THE RUN LOG (SWAS-568, docs/plans/2026-11-12-prepush-run-log-568-plan.md): every run appends a start and an end record to $HOME/.cache/sparkwright/prepush/<root-commit>/runs.log (SWAS-903: moved from ~/.local/state, which the agent sandbox does not let a session write)
-#   (the live log plus three rotated files of about 1 MB each), so the wall time, the units and their peak RSS can be measured. A per-user measurement cache, never evidence: no switch turns it
+#   (the live log plus three rotated files of about 1 MB each), so the wall time, the units, their peak RSS and each unit's process-id window (fk=, SWAS-1044) can be measured. A per-user measurement cache, never evidence: no switch turns it
 #   off, it records no free text and no absolute path (core-selftest units carry their repo-relative target; floor_mb is a digits-only env bound), a write failure is dropped (never a verdict change), and the run never reads it. See the section `THE RUN LOG` below.
 # THE TOUCHED-READERS ARM (SWAS-468 and its delta) closes the DEFAULT run: it fills PREPUSH_READERS_BUDGET_S (raise-only, default 300 s) with the
 #   CI-derived checks, red-history checks first, then by measured time, and prints the rest as a `CI-ONLY (paste into the PR):` block with each
@@ -440,11 +447,12 @@ TWINS_REL="conformance/prepush-twins.tsv"
 TWPROG='
 BEGIN { FS="\t"; SQ=sprintf("%c",39); DQ=sprintf("%c",34); BT=sprintf("%c",96)
         split("listing branch base-board head",PH," ")
-        # ENT: every conformance/*.sh entry of ANY kind. CIT: the CI file text. CIOK=0 (unreadable) never carves.
+        # ENT: every conformance/*.sh entry of ANY kind. CIT: the CI file text. CIOK=0 (unreadable, or empty: the first getline reads no line) never carves.
         while ((getline ln < ENTRIES) > 0) ENT[ln]=1
         while ((getline ln < HEADLS) > 0) HD[ln]=1      # HD: what HEAD tracks under conformance/
-        ln = ""; CIOK = (CIF != "" && (getline ln < CIF) >= 0); CIT = ""
-        if (CIOK) { CIT = ln; while ((getline ln < CIF) > 0) CIT = CIT "\n" ln } }
+        ln = ""; CIOK = (CIF != "" && (getline ln < CIF) > 0); CIT = ""
+        if (CIOK) { CIT = ln; while ((getline ln < CIF) > 0) CIT = CIT "\n" ln }
+        ncl = split(CIT, CL, "\n") }
 # dupph — a token may carry a placeholder AT MOST ONCE. This is a CONSERVATIVE AUTHORING RESTRICTION,
 # not a correctness guard: ph_pass re-scans the remainder after each substitution, so a repeat would in
 # fact be substituted correctly. The restriction keeps the argv of a row READABLE AS WRITTEN — one
@@ -458,15 +466,86 @@ function dupph(s,   n,i,j,tok,p,c,r) {
     while (index(r,p)) { c++; r=substr(r,index(r,p)+length(p)); if (c>1) return 1 }
   }
   return 0 }
+# --- the ci-copy kind (SWAS-1050 E5; design §3.2, the nine rules in the header above) ---------------------------------
+# ccskip: a comment or name: line is no command (the census denominator skips the same lines). ccbody strips a YAML run: key.
+function ccskip(l,   t) { t=l; sub(/\r$/,"",t); sub(/^[ \t]+/,"",t); return (substr(t,1,1)=="#" || t ~ /^-[ ]*name:/ || t ~ /^name:/) }
+function ccbody(l) { sub(/^[ \t]*(-[ \t]+)?run:[ \t]*/,"",l); return l }
+function ccre(s) { gsub(/[.]/,"[.]",s); return s }
+# ccprevok: may a shell command start right after the text p? (line start, or after if/then/else/!, a pipe, && || or ;)
+function ccprevok(p) {
+  sub(/[ \t]+$/,"",p)
+  if (p == "") return 1
+  if (p ~ /(^|[ \t;&|(])(if|then|else|!)$/) return 1
+  if (p ~ /[;|]$/ || p ~ /&&$/) return 1
+  return 0 }
+# ccrun: pre is the text before an occurrence; it must end in sh, bash or dash at an allowed command start.
+function ccrun(pre,   s) {
+  if (!match(pre, /(^|[ \t;&|!(])(sh|bash|dash)[ \t]+$/)) return 0
+  s = RSTART; if (substr(pre, s, 1) ~ /[ \t;&|!(]/) s++
+  return ccprevok(substr(pre, 1, s - 1)) }
+function ccnameend(c) { return (c == "" || c ~ /[ \t;&|)]/) }
+# cclast: after the cp copy argument only the end of the command may follow, so the copy is the last argument of the cp.
+function cclast(t) { return (t ~ /^[ \t\r]*($|[;&|)])/) }
+# ccfind: the first position of the literal w in l that is a whole path (no path character on either side), else 0
+function ccfind(l, w,   o, q, r, pc, nc) {
+  o = 0; r = l
+  while ((q = index(r, w)) > 0) {
+    pc = (o + q > 1) ? substr(l, o + q - 1, 1) : ""; nc = substr(l, o + q + length(w), 1)
+    if ((pc == "" || pc !~ /[A-Za-z0-9._\/-]/) && (nc == "" || nc !~ /[A-Za-z0-9._\/-]/)) return o + q
+    o += q; r = substr(r, q + 1) }
+  return 0 }
+# cccreate: does this line make the copy from the source (rule 3 a)? cp src copy, or a redirect into the copy with the source read
+# earlier in the SAME command (no ; && || & between them; a pipe is fine); an append (>>) makes nothing.
+function cccreate(l, b, src,   cpp, srp, rs, re, ps, pr, seg) {
+  cpp = "conformance/" b ".sh"; srp = "conformance/" src ".sh"
+  if (match(l, "cp[ \t]+" ccre(srp) "[ \t]+" ccre(cpp))) { rs = RSTART; re = RSTART + RLENGTH
+    if (ccprevok(substr(l, 1, rs - 1)) && ccnameend(substr(l, re, 1)) && cclast(substr(l, re))) return 1 }   # CC3CP
+  pr = 0; if (match(l, ">[ \t]*" ccre(cpp)) && ccnameend(substr(l, RSTART + RLENGTH, 1))) pr = RSTART   # CC3R
+  if (pr > 1 && substr(l, pr - 1, 1) == ">") pr = 0   # CC3APP
+  ps = ccfind(l, srp)
+  if (pr == 0 || ps == 0 || ps >= pr) return 0
+  seg = substr(l, ps, pr - ps)
+  if (seg ~ /[;&]/ || index(seg, "||") > 0) return 0   # CC3SEMI
+  return 1 }
+# ccrule3: exactly one CI line makes the copy from its source, and every other occurrence of the copy is a run: sh|bash|dash <copy>.
+function ccrule3(b, src,   cpp, i, l, ncre, nbad, rest, off, q, pre, good) {
+  cpp = "conformance/" b ".sh"; ncre = 0; nbad = 0
+  for (i = 1; i <= ncl; i++) {
+    l = CL[i]; if (index(l, cpp) == 0 || ccskip(l)) continue
+    l = ccbody(l)
+    if (cccreate(l, b, src)) { ncre++; if (ncre > 1) nbad = 1; continue }
+    rest = l; off = 0
+    while ((q = index(rest, cpp)) > 0) {   # CC3OCC
+      pre = substr(l, 1, off + q - 1)
+      good = (ccrun(pre) && ccnameend(substr(rest, q + length(cpp), 1)))   # CC3B
+      if (!good) nbad = 1
+      off += q + length(cpp) - 1; rest = substr(rest, q + length(cpp)) } }
+  if (ncre == 0) return "no CI line makes this copy from its source"   # CC3A
+  if (nbad) return "a second CI line writes this copy"
+  return "" }
+# ccerr: a ci-copy row, rules 5, 1, 2, 4, 6 and 3 in that order; "" is a pass. CCCARVE=1 is the off-kit carve (rule 6).
+function ccerr(b, shp, la, xrc, bs, rsn,   cpp, srp) {
+  cpp = "conformance/" b ".sh"; CCCARVE = 0
+  if (shp == "") return "a ci-copy row needs a ci-shape"
+  if (xrc != "" || bs != "") return "a ci-copy row leaves expect-rc and budget-s empty"
+  if (rsn == "") return "a ci-copy row needs a reason"
+  if (!LISTOK) return "the tree listing could not be built, so the copy cannot be proved absent"   # CC1L
+  if ((cpp in SCR) || (cpp in ENT) || (cpp in HD)) return "a ci-copy names a script the tree carries: " cpp   # CC1
+  if (la !~ /^[a-z0-9-]+$/ || la == b) return "a ci-copy needs a local-argv naming its source script ([a-z0-9-]+, never its own basename): " la
+  srp = "conformance/" la ".sh"
+  if (!(srp in SCR)) return "not a regular file under the repo root: " srp   # CC2
+  if (!CIOK) return "the CI file is unreadable, so no copy can be proved"   # CC4
+  if (OFFKIT && !index(CIT, cpp)) { CCCARVE = 1; return "" }   # CC6
+  return ccrule3(b, la) }
 NR==FNR { SCR[$0]=1; next }
 /^[ \t]*$/ { next }
 /^#/ { next }
 {
   e=""; b=$1; k=$2; shp=$3; la=$4; xrc=$5; bs=$6; rsn=$7
-  miss = !(("conformance/" b ".sh") in SCR); cv = 0
+  miss = (k != "ci-copy") && !(("conformance/" b ".sh") in SCR); cv = 0
   if (NF != 7) e="expected 7 tab-separated fields, got " NF
   else if (b !~ /^[a-z0-9-]+$/) e="basename outside [a-z0-9-]+: " b
-  else if (k !~ /^(twin|exclude|heavy|env)$/) e="unknown kind: " k
+  else if (k !~ /^(twin|exclude|heavy|env|ci-copy)$/) e="unknown kind: " k
   else if (xrc != "" && xrc !~ /^[0-9]+$/) e="expect-rc is not an integer: " xrc
   else if (k=="twin" && (shp=="" || la=="")) e="a twin row needs a ci-shape and a local-argv"
   else if (k=="exclude" && (shp=="" || rsn=="")) e="an exclude row needs a ci-shape and a reason"
@@ -478,6 +557,7 @@ NR==FNR { SCR[$0]=1; next }
     gsub(/\{listing\}|\{branch\}|\{base-board\}|\{head\}/,"placeholder",t)
     if (index(t,"{") || index(t,"}") || index(t,"$") || index(t,SQ) || index(t,DQ) || index(t,BT) || index(t,"\\"))
       e="local-argv carries a forbidden character, or a placeholder outside {listing} {branch} {base-board} {head}: " la }
+  else if (k=="ci-copy") { e=ccerr(b, shp, la, xrc, bs, rsn); cv=CCCARVE }
   # THE CARVE, decided LAST: only a row that passed EVERY test above, off the kit tree, whose script is truly
   # absent (no file, no symlink, no directory) and which the CI file of this tree never names. Anything else is an error.
   if (e == "" && miss) {
@@ -492,15 +572,16 @@ NR==FNR { SCR[$0]=1; next }
 off_kit() { [ ! -f docs/ROADMAP-KIT.md ] && [ ! -f .github/workflows/golden-path.yml ]; }
 # read_twins also CARVES (off the kit tree only): a row whose ONLY defect is a script this tree does not
 # carry goes to $WORK/twins.carved — counted and noted by the run, never to twins.ok, never executed.
-# read_twins [ci-file] — the CI file the lane derives from is DATA for the carve test; none given (census) = no carve.
+# read_twins [ci-file] — the CI file the lane derives from is DATA for the carve test and for the ci-copy rules (E5 rule 4: the census passes its CI file too).
+# The carve stays off in the census: census() returns N/A off the kit tree before it reads the table, so OFFKIT is always 0 there.
 read_twins() {
   : > "$WORK/twins.ok"; : > "$WORK/twins.err"; : > "$WORK/twins.carved"
   [ -f "$TWINS_REL" ] || return 0
-  _off=0; ! off_kit || _off=1
-  # FAIL CLOSED: if the working-tree listing or HEAD listing cannot be built, nothing carves.
-  find conformance -maxdepth 1 -name '*.sh' > "$WORK/twins.entries" 2>/dev/null || { : > "$WORK/twins.entries"; _off=0; }
-  git ls-tree --name-only HEAD conformance/ > "$WORK/twins.head" 2>/dev/null || { : > "$WORK/twins.head"; _off=0; }
-  LC_ALL=C awk -v OK="$WORK/twins.ok" -v ERR="$WORK/twins.err" -v CARVED="$WORK/twins.carved" -v OFFKIT="$_off" \
+  _off=0; ! off_kit || _off=1; _lok=1
+  # FAIL CLOSED: if the working-tree listing or HEAD listing cannot be built, nothing carves, and no ci-copy row passes (_lok, E5 rule 1).
+  find conformance -maxdepth 1 -name '*.sh' > "$WORK/twins.entries" 2>/dev/null || { : > "$WORK/twins.entries"; _off=0; _lok=0; }
+  git ls-tree --name-only HEAD conformance/ > "$WORK/twins.head" 2>/dev/null || { : > "$WORK/twins.head"; _off=0; _lok=0; }
+  LC_ALL=C awk -v OK="$WORK/twins.ok" -v ERR="$WORK/twins.err" -v CARVED="$WORK/twins.carved" -v OFFKIT="$_off" -v LISTOK="$_lok" \
     -v ENTRIES="$WORK/twins.entries" -v HEADLS="$WORK/twins.head" -v CIF="${1:-}" "$SENSFN$TWPROG" "$WORK/scripts" "$TWINS_REL"
 }
 # carved_note — one honest line when rows were carved: the count, never the rows.
@@ -545,11 +626,11 @@ twin_exec_check() {
 # The accounting. THREE inputs: the seeded twin rows, the --derive output, the workflow itself.
 # shellcheck disable=SC2016  # the awk program is DATA: nothing in it may expand in the shell.
 CENPROG='
-BEGIN { FS="\t"; ns=0; nh=0; n=0; nd=0; nt=0; nx=0; nu=0; nst=0 }
+BEGIN { FS="\t"; ns=0; nh=0; n=0; nd=0; nt=0; nx=0; ncc=0; nu=0; nst=0 }
 FNR==1 { nfile++ }
 nfile==1 { if ($0 ~ /^#/) next
            if ($2=="heavy") { nh++; HB[++nhb]=$1; next }
-           if ($2=="twin" || $2=="exclude") { ns++; SB[ns]=$1; SK[ns]=$2; SH[ns]=$3; SR[ns]=$7; U[ns]=0 }
+           if ($2=="twin" || $2=="exclude" || $2=="ci-copy") { ns++; SB[ns]=$1; SK[ns]=$2; SH[ns]=$3; SR[ns]=$7; U[ns]=0 }
            next }
 nfile==2 { if ($0 ~ /^#/ || $1=="context") next; D[$3 SUBSEP $4]=1; DB[$4]=1; next }
 {                                       # the DENOMINATOR: tokenizer-independent, by construction
@@ -564,6 +645,7 @@ nfile==2 { if ($0 ~ /^#/ || $1=="context") next; D[$3 SUBSEP $4]=1; DB[$4]=1; ne
     hit=0
     for (i=1; i<=ns; i++) if (SB[i]==b && SH[i] != "" && index(l,SH[i])) { U[i]=1; hit=i; break }
     if (hit && SK[hit]=="twin")   { nt++; printf "%s\t%s\ttwin:%s\n", FNR, b, SB[hit]; continue }
+    if (hit && SK[hit]=="ci-copy") { ncc++; printf "%s\t%s\tci-copy:%s\n", FNR, b, SR[hit]; continue }   # CC9
     if (hit)                      { nx++; printf "%s\t%s\texclude:%s\n", FNR, b, SR[hit]; continue }
     nu++; printf "%s\t%s\tUNACCOUNTED\n", FNR, b
   }
@@ -575,8 +657,8 @@ END {
   # longer derives from ci.yml annotates nothing — and would leave the --slow arm silently INERT.
   for (i=1; i<=nhb; i++) if (!(HB[i] in DB))
     { nst++; printf "# STALE HEAVY ROW: %s — its check no longer derives from ci.yml, so --slow would be inert\n", HB[i] }
-  printf "# census: %d mentions · %d derived · %d twin · %d exclude · %d UNACCOUNTED · %d heavy rows · %d stale rows\n",
-    n, nd, nt, nx, nu, nh, nst
+  printf "# census: %d mentions · %d derived · %d twin · %d exclude · %d ci-copy · %d UNACCOUNTED · %d heavy rows · %d stale rows\n",
+    n, nd, nt, nx, ncc, nu, nh, nst
   if (nu > 0 || nst > 0) exit 1
 }
 '
@@ -594,7 +676,7 @@ census() {
   WORK=${WORK:-$(mktemp -d "${TMPDIR:-/tmp}/prepush-XXXXXX")}
   derive "$_rel" > "$WORK/derive.out" || { cat "$WORK/derive.out"; return 1; }
   sed -n '/^#/p' "$WORK/derive.out"
-  read_twins
+  read_twins "$_rel"
   twin_exec_check
   # the seed line keeps the awk file counter honest when the table is absent or wholly malformed.
   { echo '# seeded'; cat "$WORK/twins.ok"; } > "$WORK/cen.twins"
@@ -653,6 +735,12 @@ subst_argv() {
 # SWAS-868 (THE POOL, docs/plans/2026-11-13-prepush-parallel-pool-868-plan.md): at J >= 2 (J is DERIVED from this machine, never set; see pool_j) the core-selftest candidates and, under --warranted, the core-live checks run
 #   at most J at a time, each in its own scratch dirs and control dir, from the `( ... ) &` in pool_start; each unit is decided at its reap and recorded in queue order; every rc FAIL and every ceiling kill that passes the
 #   half-ceiling rule runs once more, serially, and a serial pass reads RACE, never a silent OK. The touched readers, the board gates, the twins and the heavy arms stay serial. J = 1 (cores, memory or perl unreadable) is today's lane.
+# SWAS-1141 (THE CRASH RE-RUN, docs/architecture/2026-11-29-host-crash-rerun-1141-design.md): on macOS, in the kit's own tree only, a core-selftest, core-live, touched-reader or twin unit whose first run CRASHED (a crash signal, a whole crash line, or, for a
+#   selftest, the harness's own face-crash line) is run ONCE more, alone and straight away, with the same argv; adopter-told, secret-scan-wired (the never-list), the heavy arms, the board gates, the secret scan and the lint arms are never re-run. At most 3 re-runs per run, once per name,
+#   none of them cached or timed. A clean re-run reads OK and says so in three places: the row ends `(crash re-run: the first run crashed: <evidence>; first run <s> s)`; a re-run that is not clean reads the row the site prints for that outcome, with a re-run clause (a reader
+#   killed on its re-run reads UNVERIFIED crashed); the first run's whole block is printed before it, and the final line names it (`N unit(s) crashed and passed on one serial re-run: <names>`; the UNVERIFIED lines take `; N crash re-run(s): <name> (<outcome>)`, the
+#   FAIL line takes `PARITY-CORE: FAIL (N crash re-run(s): <name> (<outcome>)...)` and only when one fired). The run log records the first run as `CRT` and a clean re-run as `CRR`, and the end record carries `crt=` and `crr=`. CI grades these checks on Linux (for a twin, its CI-equivalent job).
+#   It overrides SWAS-600's "no re-run for luck" for these four kinds only (D-241129-6, docs/governance/DECISIONS.md).
 # THE CEILING KILL (SWAS-428, docs/architecture/2026-10-28-prepush-orphan-428-design.md): an arm runs in a process group of its own (a
 #   perl setpgrp wrapper), and a ceiling hit snapshots the descendants, TERMs and CONTs the group, waits up to 5 s, re-snapshots, KILLs the
 #   group and the pids still in the lineage, and CONFIRMS. A kill it cannot confirm reads UNVERIFIED. A terminal Ctrl-C or a TERM to the
@@ -705,6 +793,13 @@ STBUD=300; ST_N=0; ST_K=0; ST_U=0; ST_NM=0; ST_EX=0; ST_SC=""; ST_OB=0; ST_H=0
 # SWAS-871: the group of the unit in hand (empty for a target run whole), its display name (<path>@<group>, the path alone when whole), the groups each split target was cut into and the group units that passed.
 _st_g=""; _st_dn=""; ST_GL=""; ST_GP=""
 CRASH=0; CRASH_LIST=""; CRASH_EV=""; CRASH_TXT=""; CRASH_LINE=""; CRASH_BYLINE=0   # SWAS-600: the crashed-unit counter, its names, and the evidence of the unit just run
+# SWAS-1141 (design docs/architecture/2026-11-29-host-crash-rerun-1141-design.md): a crashed unit of one of four buckets gets ONE named, serial re-run on macOS, in the kit's own tree. The bucket list, the never-list and the cap are
+# COMMITTED LITERALS: no environment, argv or file feeds them, and each has exactly one assignment (a change is a control-plane PR). CRT_OS is read once, in shim_init.
+CRT_BUCKETS='core-selftest core-live touched-readers twin'   # CRTLIST
+CRT_NEVER='adopter-told secret-scan-wired'   # CRTNEVER
+CRT_MAX=3   # CRTMAX
+CRT_OS=""; CRT_ON=0; CRT_N=0; CRR_N=0; CRT_SEEN=""; CRT_LIST=""; CRR_LIST=""; CRT_EV=""; CRT_CX=""; CRT_S0=0
+_crt_rr=0; _crt_sg=0; _crt_cl=0; _crt_s2=0; _crt_key=""; _crt_nm=""; _crt_oc=""; _pt_crt=""; _pt_bk=""; _pt_nm=""
 # SELFCEIL (reviewer I-1): the ceiling of the core arms that are not one hermetic call per target (shellcheck, parse-lint, secret-scan, the board gates). Since SWAS-811 each
 # core-selftest call has its own ceiling (ST_CEIL since SWAS-840), not this one. The reasoning below is the original one: a face that runs BOTH hermeticity
 # faces is not bounded by the 120 s per-check core
@@ -809,6 +904,7 @@ docs_classify() {
 # The dash PATH shim (§3.4): a 0700 dir under the work root holding EXACTLY `sh`, which execs the resolved
 # dash — so a child that re-invokes `sh` resolves dash too, not only the outermost process. kit-guard's SHIM_BINS carries no `sh`, so this shim can never shadow a guard shim.
 shim_init() {
+  CRT_OS=$(/usr/bin/uname -s 2>/dev/null) || CRT_OS=""   # CRTOSREAD
   DASH=$(command -v dash 2>/dev/null) || DASH=""
   if [ -z "$DASH" ]; then
     note "shell: UNVERIFIED (install dash: brew install dash)"
@@ -1046,13 +1142,17 @@ hl_release() {
 #   v1 start run=<R> ts=<E> head=<H40> base=<H40|-> row=<ROW|-> mode=<M> ci=<default|other> lane=<T> os=<darwin|linux|other> j=<N: the provisional J> free_mb=<N|-> floor_mb=<N> listing=<N|-> brule=<C>
 #   v1 end   run=<R> ts=<E> verdict=<OK|FAIL|UNVERIFIED|PLAN|INTERRUPTED> rc=<N|-> wall_s=<N> lock=<held|failed|none> lock_wait_s=<N|-> ran=<N> fails=<N> crash=<N> u=<U>[,<U>...] [trunc=<N>] jf=<N: the final J> race=<N>
 #   (SWAS-868: verdict RACE in U = a unit that failed in the pool and passed serially; jf= and race= are additive.)
+#   (SWAS-1141: verdicts CRT and CRR in U = a unit whose first run crashed and was re-run once (CRT, the first run's entry) and whose re-run read clean (CRR; a re-run that did not clean-read carries its own verdict, CRASH, FAIL or UNV);
+#   and, after fk=/fktrunc= and only when a re-run fired, crt=<N: the re-runs> crr=<N: of those, the clean ones>. Additive: an older lane's --log-report rejects such a record, as for fk=.)
+#   (SWAS-1044: after race=, fk=<F>[,<F>...]|- and, only when entries were dropped past FK_UMAX, fktrunc=<N>; F = <bucket>:<name>:<p0|->:<p1|->:<o|s>, one per unit that ran: the process ids just before and after its run, an upper bound
+#   on the processes it created, `-` when an id is missing or out of order; o = it ran in the pool, so its window holds its neighbours' processes. Nothing is printed.)
 #   R = <epoch>-<pid>; mode = default|warranted|green-on-clone|exports|slow|non-vacuity|plan; lane = a checksum of the checkout path, not the path itself (tells clones apart); row = HEAD's Kit-Row
 #   trailer; brule = the clauses of the design's rule (3.3) that would fire (battery_rule): none, or a,b-partial,c,d,e joined; U = <bucket>:<name>:<verdict>:<secs>:<rss_kb> (a repeated name
-#   gets #2, #3; verdict OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE; no unit argv; rss_kb is `-` when unavailable); rc is `-` for INTERRUPTED (a trap does not know it).
+#   gets #2, #3; verdict OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE|CRT|CRR; no unit argv; rss_kb is `-` when unavailable); rc is `-` for INTERRUPTED (a trap does not know it).
 #   (SWAS-871: a core-selftest unit of a split target is named <path>@<g>, the group in [a-z0-9]+, checked apart from the path's charset by rl_name; --log-report reads that name and prints one `# unit seconds` line per core-selftest unit.)
 # HONEST LABEL for rss_kb [measured, sampled]: the arm group's summed RSS (ps -o rss, KB), sampled once a second by the watchdog; it misses spikes shorter than a tick and descendants that left
 # the group; the arm can forge it (ctl is reachable), which is acceptable for a measurement. With no /usr/bin/perl there is no group, so `-`.
-RL_ON=0; RL_FILE=""; RL_RUN=""; RL_T0=0; RL_U=""; RL_TRUNC=0; RL_ENDED=0; RL_SEEN=""; RL_UMAX=16384
+RL_ON=0; RL_FILE=""; RL_RUN=""; RL_T0=0; RL_U=""; RL_TRUNC=0; RL_ENDED=0; RL_SEEN=""; RL_UMAX=16384; FK_U=""; FK_TRUNC=0; FK_UMAX=16384; FK_P0=""; FK_P1=""; FK_OV=0
 # the card's 1 MB cap: a plain assignment (no knob); a selftest scales it in a lane COPY
 RL_CAP=1048576
 RUN_RSS="-"; HL_WAIT_S="-"
@@ -1142,6 +1242,7 @@ rl_emit() {
   return 0
 }
 # rl_rotate — at the cap, runs.log.2 -> .3, .1 -> .2, runs.log -> .1: three files are kept and the oldest is dropped by mv overwrite (the card's own 1 MB cap; every mv best-effort).
+# The cap is checked here, at the next rl_start, so one run's records can push runs.log past it: the end record can reach about 33 KB (16 KB of u= and 16 KB of fk=). Not fixed: the overshoot is bounded per run and existed before SWAS-1044; only its size grows.
 rl_rotate() {
   [ -f "$RL_FILE" ] || return 0
   _rr_sz=$(wc -c < "$RL_FILE" 2>/dev/null | tr -d ' ') || _rr_sz=0
@@ -1217,7 +1318,7 @@ rl_start() {
   rl_init
   [ "$RL_ON" -eq 1 ] || return 0
   RL_T0=$(date +%s); RL_RUN=$(rl_val num "$RL_T0")-$(rl_val num "$$")
-  RL_U=""; RL_TRUNC=0; RL_ENDED=0; RL_SEEN=""
+  RL_U=""; RL_TRUNC=0; RL_ENDED=0; RL_SEEN=""; FK_U=""; FK_TRUNC=0
   rl_rotate
   _rl_head=$(rl_val sha "$(git rev-parse HEAD 2>/dev/null || :)")
   _rl_base=$(rl_val sha "$BASE_SHA")   # RLBASE
@@ -1231,13 +1332,33 @@ rl_start() {
     "$RL_RUN" "$(rl_val num "$RL_T0")" "$_rl_head" "$_rl_base" "$_rl_row" "$(rl_mode)" "$_rl_ci" "$_rl_lane" "$(rl_os)" "$_rl_j" "$(rl_val num "$FREE")" "$(rl_val num "$FLOOR")" "$_rl_n" "$(rl_val brule "$(rl_brule)")")"
   return 0
 }
+# fk_rec <bucket> <name> — SWAS-1044: one unit's process window (FK_P0 = the unit's job id, FK_P1 = the id of one short process started after it was reaped) as <bucket>:<name>:<p0|->:<p1|->:<o|s>
+# on FK_U (o = ran in the pool, so its window holds its neighbours' processes). An id that is not 1 to 12 digits, or a p1 not above p0, reads `-:-`: missing data, never a wrong number. Builtins only; always rc 0.
+# It clears FK_P0, FK_P1 and FK_OV on both its exits (# FKSTALE), so a later row whose unit took no probe reads -:-:s, never the previous unit's ids (pooled rows get theirs back from pool_load and # FKINTR just before rl_u).
+# The probe (run_bg and pool_reap) runs in the lane's own, unscrubbed environment: on macOS bash 3.2 an exported function named printf would run in it. Not fixed: whoever sets the lane's environment can already run anything, the lane's unscrubbed git, awk and sed calls already trust it, and the probe's output is digit-checked here.
+fk_rec() {
+  _fk_a=$FK_P0; _fk_c=$FK_P1; _fk_bad=0
+  for _fk_v in "$FK_P0" "$FK_P1"; do
+    case $_fk_v in
+      ''|*[!0-9]*|?????????????*) _fk_bad=1 ;;   # FKDIG
+    esac
+  done
+  [ "$_fk_bad" -eq 1 ] || [ "$FK_P1" -gt "$FK_P0" ] || _fk_bad=1   # FKWRAP
+  if [ "$_fk_bad" -eq 1 ]; then _fk_a=-; _fk_c=-; fi
+  _fk_f=s; [ "$FK_OV" != 1 ] || _fk_f=o   # FKOV
+  _fk_e=$1:$2:$_fk_a:$_fk_c:$_fk_f
+  FK_P0=; FK_P1=; FK_OV=0   # FKSTALE
+  if [ $(( ${#FK_U} + ${#_fk_e} + 1 )) -gt "$FK_UMAX" ]; then FK_TRUNC=$((FK_TRUNC + 1)); return 0; fi   # FKCAP
+  FK_U=${FK_U:+$FK_U,}$_fk_e
+  return 0
+}
 # rl_u <bucket> <name> <verdict> [run] — one unit, called wherever a verdict row is printed. With `run` its secs and sampled RSS are the unit just run's (RUN_S, RUN_RSS), else 0 and `-`.
 # The units pile up in a shell VARIABLE (never a $WORK file: an arm can reach $WORK). A unit past the 16 KB cap is counted in trunc=, not written.
 rl_u() {
   [ "$RL_ON" -eq 1 ] || return 0
   _ru_b=$(rl_bucket "$1"); _ru_n=$(rl_name "$1" "$2")
   case $3 in
-    OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE) _ru_v=$3 ;;
+    OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE|CRT|CRR) _ru_v=$3 ;;
     *) _ru_v=- ;;
   esac
   _ru_s=0; _ru_r=-
@@ -1247,6 +1368,7 @@ rl_u() {
   RL_SEEN="$RL_SEEN$_ru_k$NL"
   [ "${_ru_c:-0}" -eq 0 ] || _ru_n="$_ru_n#$((_ru_c + 1))"
   _ru_e=$_ru_b:$_ru_n:$_ru_v:$_ru_s:$_ru_r
+  [ "${4-}" != run ] || fk_rec "$_ru_b" "$_ru_n" || :   # FKRUNG # FKCALL
   if [ $(( ${#RL_U} + ${#_ru_e} + 1 )) -gt "$RL_UMAX" ]; then RL_TRUNC=$((RL_TRUNC + 1)); return 0; fi
   RL_U=${RL_U:+$RL_U,}$_ru_e
   return 0
@@ -1267,9 +1389,11 @@ rl_end() {
   _re_now=$(date +%s)
   _re_t=""; [ "$RL_TRUNC" -eq 0 ] || _re_t=" trunc=$RL_TRUNC"
   _re_jf=$(rl_val num "$POOL_JF")   # RLJF: the J the run actually used (1 unless the pool ran); POOL_J stays what ri_wd reads
-  rl_emit "$(printf 'v1 end run=%s ts=%s verdict=%s rc=%s wall_s=%s lock=%s lock_wait_s=%s ran=%s fails=%s crash=%s u=%s%s jf=%s race=%s' \
+  _re_ft=""; [ "$FK_TRUNC" -eq 0 ] || _re_ft=" fktrunc=$FK_TRUNC"
+  [ "$CRT_N" -eq 0 ] || _re_ft="$_re_ft crt=$(rl_val num "$CRT_N") crr=$(rl_val num "$CRR_N")"   # SWAS-1141: after fk=/fktrunc=, only when a crash re-run fired
+  rl_emit "$(printf 'v1 end run=%s ts=%s verdict=%s rc=%s wall_s=%s lock=%s lock_wait_s=%s ran=%s fails=%s crash=%s u=%s%s jf=%s race=%s fk=%s%s' \
     "$RL_RUN" "$(rl_val num "$_re_now")" "$_re_v" "$(rl_val num "$2")" "$(rl_val num "$((_re_now - RL_T0))")" "$_re_l" "$(rl_val num "$HL_WAIT_S")" \
-    "$(rl_val num "$RAN")" "$(rl_val num "$FAILS")" "$(rl_val num "$CRASH")" "${RL_U:--}" "$_re_t" "$_re_jf" "$(rl_val num "$RACE_N")")"
+    "$(rl_val num "$RAN")" "$(rl_val num "$FAILS")" "$(rl_val num "$CRASH")" "${RL_U:--}" "$_re_t" "$_re_jf" "$(rl_val num "$RACE_N")" "${FK_U:--}" "$_re_ft")"
   return 0
 }
 # rl_rss_tick <pgid> — ONE sample of the arm group's summed RSS (`ps -o rss`, KB); the largest is kept in $WORK/ctl/rss.peak. Called by the watchdog's once-a-second tick; best-effort.
@@ -1313,7 +1437,7 @@ function okf(k, re) { return ((k in f) && f[k] ~ re) }
 function oku(s,  m, j, y) {
   if (s == "-") return 1
   m = split(s, y, ",")
-  for (j = 1; j <= m; j++) if (y[j] !~ "^[a-z-]+:[-A-Za-z0-9._/#@]+:(OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE):[0-9]+:([0-9]+|-)$") return 0
+  for (j = 1; j <= m; j++) if (y[j] !~ "^[a-z-]+:[-A-Za-z0-9._/#@]+:(OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE|CRT|CRR):[0-9]+:([0-9]+|-)$") return 0   # CRTGRAM
   return 1 }
 function okstart(n) {
   return (n == 16 && okf("run", "^[0-9]+-[0-9]+$") && okf("ts", "^[0-9]+$") && okf("head", "^[0-9a-f]+$") && length(f["head"]) == 40 \
@@ -1321,8 +1445,18 @@ function okstart(n) {
     && okf("mode", "^(default|warranted|green-on-clone|exports|slow|non-vacuity|plan)$") && okf("ci", "^(default|other)$") && okf("lane", "^[0-9]+$") \
     && okf("os", "^(darwin|linux|other)$") && okf("j", "^[0-9]+$") && okf("free_mb", "^([0-9]+|-)$") && okf("floor_mb", "^[0-9]+$") \
     && okf("listing", "^([0-9]+|-)$") && okf("brule", "^[a-z,-]+$")) }
+function okfk(s,  m, j, y) {
+  if (s == "-") return 1
+  m = split(s, y, ",")
+  for (j = 1; j <= m; j++) if (y[j] !~ "^[a-z-]+:[-A-Za-z0-9._/#@]+:([0-9]+|-):([0-9]+|-):(o|s)$") return 0   # FKGRAM
+  return 1 }
 function okend(n,  e) {
   e = 13 + (("trunc" in f) ? 1 : 0) + (("race" in f) ? 1 : 0) + (("jf" in f) ? 1 : 0)   # RLOKEND
+  e += (("fk" in f) ? 1 : 0) + (("fktrunc" in f) ? 1 : 0)   # FKREC
+  e += (("crt" in f) ? 1 : 0) + (("crr" in f) ? 1 : 0)
+  if ((("crt" in f) && !okf("crt", "^[0-9]+$")) || (("crr" in f) && !okf("crr", "^[0-9]+$"))) return 0
+  if (("fk" in f) && !okfk(f["fk"])) return 0
+  if (("fktrunc" in f) && !okf("fktrunc", "^[0-9]+$")) return 0   # FKGRAMT
   return (n == e && (!("trunc" in f) || okf("trunc", "^[0-9]+$")) && (!("race" in f) || okf("race", "^[0-9]+$")) && (!("jf" in f) || okf("jf", "^[0-9]+$")) && okf("run", "^[0-9]+-[0-9]+$") && okf("ts", "^[0-9]+$") \
     && okf("verdict", "^(OK|FAIL|UNVERIFIED|PLAN|INTERRUPTED)$") && okf("rc", "^([0-9]+|-)$") && okf("wall_s", "^([0-9]+|-)$") \
     && okf("lock", "^(held|failed|none)$") && okf("lock_wait_s", "^([0-9]+|-)$") && okf("ran", "^[0-9]+$") && okf("fails", "^[0-9]+$") \
@@ -1349,9 +1483,15 @@ function grp(label, kind,  r, g, n, G, tmp, any) {
   if (f["lock"] == "failed") lf++
   if (("jf" in f) && f["jf"] + 0 >= 2) pj++
   if ("race" in f) rcn += f["race"] + 0
+  if ("crash" in f) cs += f["crash"] + 0
+  if ("crt" in f) ct += f["crt"] + 0
+  if ("crr" in f) cr += f["crr"] + 0
+  lk = ""
   nu = split(f["u"], U, ",")
   for (i = 1; i <= nu; i++) {
     if (split(U[i], x, ":") != 5) continue
+    nm0 = x[2]; sub("#[0-9]+$", "", nm0)
+    if (x[3] == "CRT") { fc++; lk = x[1] ":" nm0 } else { if (x[3] == "CRASH" && (x[1] ":" nm0) != lk) fc++; lk = "" }
     nm = x[2]; sub("#[0-9]+$", "", nm); k = x[1] ":" nm
     if (x[5] ~ /^[0-9]+$/ && (!(k in RM) || x[5] + 0 > RM[k])) RM[k] = x[5] + 0
     if (x[1] == "core-selftest" && x[4] ~ /^[0-9]+$/) { UQ[nm]++; US[nm, UQ[nm]] = x[4] + 0 }   # LRUNITC
@@ -1364,6 +1504,7 @@ END {
   if (vs == "") print "# verdicts: unavailable: no run has ended"; else printf "# verdicts:%s\n", vs
   grp("mode", 1); grp("battery rule", 2)
   printf "# pool runs [M]: jf >= 2 in %d of %d ended run(s); RACE units %d (a unit that failed in parallel and passed serially)\n", pj + 0, ends + 0, rcn + 0
+  if (ends == 0) print "# crash re-runs: unavailable: no run has ended"; else printf "# crash re-runs [M]: crash=%d crt=%d crr=%d over %d ended run(s); first-run crashes %d (a unit whose first run crashed, re-run or not)\n", cs + 0, ct + 0, cr + 0, ends + 0, fc + 0
   if (lwn == 0) print "# lock wait: unavailable: no run took the heavy-arm lock"
   else printf "# lock wait: %d s in total over %d run(s) that took the lock; the lock failed in %d run(s) [M]\n", lw, lwn, lf + 0
   mx = 0; mk = ""; nk = 0
@@ -1719,7 +1860,10 @@ inv_finish() {
 run_bg() {
   scrubbed_run "$@" & SR_PID=$!
   _rb=0; wait "$SR_PID" || _rb=$?
+  FK_P0=$SR_PID; FK_OV=0   # FKCALL
   SR_PID=""
+  # shellcheck disable=SC2016  # the single-quoted $$ is for the probe's own shell to expand
+  { FK_P1=$(exec /bin/sh -c 'printf %s "$$"') || FK_P1=; } 2>/dev/null   # FKP1 # FKCALL
   return "$_rb"
 }
 # scrubbed_run <ceiling> <argv…> — the scrubbed subshell run_inv executes (the body, factored out so the split-stderr path shares it).
@@ -1790,6 +1934,265 @@ crash_ev_run() {
     1) return 1 ;;
   esac
   return 2
+}
+# ---- SWAS-1141: the crash re-run. A site decides its run with its own code; when the evidence is a crash (S1: ri_decide read RI_KIND=crash, scan failures excluded; S2, core-selftest only: the harness's own two-space face-crash line on a
+# FAIL) and the unit is eligible (crt_eligible), the site runs the SAME argv once more, decides it again and records ONCE (the first run's row is never printed, its CRASH never counted). Only a clean re-run reads OK. The pair writes no cache
+# or time row (CRT_ON, tags CRTNR1..CRTNR6). The first run's block is printed before the re-run, from its own file. Everything here is serial: the pool defers the unit to its tail (crt_pool, crt_tail_*).
+crt_reset() { CRT_ON=0; CRT_CX=""; _crt_rr=0; RI_OKV=OK; return 0; }
+# crt_norm <name> - the script's own name: the group, the directory and .sh stripped (the never-list is matched against it)
+crt_norm() { _cn_x=${1%%@*}; _cn_x=${_cn_x##*/}; printf '%s' "${_cn_x%.sh}"; }
+# crt_eligible <bucket> <name> - 0 when the first run (decided: RI_C, its output file) may be re-run: the bucket is listed, macOS, the kit's own tree, the script is not on the never-list, no SKIP line, the crash scan ran, this name has not been
+# re-run, and fewer than CRT_MAX re-runs have fired. The cap note is printed here. The key is <bucket>:<name>, kept in CRT_SEEN (never RL_SEEN: the bound holds with the run log off).
+crt_eligible() {
+  case " $CRT_BUCKETS " in
+    *" $1 "*) ;;
+    *) return 1 ;;
+  esac
+  [ "$CRT_OS" = Darwin ] || return 1   # CRTOS
+  ! off_kit || return 1   # CRTKIT
+  _crt_nm=$(crt_norm "$2")   # CRTNORM
+  case " $CRT_NEVER " in
+    *" $_crt_nm "*) return 1 ;;
+  esac
+  ! grep -q '^SKIP' "${U_OUT:-$WORK/out}" 2>/dev/null || return 1   # CRTSKIP
+  [ "$RI_C" -ne 2 ] || return 1   # CRTSCANF
+  _crt_key=$1:$2
+  _crt_s=${CRT_SEEN#*"$NL$_crt_key$NL"}; [ "$_crt_s" = "$CRT_SEEN" ] || return 1   # CRTONCE
+  if [ "$CRT_N" -ge "$CRT_MAX" ]; then note "crash re-run limit reached ($CRT_MAX per run): $2 not re-run"; return 1; fi
+  return 0
+}
+crt_s2pat() {   # the two face-crash line patterns, shared by crt_s2 (the test) and crt_s2ev (the evidence)
+  _crt_sp='  '   # CRTS2A
+  _crt_t='(Segmentation fault|Bus error|Illegal instruction|Abort trap|Aborted|Floating point exception|Bad system call|Trace/BPT trap|Trace/breakpoint trap)'
+  _crt_p1="^${_crt_sp}UNVERIFIED \\(.* crashed: (SEGV|BUS|ILL|ABRT|FPE|SYS|TRAP), rc [0-9]+\\)\$"
+  _crt_p2="^${_crt_sp}UNVERIFIED \\(.* crashed: $_crt_t line\\)\$"
+  return 0
+}
+# crt_s2 - sets _crt_s2 to 1 when the output holds the selftest harness's own face-crash line (hf_crashed, selftest-hermetic.sh): a WHOLE line of one of its two forms, with exactly two leading spaces (a target's own echo is indented further).
+# It is evidence for a re-run on a FAIL, never a verdict by itself, and a re-run whose block holds it is never clean. _crt_s2rc is grep's own rc (0 line found, 1 none, 2 the scan could not run): the first run's evidence side reads
+# only 0 as a line (rc 2 reads as no S2 line); the re-run's clean test needs rc 1, so a scan that could not run is never clean (SWAS-600).
+crt_s2() {
+  _crt_s2=0; _crt_s2rc=1
+  crt_s2pat
+  _crt_s2rc=0; LC_ALL=C grep -E -q -e "$_crt_p1" -e "$_crt_p2" "${U_OUT:-$WORK/out}" 2>/dev/null || _crt_s2rc=$?   # CRTS2
+  [ "$_crt_s2rc" -ne 0 ] || _crt_s2=1
+  return 0
+}
+# crt_resv <bucket> <name> - take the re-run: count it, key it, keep the evidence and the first run's seconds (the pool takes it at the reap, the serial sites through crt_go)
+crt_resv() {
+  CRT_N=$((CRT_N + 1))
+  CRT_SEEN="$CRT_SEEN$NL$_crt_key$NL"   # CRTKEY
+  CRT_S0=$RUN_S; CRT_EV=${CRASH_EV:-}
+  if [ "$RI_KIND" != crash ] || [ -z "$CRT_EV" ]; then CRT_EV=$(crt_s2ev); fi
+  return 0
+}
+# crt_s2ev - the matched S2 line of the output, reduced to the lane's closed charset ("face (b) crashed: SEGV, rc 139"): the evidence a target's face-crash line gives when ri_decide named none; "a face-crash line" if nothing can be read
+crt_s2ev() {
+  crt_s2pat
+  _cse=$(LC_ALL=C grep -E -m1 -e "$_crt_p1" -e "$_crt_p2" "${U_OUT:-$WORK/out}" 2>/dev/null | LC_ALL=C sed -n -e 's/^  UNVERIFIED (\(.* crashed: .*\))$/\1/p' | LC_ALL=C tr -cd 'A-Za-z0-9 ():,._/-' | LC_ALL=C cut -c1-80) || _cse=""
+  printf '%s' "${_cse:-a face-crash line}"
+  return 0
+}
+# crt_show <bucket> <name> <first run's output file> - the note, the first run's whole block (before the re-run can overwrite it), and the first run's own u= entry (its secs, RSS and fk window are the last the first run has)
+crt_show() {
+  note "CRASH RE-RUN: $2 crashed ($CRT_EV); its whole output follows, then it runs once more, alone"
+  LC_ALL=C sed 's/^/        | /' "$3" 2>/dev/null || cat "$3" || :   # CRTFIRST
+  rl_u "$1" "$2" CRT run
+  return 0
+}
+crt_go() { crt_resv "$1" "$2" || :; CRT_ON=1; crt_show "$1" "$2" "${U_OUT:-$WORK/out}" || :; return 0; }
+# crt_try <bucket> <name> - 0 when the site read crash evidence (_crt_sg) and the unit is eligible: the re-run is taken and the first run printed; the site then runs the same argv once more
+crt_try() {
+  [ "$_crt_sg" -eq 1 ] || return 1
+  crt_eligible "$1" "$2" || return 1
+  crt_go "$1" "$2" || :
+  return 0
+}
+# crt_end <bucket> <name> - the re-run is decided (RI_KIND) and _crt_cl says whether it is clean: only a clean re-run reads OK (RI_OKV CRR); one that read ok without being clean reads FAIL; the clause, the counters and the verdict lists follow
+crt_end() {
+  if [ "$_crt_cl" -eq 1 ]; then
+    RI_KIND=ok; RI_OKV=CRR; CRR_N=$((CRR_N + 1)); CRR_LIST="${CRR_LIST:+$CRR_LIST, }$2"
+    CRT_CX=" (crash re-run: the first run crashed: $CRT_EV; first run $CRT_S0 s)"; _crt_oc=passed
+  else
+    [ "$RI_KIND" != ok ] || RI_KIND=fail
+    CRT_CX=" (crash re-run: the first run crashed: $CRT_EV)"; _crt_oc=failed
+    case $RI_KIND in
+      crash)
+        CRT_CX=" (crash re-run: crashed again; first: $CRT_EV)"; _crt_oc="crashed again"
+        if [ "$RI_C" -ne 0 ]; then CRT_CX=" (crash re-run: the crash scan could not run; first: $CRT_EV)"; _crt_oc="crash scan could not run"; fi ;;
+      ceil) _crt_oc="killed at its ceiling" ;;
+    esac
+  fi
+  CRT_LIST="${CRT_LIST:+$CRT_LIST, }$2 ($_crt_oc)"
+  _crt_rr=1
+  return 0
+}
+# crt_rec <report_inv args> - ri_record, with the re-run's clause appended to the row's first line (no clause: ri_record as it is); the verdict word goes back to OK.
+# The counter-changing ri_record call is never put behind a redirect that can fail (an arm can reach $WORK/ctl and plant a directory or a link at crt.row): the file is removed, then opened once; when it cannot be opened ri_record runs plain, so the row and the counters
+# land and only the clause is lost (disclosure, not verdict).
+crt_rec() {
+  if [ -z "$CRT_CX" ]; then ri_record "$@"; RI_OKV=OK; return 0; fi
+  _crf=${U_CTL:-$WORK/ctl}/crt.row
+  rm -rf "$_crf" 2>/dev/null || :
+  # the fallback below is untested: a plant that rm -rf cannot remove needs a permission that does not hold under root, so a cell would depend on the host
+  if ! ( : > "$_crf" ) 2>/dev/null; then ri_record "$@"; RI_OKV=OK; return 0; fi
+  ri_record "$@" > "$_crf"
+  LC_ALL=C awk -v c="$CRT_CX" 'NR == 1 { print $0 c; next } { print }' "$_crf" || cat "$_crf" || :
+  RI_OKV=OK
+  return 0
+}
+# crt_rep <report_inv args> - report_inv, or, after a re-run, the record of the decision crt_end settled
+crt_rep() {
+  if [ "$_crt_rr" -eq 1 ]; then crt_rec "$@"; else report_inv "$@"; fi
+  return 0
+}
+# crt_verdict - the UNVERIFIED and FAIL lines name the re-runs (the bare FAIL line stays byte for byte when none fired: the caller only calls this when CRT_N is above 0)
+crt_verdict() {
+  _vr="$CRT_N crash re-run(s): $CRT_LIST"
+  case $_vw in
+    FAIL) _v="PARITY-CORE: FAIL ($_vr)" ;;
+    *) _v="${_v%)}; $_vr)" ;;
+  esac
+  return 0
+}
+# st_call <ceiling> <group> <path> - one hermetic call of a target (the same two argvs st_one and pool_tail_one run), for the re-run
+st_call() {
+  RUN_HB=$BASE
+  if [ -n "$2" ]; then run_inv "$1" sh conformance/selftest-hermetic.sh --group "$2" "$3"; else run_inv "$1" sh conformance/selftest-hermetic.sh "$3"; fi
+  RUN_HB=""
+  return 0
+}
+# crt_st_chk - st_one's hook after the first run: decide it (st_decide, no output); a run that is neither a ceiling kill nor `neither run nor named` and holds crash evidence is re-run when eligible, decided again and settled (_crt_rr)
+crt_st_chk() {
+  st_decide "$_st_p" "$_st_cl" "$_st_p"
+  [ "$ST_KIND" = run ] || return 0
+  crt_s2 || :
+  _crt_sg=0; if [ "$RI_KIND" = crash ] || { [ "$RI_KIND" = fail ] && [ "$_crt_s2" -eq 1 ]; }; then _crt_sg=1; fi   # CRTSIG2
+  crt_try core-selftest "$_st_dn" || return 0
+  st_call "$_st_cl" "$_st_g" "$_st_p"
+  st_decide "$_st_p" "$_st_cl" "$_st_p"
+  crt_s2 || :
+  _crt_cl=0; if [ "$ST_KIND" = run ] && [ "$RI_KIND" = ok ]; then _crt_cl=1; fi   # CRTCLEAN2
+  [ "$_crt_s2rc" -eq 1 ] || _crt_cl=0   # CRTS2B
+  crt_stk || :
+  crt_end core-selftest "$_st_dn" || :
+  return 0
+}
+# crt_stk - a target's re-run is decided: a runaway-ceiling kill reads as a ceiling (its outcome word), anything else that is not a run reads FAIL
+crt_stk() {
+  case $ST_KIND in
+    run) ;;
+    ceil) RI_KIND=ceil ;;
+    *) RI_KIND=fail ;;
+  esac
+  return 0
+}
+# crt_st_fin - after a target's re-run (or its pooled tail run): 0 when it read `neither run nor named`, settled here as a FAIL row with the clause (a neither run is never clean); 1 to carry on through the target's own lines
+# This row is the third copy of the first run's neither row (st_one's inline one and st_apply's); change all three together.
+crt_st_fin() {
+  [ "$ST_KIND" = neither ] || return 1
+  st_bump K; RAN=$((RAN+1)); FAILS=$((FAILS+1)); printf '  FAIL  %-18s %s%s\n' core-selftest "$_st_dn: neither run nor named" "$CRT_CX"; rl_u core-selftest "$_st_dn" FAIL run
+  return 0
+}
+# crt_rd - tr_exec's hook after a reader's first run ("$@" is its argv after the script): an eligible crash is re-run once, its ceiling cut to the cap left; its wall is charged to the cap and not to the fill budget; never CI-bound
+crt_rd() {
+  crt_reset || :
+  case $_rcv in
+    124|137|143) return 0 ;;
+  esac
+  ri_decide touched-readers "$_lab" 0 "$_cl"
+  _crt_sg=0; [ "$RI_KIND" != crash ] || _crt_sg=1   # CRTSIG3
+  [ "$_crt_sg" -eq 1 ] || return 0
+  crt_eligible touched-readers "$_b" || return 0
+  if [ "$_caprem" -le 0 ]; then note "no readers cap left for a crash re-run: $_b not re-run"; return 0; fi
+  [ "$_caprem" -ge "$_cl" ] || _cl=$_caprem   # CRTTRCAP
+  crt_go touched-readers "$_b" || :
+  run_inv "$_cl" sh "conformance/$_b.sh" "$@"
+  _rcv=$RUN_RC; [ ! -e "${U_CTL:-$WORK/ctl}/wd.fired" ] || _rcv=143
+  _caprem=$((_caprem - RUN_S)); if [ "$_caprem" -lt 0 ]; then _caprem=0; fi   # CRTTRFILL
+  TR_USED=$((TR_USED + RUN_S))
+  _tr_c=0; crash_ev_run || _tr_c=$?   # CRTTRCE
+  ri_decide touched-readers "$_lab" 0 "$_cl"
+  _crt_cl=0; if [ "$_rcv" -eq 0 ] && [ "$_tr_c" -eq 1 ]; then _crt_cl=1; fi   # CRTCLEAN3
+  if crt_rd_ceil; then RI_KIND=ceil; fi
+  crt_end touched-readers "$_b" || :
+  return 0
+}
+# crt_rd_ceil - 0 when the reader's re-run was killed at its whole ceiling (it reads UNVERIFIED crashed, never CI-bound)
+crt_rd_ceil() {
+  case $_rcv in
+    124|137|143) [ "$RUN_S" -ge "$_cl" ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+# crt_rd_row - the first run's crash row for a reader whose re-run was killed at its ceiling: UNVERIFIED crashed, with the kill named; it seeds no time and leaves no floor
+crt_rd_row() {
+  RI_KIND=crash; RI_C=0; CRASH_EV=$CRT_EV; CRASH_BYLINE=0; RI_RX=""; RI_NM=${_lab% }
+  CRT_CX=" (crash re-run: killed at its ceiling)"
+  crt_rec touched-readers "$_lab" 0 "$_cl"
+  return 0
+}
+# crt_tw <script> <args...> - run_twins' hook after a twin's first run: an eligible crash is run once more with the same substituted argv (RUN_SPLIT again for the two split rows); a clean re-run still goes through twin_na
+crt_tw() {
+  crt_reset || :
+  _crt_tw=$1; shift
+  ri_decide twin "$_tb $(fld 4 "$_row")" "${_tx:-0}" "$CEIL"
+  _crt_sg=0; [ "$RI_KIND" != crash ] || _crt_sg=1   # CRTSIG4
+  # the credential-free conf is checked again before a re-run (the first run, or a descendant of an earlier unit, may have made it since the check before the first run): on a hit there is no re-run, the first run's crash row stands and the UNV refusal is added
+  if [ "$_crt_sg" -eq 1 ]; then tw_conf_check rerun "$_tb" "$@" || :; [ "$_tcr" -eq 0 ] || return 0; fi   # CRTTWCONF
+  crt_try twin "$_tb" || return 0
+  case $_tb in
+    loop-state|backlog-presence) RUN_SPLIT=1 ;;
+  esac
+  run_inv "$CEIL" sh "conformance/$_crt_tw" "$@"; RUN_SPLIT=0
+  _tw_c=0; crash_ev_run || _tw_c=$?
+  ri_decide twin "$_tb $(fld 4 "$_row")" "${_tx:-0}" "$CEIL"
+  _crt_cl=0; if [ "$_tw_c" -eq 1 ] && { [ "$RI_KIND" = ok ] || twin_na "$_tb" "$RUN_RC"; }; then _crt_cl=1; fi   # CRTCLEAN4
+  crt_end twin "$_tb" || :
+  return 0
+}
+# crt_pool - pool_decide's crash arm (the unit's decision is made, pv fields are its own): an eligible crash, or a target's face-crash line on a FAIL, is DEFERRED to the serial tail with its evidence (pv crt); the tail is its one re-run.
+# The re-run is counted (CRT_N, and the once-per-name key) HERE, at the reap, not when the tail runs it: an interrupted pool counts a reserved re-run that never ran (crt= can then exceed the re-runs that fired; disclosed, a count of reservations).
+crt_pool() {
+  pv_set "$_pd_n" crt ""
+  _crt_bk=core-live; _crt_pn=$_pd_t; _crt_s2=0
+  if [ "$_pd_k" = st ]; then
+    [ "$ST_KIND" = run ] || return 0
+    _crt_bk=core-selftest; _crt_pn=$_pd_t${_pd_g:+@$_pd_g}; crt_s2 || :
+  fi
+  _crt_sg=0; if [ "$RI_KIND" = crash ] || { [ "$RI_KIND" = fail ] && [ "$_crt_s2" -eq 1 ]; }; then _crt_sg=1; fi
+  [ "$_crt_sg" -eq 1 ] || return 0
+  crt_eligible "$_crt_bk" "$_crt_pn" || return 0
+  crt_resv "$_crt_bk" "$_crt_pn" || :
+  pv_set "$_pd_n" crt "$CRT_EV"; _pd_s=defer
+  return 0
+}
+# crt_tail_id - the bucket and name of the tail unit in hand (_pt_bk, _pt_nm)
+crt_tail_id() {
+  _pt_bk=core-live; _pt_nm=$_pt_t
+  if [ "$_pt_k" = st ]; then _pt_bk=core-selftest; _ctg=$(fld 15 "$_pt_l"); _pt_nm=$_pt_t${_ctg:+@$_ctg}; fi
+  return 0
+}
+# crt_tail_first <n> - a crash-deferred unit's tail: restore the first run's values, print what the pool held back (its kill notes and UNV text), then the re-run's note, the first block and the first run's own u= entry
+crt_tail_first() {
+  pool_load "$1"
+  _ctf=$(pv_get "$1" fin); [ -z "$_ctf" ] || printf '%s\n' "$_ctf"
+  _ctf=$(pv_get "$1" unvn); [ -z "$_ctf" ] || unv "$_ctf"
+  CRT_ON=1; CRT_EV=$_pt_crt; CRT_S0=$RUN_S
+  crt_show "$_pt_bk" "$_pt_nm" "$WORK/u$1/out" || :
+  return 0
+}
+# crt_tail_end <pass 0|1> - a crash-deferred unit's tail run is its one re-run: clean is the serial site's conjunction (a target: no face-crash line either)
+crt_tail_end() {
+  _crt_cl=$1
+  if [ "$_pt_k" = st ]; then
+    crt_s2 || :
+    [ "$_crt_s2rc" -eq 1 ] || _crt_cl=0
+    crt_stk || :
+  fi
+  crt_end "$_pt_bk" "$_pt_nm" || :
+  return 0
 }
 # report_inv <bucket> <label> <expect-rc> <ceiling> — one line per invocation; a failing invocation's
 # output is printed IN FULL (never tail'd), indented so it can never be mistaken for a report line.
@@ -1870,8 +2273,17 @@ exec_check() {
   # shellcheck disable=SC2086  # deliberate: the closed-charset argv becomes ARGV, never eval'd.
   set -- $_as
   IFS=$_oi; set +f
+  crt_reset || :
   run_inv "$_cl" sh "conformance/$_b.sh" "$@"
-  report_inv "$_bk" "$_b $_as" "$_x" "$_cl"
+  ri_decide "$_bk" "$_b $_as" "$_x" "$_cl"
+  _crt_sg=0; [ "$RI_KIND" != crash ] || _crt_sg=1   # CRTSIG1
+  if crt_try "$_bk" "$_b"; then
+    run_inv "$_cl" sh "conformance/$_b.sh" "$@"
+    ri_decide "$_bk" "$_b $_as" "$_x" "$_cl"
+    _crt_cl=0; [ "$RI_KIND" != ok ] || _crt_cl=1   # CRTCLEAN1
+    crt_end "$_bk" "$_b" || :
+  fi
+  crt_rec "$_bk" "$_b $_as" "$_x" "$_cl"
 }
 
 # touched_roster — the ONE roster rule within the lane (SWAS-811): selftest-hermetic's own (conformance/*.sh scripts/*.sh hooks/pre-push whose comment-stripped text
@@ -2073,6 +2485,7 @@ st_gfin() {
 st_one() {
   _st_ms=$(fld 1 "$1"); _st_s=$(fld 2 "$1"); _st_p=$(fld 3 "$1"); _st_bl=$(fld 4 "$1"); _st_kc=$(fld 5 "$1"); _st_g=$(fld 6 "$1"); _st_dn=$_st_p${_st_g:+@$_st_g}
   _st_b12=$(printf '%s' "$_st_bl" | cut -c1-12)
+  crt_reset || :
   if [ "$_st_kc" -eq 1 ] && [ "$_st_s" -ge $((ST_CEIL + 1)) ]; then   # STHUNG
     RAN=$((RAN+1)); st_bump NM; ST_H=$((ST_H+1))
     printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at >=$_st_s s at $_st_b12 on these bytes [measured floor]; to get out: edit the target, or delete its @selftest-k row in times.tsv, or defer it by a reviewed PR (PREPUSH_NO_CACHE=1 runs it for this run only)"
@@ -2095,28 +2508,32 @@ st_one() {
   if [ -n "$_st_g" ]; then RUN_HB=$BASE; run_inv "$_st_cl" sh conformance/selftest-hermetic.sh --group "$_st_g" "$_st_p"; RUN_HB=""
   else RUN_HB=$BASE; run_inv "$_st_cl" sh conformance/selftest-hermetic.sh "$_st_p"; RUN_HB=""; fi
   ST_EX=0
+  crt_st_chk || :   # SWAS-1141: an eligible crash is re-run here once (the lines below then read the re-run); a `neither run nor named` re-run is settled by crt_st_fin
+  if [ "$_crt_rr" -eq 1 ] && crt_st_fin; then return 0; fi
   # The kill is read from the WATCHDOG's own evidence (run_timed leaves $WORK/ctl/wd.fired when the ceiling fired), not from an exit status: the hermetic harness traps TERM
   # and INT and exits 130 itself, so an rc test (124, 137, 143) misses the very run this exists for. The marker is reachable from a target (`$TMPDIR/../ctl`), so it is not
   # trusted alone: the run must also have lasted the whole ceiling, which the watchdog guarantees and which makes forging the marker pointless (a forger spends the ceiling).
-  # twin: st_decide's PSCEIL line is the pool's copy of this decision (and PSNAMED of STNAMED below); change both together
+  # twin: st_decide's PSCEIL line is the pool's copy of this decision (and PSNAMED of STNAMED below); change both together, and crt_st_fin, the third copy of the neither row
   if [ "$RUN_RC" -ne 0 ] && [ -e "${U_CTL:-$WORK/ctl}/wd.fired" ] && [ "$RUN_S" -ge "$_st_cl" ]; then   # STCEIL
     _st_n=$((_st_cl + 1)); [ "$_st_ms" -eq 0 ] || [ "$_st_s" -le "$_st_n" ] || _st_n=$_st_s
+    [ "$CRT_ON" -eq 0 ] || _st_bl=""   # CRTNR4S
     [ -z "$_st_bl" ] || tr_record @selftest-k "$(st_tk "$_st_bl" "$_st_g")" "$_st_n"   # STREC
     RAN=$((RAN+1)); st_bump NM; ST_H=$((ST_H+1))
-    printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${ST_CEIL} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}"
+    printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${ST_CEIL} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}$CRT_CX"
     unv "core-selftest $_st_dn: killed at the ${ST_CEIL} s runaway ceiling"   # STUNV
     rl_u core-selftest "$_st_dn" UNV run   # RLUNV
     return 0
   fi
   if [ "$RUN_RC" -eq 0 ] && ! st_named "$_st_p" "$_st_g"; then   # STNAMED
-    st_bump K; RAN=$((RAN+1)); FAILS=$((FAILS+1)); printf '  FAIL  %-18s %s\n' core-selftest "$_st_dn: neither run nor named"; rl_u core-selftest "$_st_dn" FAIL; return 0
+    st_bump K; RAN=$((RAN+1)); FAILS=$((FAILS+1)); printf '  FAIL  %-18s %s\n' core-selftest "$_st_dn: neither run nor named"; rl_u core-selftest "$_st_dn" FAIL run; return 0   # FKRUNA
   fi
   if [ "$ST_EX" -eq 0 ]; then st_bump K; else st_bump NM; fi
   _st_f0=$FAILS; _st_c0=$CRASH; _st_lab="$_st_dn (both faces)"
   [ "$ST_EX" -eq 0 ] || _st_lab="$_st_dn (excluded with a reason: not run)"
-  report_inv core-selftest "$_st_lab" 0 "$_st_cl"
+  crt_rep core-selftest "$_st_lab" 0 "$_st_cl"
   { [ "$RUN_RC" -eq 0 ] && [ "$FAILS" -eq "$_st_f0" ] && [ "$CRASH" -eq "$_st_c0" ]; } || return 0
   if [ "$ST_EX" -eq 0 ]; then st_gnote o; else st_gnote x; fi
+  [ "$CRT_ON" -eq 0 ] || _st_bl=""   # CRTNR3S
   _st_ss=$(st_secs "${U_OUT:-$WORK/out}"); { [ -z "$_st_ss" ] || [ -z "$_st_bl" ]; } || tr_record @selftest "$(st_tk "$_st_bl" "$_st_g")" "$_st_ss"
   note "core-selftest: $_st_dn took $RUN_S s [measured, this run]"
   return 0
@@ -2155,7 +2572,7 @@ selftest_arm() {
 pv_set() { eval "PV_$2_$1=\$3"; }
 pv_get() { eval "printf '%s' \"\${PV_$2_$1-}\""; }
 # the globals a unit's decision sets, saved at its reap and restored at its record: short name and global
-POOL_VARS='rc:RUN_RC s:RUN_S rss:RUN_RSS ctx:ARM_CEIL_TXT rik:RI_KIND ric:RI_C rinm:RI_NM rirx:RI_RX ricx:RI_CX cev:CRASH_EV cby:CRASH_BYLINE ctxt:CRASH_TXT stk:ST_KIND stex:ST_EX stss:ST_SS stlab:_st_lab'
+POOL_VARS='rc:RUN_RC s:RUN_S rss:RUN_RSS ctx:ARM_CEIL_TXT rik:RI_KIND ric:RI_C rinm:RI_NM rirx:RI_RX ricx:RI_CX cev:CRASH_EV cby:CRASH_BYLINE ctxt:CRASH_TXT stk:ST_KIND stex:ST_EX stss:ST_SS stlab:_st_lab fp0:FK_P0 fp1:FK_P1 fov:FK_OV'   # FKPVARS
 pool_save() { for _pv in $POOL_VARS; do eval "pv_set \"\$1\" \"\${_pv%%:*}\" \"\${${_pv#*:}-}\""; done; }   # `-`: a global the unit's decision never set (a cl unit has no _st_lab, CRASH_EV may be unset) saves as empty, never a set -u death
 pool_load() { for _pv in $POOL_VARS; do eval "${_pv#*:}=\$(pv_get \"\$1\" \"\${_pv%%:*}\")"; done; }
 pool_t1() { date +%s; }   # PLT1
@@ -2240,7 +2657,7 @@ pool_serial() {
   done 3< "$WORK/cl.q"
 }
 pool_go() {
-  POOL_ON=1
+  POOL_ON=1; crt_reset || :
   pool_hung_rows
   pool_loop
   pool_tail   # PLTAIL
@@ -2333,6 +2750,8 @@ pool_reap() {   # <n> — take the worker's rc, read what it left into parent va
   case $_pr_pid in ''|*[!0-9]*) return 0 ;; esac
   [ "$(pv_get "$_pr_n" late)" = 1 ] || pv_set "$_pr_n" t1 "$(pool_t1)"
   wait "$_pr_pid" || _pr_rc=$?
+  # shellcheck disable=SC2016  # the single-quoted $$ is for the probe's own shell to expand
+  FK_P0=$_pr_pid; FK_OV=1; { FK_P1=$(exec /bin/sh -c 'printf %s "$$"') || FK_P1=; } 2>/dev/null   # FKP1P # FKCALL
   [ "$(pv_get "$_pr_n" late)" != 1 ] || pv_set "$_pr_n" t1 "$(pool_t1)"
   pool_decide "$_pr_n" "$_pr_rc"
   : > "$WORK/ctl/u$_pr_n/reaped"
@@ -2366,6 +2785,7 @@ pool_decide() {
     esac
     pv_set "$_pd_n" cskip 0; ! grep -q '^SKIP' "$U_OUT" 2>/dev/null || pv_set "$_pd_n" cskip 1
   fi
+  crt_pool || :   # CRTPOOL
   # times at J >= 2: a clean run only orders the next queue (@pool); a kill the half test does not re-run leaves @pool-k. No @selftest-k and no @selftest row from the pool (P-6).
   if [ "$_pd_s" = rec ]; then
     if [ "$ST_KIND" = ceil ] || [ "$RI_KIND" = ceil ]; then pool_pk_write "$_pd_n"; fi
@@ -2381,7 +2801,7 @@ pool_decide() {
 # st_decide <path> <ceiling> <label> — the DECISION half of a target's tail (st_one's, for the pool and PL14b): no output, no counter, no record. Sets ST_KIND (ceil | neither | run), ST_EX, ST_SS and, for run, ri_decide's answer.
 st_decide() {
   ST_KIND=""; ST_EX=0; ST_SS=""; _st_cl=$2
-  # twin: st_one's STCEIL and STNAMED lines are the serial copy of these two decisions; change both together
+  # twin: st_one's STCEIL and STNAMED lines are the serial copy of these two decisions; change both together, and crt_st_fin, the third copy of the neither row
   if [ "$RUN_RC" -ne 0 ] && [ -e "${U_CTL:-$WORK/ctl}/wd.fired" ] && [ "$POOL_LATE" -eq 0 ] && [ "$RUN_S" -ge "$_st_cl" ]; then ST_KIND=ceil; return 0; fi   # PSCEIL
   if [ "$RUN_RC" -eq 0 ] && ! st_named "$1" "${_st_g-}"; then ST_KIND=neither; return 0; fi   # PSNAMED
   ST_KIND=run; _st_lab="$1${_st_g:+@$_st_g} (both faces)"
@@ -2404,25 +2824,25 @@ st_apply() {
   case $ST_KIND in
     ceil)
       _st_n=$((_st_cl + 1)); [ "$_st_ms" -eq 0 ] || [ "$_st_s" -le "$_st_n" ] || _st_n=$_st_s
-      [ -z "$_st_bl" ] || [ "$POOL_IN" -eq 1 ] || tr_record @selftest-k "$(st_tk "$_st_bl" "$_st_g")" "$_st_n"   # PSREC
+      [ -z "$_st_bl" ] || [ "$POOL_IN" -eq 1 ] || [ "$CRT_ON" -eq 1 ] || tr_record @selftest-k "$(st_tk "$_st_bl" "$_st_g")" "$_st_n"   # CRTNR4 # PSREC
       RAN=$((RAN+1)); st_bump NM; ST_H=$((ST_H+1))
-      printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${ST_CEIL} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}"
+      printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${ST_CEIL} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}$CRT_CX"
       unv "core-selftest $_st_dn: killed at the ${ST_CEIL} s runaway ceiling"   # PSUNV
       rl_u core-selftest "$_st_dn" UNV run   # PSRLUNV
       return 0 ;;
     neither)
-      st_bump K; RAN=$((RAN+1)); FAILS=$((FAILS+1)); printf '  FAIL  %-18s %s\n' core-selftest "$_st_dn: neither run nor named"; rl_u core-selftest "$_st_dn" FAIL; return 0 ;;
+      st_bump K; RAN=$((RAN+1)); FAILS=$((FAILS+1)); printf '  FAIL  %-18s %s\n' core-selftest "$_st_dn: neither run nor named"; rl_u core-selftest "$_st_dn" FAIL run; return 0 ;;   # FKRUNB
   esac
   if [ "$ST_EX" -eq 0 ]; then st_bump K; else st_bump NM; fi
-  ri_record core-selftest "$_st_lab" 0 "$_st_cl"
+  crt_rec core-selftest "$_st_lab" 0 "$_st_cl"
   [ "$RI_KIND" = ok ] || return 0
   if [ "$ST_EX" -eq 0 ]; then st_gnote o; else st_gnote x; fi
-  [ -z "$ST_SS" ] || [ -z "$_st_bl" ] || [ "$POOL_IN" -eq 1 ] || tr_record @selftest "$(st_tk "$_st_bl" "$_st_g")" "$ST_SS"
+  [ -z "$ST_SS" ] || [ -z "$_st_bl" ] || [ "$POOL_IN" -eq 1 ] || [ "$CRT_ON" -eq 1 ] || tr_record @selftest "$(st_tk "$_st_bl" "$_st_g")" "$ST_SS"   # CRTNR3
   note "core-selftest: $_st_dn took $RUN_S s [measured, this run]"
   return 0
 }
 pool_cl_cache() {   # <basename> <argv> <skip-like 0|1> — exec_cached's tail: a PASS (not a tool-absent SKIP) is recorded in the --warranted cache
-  [ "$CACHE_OK" -eq 1 ] && [ "$RI_KIND" = ok ] && [ "$3" != 1 ] || return 0
+  [ "$CACHE_OK" -eq 1 ] && [ "$RI_KIND" = ok ] && [ "$3" != 1 ] && [ "$CRT_ON" -eq 0 ] || return 0   # CRTNR2
   cache_record core-live "core-live $1 $2"
   return 0
 }
@@ -2457,6 +2877,8 @@ pool_tail() {   # after the pool drains: each deferred or held unit runs ONCE at
 pool_tail_one() {
   _pt_n=$1; _pt_l=$(pq_line "$_pt_n"); _pt_was=$(pv_get "$_pt_n" state)
   _pt_k=$(fld 5 "$_pt_l"); _pt_t=$(fld 6 "$_pt_l"); _pt_a=$(fld 8 "$_pt_l"); _pt_lab=$(fld 4 "$_pt_l")
+  crt_reset || :; crt_tail_id || :; _pt_crt=$(pv_get "$_pt_n" crt)   # SWAS-1141: a crash-deferred unit's tail run IS its one re-run
+  [ -z "$_pt_crt" ] || crt_tail_first "$_pt_n" || :
   pool_dirs "t$_pt_n"
   U_CTL=$WORK/ctl/t$_pt_n; U_OUT=$WORK/t$_pt_n/out; U_CRASH=$U_CTL/crash.hit; UNIT_DIR=$WORK/t$_pt_n
   POOL_IN=0; POOL_LATE=0; ST_KIND=""; ST_EX=0; ST_SS=""; RI_KIND=""
@@ -2475,18 +2897,20 @@ pool_tail_one() {
     ST_KIND=run; ri_decide core-live "$_pt_lab" 0 "$CEIL"
   fi
   _pt_pass=0; [ "$ST_KIND" = run ] && [ "$RI_KIND" = ok ] && _pt_pass=1   # PLRACE
-  if [ "$_pt_was" = defer ] && [ "$_pt_pass" -eq 1 ]; then
+  if [ "$_pt_was" = defer ] && [ "$_pt_pass" -eq 1 ] && [ -z "$_pt_crt" ]; then   # CRTRACE
     RI_OKV=RACE; RACE_N=$((RACE_N+1)); note "RACE: ${_pt_lab% } failed in parallel, passed serially"
   fi
+  [ -z "$_pt_crt" ] || crt_tail_end "$_pt_pass" || :
   _pt_kill=0; [ "$ST_KIND" = ceil ] && _pt_kill=1; [ "$ST_KIND" = run ] && [ "$RI_KIND" = ceil ] && _pt_kill=1
   if [ "$_pt_k" = st ]; then
-    pool_st_prior; st_apply
+    pool_st_prior
+    if [ -n "$_pt_crt" ] && crt_st_fin; then :; else st_apply; fi
   else
     _pt_sk=0; ! grep -q '^SKIP' "$U_OUT" 2>/dev/null || _pt_sk=1
-    ri_record core-live "$_pt_lab" 0 "$CEIL"; pool_cl_cache "$_pt_t" "$_pt_a" "$_pt_sk"
+    crt_rec core-live "$_pt_lab" 0 "$CEIL"; pool_cl_cache "$_pt_t" "$_pt_a" "$_pt_sk"
   fi
   RI_OKV=OK
-  [ "$_pt_kill" -eq 0 ] || pool_pk_write "$_pt_n"   # a unit killed by the serial run too is held for the tail next time
+  [ "$_pt_kill" -eq 0 ] || [ "$CRT_ON" -eq 1 ] || pool_pk_write "$_pt_n"   # a unit killed by the serial run too is held for the tail next time # CRTNR5
   _pt_key=$(pool_key "$_pt_n"); pv_set "$_pt_n" pr 1   # PLTAILREC
   U_CTL=""; U_OUT=""; U_CRASH=""; UNIT_DIR=""
 }
@@ -2505,7 +2929,7 @@ pool_interrupt_u() {   # called by cleanup before rl_end INTERRUPTED: a unit fin
     _pi_n=$((_pi_n+1))
     case $(pv_get "$_pi_n" state) in rec|defer) ;; *) continue ;; esac
     [ "$(pv_get "$_pi_n" pr)" != 1 ] || continue
-    _pi_l=$(pq_line "$_pi_n"); RUN_S=$(pv_get "$_pi_n" s); RUN_RSS=$(pv_get "$_pi_n" rss); RUN_S=${RUN_S:-0}; RUN_RSS=${RUN_RSS:--}
+    _pi_l=$(pq_line "$_pi_n"); RUN_S=$(pv_get "$_pi_n" s); RUN_RSS=$(pv_get "$_pi_n" rss); RUN_S=${RUN_S:-0}; RUN_RSS=${RUN_RSS:--}; FK_P0=$(pv_get "$_pi_n" fp0); FK_P1=$(pv_get "$_pi_n" fp1); FK_OV=$(pv_get "$_pi_n" fov);   # FKINTR
     if [ "$(fld 5 "$_pi_l")" = st ]; then rl_u core-selftest "$(pool_key "$_pi_n")" UNV run; else rl_u core-live "$(fld 6 "$_pi_l")" UNV run; fi
   done
 }
@@ -2637,7 +3061,7 @@ run_parselint_scoped() {
   [ -s "$WORK/parselint.list" ] || { note "skipped: SAST-parse lint — the listing names no $_pl file"; return 0; }
   run_inv "$SELFCEIL" sh conformance/shell-parse-lint.sh --list "$WORK/parselint.list"
   report_inv core-parselint "shell-parse-lint (touched sast-parse files)" 0 "$SELFCEIL"
-  [ "$RUN_RC" -eq 0 ] || note "core-parselint: put esac (and each arm) on its own line; CI's semgrep SAST-parse step stays the net"
+  [ "$RUN_RC" -eq 0 ] || note "core-parselint: see the finding text for the fix; CI's semgrep SAST-parse step stays the net"
 }
 # run_secretscan_scoped — SWAS-175: the pre-push turn runs the SAME scan CI runs on a pull request, over the
 # committed range <merge-base>..HEAD (`secret-scan-wired.sh --range`; a finding is reported BEFORE the push).
@@ -2802,7 +3226,7 @@ cache_record() {
 exec_cached() {
   _ec_f=$FAILS; _ec_c=$CRASH
   exec_check "$@"
-  [ "$CACHE_OK" -eq 1 ] && [ "$FAILS" -eq "$_ec_f" ] && [ "$CRASH" -eq "$_ec_c" ] || return 0   # CRCACHE
+  [ "$CACHE_OK" -eq 1 ] && [ "$FAILS" -eq "$_ec_f" ] && [ "$CRASH" -eq "$_ec_c" ] && [ "$CRT_ON" -eq 0 ] || return 0   # CRTNR1 # CRCACHE
   if grep -q '^SKIP' "${U_OUT:-$WORK/out}" 2>/dev/null; then return 0; fi
   cache_record "$1" "$1 $2 $3"
   return 0
@@ -2926,6 +3350,23 @@ twin_na() {
   _tn_all=$(LC_ALL=C sed "$_tp" "$_tf" | LC_ALL=C grep -v '^[[:space:]]*$') || :
   [ -n "$_tn_all" ] && [ -z "$(printf '%s\n' "$_tn_all" | LC_ALL=C grep -v 'NOT ENFORCED' || :)" ]
 }
+# tw_conf_check <mode> <twin> <argv...> - sets _tcr to 1 (and prints the UNV and the REFUSED note) when the twin's credential-free --conf names a file that EXISTS; 0 otherwise. Called before a twin's first run (mode first) and again before its crash re-run (mode rerun; its words say no crash re-run is made, whether or not one was due) (SWAS-1141).
+tw_conf_check() {
+  _tcr=0; _tcm=$1; _tcb=$2; shift 2
+  _tcu="the row is refused and not run"; _tcn="the row stays unrun (UNVERIFIED)"
+  if [ "$_tcm" = rerun ]; then _tcu="no crash re-run is made"; _tcn="no crash re-run is made (UNVERIFIED; the first run's crash row stands)"; fi
+  _cfp=''; _cpv=''
+  for _ca in "$@"; do if [ "$_cpv" = --conf ]; then _cfp=$_ca; fi; _cpv=$_ca; done
+  case $_cfp in
+    credential-free.conf|*/credential-free.conf)
+      if [ -e "$_cfp" ] || [ -L "$_cfp" ]; then
+        unv "twin $_tcb: its credential-free conf $_cfp EXISTS in this tree - $_tcu"
+        note "REFUSED: twin $_tcb names $_cfp as its credential-free conf, and that file exists: a conf that exists is read, and could reach the credential library. Delete $_cfp; $_tcn"
+        _tcr=1
+      fi ;;
+  esac
+  return 0
+}
 # The twin rows: the local argv of a CI shape the grammar refuses. Each one prints its row's REASON,
 # because a twin is a CLAIM about equivalence and the reader must be able to judge it.
 run_twins() {
@@ -2953,24 +3394,18 @@ TWEOF
     # SWAS-278a R2 (and security L1): the tracker-contract twin is credential-free only because its --conf names a file that does NOT exist.
     # If that file exists at run time, in any tree the twin runs in, the row would read it as a conf and could reach the credential library:
     # refuse the row, named, UNVERIFIED, never run.
-    _cfp=''; _cpv=''
-    for _ca in "$@"; do if [ "$_cpv" = --conf ]; then _cfp=$_ca; fi; _cpv=$_ca; done
-    case $_cfp in
-      credential-free.conf|*/credential-free.conf)
-        if [ -e "$_cfp" ] || [ -L "$_cfp" ]; then
-          unv "twin $_tb: its credential-free conf $_cfp EXISTS in this tree - the row is refused and not run"
-          note "REFUSED: twin $_tb names $_cfp as its credential-free conf, and that file exists: a conf that exists is read, and could reach the credential library. Delete $_cfp; the row stays unrun (UNVERIFIED)"
-          continue
-        fi ;;
-    esac
+    tw_conf_check first "$_tb" "$@" || :
+    [ "$_tcr" -eq 0 ] || continue
     case $_tb in loop-state|backlog-presence) RUN_SPLIT=1 ;; esac
     run_inv "$CEIL" sh "conformance/$_script" "$@"; RUN_SPLIT=0
     # SWAS-600: a crash is never read as the NOT ENFORCED N/A
     _tw_c=0; crash_ev_run || _tw_c=$?   # CRTWIN
+    crt_tw "$_script" "$@" || :   # CRTTWIN
     if [ "$_tw_c" -eq 1 ] && twin_na "$_tb" "$RUN_RC"; then
-      RAN=$((RAN+1)); TN=$((TN+1)); rl_u twin "$_tb" NA; basename_ok "$TWIN_BE" || TWIN_BE='(unsafe-name)'
-      printf "  N/A   %s  NOT ENFORCED only (backend '%s') — CI binds the row leg through tracker-board-gates where that context is required on the base; not verifiable locally\n" "$_tb" "$TWIN_BE"
-    else report_inv twin "$_tb $(fld 4 "$_row")" "${_tx:-0}" "$CEIL"; fi
+      _tw_u=NA; [ "$_crt_rr" -ne 1 ] || _tw_u=$RI_OKV
+      RAN=$((RAN+1)); TN=$((TN+1)); rl_u twin "$_tb" "$_tw_u" run; basename_ok "$TWIN_BE" || TWIN_BE='(unsafe-name)'   # FKRUNC
+      printf "  N/A   %s  NOT ENFORCED only (backend '%s') — CI binds the row leg through tracker-board-gates where that context is required on the base; not verifiable locally%s\n" "$_tb" "$TWIN_BE" "$CRT_CX"; RI_OKV=OK
+    else crt_rep twin "$_tb $(fld 4 "$_row")" "${_tx:-0}" "$CEIL"; fi
     note "  twin reason: $(fld 7 "$_row")"
   done 4< "$WORK/twins.ok"
 }
@@ -3521,15 +3956,19 @@ tr_exec() {
     _caprem=$((_caprem - RUN_S)); if [ "$_caprem" -lt 0 ]; then _caprem=0; fi
     TR_USED=$((TR_USED + RUN_S)); TR_RUNN=$((TR_RUNN+1))
     _ra="sh $(qtok "conformance/$_b.sh")"; for _t in "$@"; do _ra="$_ra $(qtok "$_t")"; done   # SWAS-930: the standalone command, one quoted token each (as inv_log prints the argv)
+    crt_rd "$@" || :   # SWAS-1141: an eligible crash is re-run here once (cut to the cap left, charged to the cap alone); the lines below then read the re-run
+    [ "$_crt_rr" -eq 0 ] || ! crt_rd_ceil || { crt_rd_row; continue; }   # CRTTRCI
     case $_rcv in
-      0) _tr_c=0; crash_ev_run || _tr_c=$?
-         if [ "$_tr_c" -ne 1 ]; then report_inv touched-readers "$_lab" 0 "$_cl"   # SWAS-600: a crash-demoted reader reads UNVERIFIED, takes no OK row and seeds no time
-         else RAN=$((RAN+1)); printf '  OK    %-18s %-46s %4ss  [%s]\n' touched-readers "$_lab" "$RUN_S" "$_tn"; rl_u touched-readers "$_b" OK run; tr_record "$_b" "$_a" "$RUN_S"; fi ;;
+      0) [ "$_crt_rr" -eq 1 ] || { _tr_c=0; crash_ev_run || _tr_c=$?; }
+         if [ "$_tr_c" -ne 1 ]; then crt_rep touched-readers "$_lab" 0 "$_cl"   # SWAS-600: a crash-demoted reader reads UNVERIFIED, takes no OK row and seeds no time
+         else RAN=$((RAN+1)); printf '  OK    %-18s %-46s %4ss  [%s]%s\n' touched-readers "$_lab" "$RUN_S" "$_tn" "$CRT_CX"; rl_u touched-readers "$_b" "$RI_OKV" run; RI_OKV=OK
+           [ "$CRT_ON" -eq 1 ] || tr_record "$_b" "$_a" "$RUN_S"   # CRTNR6
+         fi ;;
       124|137|143)
         if [ "$_cap" -eq 1 ] && [ "$_ncf" -eq 0 ] && [ "$RUN_S" -ge "$_cl" ]; then tr_ci "$_lab" "$_job" "budget spent: only ${_cl} s of the budget was left (killed at ${RUN_S} s); run it alone: ${_ra}"   # TRBS
         elif [ "$RUN_S" -ge "$_cl" ]; then tr_ci "$_lab" "$_job" "local ceiling hit at ${RUN_S} s${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}; run it alone: ${_ra}"; [ "$_ncf" -eq 0 ] || { _fv=$((_cl + 1)); [ "$_fv" -le $((TR_CAPE + 1)) ] || _fv=$((TR_CAPE + 1)); tr_record @reader-k "$_lab" "$_fv"; }   # TRREC
-        else report_inv touched-readers "$_lab" 0 "$_cl"; fi ;;
-      *) report_inv touched-readers "$_lab" 0 "$_cl" ;;
+        else crt_rep touched-readers "$_lab" 0 "$_cl"; fi ;;
+      *) crt_rep touched-readers "$_lab" 0 "$_cl" ;;
     esac
   done
 }
@@ -3658,7 +4097,7 @@ reco() {
   if [ -f conformance/ci-classify-changes.sh ] &&
      ! sh conformance/ci-classify-changes.sh --export-ignored-only "$WORK/listing" 2>/dev/null |
        grep -qx 'export_ignored_only=true'; then
-    note "  --exports — the delta is not export-ignored-only"; _any=1; fi
+    note "  --exports — the delta is not export-ignored-only (a dev clone's guard refuses this flag; the arm runs conformance/adopter-export-claims.sh)"; _any=1; fi
   while IFS= read -r _row <&7; do
     [ "$(fld 2 "$_row")" = heavy ] || continue
     if grep -q "^conformance/$(fld 1 "$_row")" "$WORK/listing"; then
@@ -3677,6 +4116,7 @@ ok_verdict() {
   _tnc=""; [ "$TN" -eq 0 ] || _tnc="$TN board-bound twin(s) NOT ENFORCED locally — CI binds them"   # SWAS-163
   [ "$SELF_NE" -eq 0 ] || _tnc="${_tnc:+$_tnc; }$SELF_NE touched selftest(s) NOT ENFORCED locally — CI binds them: $SELF_NE_LIST"   # SWAS-442
   [ "$RACE_N" -eq 0 ] || _tnc="${_tnc:+$_tnc; }$RACE_N RACE"   # SWAS-868 S-4: a unit that failed in parallel and passed serially is named on the OK line (RACE_N is 0 at J = 1)
+  [ "$CRR_N" -eq 0 ] || _tnc="${_tnc:+$_tnc; }$CRR_N unit(s) crashed and passed on one serial re-run: $CRR_LIST"   # CRTNAME
   if [ "$WARRANTED" -eq 0 ] && [ "$CORE_N" -gt 0 ]; then
     printf 'PARITY-CORE: OK (own surface — %s CI-derived core-live check(s) not run; --warranted and CI run them%s)\n' "$CORE_N" "${_tnc:+; $_tnc}"
   elif [ "$WARRANTED" -eq 1 ] && [ "$CACHE_SKIPS" -gt 0 ]; then
@@ -3700,6 +4140,7 @@ verdict() {
   elif [ -n "$UNV" ]; then _v="PARITY-CORE: UNVERIFIED ($UNV)"; _rc=1; _vw=UNVERIFIED
   elif [ "$FAILS" -gt 0 ]; then _v="PARITY-CORE: FAIL"; _rc=1; _vw=FAIL
   else _v=$(ok_verdict); fi
+  [ "$_vw" = OK ] || [ "$CRT_N" -eq 0 ] || crt_verdict || :   # SWAS-1141: a run with no crash re-run keeps today's line byte for byte
   printf '%s\n' "$_v"                       # THE LAST LINE, always, and never `RESULT:`
   [ "$BEST" -eq 0 ] || _rc=0                # --best-effort moves the rc, never the verdict line
   rl_end "$_vw" "$_rc"                      # SWAS-568: the end record carries the word and rc just printed and returned
@@ -3828,6 +4269,14 @@ selftest() {
   LANE_REAL=$LANE; LANE_J1=$WORK/lane-j1.sh; LANE_J2=$WORK/lane-j2.sh
   lane_mut "$LANE_J1" '' 'pool_cores() { echo 1; }; pool_free_mb() { echo 99999; }' > /dev/null
   lane_mut "$LANE_J2" '' 'pool_cores() { echo 3; }; pool_free_mb() { echo 99999; }' > /dev/null
+  # SWAS-1141 (the same P-7 rule): the crash re-run is live on a Mac, and every fixture here is kit-shaped, so a leg whose fixture crashes would re-run on macOS and not on Linux. Both copies therefore read an empty OS (nothing is re-run in them); the positive
+  # crash re-run cells make their own copy (crtc_pos) and C-CRT-OS leg 3 and its OSREAD mutant run LANE_RJ1, a J = 1 copy of the shipped lane (no OS edit; made here, while LANE is still the real lane), which keeps the shipped read and never nests a pool.
+  LANE_RJ1=$WORK/lane-real-j1.sh
+  lane_mut "$LANE_RJ1" '' 'pool_cores() { echo 1; }; pool_free_mb() { echo 99999; }' > /dev/null
+  for _lj in "$LANE_J1" "$LANE_J2"; do
+    sed -e '/# CRTOSREAD$/s/.*/  CRT_OS=   # CRTOSREAD/' "$_lj" > "$_lj.crt"; mv "$_lj.crt" "$_lj"
+    if ! grep -q '^  CRT_OS=   # CRTOSREAD$' "$_lj"; then echo "FAIL: crt: the host-neutral lane copy $_lj still reads the OS"; SF=1; fi
+  done
   LANE=$LANE_J1
   # THE LEGS, by group: the groups of the committed table (ST_GROUPS, below this function), each leg's function name verbatim (a missing one is a `not found`). --selftest runs every group in table order, in this process; a group name runs that group alone.
   # The same legs run either way, and stg_check (above) refused a table that drops one. A leg's result is its own: SF is cleared for it and folded back, so "<k> of <N> legs" counts the legs that passed.
@@ -3855,17 +4304,17 @@ selftest() {
 # The cut is measured (T0 of the plan: one full run, longest-processing-time into six groups of about 146 s each [measured]); a leg added later goes to the lightest group, and stg_check refuses a leg left out or listed twice.
 ST_GROUPS='g1 g2 g3 g4 g5 g6'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g1='grammar continuation block_scalar disqualifiers env_not_applied doc_level census_unbucketed census_denominator twin_stale twin_cishape heavy_rows twin_grammar injection rename newline_charset floor argv verdict shim cache_code_change cache_skip_output_never warranted_goc_scripts warranted_docs_only warranted_operand warranted_busy_ps_fail warranted_floor_refuses_all warranted_router_dial board_gate_zero_rows board_gate_derivation_pin board_gate_symlink board_gate_literal lock_acquire_release lock_acquire_e2e lock_phase_e2e lock_light_unlocked lock_wait lock_stale_note lock_floor_reread lock_foreign_owner lock_holder_sanitised lock_home_scoped lock_no_tool lock_race lock_owner_real lock_holder_symlink lock_kill_zero tripwire_positive tripwire_conf_exists orphan_reuse tr8_gate tr8_gitlab touched_budget crash runlog_lines runlog_fields runlog_interrupt runlog_brule pool_late'
+ST_G_g1='grammar continuation block_scalar disqualifiers env_not_applied doc_level census_unbucketed census_denominator twin_stale twin_cishape heavy_rows twin_grammar injection rename newline_charset floor argv verdict shim cache_code_change cache_skip_output_never warranted_goc_scripts warranted_docs_only warranted_operand warranted_busy_ps_fail warranted_floor_refuses_all warranted_router_dial board_gate_zero_rows board_gate_derivation_pin board_gate_symlink board_gate_literal lock_acquire_release lock_acquire_e2e lock_phase_e2e lock_light_unlocked lock_wait lock_stale_note lock_floor_reread lock_foreign_owner lock_holder_sanitised lock_home_scoped lock_no_tool lock_race lock_owner_real lock_holder_symlink lock_kill_zero tripwire_positive tripwire_conf_exists orphan_reuse tr8_gate tr8_gitlab touched_budget crash runlog_lines runlog_fields runlog_interrupt runlog_brule pool_late fk_pid crt_fail crt_os crt_const'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g2='base twin_not_enforced cache_skip_same_tree cache_heavy_bookkeeping warranted_charset warranted_goc_export_ignored warranted_claims_exact_match board_gate_fails board_gate_underived lock_budget_end lock_symlink lock_child_fd tripwire_old_argv orphan_leftover orphan_leader runlog_secret runlog_rotate runlog_report pool_dirs pool_race pool_log pool_records pool_pk pool_readers'
+ST_G_g2='base twin_not_enforced cache_skip_same_tree cache_heavy_bookkeeping warranted_charset warranted_goc_export_ignored warranted_claims_exact_match board_gate_fails board_gate_underived lock_budget_end lock_symlink lock_child_fd tripwire_old_argv orphan_leftover orphan_leader runlog_secret runlog_rotate runlog_report pool_dirs pool_race pool_log pool_records pool_pk pool_readers fk_wrap crt_only crt_log'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g3='census_negative newline ceiling budget local_defer no_write shellcheck_scoped cache_bookkeeping warranted_nonvac_nowordsplit_noglob warranted_conflict warranted_busy_ancestor board_gate_passes lock_dir_unsafe cache_off_sparse_filter cache_filter_applied orphan_trap orphan_noperl runlog_unread pool_equal pool_fd pool_report'
+ST_G_g3='ci_copy census_negative newline ceiling budget local_defer no_write shellcheck_scoped cache_bookkeeping warranted_nonvac_nowordsplit_noglob warranted_conflict warranted_busy_ancestor board_gate_passes lock_dir_unsafe cache_off_sparse_filter cache_filter_applied orphan_trap orphan_noperl runlog_unread pool_equal pool_fd pool_report fk_rec crt_reader crt_s2'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g4='ci_file scrub tbudget no_exec_of_context core_live_default twin_carve cache_dirty_bypass cache_fail_never warranted_nonvac_registered warranted_export_ignored_runs_nothing warranted_busy_hit board_gate_refused lock_flock_shim cache_producer_other_tree tripwire_lane orphan_parent touched_refresh runlog_unsafe runlog_rss pool_order pool_forge pool_half'
+ST_G_g4='ci_file scrub tbudget no_exec_of_context core_live_default twin_carve cache_dirty_bypass cache_fail_never warranted_nonvac_registered warranted_export_ignored_runs_nothing warranted_busy_hit board_gate_refused lock_flock_shim cache_producer_other_tree tripwire_lane orphan_parent touched_refresh runlog_unsafe runlog_rss pool_order pool_forge pool_half fk_pool crt_norec crt_offkit crt_st_neither'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g5='core_selftest troster tname dash bounded_fanout secretscan_scoped parselint_scoped cache_unusable_dir cache_opt_out warranted_nonvac_unregistered warranted_exports_never warranted_busy_numeric_ignored board_gate_selftest_prefix lock_kill9 lock_ancestor_note cache_off_index_tags tripwire_scrub_mutant orphan_ceiling orphan_perl_env touched_failclosed pool_unsettable pool_reap stg stg_log'
+ST_G_g5='core_selftest troster tname dash bounded_fanout secretscan_scoped parselint_scoped cache_unusable_dir cache_opt_out warranted_nonvac_unregistered warranted_exports_never warranted_busy_numeric_ignored board_gate_selftest_prefix lock_kill9 lock_ancestor_note cache_off_index_tags tripwire_scrub_mutant orphan_ceiling orphan_perl_env touched_failclosed pool_unsettable pool_reap stg stg_log fk_runrows fk_cap crt_paths crt_ok crt_twin'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g6='docs_only heavy_needs_flag cache_state_dir_modes warranted_claims warranted_serial warranted_fail_continues warranted_busy_own_descendant board_gate_skipped lock_wait_e2e lock_budget_runlevel lock_perl_env cache_producer_skip_line orphan_unconfirmed orphan_guard touched_replay touched_output preflight_case_variant tree runlog_complete pool_ceiling pool_noperl stg_pool state_split'
+ST_G_g6='docs_only heavy_needs_flag cache_state_dir_modes warranted_claims warranted_serial warranted_fail_continues warranted_busy_own_descendant board_gate_skipped lock_wait_e2e lock_budget_runlevel lock_perl_env cache_producer_skip_line orphan_unconfirmed orphan_guard touched_replay touched_output preflight_case_variant tree runlog_complete pool_ceiling pool_noperl stg_pool state_split fk_intr fk_verdict crt_nosig crt_again crt_bound'
 # stg_check — the partition lock (R1-R5): every selftest_<leg>() defined below the marker is in exactly one group, every group names only defined legs and has at least one, and the table is well formed. Prints one FAIL line per break and returns 1; run at the start of --selftest and
 # --selftest-group, and by --census on a kit tree. It reads the lane's own text (STG_SELF, the absolute path made before any cd), so a copy with an edited table is judged on its own table.
 STG_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/$(basename "$0")
@@ -5081,6 +5530,175 @@ selftest_twin_carve() {
     want "carve/M6 mutant: and it carved the row" '^# twin rows carved: 1 (their'; }
 }
 
+# SWAS-1050 E5: the ci-copy kind (design §3.2, the nine rules). cc_fx <ci-line…> — a kit-shaped fixture: conformance/src.sh is real, no copy file, one block-scalar step
+# (its first line is ci.yml line 6); the caller adds rows, then commit_fx. cc_rows <src-shape> <copy-shape> adds the source's exclude row and the copy's ci-copy row.
+# ccm <repo> <lane> — a --census run of a lane COPY (a mutant, or the harness copy that is never handed a CI file) -> DVOUT/DVRC.
+# cc_direct <dir> <ci-file> — read_twins called DIRECTLY (carve cell C1's way, no census in front of it): prints the row errors, then the carved count.
+cc_fx() {
+  d=$(mkrepo); mkchk src 'exit 0'
+  { printf 'name: fx\njobs:\n  j1:\n    steps:\n      - run: |\n'
+    for _ccl in "$@"; do printf '          %s\n' "$_ccl"; done; } > "$d/.github/workflows/ci.yml"
+}
+cc_rows() { tw src exclude "$1" '' '' '' 'fixture: the source named on the creation line'; tw cp ci-copy "$2" src '' '' 'fixture: CI makes this copy from src'; }
+ccm() { DVOUT=$( cd "$1" && sh "$2" --census 2>&1 ) && DVRC=0 || DVRC=$?; }
+cc_direct() {
+  ( _cw=$(mktemp -d "${TMPDIR:-/tmp}/cc-XXXXXX") && cd "$1" && WORK=$_cw && find conformance -maxdepth 1 -type f -name '*.sh' > "$WORK/scripts" &&
+    read_twins "$2"; cat "$WORK/twins.err"; printf 'carved=%s\n' "$(wc -l < "$WORK/twins.carved" | tr -d ' ')" )
+}
+selftest_ci_copy() {
+  _cp1='cp conformance/src.sh conformance/cp.sh'; _cp2="awk '{ print }' conformance/src.sh > conformance/cp.sh"
+  # the harness copy: a lane that is never handed a CI file, so read_twins sees CIOK=0 (a copy cannot be driven directly)
+  trmut cc4h -e 's|-v CIF="${1:-}"|-v CIF=""|'; _cch=$TRM
+  # CC-OK — a cp line, then an awk redirect line plus the run line: accounted, green, tallied on its own
+  cc_fx "$_cp1"; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; commit_fx; _cok=$d; cs "$d"
+  sfx "ci-copy/CC-OK: a cp creation line, a real source and no copy file: the census is green (rc 0)" 0 "$DVRC"
+  wantnot "ci-copy/CC-OK: no row error" "TWIN-TABLE MALFORMED"
+  want "ci-copy/CC-OK: the copy mention is accounted as ci-copy" "^6${TAB}cp${TAB}ci-copy:"
+  want "ci-copy/CC-OK: the tally reads 1 ci-copy beside the source's 1 exclude" "· 1 exclude · 1 ci-copy · 0 UNACCOUNTED"
+  cc_fx "$_cp2" 'if sh conformance/cp.sh --selftest > out.txt 2>&1; then :; fi'; cc_rows "awk '{ print }' conformance/src.sh" '> conformance/cp.sh'
+  tw cp ci-copy 'if sh conformance/cp.sh --selftest' src '' '' 'fixture: the run of the copy'; commit_fx; cs "$d"
+  sfx "ci-copy/CC-OK: an awk redirect creation line plus a run line is green (rc 0)" 0 "$DVRC"
+  want "ci-copy/CC-OK: the run line is accounted too (2 ci-copy)" "· 1 exclude · 2 ci-copy · 0 UNACCOUNTED"
+  # CC-NOCI (M64) — the copy is only run, never made
+  cc_fx 'sh conformance/cp.sh --selftest'; tw cp ci-copy 'sh conformance/cp.sh --selftest' src '' '' 'fixture: only run'; commit_fx; _cnoci=$d; cs "$d"
+  sfx "ci-copy/CC-NOCI: rc 1" 1 "$DVRC"
+  want "ci-copy/CC-NOCI: no CI line makes the copy" "TWIN-TABLE MALFORMED: .*no CI line makes this copy from its source"
+  # CC-EXISTS (M65) — a real conformance/cp.sh in the tree
+  cc_fx "$_cp1"; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; mkchk cp 'exit 0'; commit_fx; _cex=$d; cs "$d"
+  sfx "ci-copy/CC-EXISTS: rc 1" 1 "$DVRC"
+  want "ci-copy/CC-EXISTS: a ci-copy names a script the tree carries" "TWIN-TABLE MALFORMED: .*a ci-copy names a script the tree carries"
+  # CC-NOSRC (M66) — the source script is absent
+  cc_fx 'cp conformance/nosrc.sh conformance/cp.sh'; tw cp ci-copy 'conformance/nosrc.sh conformance/cp.sh' nosrc '' '' 'fixture: no source'; commit_fx; _cns=$d; cs "$d"
+  sfx "ci-copy/CC-NOSRC: rc 1" 1 "$DVRC"
+  want "ci-copy/CC-NOSRC: the regular-file message names the source" "TWIN-TABLE MALFORMED: .*not a regular file under the repo root: conformance/nosrc\\.sh"
+  # CC-TALLY (M67) — its own tally, never folded into exclude, never carved on the kit tree
+  _cw=$( cd "$_cok" && _cwd=$(mktemp -d "${TMPDIR:-/tmp}/cc-XXXXXX") && WORK=$_cwd && find conformance -maxdepth 1 -type f -name '*.sh' > "$WORK/scripts" &&
+         read_twins "$CI_DEFAULT" && twin_exec_check && cat "$WORK/twins.ok" && printf 'carved=%s\n' "$(wc -l < "$WORK/twins.carved" | tr -d ' ')" )
+  DVOUT=$_cw
+  want "ci-copy/CC-TALLY: the ci-copy row reached twins.ok" "^cp${TAB}ci-copy${TAB}"
+  want "ci-copy/CC-TALLY: and was never carved on the kit tree" '^carved=0$'
+  cs "$_cok"; want "ci-copy/CC-TALLY: the summary counts it on its own, not as an exclude" "· 1 exclude · 1 ci-copy ·"
+  # CC-REDIR (M68) — a source run, a > elsewhere, no write of the copy
+  cc_fx 'sh conformance/src.sh > /dev/null; sh conformance/cp.sh'; tw src exclude 'sh conformance/src.sh > /dev/null' '' '' '' 'fixture'
+  tw cp ci-copy 'sh conformance/cp.sh' src '' '' 'fixture'; commit_fx; _credir=$d; cs "$d"
+  want "ci-copy/CC-REDIR: a > after the source that does not write the copy makes nothing" "TWIN-TABLE MALFORMED: .*no CI line makes this copy from its source"
+  # CC-2ND (M69) — a correct creation line plus a second writer
+  cc_fx "$_cp1" 'echo x > conformance/cp.sh'; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; commit_fx; _c2nd=$d; cs "$d"
+  want "ci-copy/CC-2ND: a second CI line writes the copy" "TWIN-TABLE MALFORMED: .*a second CI line writes this copy"
+  # CC-NOCIF (M70) — read_twins called directly with an unreadable CI file, and the harness copy that is never handed one
+  _o=$(cc_direct "$_cok" .github/workflows/nonesuch.yml); DVOUT=$_o
+  want "ci-copy/CC-NOCIF: an unreadable CI file is a row error, never a pass" "the CI file is unreadable, so no copy can be proved"
+  ccm "$_cok" "$_cch"; want "ci-copy/CC-NOCIF: a lane handed no CI file reports the same (census, harness copy)" "TWIN-TABLE MALFORMED: .*the CI file is unreadable, so no copy can be proved"
+  # an EMPTY CI file is unreadable too (E5 rule 4): the first getline reads no line. Direct, then the census through a lane copy handed an empty file.
+  _cemp=$WORK/cc-empty; : > "$_cemp"
+  _o=$(cc_direct "$_cok" "$_cemp"); DVOUT=$_o
+  want "ci-copy/CC-NOCIF: an empty CI file is a row error, never a pass (direct)" "the CI file is unreadable, so no copy can be proved"
+  trmut cc4e -e 's|-v CIF="${1:-}"|-v CIF="'"$_cemp"'"|'; _cce=$TRM
+  [ -z "$_cce" ] || { ccm "$_cok" "$_cce"; want "ci-copy/CC-NOCIF: a lane handed an empty CI file reports the same (census)" "TWIN-TABLE MALFORMED: .*the CI file is unreadable, so no copy can be proved"; }
+  # CC-NOLIST (M71) — read_twins called directly where git ls-tree fails: outside any git repository; and the census on an unborn HEAD
+  _nd=$(mktemp -d "${TMPDIR:-/tmp}/cc-nl-XXXXXX"); mkdir -p "$_nd/conformance"; printf '#!/bin/sh\nexit 0\n' > "$_nd/conformance/src.sh"
+  printf 'name: fx\njobs:\n  j1:\n    steps:\n      - run: %s\n' "$_cp1" > "$_nd/ci.yml"
+  printf 'cp\tci-copy\t%s\tsrc\t\t\tfixture\n' 'conformance/src.sh conformance/cp.sh' > "$_nd/conformance/prepush-twins.tsv"
+  _o=$( GIT_CEILING_DIRECTORIES=$(dirname "$_nd"); export GIT_CEILING_DIRECTORIES; cc_direct "$_nd" ci.yml ); DVOUT=$_o
+  want "ci-copy/CC-NOLIST: with no tree listing the row errors: an empty listing is never read as absent" "the tree listing could not be built, so the copy cannot be proved absent"
+  cc_fx "$_cp1"; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; _cnl=$d; cs "$d"
+  want "ci-copy/CC-NOLIST: the census on an unborn HEAD says the same" "TWIN-TABLE MALFORMED: .*the tree listing could not be built"
+  # CC-SEMI (M74) — the source and the redirect into the copy are not one command
+  cc_fx 'cat conformance/src.sh > /dev/null; echo x > conformance/cp.sh'; tw src exclude 'cat conformance/src.sh' '' '' '' 'fixture'
+  tw cp ci-copy 'echo x > conformance/cp.sh' src '' '' 'fixture'; commit_fx; _csemi=$d; cs "$d"
+  want "ci-copy/CC-SEMI: a ; between the source and the redirect makes no copy" "TWIN-TABLE MALFORMED: .*no CI line makes this copy from its source"
+  # CC-MV (M75, M77) — a mv onto the copy on its own line, then on a line that also runs it
+  cc_fx "$_cp1" 'mv other.sh conformance/cp.sh'; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; commit_fx; _cmv1=$d; cs "$d"
+  want "ci-copy/CC-MV: a mv onto the copy is a second writer" "TWIN-TABLE MALFORMED: .*a second CI line writes this copy"
+  cc_fx "$_cp1" 'sh conformance/cp.sh --selftest; mv other.sh conformance/cp.sh'; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; commit_fx; _cmv2=$d; cs "$d"
+  want "ci-copy/CC-MV: a mv after a run of the copy on the same line is a second writer too" "TWIN-TABLE MALFORMED: .*a second CI line writes this copy"
+  # CC-OTHER (M72) — a row accounts its own basename only: the verify run joined to the creation line stays UNACCOUNTED
+  cc_fx "$_cp1 && sh conformance/verify.sh"; cc_rows 'cp conformance/src.sh' 'conformance/cp.sh && '; commit_fx; _cot=$d; cs "$d"
+  want "ci-copy/CC-OTHER: the copy is accounted" "^6${TAB}cp${TAB}ci-copy:"
+  want "ci-copy/CC-OTHER: and verify, with no row of its own, is still UNACCOUNTED" "^6${TAB}verify${TAB}UNACCOUNTED$"
+  # CC-BAK (M79) — a redirect into a longer name is no write of the copy; CC-CPLAST (M80) — the copy is the cp last argument
+  cc_fx 'cat conformance/src.sh > conformance/cp.sh.bak'; tw src exclude 'cat conformance/src.sh' '' '' '' 'fixture'
+  tw cp ci-copy '> conformance/cp.sh.bak' src '' '' 'fixture'; commit_fx; _cbak=$d; cs "$d"
+  want "ci-copy/CC-BAK: a redirect into conformance/cp.sh.bak makes no copy" "TWIN-TABLE MALFORMED: .*no CI line makes this copy from its source"
+  cc_fx 'cp conformance/src.sh conformance/cp.sh extra'; tw src exclude 'cp conformance/src.sh' '' '' '' 'fixture'
+  tw cp ci-copy 'conformance/cp.sh extra' src '' '' 'fixture'; commit_fx; _ccpl=$d; cs "$d"
+  want "ci-copy/CC-CPLAST: a cp whose last argument is not the copy makes no copy" "TWIN-TABLE MALFORMED: .*no CI line makes this copy from its source"
+  # CC-APPEND (M81) — a >> into the copy is no creation line
+  cc_fx 'cat conformance/src.sh >> conformance/cp.sh'; cc_rows 'cat conformance/src.sh' '>> conformance/cp.sh'; commit_fx; _capp=$d; cs "$d"
+  want "ci-copy/CC-APPEND: an append into the copy makes no copy" "TWIN-TABLE MALFORMED: .*no CI line makes this copy from its source"
+  # CC-ANDRUN — a run line joined by && after another command is a run (rule 3 b); CC-RUNSTRIP — a one-line run: step (no block scalar) is a run too
+  cc_fx "$_cp1" 'true && sh conformance/cp.sh'; cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'
+  tw cp ci-copy 'true && sh conformance/cp.sh' src '' '' 'fixture: the run of the copy'; commit_fx; cs "$d"
+  sfx "ci-copy/CC-ANDRUN: a run line after && passes rule 3 (b) (rc 0)" 0 "$DVRC"
+  wantnot "ci-copy/CC-ANDRUN: no row error" "TWIN-TABLE MALFORMED"
+  want "ci-copy/CC-ANDRUN: the run line is accounted too (2 ci-copy)" "· 1 exclude · 2 ci-copy · 0 UNACCOUNTED"
+  d=$(mkrepo); mkchk src 'exit 0'
+  printf 'name: fx\njobs:\n  j1:\n    steps:\n      - run: |\n          %s\n      - run: sh conformance/cp.sh --selftest\n' "$_cp1" > "$d/.github/workflows/ci.yml"
+  cc_rows 'cp conformance/src.sh' 'conformance/src.sh conformance/cp.sh'; tw cp ci-copy 'sh conformance/cp.sh --selftest' src '' '' 'fixture: the run of the copy'; commit_fx; _crs=$d; cs "$d"
+  sfx "ci-copy/CC-RUNSTRIP: a one-line run: step that runs the copy passes (rc 0)" 0 "$DVRC"
+  wantnot "ci-copy/CC-RUNSTRIP: no row error" "TWIN-TABLE MALFORMED"
+  want "ci-copy/CC-RUNSTRIP: the run line is accounted too (2 ci-copy)" "· 1 exclude · 2 ci-copy · 0 UNACCOUNTED"
+  # CC-COL4 — a row whose source (col 4) is its own basename
+  cc_fx "$_cp1"; tw src exclude 'cp conformance/src.sh' '' '' '' 'fixture'; tw cp ci-copy 'conformance/src.sh conformance/cp.sh' cp '' '' 'fixture: source is its own copy'; commit_fx; cs "$d"
+  want "ci-copy/CC-COL4: a local-argv equal to the basename errors with its message" "TWIN-TABLE MALFORMED: .*a ci-copy needs a local-argv naming its source script"
+  # CC-OFFKIT (M73, M76) — an adopter tree whose CI file never names the copy: carved and counted, never run; and with no CI file it errors, never carves
+  cvoff; tw cp ci-copy 'cp conformance/alpha.sh conformance/cp.sh' alpha '' '' 'fixture: CI-only copy'; commit_fx; _cof=$d; rn "$d" --verbose
+  sfx "ci-copy/CC-OFFKIT: rc 0" 0 "$DVRC"
+  want "ci-copy/CC-OFFKIT: the row is carved and counted" '^# twin rows carved: 1 (their'
+  wantnot "ci-copy/CC-OFFKIT: and never malformed" "TWIN-TABLE MALFORMED"
+  wantnot "ci-copy/CC-OFFKIT: and never run" 'conformance/cp\.sh'
+  _o=$(cc_direct "$_cof" .github/workflows/nonesuch.yml); DVOUT=$_o
+  want "ci-copy/CC-OFFKIT: with an unreadable CI file the row errors (direct)" "the CI file is unreadable, so no copy can be proved"
+  want "ci-copy/CC-OFFKIT: and is not carved (direct)" '^carved=0$'
+  cvmut "$_cof" "$_cch"
+  want "ci-copy/CC-OFFKIT: a lane handed no CI file errors on the adopter tree too" "TWIN-TABLE MALFORMED: .*the CI file is unreadable"
+  wantnot "ci-copy/CC-OFFKIT: and carves nothing" "twin rows carved"
+  # ---- the mutants M64-M77: each lane COPY must turn its own cell RED (the cell's message is gone) ----
+  trmut m64 -e '/# CC3A$/d'
+  [ -z "$TRM" ] || { ccm "$_cnoci" "$TRM"; wantnot "ci-copy/M64 mutant: with rule 3 (a) dropped a run-only copy passes (CC-NOCI is RED)" "no CI line makes this copy"; want "ci-copy/M64 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m65 -e '/# CC1$/d'
+  [ -z "$TRM" ] || { ccm "$_cex" "$TRM"; wantnot "ci-copy/M65 mutant: with rule 1 dropped a real copy file passes (CC-EXISTS is RED)" "a ci-copy names a script the tree carries"; want "ci-copy/M65 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m66 -e '/# CC2$/d'
+  [ -z "$TRM" ] || { ccm "$_cns" "$TRM"; wantnot "ci-copy/M66 mutant: with rule 2 dropped a missing source passes (CC-NOSRC is RED)" "not a regular file under the repo root: conformance/nosrc"; want "ci-copy/M66 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m67 -e '/# CC9$/s/ncc++/nx++/'
+  [ -z "$TRM" ] || { ccm "$_cok" "$TRM"; wantnot "ci-copy/M67 mutant: counted as an exclude the tally moves (CC-TALLY is RED)" "· 1 exclude · 1 ci-copy ·"; want "ci-copy/M67 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m68 -e '/# CC3R$/s/.*/  pr = index(l, ">")/'
+  [ -z "$TRM" ] || { ccm "$_credir" "$TRM"; wantnot "ci-copy/M68 mutant: any > after the source makes the copy (CC-REDIR is RED)" "no CI line makes this copy"; want "ci-copy/M68 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m69 -e '/# CC3B$/s/.*/      good = 1/'
+  [ -z "$TRM" ] || { ccm "$_c2nd" "$TRM"; wantnot "ci-copy/M69 mutant: with rule 3 (b) dropped a second writer passes (CC-2ND is RED)" "a second CI line writes this copy"; want "ci-copy/M69 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m70 -e 's|-v CIF="${1:-}"|-v CIF=""|' -e '/# CC4$/d'
+  [ -z "$TRM" ] || { ccm "$_cok" "$TRM"; wantnot "ci-copy/M70 mutant: CIOK=0 read as a pass (CC-NOCIF is RED)" "the CI file is unreadable"; want "ci-copy/M70 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m71 -e '/# CC1L$/d'
+  [ -z "$TRM" ] || { ccm "$_cnl" "$TRM"; wantnot "ci-copy/M71 mutant: with the listing-ok test dropped an unbuilt listing reads as absent (CC-NOLIST is RED)" "the tree listing could not be built"; want "ci-copy/M71 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m72 -e 's/SB\[i\]==b \&\& SH\[i\] != ""/(SB[i]==b || SK[i]=="ci-copy") \&\& SH[i] != ""/'
+  [ -z "$TRM" ] || { ccm "$_cot" "$TRM"; wantnot "ci-copy/M72 mutant: a ci-copy row accounts every mention on its line (CC-OTHER is RED)" "^6${TAB}verify${TAB}UNACCOUNTED$"; want "ci-copy/M72 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m73 -e '/# CC6$/d'
+  [ -z "$TRM" ] || { cvmut "$_cof" "$TRM"; want "ci-copy/M73 mutant: with rule 6 dropped the adopter tree errors instead of carving (CC-OFFKIT is RED)" "TWIN-TABLE MALFORMED"; }
+  trmut m74 -e '/# CC3SEMI$/d'
+  [ -z "$TRM" ] || { ccm "$_csemi" "$TRM"; wantnot "ci-copy/M74 mutant: with the same-command test dropped a ; between source and redirect passes (CC-SEMI is RED)" "no CI line makes this copy"; want "ci-copy/M74 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m75 -e '/# CC3B$/s|.*|      good = (pre !~ />[[:space:]]*$/ \&\& pre !~ /cp[[:space:]]+[^[:space:]]*[[:space:]]*$/)|'
+  [ -z "$TRM" ] || { ccm "$_cmv1" "$TRM"; wantnot "ci-copy/M75 mutant: a deny-list without mv lets the mv through (CC-MV is RED)" "a second CI line writes this copy"; want "ci-copy/M75 mutant: and the lane ran to its end" "^# census: "; }
+  trmut m76 -e 's|-v CIF="${1:-}"|-v CIF=""|' -e '/# CC4$/s/!CIOK/!CIOK \&\& !OFFKIT/'
+  [ -z "$TRM" ] || { cvmut "$_cof" "$TRM"; want "ci-copy/M76 mutant: carving with no CI file (CC-OFFKIT second leg is RED)" '^# twin rows carved: 1 (their'; }
+  trmut m77 -e '/# CC3OCC$/s/while (/if (/'
+  [ -z "$TRM" ] || { ccm "$_cmv2" "$TRM"; wantnot "ci-copy/M77 mutant: a line judged by its first occurrence only lets the later mv through (CC-MV leg 2 is RED)" "a second CI line writes this copy"; want "ci-copy/M77 mutant: and the lane ran to its end" "^# census: "; }
+  # M83 — an empty CI file read as readable (getline's 0 at end of file taken for a line): the empty-file leg of CC-NOCIF reds
+  trmut m83 -e 's|-v CIF="${1:-}"|-v CIF="'"$_cemp"'"|' -e '/CIOK = (CIF/s/(getline ln < CIF) > 0)/(getline ln < CIF) >= 0)/'
+  if [ -z "$TRM" ]; then echo "FAIL: ci-copy/M83 mutant: the sed did not apply, so the mutant proves nothing"; SF=1; else ccm "$_cok" "$TRM"; wantnot "ci-copy/M83 mutant: an empty CI file read as readable (CC-NOCIF empty leg is RED)" "the CI file is unreadable"; want "ci-copy/M83 mutant: and the lane ran to its end" "^# census: "; fi
+  # M79 — the end-of-name test dropped from the redirect: > conformance/cp.sh.bak makes the copy (CC-BAK reds)
+  trmut m79 -e '/# CC3R$/s/ && ccnameend(substr(l, RSTART + RLENGTH, 1))//'
+  if [ -z "$TRM" ]; then echo "FAIL: ci-copy/M79 mutant: the sed did not apply, so the mutant proves nothing"; SF=1; else ccm "$_cbak" "$TRM"; wantnot "ci-copy/M79 mutant: a redirect into cp.sh.bak makes the copy (CC-BAK is RED)" "no CI line makes this copy"; want "ci-copy/M79 mutant: and the lane ran to its end" "^# census: "; fi
+  # M80 — the cp last-argument test dropped: cp src copy extra makes the copy (CC-CPLAST reds)
+  trmut m80 -e '/# CC3CP$/s/ && cclast(substr(l, re))//'
+  if [ -z "$TRM" ]; then echo "FAIL: ci-copy/M80 mutant: the sed did not apply, so the mutant proves nothing"; SF=1; else ccm "$_ccpl" "$TRM"; wantnot "ci-copy/M80 mutant: a cp with a further argument makes the copy (CC-CPLAST is RED)" "no CI line makes this copy"; want "ci-copy/M80 mutant: and the lane ran to its end" "^# census: "; fi
+  # M81 — the append test dropped: >> into the copy makes it (CC-APPEND reds)
+  trmut m81 -e '/# CC3APP$/d'
+  if [ -z "$TRM" ]; then echo "FAIL: ci-copy/M81 mutant: the sed did not apply, so the mutant proves nothing"; SF=1; else ccm "$_capp" "$TRM"; wantnot "ci-copy/M81 mutant: an append into the copy makes it (CC-APPEND is RED)" "no CI line makes this copy"; want "ci-copy/M81 mutant: and the lane ran to its end" "^# census: "; fi
+  # M82 — the run: key not stripped: a one-line run step reads as a second writer (CC-RUNSTRIP reds)
+  trmut m82 -e 's/l = ccbody(l)/l = l/'
+  if [ -z "$TRM" ]; then echo "FAIL: ci-copy/M82 mutant: the sed did not apply, so the mutant proves nothing"; SF=1; else ccm "$_crs" "$TRM"; want "ci-copy/M82 mutant: a one-line run step is judged with its run: key and reads as a second writer (CC-RUNSTRIP is RED)" "a second CI line writes this copy"; want "ci-copy/M82 mutant: and the lane ran to its end" "^# census: "; fi
+}
+
 selftest_shim() {
   one_step; mkchk alpha '{ command -v sh; ls "$(dirname "$(command -v sh)")"; ls -ld "$(dirname "$(command -v sh)")"; cat "$(command -v sh)"; } > "$PWD/shim.out" 2>&1'
   commit_fx; rn "$d" --warranted; want "shim: the report header names the resolved dash" "^# shell: dash /"   # --warranted: the probe is a core-live check
@@ -5242,7 +5860,7 @@ selftest_parselint_scoped() {
   sfx "parselint-scoped: a LISTED touched file with a one-line case FAILS the default run (rc 1)" 1 "$DVRC"
   want "parselint-scoped: the failing row is core-parselint" "^  FAIL  core-parselint "
   want "parselint-scoped: the lint names the file:line" "scripts/planted\.sh:2: a one-line case statement"
-  want "parselint-scoped: and the cure is printed" "put esac (and each arm) on its own line"
+  want "parselint-scoped: and the hint is printed" "see the finding text for the fix"
   printf '#!/bin/sh\n%s%s "$1" in\n  a) echo a ;;\n  *) echo b ;;\n%s%s\n' "$_kc" "$_ks" "$_ke" "$_kx" > "$d/scripts/planted.sh"; rn "$d"
   sfx "parselint-scoped: the same file split across lines passes (rc 0)" 0 "$DVRC"
   want "parselint-scoped: the row is OK" "^  OK    core-parselint "
@@ -5533,7 +6151,7 @@ selftest_warranted_exports_never() {
   one_step; commit_fx; need_cls warranted-exports-never || return 0
   : > "$d/random-code.txt"
   rn "$d"
-  want "warranted: --exports is still recommended by name when its trigger fires" "^#   --exports — the delta is not export-ignored-only$"
+  want "warranted: --exports is still recommended by name when its trigger fires" "^#   --exports — the delta is not export-ignored-only (a dev clone's guard refuses this flag; the arm runs conformance/adopter-export-claims\.sh)$"
   wantnot "warranted: but exports never enters the warranted set (R-C11 condition 6)" "^#   warranted: exports$"
 }
 
@@ -6524,7 +7142,7 @@ selftest_tripwire_conf_exists() {
   sfx "tripwire/conf-exists: and no recorder was hit" "" "$(tw_logs)"
   # MUTANT: the refusal removed from a lane copy -> the twin runs and the store recorder is hit, so the leg above is load-bearing.
   _lm=$WORK/lane-no-conf-refusal.sh
-  sed -e '/^        if \[ -e "\$_cfp" \] || \[ -L "\$_cfp" \]; then$/s/.*/        if false; then/' "$LANE" > "$_lm"
+  sed -e '/^      if \[ -e "\$_cfp" \] || \[ -L "\$_cfp" \]; then$/s/.*/      if false; then/' "$LANE" > "$_lm"
   sfx "tripwire/conf-exists mutant: the mutation changed the lane" differs "$(cmp -s "$LANE" "$_lm" && echo same || echo differs)"
   tw_run "$_lm" --warranted
   sfx "tripwire/conf-exists mutant: without the refusal the planted conf reaches the store recorder (the leg is RED)" yes "$([ -s "$_tw/sec.log" ] && echo yes || echo no)"
@@ -7646,7 +8264,7 @@ selftest_tree() {
 # Every cell drives a FIXTURE repo under a PRIVATE HOME (the log has no switch: a selftest isolates it by HOME, as every leg does) and every cell is bound to a MUTANT: a sed on a COPY of the
 # lane (trmut) on the `# RL...` tags in the lane's own text, which must turn the same scenario RED. The log is a measurement cache, never evidence: no cell reads it as proof of a run.
 RLS_RE='^v1 start run=[0-9]+-[0-9]+ ts=[0-9]+ head=[0-9a-f]{40} base=([0-9a-f]{40}|-) row=([A-Z0-9][A-Z0-9-]{0,31}|-) mode=(default|warranted|green-on-clone|exports|slow|non-vacuity|plan) ci=(default|other) lane=[0-9]+ os=(darwin|linux|other) j=[0-9]+ free_mb=([0-9]+|-) floor_mb=[0-9]+ listing=([0-9]+|-) brule=[a-z,-]+$'
-RLE_RE='^v1 end run=[0-9]+-[0-9]+ ts=[0-9]+ verdict=(OK|FAIL|UNVERIFIED|PLAN|INTERRUPTED) rc=([0-9]+|-) wall_s=([0-9]+|-) lock=(held|failed|none) lock_wait_s=([0-9]+|-) ran=[0-9]+ fails=[0-9]+ crash=[0-9]+ u=[^ ]+( trunc=[0-9]+)? jf=[0-9]+ race=[0-9]+$'
+RLE_RE='^v1 end run=[0-9]+-[0-9]+ ts=[0-9]+ verdict=(OK|FAIL|UNVERIFIED|PLAN|INTERRUPTED) rc=([0-9]+|-) wall_s=([0-9]+|-) lock=(held|failed|none) lock_wait_s=([0-9]+|-) ran=[0-9]+ fails=[0-9]+ crash=[0-9]+ u=[^ ]+( trunc=[0-9]+)? jf=[0-9]+ race=[0-9]+( fk=[^ ]+)?( fktrunc=[0-9]+)?( crt=[0-9]+)?( crr=[0-9]+)?$'
 rlh() { _rlh_d=$(mktemp -d "${TMPDIR:-/tmp}/fx-rlh-XXXXXX"); printf '%s\n' "$_rlh_d"; }   # a private HOME
 rlf() { _rlf_r=$(git -C "$2" rev-list --max-parents=0 HEAD | sed -n 1p); printf '%s\n' "$1/.cache/sparkwright/prepush/$_rlf_r"; }   # <home> <repo> -> the state dir of that repo
 rlc() { _rlc_n=$(grep -Ec -e "$2" "$1" 2>/dev/null || :); printf '%s\n' "${_rlc_n:-0}"; }   # <file> <ERE> -> how many lines match (0 when the file is absent)
@@ -8557,6 +9175,1019 @@ selftest_stg_log() {
   wantnot "stg/LR1 mutant: and no group has a seconds line" "^# unit seconds"
   stg_mut "$WORK/lane-stg-l2.sh" -e '/# LRUNIT$/d' && lr1 "$WORK/lane-stg-l2.sh"
   wantnot "stg/LR1 mutant: with the per-unit line dropped no group is named (the cell is RED)" "^# unit seconds"
+}
+
+# ===================================================================================================
+# SWAS-1044 - the run log's fk= field: the first and last process id of each unit's run (design docs/architecture/2026-11-24-dash-fork-cut-or-retry-1044-design.md section 8.1; plan task 1, the red-first cells).
+# Twelve cells (C-FK-PID, WRAP, P1FAIL, PVARS, REC, OLD, RUNROWS, INTR, CAP, VERDICT; E1 adds P1KILL, in the VERDICT leg, and STALE, in the WRAP leg) and 19 mutants (E1 adds M-FK-P1KILL and M-FK-STALE; M-FK-P1 and M-FK-P1P are re-aimed at the whole substitution). Every mutant is a sed on a COPY of the lane (trmut) and must turn the same scenario RED; a sed that changes nothing is a FAIL
+# ("did not change the lane"), so on a lane with no instrument every mutant FAILs, which is the red-first state. No fixture sends a crash signal. Helpers are all named fkc_*: the lane's own instrument functions are fk_*.
+# THE LINE SHAPES THE MUTANTS ASSUME (the instrument's lines are written so each sed below finds exactly its line):
+#   # FKP1 # FKCALL (serial) and # FKP1P # FKCALL (pool): one whole line whose last statement is { FK_P1=$(exec /bin/sh -c '...') || FK_P1=; } 2>/dev/null ; the tags are the last text on the line, and # FKCALL is always the last tag. # FKSTALE: one whole line in fk_rec that clears FK_P0, FK_P1 and FK_OV.
+#   # FKRUNG # FKCALL: the rl_u call line, which starts with [ "${4-}" != run ] || ; # FKRUNA and # FKRUNB: the line carries `FAIL run;` ; # FKRUNC: the line carries `NA run;`.
+#   # FKPVARS: the POOL_VARS line, holding the run of text ` fp0:FK_P0 fp1:FK_P1 fov:FK_OV`. # FKINTR: the pool_interrupt_u restore line, each fk value restored as one ` FK_<NAME>=<value>;` segment.
+#   Inside fk_rec: # FKDIG is ONE case-arm line `''|*[!0-9]*|?????????????*) ... ;;` (non-digit or 13 or more digits); # FKWRAP is the order test and reads "$FK_P1" -gt "$FK_P0" ; # FKOV reads "$FK_OV" ; # FKCAP compares -gt "$FK_UMAX".
+#   # FKREC, # FKGRAM and # FKGRAMT are whole standalone awk lines (deletable alone); the # FKGRAM line holds the literal name class [-A-Za-z0-9._/#@]. FK_UMAX=16384 appears once, on the line that also resets RL_ON.
+# fkc_ent <fk= value> <bucket:name> -> that unit's p0:p1:flag, or empty.
+fkc_ent() { printf '%s\n' "$1" | tr ',' '\n' | sed -n "s|^$2:\([0-9-]*:[0-9-]*:[os]\)\$|\1|p" | sed -n 1p; }
+fkc_win() {   # <entry p0:p1:flag> -> p1 - p0 - 1, or - when either id reads -
+  _fw_a=${1%%:*}; _fw_r=${1#*:}; _fw_b=${_fw_r%%:*}
+  case $_fw_a in
+    ''|*[!0-9]*) echo -; return 0 ;;
+  esac
+  case $_fw_b in
+    ''|*[!0-9]*) echo -; return 0 ;;
+  esac
+  echo $((_fw_b - _fw_a - 1))
+}
+fkc_green() {   # <entry> <flag> <least window> -> yes | no
+  _fg_w=$(fkc_win "$1")
+  case $_fg_w in
+    -) echo no; return 0 ;;
+  esac
+  [ "${1##*:}" = "$2" ] && [ "$_fg_w" -ge "$3" ] && echo yes || echo no
+}
+fkc_rising() {   # <entry> <entry> -> yes when both read numeric ids and the first p0 is below the second
+  _fr_a=${1%%:*}; _fr_b=${2%%:*}
+  case $_fr_a in
+    ''|*[!0-9]*) echo no; return 0 ;;
+  esac
+  case $_fr_b in
+    ''|*[!0-9]*) echo no; return 0 ;;
+  esac
+  [ "$_fr_a" -lt "$_fr_b" ] && echo yes || echo no
+}
+fkc_has() {   # <end record> <bucket:name> -> yes when its fk= entry reads two numeric ids
+  _fh_e=$(fkc_ent "$(rlk "$1" fk)" "$2")
+  case $_fh_e in
+    [0-9]*:[0-9]*:[os]) echo yes ;;
+    *) echo no ;;
+  esac
+}
+fkc_hasent() { if [ -n "$(fkc_ent "$(rlk "$1" fk)" "$2")" ]; then echo yes; else echo no; fi; }   # <end record> <bucket:name> -> yes when the unit has any fk= entry at all (ids or -)
+fkc_last_end() { grep '^v1 end ' "$(rlf "$1" "$d")/runs.log" 2>/dev/null | sed -n '$p'; }   # <home> -> its last end record
+fkc_blank() {   # <output> <home> -> the output with the work root, the HOME path, seconds and MB figures blanked (C-FK-VERDICT compares everything else)
+  _fb_w=$(printf '%s\n' "$1" | sed -n 's/^# work root: \([^ ]*\) .*/\1/p' | sed -n 1p)
+  _fb_o=$1
+  [ -z "$_fb_w" ] || _fb_o=$(printf '%s\n' "$_fb_o" | sed -e "s|$_fb_w|WORKROOT|g")
+  _fb_o=$(printf '%s\n' "$_fb_o" | sed -e "s|$2|HOMEDIR|g" -e 's/[0-9][0-9]*s /Ns /g' -e 's/[0-9][0-9]*s$/Ns/' -e 's/took [0-9][0-9]* s/took N s/g' -e 's/[0-9][0-9]* MB/N MB/g')
+  printf '%s\n' "$_fb_o"
+}
+fkc_vrun() {   # <lane> -> FKV_OUT (blanked), FKV_RC, FKV_H: a --warranted run of $d under its own fresh HOME
+  FKV_H=$(rlh); rnlh "$FKV_H" "$1" "$d" --warranted
+  FKV_RC=$DVRC; FKV_OUT=$(fkc_blank "$DVOUT" "$FKV_H")
+}
+fkc_fn() { sed -n '/^fk_rec() {/,/^}/p' "$1" > "$2"; }   # <lane> <out> -> fk_rec's own text lifted out of a lane copy (empty on a lane that has none)
+fkc_call() {   # <fn file> <p0> <p1> <ov> -> what fk_rec appended to FK_U for core-live:x, and its rc; `|rc=127` when the lane has no fk_rec
+  _fc_o=$( set +e
+    # shellcheck source=/dev/null  # a function file lifted from a lane copy at run time
+    . "$1"; FK_U=""; FK_TRUNC=0; FK_UMAX=16384; FK_P0=$2; FK_P1=$3; FK_OV=$4
+    { fk_rec core-live x; } 2>/dev/null; _fc_r=$?
+    printf '%s|rc=%s' "$FK_U" "$_fc_r" ) || _fc_o=missing
+  printf '%s\n' "$_fc_o"
+}
+fkc_stale() {   # <fn file> -> fk_rec twice in ONE shell with good ids set once: "<first entry>|<second entry>" (C-FK-STALE; `missing` when the lane has no fk_rec)
+  _fs_o=$( set +e
+    # shellcheck source=/dev/null  # a function file lifted from a lane copy at run time
+    . "$1"; FK_U=""; FK_TRUNC=0; FK_UMAX=16384; FK_P0=100; FK_P1=105; FK_OV=1
+    { fk_rec core-live x; } 2>/dev/null; _fs_a=$FK_U
+    FK_U=""; { fk_rec core-live y; } 2>/dev/null
+    printf '%s|%s' "$_fs_a" "$FK_U" ) || _fs_o=missing
+  printf '%s\n' "$_fs_o"
+}
+fkc_kill() {   # <lane> -> FKK_OUT, FKK_RC: the blanked output and rc of a --warranted run of $d by a copy of <lane> whose serial probe kills itself with KILL (not a crash signal, so no report is written; an unsilenced shell prints "Killed")
+  FKK_OUT=""; FKK_RC=""
+  TRSRC=$1 trmut fkkill -e '/# FKP1 # FKCALL$/s/printf %s "\$\$"/kill -s KILL $$/'
+  [ -z "$TRM" ] || { fkc_vrun "$TRM"; FKK_OUT=$FKV_OUT; FKK_RC=$FKV_RC; }
+}
+fkc_wrapall() {   # <fn file> -> the six legs of C-FK-WRAP, one line each
+  fkc_call "$1" 100 105 1; fkc_call "$1" 100 105 0; fkc_call "$1" 100 50 0; fkc_call "$1" 100 100 0; fkc_call "$1" abc 200 0; fkc_call "$1" 1234567890123 1234567890124 0
+}
+fkc_log() {   # <home> <u= value> <what follows race=> -> a private run log holding one start and one end record (the stg/LR1 idiom)
+  _fl_sd=$(rlf "$1" "$d"); ( umask 077; mkdir -p "$_fl_sd" ); chmod 700 "$_fl_sd"
+  _fl_hd=$(git -C "$d" rev-parse HEAD)
+  { printf 'v1 start run=1-1 ts=1 head=%s base=- row=- mode=default ci=default lane=1 os=linux j=1 free_mb=- floor_mb=6144 listing=- brule=none\n' "$_fl_hd"
+    printf 'v1 end run=1-1 ts=2 verdict=OK rc=0 wall_s=3 lock=none lock_wait_s=- ran=1 fails=0 crash=0 u=%s jf=1 race=0%s\n' "$2" "$3"; } > "$_fl_sd/runs.log"
+}
+fkc_lr() { DVOUT=$( cd "$d" && HOME=$2 sh "$1" --log-report --base HEAD 2>&1 ) || :; }   # <lane> <home> -> DVOUT of --log-report
+fkc_skipnames() { rlk "$1" u | tr ',' '\n' | sed -n -e 's/^\([^:]*:[^:]*\):SKIP:.*$/\1/p' -e 's/^\([^:]*:[^:]*\):UNV:0:-$/\1/p'; }   # <end record> -> the units that did not run
+fkc_skiprun() {   # <lane> -> FKS_E: the second --warranted run of a fixture whose one check passed in the first (a cache SKIP) under a private HOME
+  cfx
+  DVOUT=$( cd "$d" && HOME=$_h PREPUSH_NO_CACHE=0 sh "$1" --base HEAD --warranted 2>&1 ) || :
+  DVOUT=$( cd "$d" && HOME=$_h PREPUSH_NO_CACHE=0 sh "$1" --base HEAD --warranted 2>&1 ) || :
+  FKS_E=$(fkc_last_end "$_h")
+}
+fkc_neither() {   # <lane> -> FKN_E: a serial run of a touched selftest target that prints neither TARGET nor EXCLUDED (st_one's row)
+  stfx 'exit 0' scripts/x.sh; _fn_h=$(rlh); plr "$_fn_h" "$1"; FKN_E=$(fkc_last_end "$_fn_h")
+}
+fkc_neither_pool() {   # <J = 2 lane> -> FKN_E: the same target beside a clean one, in the pool (st_apply's row, run in the serial tail)
+  _pb='case $1 in
+scripts/x.sh) exit 0 ;;
+*) echo "TARGET: $1 (both faces)" ;;
+esac'
+  stfx "$_pb" scripts/x.sh scripts/y.sh; _fn_h=$(rlh); plr "$_fn_h" "$1"; FKN_E=$(fkc_last_end "$_fn_h")
+}
+fkc_twin() {   # <lane> -> FKT_E: the end record of a default run of the board-bound twin fixture whose loop-state reads N/A, or empty when this tree cannot build it
+  if [ -z "$KROOT" ] || [ ! -f "$KROOT/conformance/backlog-lib.sh" ]; then FKT_E=""; return 0; fi
+  twfx jira '' 1 3; _ft_h=$(rlh); rnlh "$_ft_h" "$1" "$d"; FKT_E=$(fkc_last_end "$_ft_h")
+}
+fkc_pvars() {   # <J = 2 lane> -> FKP_E: a pooled run of aa (queue-first, slower: 200 no-ops then 2 s) and bb (instant); bb is reaped first and recorded second
+  mkcin 'sh conformance/aa.sh' 'sh conformance/bb.sh'
+  mkchk aa '_i=0; while [ "$_i" -lt 200 ]; do : & _i=$((_i+1)); done; wait; sleep 2'; mkchk bb 'exit 0'; commit_fx
+  _fp_h=$(rlh); rnlh "$_fp_h" "$1" "$d" --warranted; FKP_E=$(pl_end "$_fp_h")
+}
+fkc_intr() {   # <J = 2 lane> -> FKI_H, FKI_ERR: a pooled run of aa (slow, queue-first), bb and cc (instant); a TERM to the lane once bb and cc are reaped but not recorded
+  mkcin 'sh conformance/aa.sh' 'sh conformance/bb.sh' 'sh conformance/cc.sh'
+  mkchk aa 'echo $$ > "$PWD/arm.aa"
+sleep 100 & echo $! > "$PWD/gc.aa"
+wait'
+  mkchk bb 'exit 0'; mkchk cc 'exit 0'; commit_fx
+  FKI_H=$(rlh); FKI_ERR=""; rm -f "$WORK/fkintr.out"
+  ( cd "$d" && HOME=$FKI_H && export HOME && exec sh "$1" --base HEAD --warranted ) > "$WORK/fkintr.out" 2>&1 &
+  _fi_lp=$!; _fi_dl=$(( $(now_s) + 40 )); _fi_wr=""
+  while [ "$(now_s)" -lt "$_fi_dl" ]; do
+    _fi_wr=$(sed -n 's/^# work root: \([^ ]*\) .*/\1/p' "$WORK/fkintr.out" 2>/dev/null | sed -n 1p)
+    if [ -n "$_fi_wr" ] && [ -e "$_fi_wr/ctl/u2/reaped" ] && [ -e "$_fi_wr/ctl/u3/reaped" ]; then break; fi
+    sleep 1
+  done
+  if [ -z "$_fi_wr" ] || [ ! -e "$_fi_wr/ctl/u3/reaped" ]; then FKI_ERR="units 2 and 3 were not both reaped within 40 s (timing: the cell needs the TERM to land after both reaps and before the slow unit ends)"; fi
+  kill -s TERM "$_fi_lp" 2>/dev/null || :
+  _fi_dl=$(( $(now_s) + 40 ))
+  while [ "$(now_s)" -lt "$_fi_dl" ]; do
+    _fi_s=$(ps -o stat= -p "$_fi_lp" 2>/dev/null | tr -d ' ')
+    case $_fi_s in
+      ''|Z*) break ;;
+    esac
+    sleep 1
+  done
+  _fi_s=$(ps -o stat= -p "$_fi_lp" 2>/dev/null | tr -d ' ')
+  case $_fi_s in
+    ''|Z*) ;;
+    *) hl_kill "$_fi_lp" -KILL || : ;;
+  esac
+  { wait "$_fi_lp"; } 2>/dev/null || :
+  hl_kill "$(cat "$d/arm.aa" 2>/dev/null || :)" -KILL || :; hl_kill "$(cat "$d/gc.aa" 2>/dev/null || :)" -KILL || :
+}
+# C-FK-PID: one serial unit starts about 200 no-op background jobs; its window (p1 - p0 - 1) is an upper bound on its forks, so it reads at least 200.
+selftest_fk_pid() {
+  one_step; mkchk alpha '_i=0; while [ "$_i" -lt 200 ]; do : & _i=$((_i+1)); done; wait'; commit_fx
+  _h=$(rlh); rnlh "$_h" "$LANE" "$d" --warranted; _en=$(fkc_ent "$(rlk "$(pl_end "$_h")" fk)" core-live:alpha)
+  sfx "fk/PID: the serial unit's entry reads s with a window of at least 200 (entry [$_en]; a wrapped process-id counter would read - and fail this)" yes "$(fkc_green "$_en" s 200)"
+  trmut fkp1 -e '/# FKP1 # FKCALL$/s/\$(exec [^)]*)/$FK_P0/'
+  [ -z "$TRM" ] || { _h2=$(rlh); rnlh "$_h2" "$TRM" "$d" --warranted; _en2=$(fkc_ent "$(rlk "$(pl_end "$_h2")" fk)" core-live:alpha)
+    sfx "fk/PID mutant: with the serial FK_P1 set to FK_P0 the entry reads - (entry [$_en2]; the cell is RED)" no "$(fkc_green "$_en2" s 200)"; }
+}
+# C-FK-WRAP: fk_rec called directly (each call guarded, so a lane with no fk_rec still reaches every leg); an id that wraps, repeats, is not digits or has 13 digits reads -:-.
+selftest_fk_wrap() {
+  fkc_fn "$LANE_REAL" "$WORK/fkc-real.fn"
+  _ew='core-live:x:100:105:o|rc=0
+core-live:x:100:105:s|rc=0
+core-live:x:-:-:s|rc=0
+core-live:x:-:-:s|rc=0
+core-live:x:-:-:s|rc=0
+core-live:x:-:-:s|rc=0'
+  sfx "fk/WRAP: a good pair reads its ids (o when FK_OV is 1, else s); below, equal, non-digit and 13-digit ids read -:- and fk_rec returns 0" "$_ew" "$(fkc_wrapall "$WORK/fkc-real.fn")"
+  trmut fkwrap -e '/# FKWRAP$/s/"\$FK_P1" -gt "\$FK_P0"/1 -eq 1/'
+  [ -z "$TRM" ] || { fkc_fn "$TRM" "$WORK/fkc-wrap.fn"
+    sfx "fk/WRAP mutant: with the order test removed a below or equal pair keeps its ids (the cell is RED)" differs "$([ "$(fkc_wrapall "$WORK/fkc-wrap.fn")" = "$_ew" ] && echo same || echo differs)"; }
+  trmut fkdig -e '/# FKDIG$/s/^\( *\)[^)]*)/\1__never__)/'
+  [ -z "$TRM" ] || { fkc_fn "$TRM" "$WORK/fkc-dig.fn"
+    sfx "fk/WRAP mutant: with the digit test removed a 13-digit pair keeps its ids (the cell is RED)" differs "$([ "$(fkc_wrapall "$WORK/fkc-dig.fn")" = "$_ew" ] && echo same || echo differs)"; }
+  # C-FK-STALE: fk_rec clears the probe values on both its exits, so a later row that took no probe reads -:- and s, never the previous unit's ids or flag.
+  _es='core-live:x:100:105:o|core-live:y:-:-:s'
+  sfx "fk/STALE: a second fk_rec call in the same shell, with no new ids taken, reads -:- and s (the first call's ids and flag are cleared)" "$_es" "$(fkc_stale "$WORK/fkc-real.fn")"
+  trmut fkstale -e '/# FKSTALE$/d'
+  [ -z "$TRM" ] || { fkc_fn "$TRM" "$WORK/fkc-stale.fn"
+    sfx "fk/STALE mutant: with the clear removed the second call carries the first unit's ids and flag (the cell is RED)" differs "$([ "$(fkc_stale "$WORK/fkc-stale.fn")" = "$_es" ] && echo same || echo differs)"; }
+}
+# C-FK-REC and C-FK-OLD: the end record's grammar (the live run, then fixture logs), and --log-report's check of the new keys.
+selftest_fk_rec() {
+  one_step; mkchk alpha 'exit 0'; commit_fx; _h=$(rlh); rnlh "$_h" "$LANE" "$d" --warranted
+  _lg=$(rlf "$_h" "$d")/runs.log; _e=$(pl_end "$_h")
+  sfx "fk/REC (a): the end record of a live run matches the extended grammar" 1 "$(rlc "$_lg" "$RLE_RE")"
+  sfx "fk/REC (a): and carries an fk= entry for the unit that ran (fk=[$(rlk "$_e" fk)])" yes "$(fkc_has "$_e" core-live:alpha)"
+  sfx "fk/REC (a): and no fktrunc= key (no entry was dropped, and fktrunc= is printed only when non-zero)" "" "$(rlk "$_e" fktrunc)"
+  fkc_lr "$LANE_REAL" "$_h"
+  want "fk/REC (a): --log-report counts the live run, with no malformed line" "^# runs: 1 started, 1 ended, 0 incomplete.*; 0 malformed line(s) skipped"
+  _hb=$(rlh); fkc_log "$_hb" 'core-live:alpha:OK:1:-,core-live:alpha#2:OK:1:-' ' fk=core-live:alpha:100:105:s,core-live:alpha#2:106:110:s'
+  fkc_lr "$LANE_REAL" "$_hb"
+  want "fk/REC (b): an fk= list with a #2-suffixed name is counted" "^# runs: 1 started, 1 ended, 0 incomplete.*; 0 malformed line(s) skipped"
+  _hc=$(rlh); fkc_log "$_hc" 'core-live:alpha:OK:1:-' ' fk=core-live:alpha:100:105:s fktrunc=x'
+  fkc_lr "$LANE_REAL" "$_hc"
+  want "fk/REC (c): fktrunc=x is skipped as malformed" "; 1 malformed line(s) skipped"
+  wantnot "fk/REC (c): and the run is not counted as ended" "^# runs: 1 started, 1 ended"
+  _hd=$(rlh); fkc_log "$_hd" 'core-live:alpha:OK:1:-' ' fk=bad'
+  fkc_lr "$LANE_REAL" "$_hd"
+  want "fk/REC (d): fk=bad is skipped as malformed" "; 1 malformed line(s) skipped"
+  wantnot "fk/REC (d): and the run is not counted as ended" "^# runs: 1 started, 1 ended"
+  _ho=$(rlh); fkc_log "$_ho" 'core-live:alpha:OK:1:-' ''
+  fkc_lr "$LANE_REAL" "$_ho"
+  want "fk/OLD: a v1 end record with no fk= is still read (a pin: no mutant applies, the old grammar is the one the new keys are added to)" "^# runs: 1 started, 1 ended, 0 incomplete.*; 0 malformed line(s) skipped"
+  trmut fkrec -e '/# FKREC$/d'
+  [ -z "$TRM" ] || { fkc_lr "$TRM" "$_hb"
+    wantnot "fk/REC mutant: with the fk and fktrunc count line gone a record holding fk= is skipped (the cell is RED)" "^# runs: 1 started, 1 ended, 0 incomplete.*; 0 malformed line(s) skipped"; }
+  trmut fkgram -e '/# FKGRAM$/d'
+  [ -z "$TRM" ] || { fkc_lr "$TRM" "$_hd"
+    want "fk/REC mutant: with the fk= check removed fk=bad is counted (the cell is RED)" "^# runs: 1 started, 1 ended"; }
+  trmut fkhash -e '/# FKGRAM$/s|\[-A-Za-z0-9._/#@\]|[-A-Za-z0-9._/@]|'
+  [ -z "$TRM" ] || { fkc_lr "$TRM" "$_hb"
+    wantnot "fk/REC mutant: with # dropped from the name class a #2 name is skipped (the cell is RED)" "^# runs: 1 started, 1 ended, 0 incomplete.*; 0 malformed line(s) skipped"; }
+  trmut fktruncgram -e '/# FKGRAMT$/d'
+  [ -z "$TRM" ] || { fkc_lr "$TRM" "$_hc"
+    want "fk/REC mutant: with the fktrunc= check removed fktrunc=x is counted (the cell is RED)" "^# runs: 1 started, 1 ended"; }
+}
+# C-FK-P1FAIL and C-FK-PVARS: the pooled lines. A pooled probe that cannot exec changes no row, rc or verdict; a pooled entry carries its OWN unit's ids.
+selftest_fk_pool() {
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk alpha 'sleep 1'; mkchk beta 'sleep 1'; commit_fx
+  fkc_vrun "$LANE_J2"; _o1=$FKV_OUT; _r1=$FKV_RC
+  TRSRC=$LANE_J2 trmut fkp1f -e '/# FKP1P # FKCALL$/s|/bin/sh|/no/such/sh|'
+  _fkf=$TRM
+  [ -z "$_fkf" ] || { fkc_vrun "$_fkf"
+    sfx "fk/P1FAIL: with a pooled probe that cannot exec the rows and the verdict equal the shipped lane's (seconds and paths blanked)" same "$([ "$FKV_OUT" = "$_o1" ] && echo same || echo differs)"
+    sfx "fk/P1FAIL: and so is the rc" "$_r1" "$FKV_RC"
+    _e1=$(pl_end "$FKV_H"); sfx "fk/P1FAIL: and both pooled entries read -:-" "-:-:o|-:-:o" "$(fkc_ent "$(rlk "$_e1" fk)" core-live:alpha)|$(fkc_ent "$(rlk "$_e1" fk)" core-live:beta)"
+    wantnot "fk/P1FAIL: and no line names /no/such/sh" "/no/such/sh"; }
+  TRSRC=$_fkf trmut fkp1g -e '/# FKP1P # FKCALL$/s/ || FK_P1=//'
+  [ -z "$TRM" ] || { fkc_vrun "$TRM"
+    sfx "fk/P1FAIL mutant: with the guard removed from the pool line a failed probe ends the lane under set -e, so the output and rc differ (the cell is RED)" differs "$([ "$FKV_OUT|$FKV_RC" = "$_o1|$_r1" ] && echo same || echo differs)"; }
+  fkc_pvars "$LANE_J2"; _ea=$(fkc_ent "$(rlk "$FKP_E" fk)" core-live:aa); _eb=$(fkc_ent "$(rlk "$FKP_E" fk)" core-live:bb)
+  sfx "fk/PVARS: the queue-first slower unit reads o with a window of at least 200 (entry [$_ea])" yes "$(fkc_green "$_ea" o 200)"
+  sfx "fk/PVARS: the instant unit, reaped first and recorded second, reads o with its own ids (entry [$_eb])" yes "$(fkc_green "$_eb" o 0)"
+  sfx "fk/PVARS: the two p0 values are distinct and rise in start order" yes "$(fkc_rising "$_ea" "$_eb")"
+  TRSRC=$LANE_J2 trmut fkpv -e '/# FKPVARS$/s/ fp0:FK_P0 fp1:FK_P1 fov:FK_OV//'
+  [ -z "$TRM" ] || { fkc_pvars "$TRM"; _ea=$(fkc_ent "$(rlk "$FKP_E" fk)" core-live:aa); _eb=$(fkc_ent "$(rlk "$FKP_E" fk)" core-live:bb)
+    sfx "fk/PVARS mutant: with the names dropped from POOL_VARS the later-recorded unit carries the last-reaped unit's ids (the cell is RED)" no "$(fkc_rising "$_ea" "$_eb")"; }
+  TRSRC=$LANE_J2 trmut fkp1pm -e '/# FKP1P # FKCALL$/s/\$(exec [^)]*)/$FK_P0/'
+  [ -z "$TRM" ] || { fkc_pvars "$TRM"; _ea=$(fkc_ent "$(rlk "$FKP_E" fk)" core-live:aa)
+    sfx "fk/PVARS mutant: with the pool FK_P1 set to FK_P0 the entry reads - (entry [$_ea]; the cell is RED)" no "$(fkc_green "$_ea" o 200)"; }
+  TRSRC=$LANE_J2 trmut fkov -e '/# FKOV$/s/"\$FK_OV"/0/'
+  [ -z "$TRM" ] || { fkc_pvars "$TRM"; _ea=$(fkc_ent "$(rlk "$FKP_E" fk)" core-live:aa)
+    sfx "fk/PVARS mutant: with the flag always written s a pooled unit no longer reads o (entry [$_ea]; the cell is RED)" no "$(fkc_green "$_ea" o 200)"; }
+}
+# C-FK-RUNROWS: the three rows that ran but called rl_u without `run`, and the rows that did not run (a cache SKIP, a lock-not-held UNV), which must have no fk= entry.
+selftest_fk_runrows() {
+  fkc_neither "$LANE"
+  sfx "fk/RUNROWS (a): st_one's neither-run-nor-named row has numeric ids" yes "$(fkc_has "$FKN_E" core-selftest:scripts/x.sh)"
+  fkc_neither_pool "$LANE_J2"
+  sfx "fk/RUNROWS (a): st_apply's neither row (the pool's serial tail) has numeric ids" yes "$(fkc_has "$FKN_E" core-selftest:scripts/x.sh)"
+  fkc_twin "$LANE"
+  if [ -z "$FKT_E" ]; then echo "PASS: fk/RUNROWS (a): the twin N/A row - N/A, the board-bound twin fixture needs the kit tree"
+  else
+    _fn=$(rlk "$FKT_E" u | tr ',' '\n' | sed -n 's/^\([^:]*:[^:]*\):NA:.*$/\1/p' | sed -n 1p)
+    sfx "fk/RUNROWS (a): the fixture really has a twin that reads N/A (the leg is not vacuous)" yes "$([ -n "$_fn" ] && echo yes || echo no)"
+    sfx "fk/RUNROWS (a): and its N/A row ($_fn) has numeric ids" yes "$(fkc_has "$FKT_E" "$_fn")"
+  fi
+  fkc_skiprun "$LANE"
+  _sn=$(fkc_skipnames "$FKS_E" | sed -n 1p)
+  sfx "fk/RUNROWS (b): the second run has a cache SKIP row, and the run carries fk= entries for what ran (fk=[$(rlk "$FKS_E" fk)])" yes "$([ -n "$_sn" ] && [ -n "$(rlk "$FKS_E" fk)" ] && [ "$(rlk "$FKS_E" fk)" != - ] && echo yes || echo no)"
+  sfx "fk/RUNROWS (b): and the SKIP row ($_sn) has no fk= entry" no "$(fkc_hasent "$FKS_E" "$_sn")"
+  hlfx; chmod 777 "$_ld"; stfx "$STREC" scripts/x.sh; rnh "$_lh" "$d" --base "$_stb"; _eu=$(fkc_last_end "$_lh"); _un=$(fkc_skipnames "$_eu" | sed -n 1p)
+  sfx "fk/RUNROWS (b): a lock-not-held UNV row did not run, and has no fk= entry (the row is [$_un])" "yes|no" "$([ -n "$_un" ] && echo yes || echo no)|$(fkc_hasent "$_eu" "$_un")"
+  trmut fkruna -e '/# FKRUNA$/s/ FAIL run;/ FAIL;/'
+  [ -z "$TRM" ] || { fkc_neither "$TRM"
+    sfx "fk/RUNROWS mutant: with run removed from st_one's row it has no ids (the cell is RED)" no "$(fkc_has "$FKN_E" core-selftest:scripts/x.sh)"; }
+  TRSRC=$LANE_J2 trmut fkrunb -e '/# FKRUNB$/s/ FAIL run;/ FAIL;/'
+  [ -z "$TRM" ] || { fkc_neither_pool "$TRM"
+    sfx "fk/RUNROWS mutant: with run removed from st_apply's row it has no ids (the cell is RED)" no "$(fkc_has "$FKN_E" core-selftest:scripts/x.sh)"; }
+  trmut fkrunc -e '/# FKRUNC$/s/ "\$_tw_u" run;/ "$_tw_u";/'
+  [ -z "$TRM" ] || { fkc_twin "$TRM"
+    [ -z "$FKT_E" ] || sfx "fk/RUNROWS mutant: with run removed from the twin N/A row it has no ids (the cell is RED)" no "$(fkc_has "$FKT_E" "$_fn")"; }
+  trmut fkrung -e '/# FKRUNG # FKCALL$/s/\[ "\${4-}" != run \] || //'
+  [ -z "$TRM" ] || { fkc_skiprun "$TRM"
+    sfx "fk/RUNROWS mutant: with the run gate removed the SKIP row gets an fk= entry (the cell is RED)" yes "$(fkc_hasent "$FKS_E" "$_sn")"; }
+}
+# C-FK-CAP: FK_UMAX scaled down in a lane copy (as the run-log legs scale RL_CAP); entries past it are counted in fktrunc=.
+selftest_fk_cap() {
+  mkcin 'sh conformance/a1.sh' 'sh conformance/a2.sh' 'sh conformance/a3.sh' 'sh conformance/a4.sh' 'sh conformance/a5.sh'
+  for _n in a1 a2 a3 a4 a5; do mkchk "$_n" 'exit 0'; done; commit_fx
+  _sc=$WORK/lane-fkcap.sh; sed 's/FK_UMAX=16384/FK_UMAX=60/' "$LANE" > "$_sc"
+  sfx "fk/CAP: the scaled lane copy differs" differs "$(cmp -s "$LANE" "$_sc" && echo same || echo differs)"
+  _h=$(rlh); rnlh "$_h" "$_sc" "$d" --warranted; _e=$(pl_end "$_h")
+  sfx "fk/CAP: entries past the cap are counted in fktrunc= (fktrunc=[$(rlk "$_e" fktrunc)])" yes "$([ "$(rlk "$_e" fktrunc)" -ge 1 ] 2>/dev/null && echo yes || echo no)"
+  sfx "fk/CAP: and the entries that fit are kept" yes "$([ -n "$(rlk "$_e" fk)" ] && [ "$(rlk "$_e" fk)" != - ] && echo yes || echo no)"
+  TRSRC=$_sc trmut fkcap -e '/# FKCAP$/s/-gt "\$FK_UMAX"/-gt 99999999/'
+  [ -z "$TRM" ] || { _h2=$(rlh); rnlh "$_h2" "$TRM" "$d" --warranted
+    sfx "fk/CAP mutant: with the cap test removed nothing is counted in fktrunc= (the cell is RED)" "" "$(rlk "$(pl_end "$_h2")" fktrunc)"; }
+}
+# C-FK-INTR: a TERM while pooled units are reaped but not yet recorded; the interrupted rows keep their OWN ids. Timing flake, named: the TERM must land after both reaps and before the slow unit ends.
+selftest_fk_intr() {
+  fkc_intr "$LANE_J2"
+  _e=$(pl_end "$FKI_H"); _fk=$(rlk "$_e" fk); _eb=$(fkc_ent "$_fk" core-live:bb); _ec=$(fkc_ent "$_fk" core-live:cc)
+  [ -z "$FKI_ERR" ] || { echo "FAIL: fk/INTR: $FKI_ERR"; SF=1; }
+  sfx "fk/INTR: the interrupted run ends INTERRUPTED" INTERRUPTED "$(rlk "$_e" verdict)"
+  sfx "fk/INTR: the two reaped units are listed UNV" 2 "$(rlk "$_e" u | tr ',' '\n' | grep -c -e '^core-live:bb:UNV:' -e '^core-live:cc:UNV:' || :)"
+  sfx "fk/INTR: each carries its own ids, and the two p0 values are distinct and rise in start order (bb [$_eb], cc [$_ec])" yes "$(fkc_rising "$_eb" "$_ec")"
+  TRSRC=$LANE_J2 trmut fkintr -e '/# FKINTR$/s/ FK_[A-Z0-9]*=[^;]*;//g'
+  [ -z "$TRM" ] || { fkc_intr "$TRM"; _e=$(pl_end "$FKI_H"); _fk=$(rlk "$_e" fk); _eb=$(fkc_ent "$_fk" core-live:bb); _ec=$(fkc_ent "$_fk" core-live:cc)
+    sfx "fk/INTR mutant: with the restore removed the interrupted rows carry the last-reaped unit's ids (bb [$_eb], cc [$_ec]; the cell is RED)" no "$(fkc_rising "$_eb" "$_ec")"; }
+}
+# C-FK-VERDICT: a pin. The same fixture, run by the shipped lane and by a copy with every `# FKCALL` line deleted (each under its own fresh HOME), at J = 1 and J = 2: the whole output, seconds and paths blanked, and the rc are equal.
+fkc_vpair() {   # <shipped lane> <baseline copy> <label>
+  [ -n "$2" ] || return 0
+  fkc_vrun "$1"; _vp_a=$FKV_OUT; _vp_ra=$FKV_RC
+  fkc_vrun "$2"; _vp_b=$FKV_OUT; _vp_rb=$FKV_RC
+  sfx "$3: the whole output equals the output of the lane copy without its FKCALL lines (the card changes no printed output)" same "$([ "$_vp_a" = "$_vp_b" ] && echo same || echo differs)"
+  sfx "$3: and so is the rc" "$_vp_rb" "$_vp_ra"
+  sfx "$3: and the runs are not vacuous (the verdict line is there and the failing unit failed)" yes "$(printf '%s\n' "$_vp_a" | grep -q '^PARITY-CORE: FAIL' && echo yes || echo no)"
+}
+selftest_fk_verdict() {
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh' 'sh conformance/gamma.sh'
+  mkchk alpha 'sleep 1'; mkchk beta 'exit 3'; mkchk gamma 'sleep 1'; commit_fx
+  TRSRC=$LANE_J1 trmut fkv1 -e '/# FKCALL$/d'; _b1=$TRM
+  fkc_vpair "$LANE_J1" "$_b1" "fk/VERDICT (J = 1)"
+  TRSRC=$LANE_J2 trmut fkv2 -e '/# FKCALL$/d'; _b2=$TRM
+  fkc_vpair "$LANE_J2" "$_b2" "fk/VERDICT (J = 2)"
+  # C-FK-P1KILL (SWAS-1044 E1): on this fixture at J = 1 (beta fails, so its output prints in full) a probe that kills itself with KILL must change neither the output nor the rc: the waiting shell's own status line ("Killed") is silenced.
+  fkc_vrun "$LANE_J1"; _ko=$FKV_OUT; _kr=$FKV_RC
+  fkc_kill "$LANE_J1"
+  sfx "fk/P1KILL: with a probe killed by KILL the whole output equals the shipped lane's (no status line lands in the unit's output)" same "$([ -n "$FKK_OUT" ] && [ "$FKK_OUT" = "$_ko" ] && echo same || echo differs)"
+  sfx "fk/P1KILL: and so is the rc" "$_kr" "$FKK_RC"
+  TRSRC=$LANE_J1 trmut fkp1kill -e '/# FKP1 # FKCALL$/s|; } 2>/dev/null   # FKP1|; }   # FKP1|'
+  if [ -n "$TRM" ]; then
+    fkc_kill "$TRM"
+    if printf '%s\n' "$FKK_OUT" | grep -q 'Killed'; then
+      sfx "fk/P1KILL mutant: with the outer redirect removed the status line lands in the output, so it differs from the shipped lane's (the cell is RED)" differs "$([ "$FKK_OUT" = "$_ko" ] && echo same || echo differs)"
+    else
+      echo "PASS: fk/P1KILL: N/A — this sh prints no status line for a killed command substitution (the mutant leg is skipped)"
+    fi
+  fi
+}
+
+# ===================================================================================================
+# SWAS-1141 - a host shell crash in the local core gets one named, serial re-run (design docs/architecture/2026-11-29-host-crash-rerun-1141-design.md section 8; plan task 1, the red-first cells).
+# Sixteen cells (selftest_crt_*, one leg each) and 42 mutants (the design's 40, plus CRTNR3S, CRTNR4S and CRTTWCONF: st_one keeps its own @selftest and @selftest-k writes, so those two lines have their own guards, killed by the serial legs; CRTNR3 and CRTNR4, st_apply's, by the pooled ones; CRTTWCONF is crt_tw's re-run conf check, killed by C-CRT-TWIN's leg 3);
+# minus THIRD (no code gives a tail run a further run: a structural pin, like the secret-scan, board and ceiling pins of C-CRT-ONLY and the @reader-k and @pool pins of the design's section 3.6 - C-CRT-PATHS's tail leg asserts the two runs): 40 + 3 - 1 = 42. (A CLEAN2n mutant existed in an earlier fold and was dropped; it was never in the design's 40, so it is not subtracted. CRTTRCE is the design's SIG2 single under its built name; CLEAN2 stays killed by C-CRT-FAIL's selftest leg.)) Every mutant is a sed on a COPY of the lane (trmut, TRSRC naming the test copy) and must turn the same scenario RED; a sed that changes nothing is a FAIL
+# ("did not change the lane"), so on a lane with no mechanism every mutant FAILs, which is the red-first state. No fixture sends a crash signal: a unit crashes by exiting 139 or by printing a crash line built at run time. Helpers are all named crtc_*.
+# THE TEST COPIES: the positive cells run a copy of the lane whose OS read says Darwin and whose kit-tree test passes (crtc_pos). C-CRT-OS leg 3 runs the OS read as shipped, C-CRT-OFFKIT the kit-tree test as shipped.
+# THE TOGGLE: a stub's committed text names an absolute marker path (under the fixture repo; outside it for the cache cells, so the tree stays clean): the first run creates the marker and crashes, a later run does the second behaviour.
+# THE STUB HARNESS: every core-selftest cell uses a recording stub for conformance/selftest-hermetic.sh (the roster legs' idiom, stfx); it prints the face-crash line itself where a cell needs it.
+# THE LINE SHAPES THE MUTANTS ASSUME (the mechanism's lines are written so each sed below finds exactly its line; every tag is the LAST text of its own line, except CRTNR1 and CRTNR4, which share a line with an older tag and are found anywhere on it):
+#   Whole statements, replaced by a lone colon in their mutant: CRTS2, CRTS2B, CRTSKIP, CRTSCANF, CRTONCE, CRTOS, CRTKIT, CRTTWIN, CRTTWCONF, CRTPOOL, CRTTRCI, CRTTRCAP. CRTNAME and CRTFIRST are whole statements and are deleted.
+#   CRTLIST is exactly CRT_BUCKETS='core-selftest core-live touched-readers twin' then three spaces then the tag; CRTNEVER is CRT_NEVER='adopter-told secret-scan-wired' then three spaces then the tag; CRTMAX is CRT_MAX=3 then three spaces then the tag.
+#   CRTNORM is the line holding the text $(crt_norm "$2"). CRTKEY is the one line that appends the key to CRT_SEEN (its only use of that name); CRTONCE is the test of that list.
+#   CRTOSREAD is one whole assignment statement (CRT_OS=$(/usr/bin/uname -s ...) || CRT_OS=""); CRTOS is the one whole test of "$CRT_OS" = Darwin; CRTKIT is the one whole kit-tree test (! off_kit || return 1).
+#   CRTS2A is the whole assignment of _crt_sp, two spaces between single quotes, which the S2 pattern uses as ^${_crt_sp}UNVERIFIED. CRTS2 sets _crt_s2=1 when the block holds the harness's face-crash line, CRTS2B clears _crt_cl for such a re-run.
+#   CRTSIG1 to CRTSIG4 each set _crt_sg (1 = the site's first run holds crash evidence) at exec_check, st_one, tr_exec and run_twins in that order; CRTCLEAN1 to CRTCLEAN4 each set _crt_cl (1 = the re-run is clean) at the same four sites. (The design names one tag CRTCLEAN and puts SIG2 on tr_exec: renamed here so no two lines share a tag.)
+#   CRTTRCE is the whole line that sets _tr_c from crash_ev_run for a reader's RE-RUN. CRTTRCI routes a reader's re-run kill to UNVERIFIED crashed (a guard on _crt_rr). CRTTRCAP cuts the re-run's ceiling _cl to the cap left _caprem.
+#   CRTTRFILL is the whole line that charges the re-run's wall to the cap alone: _caprem=$((_caprem - RUN_S)); if [ "$_caprem" -lt 0 ]; then _caprem=0; fi. CRTRACE is the RACE guard line of pool_tail_one and carries the text && [ -z "$_pt_crt" ].
+#   CRTGRAM is oku's enum line, which ends the enum as RACE|CRT|CRR) . CRTNR1 and CRTNR2 each carry the term && [ "$CRT_ON" -eq 0 ]; CRTNR3, CRTNR4 and CRTNR5 each carry the term || [ "$CRT_ON" -eq 1 ]; CRTNR6 carries the guard [ "$CRT_ON" -eq 1 ] || in front of its tr_record call. CRTNR3S and CRTNR4S are whole statements ([ "$CRT_ON" -eq 0 ] || _st_bl="", replaced by a lone colon in their mutant) just before st_one's own @selftest and @selftest-k writes.
+#   (CRTNR1 exec_cached, CRTNR2 pool_cl_cache, CRTNR3 st_apply's @selftest, CRTNR4 st_apply's @selftest-k, CRTNR5 the @pool-k write, CRTNR6 the reader time, CRTNR3S st_one's @selftest, CRTNR4S st_one's @selftest-k.)
+# WORDS THE CELLS READ: the note line CRASH RE-RUN; the row clauses (crash re-run: the first run crashed: <evidence>; first run <s> s), (crash re-run: crashed again; first: <evidence>), (crash re-run: killed at its ceiling), (crash re-run: the first run crashed: <evidence>) on a FAIL;
+#   the OK-line clause N unit(s) crashed and passed on one serial re-run: <names>; the UNVERIFIED clause ; N crash re-run(s): <name> (<outcome>) and the FAIL form PARITY-CORE: FAIL (N crash re-run(s): <name> (<outcome>)...) only when one fired; the cap note crash re-run limit reached (3 per run): <name> not re-run;
+#   the reader note no readers cap left for a crash re-run; run log u= verdicts CRT and CRR (the re-run's entry is <name>#2), end-record keys crt=<N> and crr=<N>, and a --log-report totals line naming crt= and crr=. The evidence of an rc is "SEGV, rc 139", of a printed line "Segmentation fault line".
+crtc_pos() {   # <lane> <dest> -> a test copy whose OS read says Darwin and whose kit-tree test passes; FAIL when neither line exists yet
+  sed -e '/# CRTOSREAD$/s/.*/  CRT_OS=Darwin   # CRTOSREAD/' -e '/# CRTKIT$/s/.*/  :   # CRTKIT/' "$1" > "$2"
+  if cmp -s "$1" "$2"; then echo "FAIL: crt: the test copy of the lane changed nothing (no OS-read line and no kit-tree line to replace)"; SF=1; fi
+  return 0
+}
+crtc_scale() {   # <lane> <dest> <sed arg...> -> a scaled copy of a lane; FAIL when it changed nothing
+  _cs=$1; _cd=$2; shift 2
+  sed "$@" "$_cs" > "$_cd"
+  if cmp -s "$_cs" "$_cd"; then echo "FAIL: crt: the scaled lane copy $(basename "$_cd") changed nothing"; SF=1; fi
+  return 0
+}
+crtc_unit() {   # <name> <first behaviour> <later behaviour> -> conformance/<name>.sh: the first run leaves a marker and does <first>, a later run does <later>
+  mkchk "$1" "if [ ! -e \"${CRTC_M:-$d}/mk.$1\" ]; then : > \"${CRTC_M:-$d}/mk.$1\"; $2; fi; $3"
+}
+crtc_rst() { rm -f "${CRTC_M:-$d}"/mk.* "$d"/mk.* 2>/dev/null || :; }
+crtc_cl() {   # <first> <later> -> $d: core-live alpha (first, then later) and beta (passes)
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; crtc_unit alpha "$1" "$2"; mkchk beta 'exit 0'; commit_fx
+}
+crtc_st() {   # <stub body, @M@ standing for the marker path> [path...] -> $d and _stb: the recording hermetic stub, then each capable path committed after the base commit
+  _ctb=$1; shift
+  one_step; _ctb=$(printf '%s\n' "$_ctb" | sed "s|@M@|${CRTC_M:-$d}/mk.st|g")
+  mkchk selftest-hermetic "$_ctb"; commit_fx; _stb=$(git -C "$d" rev-parse HEAD)
+  for _ctp in "$@"; do
+    mkdir -p "$d/${_ctp%/*}"; printf '#!/bin/sh\n# %s\ncase ${1-} in\n  --selftest) exit 0 ;;\nesac\n' "$_ctp" > "$d/$_ctp"
+  done
+  [ "$#" -eq 0 ] || commit_fx
+}
+crtc_rr() { _crh=$1; _crl=$2; shift 2; DVOUT=$( cd "$d" && HOME=$_crh PREPUSH_NO_CACHE=0 sh "$_crl" --base HEAD "$@" 2>&1 ) && DVRC=0 || DVRC=$?; }   # <home> <lane> [args...] -> a run with the cache and the times table ON
+crtc_rdfx() {   # <time row secs> <first> <later> -> $d and $_h: reader rdk (it names the touched path scripts/preflight.sh, so it is a named reader) with its recorded time, in a HOME that holds the times table
+  mkcin 'sh conformance/rdk.sh'; crtc_unit rdk "$2" "$3"; printf ': scripts/preflight.sh\n' >> "$d/conformance/rdk.sh"
+  commit_fx; mkdir -p "$d/scripts"; printf '#!/bin/sh\nexit 0\n' > "$d/scripts/preflight.sh"
+  printf 'rdk\t\t%s\t0\tlocal\t%s\n' "$1" "$(date +%s)" > "$WORK/trtab.rows"; _h=$(rlh); trtab "$_h"
+}
+crtc_fillfx() {   # <name> <first> <later> -> $d: one fill reader (it names no touched path) and an untracked x.md that makes the listing non-empty
+  mkcin "sh conformance/$1.sh"; crtc_unit "$1" "$2" "$3"; commit_fx; : > "$d/x.md"
+}
+crtc_twfx() {   # <first> <later> -> $d: one twin row, beta (first, then later)
+  mkcin 'if sh conformance/beta.sh; then echo ok; fi' 'sh conformance/alpha.sh'; crtc_unit beta "$1" "$2"
+  tw beta twin 'if sh conformance/beta.sh' 'beta.sh' 0 '' 'fixture'; commit_fx
+}
+crtc_argv() { printf '%s\n' "$DVOUT" | sed -n 's/^#   sh conformance\/\([a-z0-9-]*\)\.sh.*$/\1/p' | grep -v '^secret-scan-wired$' | tr '\n' ' ' | sed 's/ $//' || :; }   # the executed argv of a --verbose run, basenames in order
+crtc_nrun() { printf '%s\n' "$DVOUT" | grep -c -e "^#   sh conformance/$1" || :; }   # <BRE after "sh conformance/"> -> how many executed-argv lines match
+crtc_ln() { printf '%s\n' "$DVOUT" | grep -n -e "$1" | sed -n 1p | cut -d: -f1; }
+crtc_inorder() {   # <BRE> <BRE> <BRE> -> yes when the first matches of the three patterns come in that order
+  _o1=$(crtc_ln "$1"); _o2=$(crtc_ln "$2"); _o3=$(crtc_ln "$3")
+  if [ -n "$_o1" ] && [ -n "$_o2" ] && [ -n "$_o3" ] && [ "$_o1" -lt "$_o2" ] && [ "$_o2" -lt "$_o3" ]; then echo yes; else echo no; fi
+}
+crtc_u() { rlk "$1" u | tr ',' '\n' | grep -e "^$2" | cut -d: -f1-3 | tr '\n' ' ' | sed 's/ $//' || :; }   # <end record> <bucket:name> -> that unit's entries as bucket:name:verdict, in order
+crtc_cnt() { _cn=$(grep -c -F -e "$2" "$1" 2>/dev/null || :); echo "${_cn:-0}"; }   # <file> <fixed string> -> how many lines hold it (0 when the file is absent)
+crtc_rows() { _cn=$(awk -F'\t' -v k="$2" '$1 == k' "$1" 2>/dev/null | grep -c . || :); echo "${_cn:-0}"; }   # <times file> <first field> -> how many rows
+crtc_perl() { [ -x /usr/bin/perl ] || { echo "SKIP: crt: /usr/bin/perl is absent - the pooled legs were NOT exercised"; return 1; }; return 0; }
+# C-CRT-OK: an eligible crashed unit that passes its one serial re-run reads OK with the clause (core-live, then core-selftest); the first block is printed before the re-run; the OK line names it; u= holds CRT then CRR.
+crtc_ok_live() {
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --warranted --verbose; _e=$(pl_end "$_h" || :)
+  sfx "crt/OK (core-live): rc 0" 0 "$DVRC"
+  want "crt/OK (core-live): the row reads OK and names the crash and the first run's seconds" "^  OK    core-live  *alpha .*(crash re-run: the first run crashed: SEGV, rc 139; first run [0-9]* s)"
+  want "crt/OK (core-live): the CRASH RE-RUN note names the unit" "CRASH RE-RUN.*alpha"
+  want "crt/OK (core-live): the first run's block is printed" "^        | FIRSTRUN-OUT"
+  sfx "crt/OK (core-live): the note, then the first block, then the OK row" yes "$(crtc_inorder 'CRASH RE-RUN' '^        | FIRSTRUN-OUT' '^  OK    core-live  *alpha ')"
+  sfx "crt/OK (core-live): the verdict line names the re-run" "PARITY-CORE: OK (1 unit(s) crashed and passed on one serial re-run: alpha)" "$(lastline)"
+  sfx "crt/OK (core-live): the executed argv holds alpha twice in a row, then beta" "alpha alpha beta" "$(crtc_argv)"
+  sfx "crt/OK (core-live): u= holds CRT then CRR for alpha" "core-live:alpha:CRT core-live:alpha#2:CRR" "$(crtc_u "$_e" core-live:alpha)"
+  TRSRC=$_p trmut crtname -e '/# CRTNAME$/d'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    wantnot "crt/OK mutant NAME: with the verdict clause gone the OK line no longer names the re-run (the cell is RED)" "one serial re-run"; }
+  TRSRC=$_p trmut crtfirst -e '/# CRTFIRST$/d'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    wantnot "crt/OK mutant FIRST: with the print of the first block gone the block is not shown (the cell is RED)" "^        | FIRSTRUN-OUT"; }
+}
+crtc_ok_st() {
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; echo FIRSTRUN-OUT; exit 139; fi
+printf "  PASS: face (a) x (3 s) battery: ok\n  PASS: face (b) x (4 s) battery: ok\n"; echo "TARGET: $1 (both faces)"' scripts/x.sh
+  _h=$(rlh); crtc_rst; plr "$_h" "$_p" --verbose; _e=$(pl_end "$_h" || :)
+  sfx "crt/OK (core-selftest): rc 0" 0 "$DVRC"
+  want "crt/OK (core-selftest): the row reads OK and names the crash" "^  OK    core-selftest  *scripts/x\.sh (both faces).*(crash re-run: the first run crashed: SEGV, rc 139; first run [0-9]* s)"
+  want "crt/OK (core-selftest): the CRASH RE-RUN note is printed" "CRASH RE-RUN"
+  want "crt/OK (core-selftest): the first run's block is printed" "^        | FIRSTRUN-OUT"
+  sfx "crt/OK (core-selftest): the note, then the first block, then the OK row" yes "$(crtc_inorder 'CRASH RE-RUN' '^        | FIRSTRUN-OUT' '^  OK    core-selftest ')"
+  want "crt/OK (core-selftest): the verdict names the re-run" "^PARITY-CORE: OK (.*1 unit(s) crashed and passed on one serial re-run: .*x"
+  sfx "crt/OK (core-selftest): u= holds CRT then CRR" "core-selftest:scripts/x.sh:CRT core-selftest:scripts/x.sh#2:CRR" "$(crtc_u "$_e" core-selftest:scripts/x.sh)"
+  sfx "crt/OK (core-selftest): the target was called twice" 2 "$(crtc_nrun 'selftest-hermetic\.sh scripts/x\.sh')"
+}
+crtc_ok_dir() {   # the row file's path is made a directory by the crashed first run (an arm reaches $WORK/ctl through $TMPDIR/..): the row, its clause and the counters still land
+  crtc_cl 'mkdir -p "$TMPDIR/../ctl/crt.row/d"; echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --warranted; _e=$(pl_end "$_h" || :)
+  sfx "crt/OK (row file planted as a directory): rc 0" 0 "$DVRC"
+  want "crt/OK (row file planted as a directory): the row still lands, with its clause" "^  OK    core-live  *alpha .*(crash re-run: the first run crashed: SEGV, rc 139; first run [0-9]* s)"
+  sfx "crt/OK (row file planted as a directory): and the counters land (crt, crr)" "1 1" "$(rlk "$_e" crt) $(rlk "$_e" crr)"
+}
+selftest_crt_ok() {
+  _p=$WORK/lane-crt-ok.sh; crtc_pos "$LANE" "$_p"
+  crtc_ok_live
+  crtc_ok_st
+  crtc_ok_dir
+}
+# C-CRT-AGAIN: a re-run that crashes again reads UNVERIFIED crashed, naming both (a core-live leg, then a named reader whose re-run prints a crash line and exits 0).
+selftest_crt_again() {
+  _p=$WORK/lane-crt-again.sh; crtc_pos "$LANE" "$_p"
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT; exit 139'
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --warranted --verbose; _e=$(pl_end "$_h" || :)
+  sfx "crt/AGAIN (core-live): rc 1" 1 "$DVRC"
+  want "crt/AGAIN (core-live): the row reads UNVERIFIED crashed and names both runs" "^  UNVERIFIED  core-live  *alpha .*crashed (SEGV, rc 139).*(crash re-run: crashed again; first: SEGV, rc 139)"
+  want "crt/AGAIN (core-live): the verdict names the re-run" "^PARITY-CORE: UNVERIFIED (1 unit(s) crashed: alpha.*; 1 crash re-run(s): alpha ("
+  sfx "crt/AGAIN (core-live): u= holds CRT then CRASH" "core-live:alpha:CRT core-live:alpha#2:CRASH" "$(crtc_u "$_e" core-live:alpha)"
+  sfx "crt/AGAIN (core-live): the end record counts the re-run" 1 "$(rlk "$_e" crt)"
+  crtc_rdfx 1 'echo FIRSTRUN-OUT; exit 139' 'printf "%s %s\n" Segmentation "fault: 11"'
+  crtc_rst; crtc_rr "$_h" "$_p" --verbose; _e=$(pl_end "$_h" || :)
+  want "crt/AGAIN (reader): the row reads UNVERIFIED crashed by the re-run's own crash line and names the first run" "^  UNVERIFIED  touched-readers  *rdk .*crashed (Segmentation fault line).*(crash re-run: crashed again; first: SEGV, rc 139)"
+  sfx "crt/AGAIN (reader): u= holds CRT then CRASH" "touched-readers:rdk:CRT touched-readers:rdk#2:CRASH" "$(crtc_u "$_e" touched-readers:rdk)"
+  TRSRC=$_p trmut crttrce -e '/# CRTTRCE$/s/.*/  _tr_c=1   # CRTTRCE/'
+  [ -z "$TRM" ] || { crtc_rst; crtc_rr "$_h" "$TRM" --verbose
+    want "crt/AGAIN mutant TRCE: with the re-run's crash clause removed the crash-line re-run reads OK (the cell is RED)" "^  OK    touched-readers  *rdk "; }
+}
+# C-CRT-FAIL: a re-run that fails cleanly (rc 1, no crash text) reads FAIL with the first crash named, at every hooked site; clean is a conjunction, never "not a crash" (one mutant per site).
+crtc_fail_live() {
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT; exit 1'
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --warranted; _e=$(pl_end "$_h" || :)
+  sfx "crt/FAIL (core-live): rc 1" 1 "$DVRC"
+  want "crt/FAIL (core-live): the row reads FAIL and names the first crash" "^  FAIL  core-live  *alpha .*rc=1 (expected 0).*(crash re-run: the first run crashed: SEGV, rc 139)"
+  want "crt/FAIL (core-live): the first block is printed" "^        | FIRSTRUN-OUT"
+  want "crt/FAIL (core-live): and the second" "^        | SECONDRUN-OUT"
+  want "crt/FAIL (core-live): the FAIL line names the re-run" "^PARITY-CORE: FAIL (1 crash re-run(s): alpha ("
+  sfx "crt/FAIL (core-live): u= holds CRT then FAIL" "core-live:alpha:CRT core-live:alpha#2:FAIL" "$(crtc_u "$_e" core-live:alpha)"
+  TRSRC=$_p trmut crtclean1 -e '/# CRTCLEAN1$/s/.*/  _crt_cl=0; [ "$RI_KIND" != crash ] \&\& _crt_cl=1   # CRTCLEAN1/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted
+    want "crt/FAIL mutant CLEAN1: with clean read as not-a-crash the failing re-run reads OK (the cell is RED)" "^  OK    core-live  *alpha "; }
+}
+crtc_fail_st() {
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; echo FIRSTRUN-OUT; exit 139; fi
+echo SECONDRUN-OUT; echo "TARGET: $1 (both faces)"; exit 1' scripts/x.sh
+  crtc_rst; plr "$(rlh)" "$_p"
+  sfx "crt/FAIL (core-selftest): rc 1" 1 "$DVRC"
+  want "crt/FAIL (core-selftest): the row reads FAIL and names the first crash" "^  FAIL  core-selftest  *scripts/x\.sh (both faces).*rc=1 (expected 0).*(crash re-run: the first run crashed: SEGV, rc 139)"
+  want "crt/FAIL (core-selftest): both blocks are printed" "^        | SECONDRUN-OUT"
+  TRSRC=$_p trmut crtclean2 -e '/# CRTCLEAN2$/s/.*/  _crt_cl=0; [ "$ST_KIND" = neither ] \&\& _crt_cl=1; [ "$ST_KIND" = run ] \&\& [ "$RI_KIND" != crash ] \&\& _crt_cl=1   # CRTCLEAN2/'
+  [ -z "$TRM" ] || { crtc_rst; plr "$(rlh)" "$TRM"
+    want "crt/FAIL mutant CLEAN2: with clean read as not-a-crash the failing re-run reads OK (the cell is RED)" "^  OK    core-selftest  *scripts/x"; }
+}
+crtc_fail_rd() {
+  crtc_fillfx rdf 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT; exit 1'
+  crtc_rst; rnlh "$(rlh)" "$_p" "$d"
+  sfx "crt/FAIL (reader): rc 1" 1 "$DVRC"
+  want "crt/FAIL (reader): the row reads FAIL and names the first crash" "^  FAIL  touched-readers  *rdf .*(crash re-run: the first run crashed: SEGV, rc 139)"
+  want "crt/FAIL (reader): the second block is printed" "^        | SECONDRUN-OUT"
+  TRSRC=$_p trmut crtclean3 -e '/# CRTCLEAN3$/s/.*/  _crt_cl=0; [ "$_tr_c" -eq 1 ] \&\& _crt_cl=1   # CRTCLEAN3/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d"
+    want "crt/FAIL mutant CLEAN3: with clean read as not-a-crash the failing re-run reads OK (the cell is RED)" "^  OK    touched-readers  *rdf "; }
+}
+crtc_fail_tw() {
+  crtc_twfx 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT; exit 1'
+  crtc_rst; rnlh "$(rlh)" "$_p" "$d"
+  sfx "crt/FAIL (twin): rc 1" 1 "$DVRC"
+  want "crt/FAIL (twin): the row reads FAIL and names the first crash" "^  FAIL  twin  *beta beta\.sh .*rc=1 (expected 0).*(crash re-run: the first run crashed: SEGV, rc 139)"
+  TRSRC=$_p trmut crtclean4 -e '/# CRTCLEAN4$/s/.*/  _crt_cl=0; [ "$_tw_c" -eq 1 ] \&\& _crt_cl=1   # CRTCLEAN4/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d"
+    want "crt/FAIL mutant CLEAN4: with clean read as not-a-crash the failing re-run reads OK (the cell is RED)" "^  OK    twin  *beta beta\.sh"; }
+}
+selftest_crt_fail() {
+  _p=$WORK/lane-crt-fail.sh; crtc_pos "$LANE" "$_p"
+  crtc_fail_live; crtc_fail_st; crtc_fail_rd; crtc_fail_tw
+}
+# C-CRT-NOSIG: a unit that fails with no crash evidence is never re-run, at every hooked site (one mutant per site: the evidence test made always true).
+crtc_nosig_live() {
+  mkcin 'sh conformance/alpha.sh'; mkchk alpha 'echo PLAIN-OUT; exit 1'; commit_fx
+  rnlh "$(rlh)" "$_p" "$d" --warranted --verbose
+  want "crt/NOSIG (core-live): a plain failure is a FAIL row" "^  FAIL  core-live  *alpha .*rc=1 (expected 0)"
+  wantnot "crt/NOSIG (core-live): with no re-run clause" "crash re-run"
+  sfx "crt/NOSIG (core-live): the unit ran once" 1 "$(crtc_nrun 'alpha\.sh')"
+  TRSRC=$_p trmut crtsig1 -e '/# CRTSIG1$/s/.*/  _crt_sg=1   # CRTSIG1/'
+  [ -z "$TRM" ] || { rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    sfx "crt/NOSIG mutant SIG1: with the evidence test always true the failing unit is run twice (the cell is RED)" 2 "$(crtc_nrun 'alpha\.sh')"; }
+}
+crtc_nosig_st() {
+  crtc_st 'echo "TARGET: $1 (both faces)"; echo PLAIN-OUT; exit 1' scripts/x.sh
+  plr "$(rlh)" "$_p" --verbose
+  want "crt/NOSIG (core-selftest): a plain failure is a FAIL row" "^  FAIL  core-selftest  *scripts/x\.sh (both faces).*rc=1 (expected 0)"
+  wantnot "crt/NOSIG (core-selftest): with no re-run clause" "crash re-run"
+  sfx "crt/NOSIG (core-selftest): the target was called once" 1 "$(crtc_nrun 'selftest-hermetic\.sh scripts/x\.sh')"
+  TRSRC=$_p trmut crtsig2 -e '/# CRTSIG2$/s/.*/  _crt_sg=1   # CRTSIG2/'
+  [ -z "$TRM" ] || { plr "$(rlh)" "$TRM" --verbose
+    sfx "crt/NOSIG mutant SIG2: with the evidence test always true the failing target is called twice (the cell is RED)" 2 "$(crtc_nrun 'selftest-hermetic\.sh scripts/x\.sh')"; }
+}
+crtc_nosig_rd() {
+  crtc_fillfx rdf 'echo PLAIN-OUT; exit 1' 'echo PLAIN-OUT; exit 1'
+  rnlh "$(rlh)" "$_p" "$d" --verbose
+  want "crt/NOSIG (reader): a plain failure is a FAIL row" "^  FAIL  touched-readers  *rdf "
+  wantnot "crt/NOSIG (reader): with no re-run clause" "crash re-run"
+  sfx "crt/NOSIG (reader): the reader ran once" 1 "$(crtc_nrun 'rdf\.sh')"
+  TRSRC=$_p trmut crtsig3 -e '/# CRTSIG3$/s/.*/  _crt_sg=1   # CRTSIG3/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --verbose
+    sfx "crt/NOSIG mutant SIG3: with the evidence test always true the failing reader is run twice (the cell is RED)" 2 "$(crtc_nrun 'rdf\.sh')"; }
+}
+crtc_nosig_tw() {
+  crtc_twfx 'echo PLAIN-OUT; exit 1' 'echo PLAIN-OUT; exit 1'
+  rnlh "$(rlh)" "$_p" "$d" --verbose
+  want "crt/NOSIG (twin): a plain failure is a FAIL row" "^  FAIL  twin  *beta beta\.sh .*rc=1 (expected 0)"
+  wantnot "crt/NOSIG (twin): with no re-run clause" "crash re-run"
+  sfx "crt/NOSIG (twin): the twin ran once" 1 "$(crtc_nrun 'beta\.sh')"
+  TRSRC=$_p trmut crtsig4 -e '/# CRTSIG4$/s/.*/  _crt_sg=1   # CRTSIG4/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --verbose
+    sfx "crt/NOSIG mutant SIG4: with the evidence test always true the failing twin is run twice (the cell is RED)" 2 "$(crtc_nrun 'beta\.sh')"; }
+}
+selftest_crt_nosig() {
+  _p=$WORK/lane-crt-nosig.sh; crtc_pos "$LANE" "$_p"
+  crtc_nosig_live; crtc_nosig_st; crtc_nosig_rd; crtc_nosig_tw
+}
+# C-CRT-S2: a core-selftest FAIL whose block holds the harness's own two-space face-crash line is re-run (leg 1); a target's own indented copy of that line is not (leg 2); a re-run that exits 0 with the line still in its block is never clean (leg 3).
+crtc_s2_one() {
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; echo FIRSTRUN-OUT; printf "  UNVERIFIED (%s crashed: SEGV, rc 139)\n" "face (b)"; exit 1; fi
+echo "TARGET: $1 (both faces)"' scripts/x.sh
+  crtc_rst; plr "$(rlh)" "$_p" --verbose
+  sfx "crt/S2 leg 1: rc 0" 0 "$DVRC"
+  want "crt/S2 leg 1: the face-crash line buys a re-run, and the clean re-run reads OK with the clause" "^  OK    core-selftest  *scripts/x\.sh (both faces).*(crash re-run: the first run crashed: "
+  want "crt/S2 leg 1: and the row names the matched S2 evidence" "^  OK    core-selftest  *scripts/x\.sh (both faces).*(crash re-run: the first run crashed: face (b) crashed: SEGV, rc 139;"
+  TRSRC=$_p trmut crts2 -e '/# CRTS2$/s/.*/  :   # CRTS2/'
+  [ -z "$TRM" ] || { crtc_rst; plr "$(rlh)" "$TRM"
+    wantnot "crt/S2 mutant S2: with S2 removed the face-crash line buys no re-run, so the target is not OK (the cell is RED)" "^  OK    core-selftest  *scripts/x"; }
+}
+crtc_s2_two() {
+  crtc_st 'printf "    UNVERIFIED (%s crashed: SEGV, rc 139)\n" "face (b)"; echo "TARGET: $1 (both faces)"; exit 1' scripts/x.sh
+  plr "$(rlh)" "$_p" --verbose
+  want "crt/S2 leg 2: a target's own indented copy of the line is a plain FAIL" "^  FAIL  core-selftest  *scripts/x\.sh (both faces)"
+  wantnot "crt/S2 leg 2: with no re-run clause" "crash re-run"
+  sfx "crt/S2 leg 2: the target was called once" 1 "$(crtc_nrun 'selftest-hermetic\.sh scripts/x\.sh')"
+  TRSRC=$_p trmut crts2a -e '/# CRTS2A$/s/.*/  _crt_sp=" *"   # CRTS2A/'
+  [ -z "$TRM" ] || { plr "$(rlh)" "$TRM" --verbose
+    sfx "crt/S2 mutant S2ANCH: with the two-space anchor loosened the indented copy buys a re-run (the cell is RED)" 2 "$(crtc_nrun 'selftest-hermetic\.sh scripts/x\.sh')"; }
+}
+crtc_s2_three() {
+  crtc_st 'printf "  UNVERIFIED (%s crashed: SEGV, rc 139)\n" "face (b)"
+if [ ! -e "@M@" ]; then : > "@M@"; exit 1; fi
+echo "TARGET: $1 (both faces)"; exit 0' scripts/x.sh
+  crtc_rst; plr "$(rlh)" "$_p"
+  sfx "crt/S2 leg 3: a re-run that exits 0 with the face-crash line still in its block is not clean: rc 1" 1 "$DVRC"
+  wantnot "crt/S2 leg 3: it never reads OK" "^  OK    core-selftest  *scripts/x"
+  want "crt/S2 leg 3: it reads FAIL" "^  FAIL  core-selftest  *scripts/x"
+  TRSRC=$_p trmut crts2b -e '/# CRTS2B$/s/.*/  :   # CRTS2B/'
+  [ -z "$TRM" ] || { crtc_rst; plr "$(rlh)" "$TRM"
+    want "crt/S2 mutant S2B: with RR-S2-NOT-CLEAN removed the re-run reads OK (the cell is RED)" "^  OK    core-selftest  *scripts/x"; }
+}
+selftest_crt_s2() {
+  _p=$WORK/lane-crt-s2.sh; crtc_pos "$LANE" "$_p"
+  crtc_s2_one; crtc_s2_two; crtc_s2_three
+}
+# C-CRT-ST-NEITHER: a core-selftest re-run's own outcomes read as today's, plus the clause (leg 1: neither run nor named; leg 2: the runaway ceiling, with no @selftest-k row).
+selftest_crt_st_neither() {
+  _p=$WORK/lane-crt-stn.sh; crtc_pos "$LANE" "$_p"
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; echo FIRSTRUN-OUT; exit 139; fi
+exit 0' scripts/x.sh
+  _h=$(rlh); crtc_rst; plr "$_h" "$_p"; _e=$(pl_end "$_h" || :)
+  want "crt/ST-NEITHER leg 1: the re-run that names no target reads FAIL, with the clause" "^  FAIL  core-selftest  *scripts/x\.sh: neither run nor named.*crash re-run: the first run crashed: "
+  want "crt/ST-NEITHER leg 1: the FAIL line names the re-run" "^PARITY-CORE: FAIL (1 crash re-run(s): "
+  sfx "crt/ST-NEITHER leg 1: u= holds CRT then FAIL" "core-selftest:scripts/x.sh:CRT core-selftest:scripts/x.sh#2:FAIL" "$(crtc_u "$_e" core-selftest:scripts/x.sh)"
+  _pc=$WORK/lane-crt-stn2.sh; crtc_scale "$_p" "$_pc" -e 's/^ST_CEIL=3600$/ST_CEIL=2/'
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; exit 139; fi
+sleep 6' scripts/x.sh
+  _h=$(rlh); crtc_rst; plr "$_h" "$_pc"
+  want "crt/ST-NEITHER leg 2: a re-run killed at the runaway ceiling reads UNVERIFIED, with the clause" "^  UNVERIFIED  core-selftest  *scripts/x\.sh: killed at the 2 s runaway ceiling.*crash re-run"
+  sfx "crt/ST-NEITHER leg 2: the verdict is UNVERIFIED" "PARITY-CORE: UNVERIFIED" "$(lastline | cut -c1-23)"
+  sfx "crt/ST-NEITHER leg 2: and no @selftest-k floor is left" 0 "$(crtc_rows "$(pl_times "$_h")" @selftest-k)"
+}
+# C-CRT-READER: the re-run of a touched reader is held to the readers cap and charged to the cap alone. Leg 1: a re-run killed at the cap left reads UNVERIFIED crashed, never CI-bound. Leg 2: no cap left, no re-run. Leg 3: a fill reader's re-run is not charged to the fill budget.
+crtc_rd_one() {
+  crtc_rdfx 1 'sleep 12; echo FIRSTRUN-OUT; exit 139' 'sleep 30'   # the cap is 20 s: the first run takes about 12 s, so about 8 s are left for the re-run (shipped: at most 11 s; capless mutant: it runs to the 20 s first ceiling)
+  crtc_rst; crtc_rr "$_h" "$_pr" --verbose; _e=$(pl_end "$_h" || :)
+  _rs=$(rlk "$_e" u | tr ',' '\n' | sed -n 's/^touched-readers:rdk#2:CRASH:\([0-9]*\):.*$/\1/p' | sed -n 1p)
+  want "crt/READER leg 1: the re-run killed at its ceiling reads UNVERIFIED crashed and says so" "^  UNVERIFIED  touched-readers  *rdk .*(crash re-run: killed at its ceiling)"
+  wantnot "crt/READER leg 1: and is never listed CI-bound" "^CI-GRADED: rdk"
+  sfx "crt/READER leg 1: u= holds CRT then CRASH" "touched-readers:rdk:CRT touched-readers:rdk#2:CRASH" "$(crtc_u "$_e" touched-readers:rdk)"
+  sfx "crt/READER leg 1: the re-run's wall is held to the cap left (about 8 s, at most 11 s; the first ceiling is 20 s) (seconds [${_rs:-none}])" yes "$([ -n "$_rs" ] && [ "$_rs" -le 11 ] && echo yes || echo no)"
+  TRSRC=$_pr trmut crttrci -e '/# CRTTRCI$/s/.*/  :   # CRTTRCI/'
+  [ -z "$TRM" ] || { crtc_rst; crtc_rr "$_h" "$TRM" --verbose
+    want "crt/READER mutant TRCI: with the re-run's kill left to tr_ci the reader is listed CI-bound (the cell is RED)" "^CI-GRADED: rdk"; }
+  TRSRC=$_pr trmut crttrcap -e '/# CRTTRCAP$/s/.*/  :   # CRTTRCAP/'
+  [ -z "$TRM" ] || { crtc_rst; crtc_rr "$_h" "$TRM" --verbose
+    _rs=$(rlk "$(fkc_last_end "$_h")" u | tr ',' '\n' | sed -n 's/^touched-readers:rdk#2:CRASH:\([0-9]*\):.*$/\1/p' | sed -n 1p)
+    sfx "crt/READER mutant TRCAP: with the re-run's ceiling not cut to the cap left it runs to the first ceiling (the cell is RED) (seconds [${_rs:-none}])" yes "$([ -n "$_rs" ] && [ "$_rs" -ge 18 ] && echo yes || echo no)"; }
+}
+crtc_rd_two() {
+  crtc_rdfx 1 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  crtc_rst; crtc_rr "$_h" "$_pn" --verbose
+  want "crt/READER leg 2: with no cap left the first run's crash row stands" "^  UNVERIFIED  touched-readers  *rdk .*crashed (SEGV, rc 139)"
+  want "crt/READER leg 2: and the note says why there was no re-run" "no readers cap left for a crash re-run"
+  sfx "crt/READER leg 2: the reader ran once" 1 "$(crtc_nrun 'rdk\.sh')"
+}
+crtc_rd_three() {
+  mkcin 'sh conformance/rda.sh' 'sh conformance/rdb.sh'
+  crtc_unit rda 'sleep 1; exit 139' 'sleep 3'; mkchk rdb 'exit 0'; commit_fx; : > "$d/x.md"
+  { printf 'rda\t\t1\t0\tlocal\t%s\n' "$(date +%s)"; printf 'rdb\t\t5\t0\tlocal\t%s\n' "$(date +%s)"; } > "$WORK/trtab.rows"; _h=$(rlh); trtab "$_h"
+  crtc_rst; crtc_rr "$_h" "$_pb"
+  want "crt/READER leg 3: the first fill reader crashes, passes its re-run and reads OK" "^  OK    touched-readers  *rda .*(crash re-run: "
+  want "crt/READER leg 3: the second fill reader still fits the budget left, so it runs" "^  OK    touched-readers  *rdb "
+  wantnot "crt/READER leg 3: and is not listed budget spent" "^CI-GRADED: rdb (budget spent"
+  TRSRC=$_pb trmut crttrfill -e '/# CRTTRFILL$/s/   # CRTTRFILL$/; _rem=$((_rem - RUN_S)); if [ "$_rem" -lt 0 ]; then _rem=0; fi   # CRTTRFILL/'
+  [ -z "$TRM" ] || { crtc_rst; crtc_rr "$_h" "$TRM"
+    want "crt/READER mutant TRFILL: with the re-run charged to the fill budget the second fill reader is listed budget spent (the cell is RED)" "^CI-GRADED: rdb (budget spent"; }
+}
+selftest_crt_reader() {
+  _p=$WORK/lane-crt-rd.sh; crtc_pos "$LANE" "$_p"
+  _pr=$WORK/lane-crt-rd-cap.sh; crtc_scale "$_p" "$_pr" -e 's/^TR_CAP=600$/TR_CAP=20/' -e 's/^TR_CEIL_MIN=120$/TR_CEIL_MIN=20/' -e 's/^TR_BUDGET_DEFAULT=300$/TR_BUDGET_DEFAULT=2/'
+  _pn=$WORK/lane-crt-rd-nocap.sh; crtc_scale "$_pr" "$_pn" -e 's/^\( *\)_caprem=\$((_caprem - RUN_S)); if/\1_caprem=$((_caprem - RUN_S - 100)); if/'
+  _pb=$WORK/lane-crt-rd-fill.sh; crtc_scale "$_p" "$_pb" -e 's/^TR_BUDGET_DEFAULT=300$/TR_BUDGET_DEFAULT=8/'
+  crtc_rd_one; crtc_rd_two; crtc_rd_three
+}
+# C-CRT-TWIN: a twin re-runs with its substituted argv (leg 1); a clean NOT ENFORCED re-run still reads N/A, with the clause (leg 2, hosted-tracker fixture); the re-run conf check refuses a re-run whose conf the first run made (leg 3; CRTTWCONF).
+selftest_crt_twin() {
+  _p=$WORK/lane-crt-tw.sh; crtc_pos "$LANE" "$_p"
+  crtc_twfx 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --verbose
+  sfx "crt/TWIN leg 1: rc 0" 0 "$DVRC"
+  want "crt/TWIN leg 1: the twin row reads OK with the clause" "^  OK    twin  *beta beta\.sh .*(crash re-run: the first run crashed: SEGV, rc 139; first run [0-9]* s)"
+  sfx "crt/TWIN leg 1: the twin was run twice" 2 "$(crtc_nrun 'beta\.sh')"
+  TRSRC=$_p trmut crttwin -e '/# CRTTWIN$/s/.*/  :   # CRTTWIN/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d"
+    wantnot "crt/TWIN mutant TWINSITE: with the twin hook removed the crashed twin is not re-run, so it reads no OK (the cell is RED)" "^  OK    twin  *beta beta"; }
+  # leg 3 (before leg 2, whose N/A early return would skip it): the first run of a twin makes its credential-free conf and crashes; the re-run is refused by the conf check (the re-run's own words), the first run's crash row stands, and the twin ran once, with no CRT entry
+  mkcin 'if sh conformance/beta.sh; then echo ok; fi' 'sh conformance/alpha.sh'; crtc_unit beta 'mkdir -p .kit; : > .kit/credential-free.conf; echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  tw beta twin 'if sh conformance/beta.sh' 'beta.sh --conf .kit/credential-free.conf' 0 '' 'fixture'; commit_fx
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --verbose; _e=$(pl_end "$_h" || :)
+  want "crt/TWIN leg 3: the first run's crash row stands" "^  UNVERIFIED  twin  *beta beta\.sh .*crashed (SEGV, rc 139)"
+  want "crt/TWIN leg 3: the conf check refuses the re-run, in the re-run's words (the UNV)" "twin beta: its credential-free conf .kit/credential-free.conf EXISTS in this tree - no crash re-run is made"
+  want "crt/TWIN leg 3: and the REFUSED note names the conf and the re-run" "REFUSED: twin beta names .kit/credential-free.conf as its credential-free conf.*no crash re-run is made"
+  wantnot "crt/TWIN leg 3: and no re-run clause is on the row" "crash re-run: "
+  sfx "crt/TWIN leg 3: the twin was run once" 1 "$(crtc_nrun 'beta\.sh')"
+  sfx "crt/TWIN leg 3: u= holds only the first run's CRASH" "twin:beta:CRASH" "$(crtc_u "$_e" twin:beta)"
+  rm -f "$d/.kit/credential-free.conf"
+  TRSRC=$_p trmut crttwconf -e '/# CRTTWCONF$/s/.*/  :   # CRTTWCONF/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --verbose
+    sfx "crt/TWIN mutant TWCONF: with the re-run conf check removed the twin is run twice (the cell is RED)" 2 "$(crtc_nrun 'beta\.sh')"
+    want "crt/TWIN mutant TWCONF: and the row reads OK with the re-run clause (the cell is RED)" "^  OK    twin  *beta beta\.sh .*(crash re-run: "; }
+  rm -f "$d/.kit/credential-free.conf"
+  if [ -z "$KROOT" ] || [ ! -f "$KROOT/conformance/backlog-lib.sh" ]; then echo "PASS: crt/TWIN leg 2: N/A - no backlog-lib.sh to build the hosted-tracker twin fixture from"; return 0; fi
+  twfx jira '' 0 0
+  mkchk loop-state 'if [ ! -e "'"$d"'/mk.loop-state" ]; then : > "'"$d"'/mk.loop-state"; echo FIRSTRUN-OUT; exit 139; fi
+echo "loop-state: scope check N/A (no scope declared)"
+{ echo "loop-state: row check NOT ENFORCED: backend x — fixture"; echo "loop-state: FAIL — h does not carry a valid Entry Declaration."; echo "  boilerplate"; } >&2
+exit 1'
+  commit_fx; _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d"; _e=$(pl_end "$_h" || :)
+  want "crt/TWIN leg 2: a clean NOT ENFORCED re-run reads N/A with the clause" "^  N/A   loop-state  NOT ENFORCED only (backend 'jira').*crash re-run: the first run crashed: SEGV, rc 139"
+  sfx "crt/TWIN leg 2: u= holds CRT then CRR for the twin (the N/A row logs the re-run's verdict)" "twin:loop-state:CRT twin:loop-state#2:CRR" "$(crtc_u "$_e" twin:loop-state)"
+}
+# C-CRT-ONLY: heavy, secret-scan and board units, adopter-told (core-live and as a core-selftest group), a SKIP block, a ceiling kill and a failed crash scan are never re-run. The secret-scan, board and ceiling legs are structural pins: their code never reaches the hook (no mutant).
+crtc_o_heavy() {   # <lane> -> DVOUT of a --slow --verbose run of a fixture whose heavy-row check always crashes
+  one_step; mkchk alpha 'echo HEAVY-OUT; exit 139'; tw alpha heavy '' '' '' 60 'fixture: a one-minute budget'; commit_fx
+  rnl "$1" "$d" --slow --verbose
+}
+crtc_o_scan() {   # <lane> -> DVOUT of a default run whose secret-scan checker always crashes
+  mkcin 'sh conformance/beta.sh'; mkchk beta 'exit 0'; mkchk secret-scan-wired 'echo SCAN-OUT; exit 139'; commit_fx; : > "$d/notes.txt"
+  rnl "$1" "$d" --verbose
+}
+crtc_o_told() {   # <lane> -> DVOUT of a --warranted run of adopter-told as a core-live check that always crashes
+  mkcin 'sh conformance/adopter-told.sh'; mkchk adopter-told 'echo TOLD-OUT; exit 139'; commit_fx
+  rnl "$1" "$d" --warranted --verbose
+}
+crtc_o_wired() {   # <lane> -> DVOUT of a --warranted run of secret-scan-wired as a core-live check that always crashes
+  mkcin 'sh conformance/secret-scan-wired.sh'; mkchk secret-scan-wired 'echo WIRED-OUT; exit 139'; commit_fx
+  rnl "$1" "$d" --warranted --verbose
+}
+crtc_o_toldst() {   # <lane> -> DVOUT of a run of adopter-told as the core-selftest group conformance/adopter-told.sh@g1, which always crashes
+  crtc_st 'case $1 in
+--groups) echo g1 ;;
+--group) echo TOLD-OUT; exit 139 ;;
+*) echo "TARGET: $1 (both faces)" ;;
+esac' conformance/adopter-told.sh
+  printf '#!/bin/sh\nST_GROUPS=%s\ncase ${1-} in\n  --selftest) exit 0 ;;\nesac\n' "'g1'" > "$d/conformance/adopter-told.sh"; commit_fx
+  plr "$(rlh)" "$1" --verbose
+}
+crtc_o_skip() {   # <lane> -> DVOUT of a --warranted run of a check whose block holds a SKIP line and a crash line
+  mkcin 'sh conformance/alpha.sh'; mkchk alpha 'echo "SKIP: sometool absent"; printf "%s %s\n" Segmentation "fault: 11"; exit 0'; commit_fx
+  rnl "$1" "$d" --warranted --verbose
+}
+crtc_o_scanf() {   # <lane> -> DVOUT of a --warranted run under a grep that fails on the crash pattern, so every crash scan could not run
+  _sg=$WORK/crt.stub; mkdir -p "$_sg"
+  printf '#!/bin/sh\nfor _a in "$@"; do\n  case $_a in\n    *Segmentation*) exit 2 ;;\n  esac\ndone\nexec %s "$@"\n' "$(command -v grep)" > "$_sg/grep"; chmod +x "$_sg/grep"
+  mkcin 'sh conformance/alpha.sh'; mkchk alpha 'echo SCANF-OUT; exit 0'; commit_fx
+  DVOUT=$( cd "$d" && PATH="$_sg:$PATH" sh "$1" --base HEAD --warranted --verbose 2>&1 ) && DVRC=0 || DVRC=$?
+}
+crtc_o_pins() {   # the board leg and the ceiling leg: each reads as today with one run
+  bg_fixture '| `X-1` | Done | x |'; mkchk backlog-current 'echo BOARD-OUT; exit 139'
+  rnl "$_p" "$d" --verbose
+  want "crt/ONLY (board): a crashed board gate reads UNVERIFIED crashed" "^  UNVERIFIED  core-board .*crashed (SEGV, rc 139)"
+  sfx "crt/ONLY (board): and ran once (a pin: board gates never reach the hook)" 1 "$(crtc_nrun 'backlog-current\.sh \.')"
+  _cc=$WORK/lane-crt-only-ceil.sh; crtc_scale "$_p" "$_cc" -e 's/ 120 PREPUSH_CEILING_S)/ 2 PREPUSH_CEILING_S)/'
+  one_step; mkchk alpha 'printf "%s %s\n" Segmentation "fault: 11"; sleep 6'; commit_fx
+  rnl "$_cc" "$d" --warranted --verbose
+  want "crt/ONLY (ceiling): a ceiling kill with a crash line stays a FAIL naming the crash line" "^  FAIL  core-live .*exceeded ceiling.*crash line also present"
+  sfx "crt/ONLY (ceiling): and ran once (a pin: a ceiling kill is never crash evidence)" 1 "$(crtc_nrun 'alpha\.sh')"
+}
+selftest_crt_only() {
+  _p=$WORK/lane-crt-only.sh; crtc_pos "$LANE" "$_p"
+  crtc_o_heavy "$_p"
+  want "crt/ONLY (heavy): a crashed heavy arm reads UNVERIFIED crashed" "^  UNVERIFIED  heavy .*crashed (SEGV, rc 139)"
+  sfx "crt/ONLY (heavy): and ran once" 1 "$(crtc_nrun 'alpha\.sh')"
+  # The secret-scan leg is a structural pin, like the board leg: run_secretscan_scoped records through report_inv and has no crash hook, so no bucket change can re-run it. The BUCKET mutant is killed by the heavy leg alone.
+  TRSRC=$_p trmut crtbucket -e "/# CRTLIST\$/s/ twin'/ twin heavy core-secretscan core-board'/"
+  [ -z "$TRM" ] || { crtc_o_heavy "$TRM"
+    sfx "crt/ONLY mutant BUCKET: with the heavy bucket on the list the crashed heavy arm is run twice (the cell is RED)" 2 "$(crtc_nrun 'alpha\.sh')"; }
+  crtc_o_scan "$_p"
+  want "crt/ONLY (secret-scan): a crashed secret scan reads UNVERIFIED crashed" "^  UNVERIFIED  core-secretscan .*crashed (SEGV, rc 139)"
+  sfx "crt/ONLY (secret-scan): and ran once" 1 "$(crtc_nrun 'secret-scan-wired\.sh')"
+  crtc_o_pins
+  crtc_o_told "$_p"
+  sfx "crt/ONLY (adopter-told, core-live): ran once" 1 "$(crtc_nrun 'adopter-told\.sh')"
+  crtc_o_wired "$_p"
+  want "crt/ONLY (secret-scan-wired, core-live): a crashed secret-scan-wired check reads UNVERIFIED crashed" "^  UNVERIFIED  core-live  *secret-scan-wired .*crashed (SEGV, rc 139)"
+  wantnot "crt/ONLY (secret-scan-wired, core-live): with no re-run clause" "crash re-run"
+  TRSRC=$_p trmut crtnever -e "/# CRTNEVER\$/s/'adopter-told secret-scan-wired'/'x-none'/"
+  [ -z "$TRM" ] || { crtc_o_told "$TRM"
+    sfx "crt/ONLY mutant NEVER: with the never-list emptied adopter-told is run twice (the cell is RED)" 2 "$(crtc_nrun 'adopter-told\.sh')"
+    crtc_o_wired "$TRM"
+    want "crt/ONLY mutant NEVER: and secret-scan-wired is re-run and reads crashed again (the cell is RED)" "^  UNVERIFIED  core-live  *secret-scan-wired .*(crash re-run: crashed again"; }
+  crtc_o_toldst "$_p"
+  sfx "crt/ONLY (adopter-told, core-selftest group): the group unit was called once" 1 "$(crtc_nrun 'selftest-hermetic\.sh --group g1 conformance/adopter-told\.sh')"
+  TRSRC=$_p trmut crtnorm -e '/# CRTNORM$/s/\$(crt_norm "\$2")/"$2"/'
+  [ -z "$TRM" ] || { crtc_o_toldst "$TRM"
+    sfx "crt/ONLY mutant NORM: with the target name not normalised the group unit slips past the never-list and is called twice (the cell is RED)" 2 "$(crtc_nrun 'selftest-hermetic\.sh --group g1 conformance/adopter-told\.sh')"; }
+  crtc_o_skip "$_p"
+  sfx "crt/ONLY (SKIP): a block with a SKIP line and a crash line is run once" 1 "$(crtc_nrun 'alpha\.sh')"
+  TRSRC=$_p trmut crtskip -e '/# CRTSKIP$/s/.*/  :   # CRTSKIP/'
+  [ -z "$TRM" ] || { crtc_o_skip "$TRM"
+    sfx "crt/ONLY mutant SKIP: with the SKIP test removed the block is run twice (the cell is RED)" 2 "$(crtc_nrun 'alpha\.sh')"; }
+  crtc_o_scanf "$_p"
+  want "crt/ONLY (scan failed): a crash scan that could not run reads UNVERIFIED" "^  UNVERIFIED  core-live  *alpha .*crash scan could not run"
+  sfx "crt/ONLY (scan failed): and the unit ran once" 1 "$(crtc_nrun 'alpha\.sh')"
+  TRSRC=$_p trmut crtscanf -e '/# CRTSCANF$/s/.*/  :   # CRTSCANF/'
+  [ -z "$TRM" ] || { crtc_o_scanf "$TRM"
+    sfx "crt/ONLY mutant SCANF: with a failed scan made eligible the unit is run twice (the cell is RED)" 2 "$(crtc_nrun 'alpha\.sh')"; }
+}
+# C-CRT-BOUND: once per name (leg 1: two argvs of one script, both crashing, with the run log on and with it off) and at most 3 per run (leg 2: four crashing units).
+crtc_bound_run() {   # <lane> <home> -> a --warranted --verbose run of the two-argv fixture under that HOME
+  rnlh "$2" "$1" "$d" --warranted --verbose
+}
+crtc_bound_one() {
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/alpha.sh --again'; mkchk alpha 'echo BOUND-OUT; exit 139'; commit_fx
+  crtc_bound_run "$_p" "$(rlh)"
+  sfx "crt/BOUND leg 1 (run log on): the first invocation is re-run once and the second not (three runs of alpha)" 3 "$(crtc_nrun 'alpha\.sh')"
+  _hf=$(rlh); _sd=$(rlf "$_hf" "$d"); mkdir -p "$_sd"; chmod 777 "$_sd"
+  crtc_bound_run "$_p" "$_hf"
+  want "crt/BOUND leg 1: the run log is off for this run (the leg is not vacuous)" "^# run log: off"
+  sfx "crt/BOUND leg 1 (run log off): the same three runs" 3 "$(crtc_nrun 'alpha\.sh')"
+  TRSRC=$_p trmut crtonce -e '/# CRTONCE$/s/.*/  :   # CRTONCE/'
+  [ -z "$TRM" ] || { crtc_bound_run "$TRM" "$(rlh)"
+    sfx "crt/BOUND mutant ONCE: with the seen test removed both invocations are re-run (the cell is RED)" 4 "$(crtc_nrun 'alpha\.sh')"; }
+  # The crtkey mutant duplicates ONCE: it stops the key being written to CRT_SEEN, so the ONCE test never finds it (it would read the same with the log on). That CRT_SEEN is independent of the run log's RL_SEEN holds by construction (it is its own list, with its own
+  # one writer, the CRTKEY line); this leg shows it by running the same fixture with the log on and with it off (the three runs of leg 1).
+  TRSRC=$_p trmut crtkey -e '/# CRTKEY$/s/CRT_SEEN/RL_SEEN/g'
+  [ -z "$TRM" ] || { crtc_bound_run "$TRM" "$_hf"
+    sfx "crt/BOUND mutant RLSEEN: with the key kept in the run log's list and the run log off both invocations are re-run (the cell is RED)" 4 "$(crtc_nrun 'alpha\.sh')"; }
+}
+crtc_bound_two() {
+  mkcin 'sh conformance/a1.sh' 'sh conformance/a2.sh' 'sh conformance/a3.sh' 'sh conformance/a4.sh'
+  for _n in a1 a2 a3 a4; do mkchk "$_n" 'echo BOUND-OUT; exit 139'; done; commit_fx
+  _h=$(rlh); rnlh "$_h" "$_p" "$d" --warranted --verbose; _e=$(pl_end "$_h" || :)
+  sfx "crt/BOUND leg 2: three units are re-run and the fourth is not (seven runs)" 7 "$(crtc_nrun 'a[1-4]\.sh')"
+  want "crt/BOUND leg 2: the fourth reads the cap note" "crash re-run limit reached (3 per run): a4 not re-run"
+  want "crt/BOUND leg 2: and the verdict stays UNVERIFIED" "^PARITY-CORE: UNVERIFIED"
+  sfx "crt/BOUND leg 2: the end record counts three re-runs" 3 "$(rlk "$_e" crt)"
+  TRSRC=$_p trmut crtcap -e '/# CRTMAX$/s/CRT_MAX=3/CRT_MAX=99/'
+  [ -z "$TRM" ] || { rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    sfx "crt/BOUND mutant CAP: with the cap raised all four are re-run (the cell is RED)" 8 "$(crtc_nrun 'a[1-4]\.sh')"; }
+}
+selftest_crt_bound() {
+  _p=$WORK/lane-crt-bound.sh; crtc_pos "$LANE" "$_p"
+  crtc_bound_one; crtc_bound_two
+}
+# C-CRT-OS: off macOS nothing is re-run (legs 1 and 2: the OS read says Linux, then nothing), and the shipped OS read gives the host's own answer (leg 3).
+crtc_os_run() {   # <lane> -> a --warranted --verbose run of a crash-then-pass fixture
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  rnlh "$(rlh)" "$1" "$d" --warranted --verbose
+}
+selftest_crt_os() {
+  _o1=$WORK/lane-crt-os1.sh; crtc_scale "$LANE" "$_o1" -e '/# CRTOSREAD$/s/.*/  CRT_OS=Linux   # CRTOSREAD/' -e '/# CRTKIT$/s/.*/  :   # CRTKIT/'
+  _o2=$WORK/lane-crt-os2.sh; crtc_scale "$LANE" "$_o2" -e '/# CRTOSREAD$/s/.*/  CRT_OS=   # CRTOSREAD/' -e '/# CRTKIT$/s/.*/  :   # CRTKIT/'
+  _o3=$WORK/lane-crt-os3.sh; crtc_scale "$LANE_RJ1" "$_o3" -e '/# CRTKIT$/s/.*/  :   # CRTKIT/'   # from LANE_RJ1, not LANE: LANE reads an empty OS, and this leg runs the shipped read; LANE_RJ1 is the shipped lane at J = 1, so no pool nests (P-7)
+  crtc_os_run "$_o1"
+  want "crt/OS leg 1: on Linux the crashed unit reads UNVERIFIED crashed" "^  UNVERIFIED  core-live  *alpha .*crashed (SEGV, rc 139)"
+  sfx "crt/OS leg 1: and is run once (alpha, then beta)" "alpha beta" "$(crtc_argv)"
+  crtc_os_run "$_o2"
+  sfx "crt/OS leg 2: with an empty OS read nothing is re-run (alpha, then beta)" "alpha beta" "$(crtc_argv)"
+  _ho=$(/usr/bin/uname -s 2>/dev/null || :); _want=1; [ "$_ho" != Darwin ] || _want=2
+  crtc_os_run "$_o3"
+  sfx "crt/OS leg 3: the shipped OS read re-runs on a Darwin host and on no other (host [${_ho:-none}])" "$_want" "$(crtc_nrun 'alpha\.sh')"
+  TRSRC=$_o1 trmut crtos -e '/# CRTOS$/s/.*/  :   # CRTOS/'
+  [ -z "$TRM" ] || { crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    sfx "crt/OS mutant OS: with the OS test removed a Linux read still re-runs (the cell is RED)" "alpha alpha beta" "$(crtc_argv)"; }
+  if [ "$_ho" = Darwin ]; then _mv='  CRT_OS=   # CRTOSREAD'; _mw=1; else _mv='  CRT_OS=Darwin   # CRTOSREAD'; _mw=2; fi
+  TRSRC=$_o3 trmut crtosread -e "/# CRTOSREAD\$/s/.*/$_mv/"
+  [ -z "$TRM" ] || { crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    sfx "crt/OS mutant OSREAD: with the read hard-coded to the other answer the host's own answer is lost (the cell is RED)" "$_mw" "$(crtc_nrun 'alpha\.sh')"; }
+}
+# C-CRT-OFFKIT: outside the kit tree nothing is re-run (the kit-tree test as shipped, on an adopter-shaped fixture).
+selftest_crt_offkit() {
+  _p=$WORK/lane-crt-offkit.sh; sed -e '/# CRTOSREAD$/s/.*/  CRT_OS=Darwin   # CRTOSREAD/' "$LANE" > "$_p"
+  if cmp -s "$LANE" "$_p"; then echo "FAIL: crt/OFFKIT: the test copy of the lane changed nothing (no OS-read line yet)"; SF=1; fi
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; ( cd "$d" && git rm -q docs/ROADMAP-KIT.md ); commit_fx
+  crtc_rst; rnlh "$(rlh)" "$_p" "$d" --warranted --verbose
+  want "crt/OFFKIT: on an adopter-shaped tree the crashed unit reads UNVERIFIED crashed" "^  UNVERIFIED  core-live  *alpha .*crashed (SEGV, rc 139)"
+  wantnot "crt/OFFKIT: with no re-run clause" "crash re-run"
+  sfx "crt/OFFKIT: and is run once (alpha, then beta)" "alpha beta" "$(crtc_argv)"
+  TRSRC=$_p trmut crtkit -e '/# CRTKIT$/s/.*/  :   # CRTKIT/'
+  [ -z "$TRM" ] || { crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    sfx "crt/OFFKIT mutant KIT: with the kit-tree test removed an adopter tree re-runs too (the cell is RED)" "alpha alpha beta" "$(crtc_argv)"; }
+}
+# C-CRT-NOREC: a re-run pair writes no cache line and no @selftest, @selftest-k, @pool-k or reader time row. The marker of these cells lives outside the repo, so the tree stays clean and the cache stays on.
+crtc_norec_live() {   # <lane> -> CRTC_R = "<alpha lines> <beta lines>" in the --warranted pass cache after a run of alpha (crash, then pass) and beta (passes)
+  CRTC_M=$(mktemp -d "${TMPDIR:-/tmp}/fx-crtm-XXXXXX")
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; crtc_unit alpha 'exit 139' 'echo SECONDRUN-OUT'; mkchk beta 'exit 0'; commit_fx
+  _nh=$(rlh); crtc_rr "$_nh" "$1" --warranted
+  _nf=$_nh/.local/state/sparkwright/prepush/$(git -C "$d" rev-list --max-parents=0 HEAD | sed -n 1p)/passed
+  CRTC_R="$(crtc_cnt "$_nf" 'core-live alpha') $(crtc_cnt "$_nf" 'core-live beta')"; CRTC_M=""
+}
+crtc_norec_st() {   # <lane> -> CRTC_R = "<@selftest rows after the absorbed run> <rows after a clean run on the same blob>" for scripts/x.sh
+  CRTC_M=$(mktemp -d "${TMPDIR:-/tmp}/fx-crtm-XXXXXX")
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; exit 139; fi
+printf "  PASS: face (a) x (3 s) battery: ok\n  PASS: face (b) x (4 s) battery: ok\n"; echo "TARGET: $1 (both faces)"' scripts/x.sh
+  _nh=$(rlh); : > "$WORK/trtab.rows"; trtab "$_nh"; plr "$_nh" "$1"; _nt=$(pl_times "$_nh"); _n1=$(crtc_rows "$_nt" @selftest)
+  plr "$_nh" "$1"; CRTC_R="$_n1 $(crtc_rows "$_nt" @selftest)"; CRTC_M=""
+}
+crtc_norec_rd() {   # <lane> -> CRTC_R = "<rows of rdf in the times table after the absorbed run> <rows after a clean run>"
+  CRTC_M=$(mktemp -d "${TMPDIR:-/tmp}/fx-crtm-XXXXXX")
+  crtc_fillfx rdf 'exit 139' 'echo SECONDRUN-OUT'; _nh=$(rlh); : > "$WORK/trtab.rows"; trtab "$_nh"
+  crtc_rr "$_nh" "$1"; _nt=$(pl_times "$_nh"); _n1=$(crtc_rows "$_nt" rdf)
+  crtc_rr "$_nh" "$1"; CRTC_R="$_n1 $(crtc_rows "$_nt" rdf)"; CRTC_M=""
+}
+crtc_norec_stk() {   # <ST_CEIL=2 lane> -> CRTC_R = "<@selftest-k rows> <@pool-k rows>" after a run where x crashes and its re-run hangs past the ceiling (serial)
+  CRTC_M=$(mktemp -d "${TMPDIR:-/tmp}/fx-crtm-XXXXXX")
+  crtc_st 'if [ ! -e "@M@" ]; then : > "@M@"; exit 139; fi
+sleep 6' scripts/x.sh
+  _nh=$(rlh); : > "$WORK/trtab.rows"; trtab "$_nh"; plr "$_nh" "$1"; _nt=$(pl_times "$_nh"); CRTC_R="$(crtc_rows "$_nt" @selftest-k) $(crtc_rows "$_nt" @pool-k)"; CRTC_M=""
+}
+crtc_norec_pk() {   # <J = 2 ST_CEIL=2 lane> -> CRTC_R as above, pooled: x crashes in the pool and its tail run hangs
+  CRTC_M=$(mktemp -d "${TMPDIR:-/tmp}/fx-crtm-XXXXXX")
+  crtc_st 'if [ "$1" = scripts/x.sh ]; then
+  if [ ! -e "@M@" ]; then : > "@M@"; exit 139; fi
+  sleep 6
+fi
+echo "TARGET: $1 (both faces)"' scripts/p.sh scripts/x.sh
+  _nh=$(rlh); : > "$WORK/trtab.rows"; trtab "$_nh"; plr "$_nh" "$1"; _nt=$(pl_times "$_nh"); CRTC_R="$(crtc_rows "$_nt" @selftest-k) $(crtc_rows "$_nt" @pool-k)"; CRTC_M=""
+}
+crtc_norec_pst() {   # <J = 2 lane> -> CRTC_R = "<@selftest rows>" after a pooled target crashes in the pool and passes its tail re-run (the pool writes no @selftest row itself)
+  CRTC_M=$(mktemp -d "${TMPDIR:-/tmp}/fx-crtm-XXXXXX")
+  crtc_st 'if [ "$1" = scripts/x.sh ] && [ ! -e "@M@" ]; then : > "@M@"; exit 139; fi
+printf "  PASS: face (a) x (3 s) battery: ok\n  PASS: face (b) x (4 s) battery: ok\n"; echo "TARGET: $1 (both faces)"' scripts/p.sh scripts/x.sh
+  _nh=$(rlh); : > "$WORK/trtab.rows"; trtab "$_nh"; plr "$_nh" "$1"; _nt=$(pl_times "$_nh"); CRTC_R=$(crtc_rows "$_nt" @selftest); CRTC_M=""
+}
+crtc_norec_mut() {   # <label> <lane> <function> <sed expr> <want> -> the mutant of one guard: with the guard removed the same run's rows are not the expected ones
+  TRSRC=$2 trmut "crtnr$1" -e "$4"
+  [ -z "$TRM" ] || { "$3" "$TRM"
+    sfx "crt/NOREC mutant NR$1: with that guard removed the re-run pair writes its row (the cell is RED)" differs "$([ "$CRTC_R" = "$5" ] && echo same || echo differs)"; }
+}
+selftest_crt_norec() {
+  _p=$WORK/lane-crt-nr.sh; crtc_pos "$LANE" "$_p"
+  crtc_norec_live "$_p"; sfx "crt/NOREC (cache): an absorbed unit leaves no pass-cache line while an ordinary one does (alpha, beta)" "0 1" "$CRTC_R"
+  crtc_norec_mut 1 "$_p" crtc_norec_live '/# CRTNR1/s/ && \[ "\$CRT_ON" -eq 0 \]//' "0 1"
+  crtc_norec_st "$_p"; sfx "crt/NOREC (@selftest): an absorbed target leaves no time row, a clean run on the same blob does" "0 1" "$CRTC_R"
+  crtc_norec_mut 3S "$_p" crtc_norec_st '/# CRTNR3S$/s/.*/  :   # CRTNR3S/' "0 1"
+  crtc_norec_rd "$_p"; sfx "crt/NOREC (reader time): an absorbed reader leaves no time row, a clean run does" "0 1" "$CRTC_R"
+  crtc_norec_mut 6 "$_p" crtc_norec_rd '/# CRTNR6$/s/\[ "\$CRT_ON" -eq 1 \] || //' "0 1"
+  _pc=$WORK/lane-crt-nr-ceil.sh; crtc_scale "$_p" "$_pc" -e 's/^ST_CEIL=3600$/ST_CEIL=2/'
+  crtc_norec_stk "$_pc"; sfx "crt/NOREC (@selftest-k): a re-run killed at the runaway ceiling leaves no floor" "0 0" "$CRTC_R"
+  crtc_norec_mut 4S "$_pc" crtc_norec_stk '/# CRTNR4S$/s/.*/  :   # CRTNR4S/' "0 0"
+  crtc_perl || return 0
+  _p2=$WORK/lane-crt-nr2.sh; crtc_pos "$LANE_J2" "$_p2"
+  crtc_norec_live "$_p2"; sfx "crt/NOREC (pooled cache): an absorbed pooled unit leaves no pass-cache line" "0 1" "$CRTC_R"
+  crtc_norec_mut 2 "$_p2" crtc_norec_live '/# CRTNR2$/s/ && \[ "\$CRT_ON" -eq 0 \]//' "0 1"
+  _p2c=$WORK/lane-crt-nr2-ceil.sh; crtc_scale "$_p2" "$_p2c" -e 's/^ST_CEIL=3600$/ST_CEIL=2/'
+  crtc_norec_pk "$_p2c"; sfx "crt/NOREC (pool tail): a pooled re-run killed in the tail leaves no @selftest-k and no @pool-k row" "0 0" "$CRTC_R"
+  crtc_norec_mut 5 "$_p2c" crtc_norec_pk '/# CRTNR5$/s/ || \[ "\$CRT_ON" -eq 1 \]//' "0 0"
+  crtc_norec_mut 4 "$_p2c" crtc_norec_pk '/# CRTNR4 /s/ || \[ "\$CRT_ON" -eq 1 \]//' "0 0"
+  crtc_norec_pst "$_p2"; sfx "crt/NOREC (pooled @selftest): a pooled target absorbed in the tail leaves no time row" "0" "$CRTC_R"
+  crtc_norec_mut 3 "$_p2" crtc_norec_pst '/# CRTNR3$/s/ || \[ "\$CRT_ON" -eq 1 \]//' "0"
+}
+# C-CRT-PATHS: J = 1, J = 2 pooled and J = 2 with the pool not taken all re-run once; a pooled pass reads CRR, not RACE, for both S1 and S2; a fail-deferred pooled unit whose tail run crashes gets no third run.
+crtc_paths_live() {   # <lane> <label> -> the asserts of a core-live crash, then pass, run once more
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$1" "$d" --warranted --verbose; _e=$(pl_end "$_h" || :)
+  sfx "crt/PATHS $2: the unit ran twice" 2 "$(crtc_nrun 'alpha\.sh')"
+  want "crt/PATHS $2: it reads OK and names the re-run" "^  OK    core-live  *alpha .*(crash re-run: "
+  sfx "crt/PATHS $2: u= holds CRT then CRR" "core-live:alpha:CRT core-live:alpha#2:CRR" "$(crtc_u "$_e" core-live:alpha)"
+  wantnot "crt/PATHS $2: and no RACE is claimed" "RACE"
+}
+crtc_paths_pool() {   # the pooled legs: the pool taken (two units), the pool not taken (one unit), a pooled S2 target, a fail-deferred unit
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; crtc_paths_live "$_p2" "J = 2 pooled"
+  mkcin 'sh conformance/alpha.sh'; crtc_unit alpha 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; commit_fx; crtc_paths_live "$_p2" "J = 2, pool not taken"
+  crtc_st 'if [ "$1" = scripts/x.sh ] && [ ! -e "@M@" ]; then : > "@M@"; printf "  UNVERIFIED (%s crashed: SEGV, rc 139)\n" "face (b)"; exit 1; fi
+echo "TARGET: $1 (both faces)"' scripts/p.sh scripts/x.sh
+  _h=$(rlh); crtc_rst; plr "$_h" "$_p2"; _e=$(pl_end "$_h" || :)
+  want "crt/PATHS S2: a pooled target with the face-crash line passes its tail re-run and reads OK with the clause" "^  OK    core-selftest  *scripts/x\.sh (both faces).*(crash re-run: "
+  sfx "crt/PATHS S2: u= holds CRT then CRR" "core-selftest:scripts/x.sh:CRT core-selftest:scripts/x.sh#2:CRR" "$(crtc_u "$_e" core-selftest:scripts/x.sh)"
+  wantnot "crt/PATHS S2: and no RACE is claimed" "RACE"
+  TRSRC=$_p2 trmut crtrace -e '/# CRTRACE$/s/ && \[ -z "\$_pt_crt" \]//'
+  [ -z "$TRM" ] || { crtc_rst; plr "$(rlh)" "$TRM"
+    want "crt/PATHS mutant RACE: with the tail labelling a crash-deferred pass RACE it reads RACE (the cell is RED)" "RACE"; }
+  TRSRC=$_p2 trmut crtpool -e '/# CRTPOOL$/s/.*/  :   # CRTPOOL/'
+  [ -z "$TRM" ] || { crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; crtc_rst; rnlh "$(rlh)" "$TRM" "$d" --warranted --verbose
+    sfx "crt/PATHS mutant POOL: with the pool's crash arm removed a pooled crash is not re-run (the cell is RED)" 1 "$(crtc_nrun 'alpha\.sh')"; }
+}
+crtc_paths_tail() {
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; crtc_unit alpha 'echo FAIL-OUT; exit 1' 'exit 139'; mkchk beta 'exit 0'; commit_fx
+  crtc_rst; rnlh "$(rlh)" "$_p2" "$d" --warranted --verbose
+  want "crt/PATHS tail: a pooled FAIL whose tail run crashes reads UNVERIFIED crashed" "^  UNVERIFIED  core-live  *alpha .*crashed (SEGV, rc 139)"
+  wantnot "crt/PATHS tail: with no re-run clause" "crash re-run"
+  sfx "crt/PATHS tail: alpha ran in the pool and in the tail, and no third time (a structural pin: no code gives a tail run a further run, so there is no mutant)" 2 "$(crtc_nrun 'alpha\.sh')"
+}
+selftest_crt_paths() {
+  _p=$WORK/lane-crt-paths.sh; crtc_pos "$LANE" "$_p"
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'; crtc_paths_live "$_p" "J = 1"
+  crtc_perl || return 0
+  _p2=$WORK/lane-crt-paths2.sh; crtc_pos "$LANE_J2" "$_p2"
+  crtc_paths_pool; crtc_paths_tail
+}
+# C-CRT-LOG: the run log records CRT and CRR in u=, crt= and crr= in the end record, and --log-report accepts the records and totals them.
+crtc_log_run() {   # <fixture first> <fixture later> -> _h and _e: a --warranted run of the crash fixture under a fresh HOME
+  crtc_cl "$1" "$2"; _h=$(rlh); crtc_rst; rnlh "$_h" "$_p" "$d" --warranted; _e=$(pl_end "$_h" || :)
+}
+selftest_crt_log() {
+  _p=$WORK/lane-crt-log.sh; crtc_pos "$LANE" "$_p"
+  crtc_log_run 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  _lg=$(rlf "$_h" "$d")/runs.log
+  sfx "crt/LOG: the end record of a re-run run matches the extended grammar" 1 "$(rlc "$_lg" "$RLE_RE")"
+  sfx "crt/LOG: it carries crt=1 and crr=1" "1 1" "$(rlk "$_e" crt) $(rlk "$_e" crr)"
+  sfx "crt/LOG: and u= holds CRT then CRR" "core-live:alpha:CRT core-live:alpha#2:CRR" "$(crtc_u "$_e" core-live:alpha)"
+  fkc_lr "$LANE_REAL" "$_h"
+  want "crt/LOG: --log-report reads the run, with no malformed line" "^# runs: 1 started, 1 ended, 0 incomplete.*; 0 malformed line(s) skipped"
+  want "crt/LOG: and totals crt= and crr=" "^# .*crt=[0-9][0-9]*.*crr=[0-9][0-9]*"
+  TRSRC=$LANE_REAL trmut crtgram -e '/# CRTGRAM$/s/|CRT|CRR//'
+  [ -z "$TRM" ] || { fkc_lr "$TRM" "$_h"
+    wantnot "crt/LOG mutant GRAM: with CRT and CRR out of the u= enum the record is skipped as malformed (the cell is RED)" "^# runs: 1 started, 1 ended"; }
+  crtc_log_run 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT; exit 139'
+  sfx "crt/LOG: a re-run that crashed again also matches the grammar, with crt=1 and no clean one" "1|1|0" "$(rlc "$(rlf "$_h" "$d")/runs.log" "$RLE_RE")|$(rlk "$_e" crt)|$(rlk "$_e" crr | sed 's/^$/0/')"
+}
+# C-CRT-CONST: the bucket list, the never-list and the cap are literals with no other assignment (the pre-marker text only).
+crtc_const() {   # <lane file> -> ok, or the first thing wrong with the three literals
+  _cc_t=$(sed '/BELOW this marker/q' "$1")
+  if [ "$(printf '%s\n' "$_cc_t" | wc -l | tr -d ' ')" -lt 3000 ]; then echo short-region; return 0; fi
+  for _cc_n in CRT_BUCKETS CRT_NEVER CRT_MAX; do
+    _cc_c=$(printf '%s\n' "$_cc_t" | grep -cE "(^|[^A-Za-z0-9_])${_cc_n}=" || :)
+    if [ "${_cc_c:-0}" -ne 1 ]; then echo "$_cc_n:assigned-${_cc_c:-0}-times"; return 0; fi
+    _cc_l=$(printf '%s\n' "$_cc_t" | grep -E "(^|[^A-Za-z0-9_])${_cc_n}=" || :)
+    if printf '%s\n' "$_cc_l" | grep -q -e '[$]'; then echo "$_cc_n:not-a-literal"; return 0; fi
+    case $_cc_n in
+      CRT_BUCKETS) _cc_g='# CRTLIST' ;;
+      CRT_NEVER) _cc_g='# CRTNEVER' ;;
+      *) _cc_g='# CRTMAX' ;;
+    esac
+    if ! printf '%s\n' "$_cc_l" | grep -q -F -e "$_cc_g"; then echo "$_cc_n:untagged"; return 0; fi
+  done
+  echo ok
+}
+selftest_crt_const() {
+  sfx "crt/CONST: each of CRT_BUCKETS, CRT_NEVER and CRT_MAX is assigned on exactly one tagged, \$-free line of the pre-marker text" ok "$(crtc_const "$LANE_REAL")"
+  sfx "crt/CONST: the cap is 3" 1 "$(sed '/BELOW this marker/q' "$LANE_REAL" | grep -c -e '^CRT_MAX=3   ' || :)"
+  TRSRC=$LANE_REAL trmut crtknob -e "/# CRTLIST\$/s/^CRT_BUCKETS=\\('.*'\\)   # CRTLIST\$/CRT_BUCKETS=\${PREPUSH_CRT_BUCKETS-\\1}   # CRTLIST/"
+  [ -z "$TRM" ] || sfx "crt/CONST mutant KNOB: with the list fed by an environment name the literal test fails (the cell is RED)" differs "$([ "$(crtc_const "$TRM")" = ok ] && echo same || echo differs)"
 }
 
 main "$@"

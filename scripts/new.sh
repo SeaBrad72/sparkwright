@@ -188,7 +188,12 @@ owed_items() {
   printf '%s\n' "- Roles: the agent drafts them in docs/inception-draft/PROJECT-CLAUDE.md (CLAUDE.md §4); a person pastes them into CLAUDE.md."
   printf '%s\n' "- Autonomy tiers: the agent drafts them in docs/inception-draft/PROJECT-CLAUDE.md (CLAUDE.md §3); a person pastes them into CLAUDE.md."
   printf '%s\n' "- SLO: the agent drafts the SLO and error-budget posture in docs/inception-draft/PROJECT-CLAUDE.md (CLAUDE.md §3); a person pastes it into CLAUDE.md."
-  printf '%s\n' "- SECURITY.md: add the real disclosure channel once the repository exists (there is no origin yet)."
+  case "$NEW_ORIGIN$NEW_SECSTATE" in   # origin and the stamped file decide the line (SWAS-1094); the URL is never printed
+    presentb) printf '%s\n' "- SECURITY.md: names your origin's GitHub repository as its channel; enable private vulnerability reporting on it (Settings -> Code security)." ;;
+    presenta) printf '%s\n' "- SECURITY.md: origin is set but is not a GitHub repository incept could read; put a real contact in SECURITY.md (a security mailbox, or your forge's private reporting)." ;;
+    presentc) printf '%s\n' "- SECURITY.md: check that SECURITY.md names your project's own disclosure channel; incept left it alone (its LEFT ALONE note says why)." ;;
+    *) printf '%s\n' "- SECURITY.md: add the real disclosure channel once the repository exists (there is no origin yet)." ;;
+  esac
   if [ "$TEAM" = team ]; then
     printf '%s\n' "- Branch protection: once the repository and its first CI run exist, a person runs sh scripts/branch-protection-apply.sh --replace --team on an unprotected main, in a real terminal, with an admin credential (docs/operations/forge-identity-switch.md, step 5). Without --team a team repository gets the solo profile."   # MUT-TEAMPROT
   else
@@ -196,8 +201,21 @@ owed_items() {
   fi
   printf '%s\n' "- Relaunch: start the agent session with the line incept printed above (\"Start your agent session here\")."
   printf '%s\n' "- Agent forge account: give the agent its own limited forge account (docs/operations/forge-identity-switch.md)."
-  printf '%s\n' "- First push: a person creates the project's empty repository on your forge and adds it as origin; the agent commits the baseline after the person's paste, pushes it with git push origin main and reads it back with git ls-remote --heads origin main (the guard admits this first push). Until then, while any agent-boundary part is off, preflight reports the declaration UNTRUSTED (no origin remote)."   # MUT-FIRSTPUSH
-  printf '%s\n' "- Agent boundary: if sh scripts/preflight.sh prints any FAIL boundary or FAIL egress line, follow its Fix or Remedy line (a person acts, for example merging the user-level block into ~/.claude/settings.json, or declares an opt-out in .kit/boundary-optout.conf), then re-run it to confirm."   # MUT-BOUNDARYOWED
+  # SWAS-1089: when a name on the guard's first-push environment list is set in this run (incept's own seam answers, from the one list it holds), the guard declines the agent's push and a person makes it.
+  _fp_rc=0
+  _fp_names=$(sh "$DEST/scripts/incept.sh" __listed-names 2>/dev/null) || _fp_rc=$?   # a failed seam must not end new part-way (set -e); it reads as "could not be read"
+  if [ "$_fp_rc" -ne 0 ]; then
+    _fp_mid="the agent commits the baseline after the person's paste; whether the guard admits the agent's first push could not be read, so if the push is declined with \"the environment check failed\", a person pushes it from their own terminal with git push origin main, and the agent reads it back with git ls-remote --heads origin main."
+  elif [ -n "$_fp_names" ]; then   # MUT-FIRSTPUSHCOND
+    _fp_mid="the agent commits the baseline after the person's paste; then a person pushes it from their own terminal, from a shell without ${_fp_names} set, with git push origin main (the guard declines the agent's first push when this session carries a name on its environment list; see the line under \"Start your agent session here\" above), and the agent reads it back with git ls-remote --heads origin main."
+  else
+    _fp_mid="the agent commits the baseline after the person's paste, pushes it with git push origin main and reads it back with git ls-remote --heads origin main (the guard admits this first push)."
+  fi
+  case "$NEW_ORIGIN" in
+    present) printf '%s\n' "- First push: origin is set; $_fp_mid Until then, while any agent-boundary part is off, preflight cannot read the declaration on origin's default branch and reports it UNVERIFIED." ;;
+    *) printf '%s\n' "- First push: a person creates the project's empty repository on your forge and adds it as origin; $_fp_mid Until then, while any agent-boundary part is off, preflight reports the declaration UNTRUSTED (no origin remote)." ;;   # MUT-FIRSTPUSH
+  esac
+  printf '%s\n' "- Agent boundary: if sh scripts/preflight.sh prints any FAIL boundary or FAIL egress line, follow its Fix or Remedy line (a person acts, for example merging the user-level block into ~/.claude/settings.json, or declares an opt-out in .kit/boundary-optout.conf), then re-run it to confirm. From the agent's shell, run it with no cd from the project root, or as cd <absolute project root> && sh scripts/preflight.sh; never cd ~/... or a variable, which the guard does not follow."   # MUT-BOUNDARYOWED
   if [ "$BOARD" = jira ]; then
     printf '%s\n' "- Tracker conf: set base_url and project in .kit/tracker.conf, and fill the minimum day-one rows of JIRA-SETUP.md."
     printf '%s\n' "- Tracker secrets: A person sets KIT_TRACKER_USER and KIT_TRACKER_TOKEN as repository Actions secrets (and in their own shell, if they use one). See JIRA-SETUP.md, minimum day-one rows. The agent does not set them."
@@ -205,7 +223,18 @@ owed_items() {
     printf '%s\n' "- Required check: bind tracker-board-gates to branch protection before the first PR; that bind is what lets the board gates step aside."
   fi
   if [ "$TEAM" = solo ]; then
-    printf '%s\n' "- Declare solo: the repository reads team until this merges. (1) Open a PR that creates .kit/dials.conf with the line MERGE_RELATIONSHIP=solo. (2) Run sh scripts/promotion-verify.sh record on that PR's head sha: class control-plane, your own words in --token, your name in --go-by. (3) Merge that PR yourself, by hand: it is the last merge by hand, because once it has merged sh scripts/sparkwright doctor prints the handover line and from then on actuate and land merge on your recorded GO. See docs/adoption/vc-hosts.md, Solo or team."
+    printf '%s\n' "- Declare solo: the repository reads team until this merges. (1) Open a PR that creates .kit/dials.conf with the line MERGE_RELATIONSHIP=solo. (2) Run sh scripts/promotion-verify.sh record --gate merge --rung integration on that PR's head sha: class control-plane, your own words in --token, your name in --go-by. (3) Merge that PR yourself, by hand: it is the last merge by hand, because once it has merged sh scripts/sparkwright doctor prints the handover line and from then on actuate and land merge on your recorded GO. See docs/adoption/vc-hosts.md, Solo or team."   # MUT-OWEDGATE
+    printf '%s\n' "- If you merged before you recorded: record the GO anyway, with --gate merge --rung integration, on the same head sha. record prints a WARN and marks the note order: recorded-after-merge, which trace shows. That note is an honest account of the trail, not an approval of the merge. Do not re-record a GO you already recorded before the merge."   # MUT-ORDERMISS
+  fi
+}
+read_origin_state() {  # SWAS-1094: offline, once, after incept. Sets NEW_ORIGIN (absent|present) and, with origin present, NEW_SECSTATE (a|b|c) from the SECURITY.md incept wrote. Exit status and grep -q/cmp -s only: the origin URL and the file's content are never printed.
+  NEW_ORIGIN=absent; NEW_SECSTATE=a
+  if git -C "$DEST" remote get-url origin >/dev/null 2>&1; then NEW_ORIGIN=present; fi   # MUT-ORIGIN
+  [ "$NEW_ORIGIN" = present ] || return 0
+  _sf="$DEST/SECURITY.md"
+  if grep -qF '**Channel repo:** `[owner/repo]`' "$_sf" 2>/dev/null; then NEW_SECSTATE=a   # MUT-SECSTATE
+  elif grep -qF '**Channel repo:**' "$_sf" 2>/dev/null && ! cmp -s "$_sf" "$ROOT/SECURITY.md"; then NEW_SECSTATE=b   # MUT-SECCMP
+  else NEW_SECSTATE=c
   fi
 }
 append_owed() {  # the owed list into <dest>/CLAUDE.md; never through a symlink
@@ -242,6 +271,12 @@ g() { git -c user.name=new-selftest -c user.email=new-selftest@invalid -c commit
 file_has() { if grep -qF -- "$2" "$1" 2>/dev/null; then chk 0 "$3"; else chk 1 "$3 (missing: $2)"; fi; }
 exists() { if [ -e "$1" ]; then chk 0 "$2"; else chk 1 "$2 (absent: $1)"; fi; }
 absent() { if [ -e "$1" ]; then chk 1 "$2 (present: $1)"; else chk 0 "$2"; fi; }
+has_line() { if printf '%s\n' "$OUT" | grep -qxF -- "$1"; then chk 0 "$2"; else chk 1 "$2 (missing line: $1)"; fi; }   # <exact line> <msg>: a whole-line test of OUT
+file_has_line() { if grep -qxF -- "$2" "$1" 2>/dev/null; then chk 0 "$3"; else chk 1 "$3 (missing line: $2)"; fi; }   # <file> <exact line> <msg>
+file_hasnt() { if [ -f "$1" ] && ! grep -qF -- "$2" "$1" 2>/dev/null; then chk 0 "$3"; else chk 1 "$3 (found: $2, or no file: $1)"; fi; }   # <file> <needle> <msg>: a missing file fails
+line_of() { LINE=$(printf '%s\n' "$OUT" | grep -F -- "$1" | head -n 1); }   # <label> -> LINE: the first OUT line holding the label
+line_has() { case "$LINE" in *"$1"*) chk 0 "$2" ;; *) chk 1 "$2 (got: $LINE)" ;; esac; }   # <needle> <msg>: tests LINE
+line_hasnt() { case "$LINE" in *"$1"*) chk 1 "$2 (got: $LINE)" ;; *) chk 0 "$2" ;; esac; }
 ordered() {  # <message> <needle>... each in OUT, on strictly rising lines (first occurrence)
   _om=$1; shift; _prev=0; _ob=0
   for _n in "$@"; do
@@ -263,10 +298,14 @@ mk_dir() { SEQ=$((SEQ + 1)); MKD="$W/d$SEQ"; mkdir -p "$MKD"; }
 nrun() {  # <kit> <home> <ci|human> <stdin-file> args... -> OUT, RC. The env is the cell's: a settled HOME, CI mode or not, no tracker variable
   _nk=$1; _nh=$2; _nm=$3; _ni=$4; shift 4
   # A child's git reads no ambient config: no XDG or global file, no system file.
+  # SWAS-1089: the 14 names the guard's first-push seatbelt reads are all unset first (a runner's own must not decide the owed first-push line); GIT_CONFIG_NOSYSTEM=1 is then set unless the cell asks for a plain run (NRUN_NOSYS=0).
+  _nsys="GIT_CONFIG_NOSYSTEM=1"; [ "${NRUN_NOSYS:-1}" != 0 ] || _nsys=""
   if [ "$_nm" = ci ]; then
-    OUT=$(env -u SANDBOX_RUNTIME -u XDG_CONFIG_HOME -u GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM=1 HOME="$_nh" CI=true PATH="${NPATH:-$PATH}" sh "$_nk/scripts/new.sh" "$@" < "$_ni" 2>&1) && RC=0 || RC=$?
+    # shellcheck disable=SC2086  # $_nsys is one fixed assignment or nothing
+    OUT=$(env -u SANDBOX_RUNTIME -u XDG_CONFIG_HOME -u KIT_GUARD_CORE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_EXEC_PATH -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_NOSYSTEM -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS -u SSH_ASKPASS $_nsys HOME="$_nh" CI=true PATH="${NPATH:-$PATH}" sh "$_nk/scripts/new.sh" "$@" < "$_ni" 2>&1) && RC=0 || RC=$?
   else
-    OUT=$(env -u SANDBOX_RUNTIME -u CI -u GITHUB_ACTIONS -u XDG_CONFIG_HOME -u GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM=1 HOME="$_nh" PATH="${NPATH:-$PATH}" sh "$_nk/scripts/new.sh" "$@" < "$_ni" 2>&1) && RC=0 || RC=$?
+    # shellcheck disable=SC2086
+    OUT=$(env -u SANDBOX_RUNTIME -u CI -u GITHUB_ACTIONS -u XDG_CONFIG_HOME -u KIT_GUARD_CORE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_EXEC_PATH -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_NOSYSTEM -u GIT_SSH -u GIT_SSH_COMMAND -u GIT_ASKPASS -u SSH_ASKPASS $_nsys HOME="$_nh" PATH="${NPATH:-$PATH}" sh "$_nk/scripts/new.sh" "$@" < "$_ni" 2>&1) && RC=0 || RC=$?
   fi
 }
 # The cells that must reach a green preflight must not depend on the runner's toolchain: a shim dir first on PATH holds fake node (at the
@@ -286,6 +325,8 @@ cell_n1() {  # solo / md, flags form
   has "- Declare solo:" "N1 the declaring-PR steps are printed and owed"
   has "MERGE_RELATIONSHIP=solo" "N1 the declaring PR names the dial line"
   has "promotion-verify.sh record" "N1 the declaring PR names the GO record"
+  has "promotion-verify.sh record --gate merge --rung integration on that PR's head sha" "N1 C6b the declaring PR step names the merge gate"
+  has "order: recorded-after-merge, which trace shows" "N1 C11 the owed list covers a merge before the record"
   hasnt "KIT_TRACKER" "N1 an md board prints no tracker text"
   _o=$OUT
   if grep -E 'Governance' "$_d/CLAUDE.md" 2>/dev/null | grep -Eq '\): solo( |$)'; then chk 0 "N1 incept stamped Governance: solo"; else chk 1 "N1 incept stamped Governance: solo"; fi
@@ -474,7 +515,9 @@ cell_n9() {  # a guard-only refusal before incept is not a stop; a guard plus a 
 cell_n10() {  # a human-mode first run with the egress block set and no origin: exits 0 and owes both acts (SWAS-881). Where every boundary part is ON, preflight reads no declaration and prints no no-origin line; where a part is OFF (a sandbox that cannot start) it prints a FAIL that --boundary-advisory keeps from stopping step 4. N7 grades the exit path.
   mk_dir; _d=$MKD/proj
   shim_on
+  NRUN_NOSYS=0   # a plain run: none of the 14 first-push names is set (SWAS-1089), so the first-push line keeps main's form
   nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  NRUN_NOSYS=1
   shim_off
   rc_is 0 "N10 a human-mode first run with no origin exits 0"
   ordered "N10 steps 1-4 run in order" "Step 1 of 4" "Step 2 of 4" "Step 3 of 4" "Step 4 of 4"
@@ -482,8 +525,108 @@ cell_n10() {  # a human-mode first run with the egress block set and no origin: 
   after_has "Step 4 of 4" "All prerequisites present." "N10 step 4's preflight ends green"
   has "- First push:" "N10 the first push is owed"
   has "- Agent boundary:" "N10 the boundary act is owed"
+  has "cd <absolute project root> && sh scripts/preflight.sh" "N10 the boundary line names the absolute-path form"
   file_has "$_d/CLAUDE.md" "- First push:" "N10 CLAUDE.md holds the first-push item"
   file_has "$_d/CLAUDE.md" "- Agent boundary:" "N10 CLAUDE.md holds the boundary item"
+  # SWAS-1094: with no origin both lines are today's lines, whole, in the output and in CLAUDE.md; incept's step 3 still owes the create-and-add
+  _fp="- First push: a person creates the project's empty repository on your forge and adds it as origin; the agent commits the baseline after the person's paste, pushes it with git push origin main and reads it back with git ls-remote --heads origin main (the guard admits this first push). Until then, while any agent-boundary part is off, preflight reports the declaration UNTRUSTED (no origin remote)."
+  _sc="- SECURITY.md: add the real disclosure channel once the repository exists (there is no origin yet)."
+  has_line "$_fp" "N10 the first-push line is today's line, whole"
+  has_line "$_sc" "N10 the SECURITY.md line is today's line, whole"
+  file_has_line "$_d/CLAUDE.md" "$_fp" "N10 CLAUDE.md holds today's first-push line, whole"
+  file_has_line "$_d/CLAUDE.md" "$_sc" "N10 CLAUDE.md holds today's SECURITY.md line, whole"
+  has "a person creates the empty repository and adds it as origin" "N10 incept's step 3 still owes the create-and-add"
+}
+mk_origin_dir() {  # <origin url> -> _d: a dest holding only .git with origin set (a clone-first project); the url is a fixture, never printed
+  mk_dir; _d=$MKD/proj; mkdir -p "$_d"; g init -q "$_d"; g -C "$_d" remote add origin "$1"
+}
+cell_n13a() {  # SWAS-1094: origin set to a plain GitHub url: both lines drop the done half (state b), and incept's step 3 follows (the credential checks are N13d's, erratum E1)
+  mk_origin_dir "https://github.com/example/p.git"
+  GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
+  shim_on
+  NRUN_NOSYS=0   # a plain run: none of the 14 first-push names is set (SWAS-1089), so the first-push line keeps main's form
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  NRUN_NOSYS=1
+  shim_off
+  unset GIT_ALLOW_PROTOCOL
+  rc_is 0 "N13a a run with origin set exits 0"
+  line_of "- First push:"
+  line_has "the agent commits the baseline after the person's paste, pushes it with git push origin main and reads it back with git ls-remote --heads origin main" "N13a the first-push line keeps the agent, the push and the read-back"
+  line_hasnt "creates the project's empty repository" "N13a the first-push line does not owe the create"
+  line_hasnt "no origin remote" "N13a the first-push line does not say there is no origin"
+  line_of "- SECURITY.md:"
+  line_has "enable private vulnerability reporting" "N13a the SECURITY.md line owes the reporting switch"
+  hasnt "there is no origin yet" "N13a no line says there is no origin yet"
+  file_has_line "$_d/CLAUDE.md" "- SECURITY.md: names your origin's GitHub repository as its channel; enable private vulnerability reporting on it (Settings -> Code security)." "N13a CLAUDE.md holds the SECURITY.md line, whole"
+  file_has_line "$_d/CLAUDE.md" "- First push: origin is set; the agent commits the baseline after the person's paste, pushes it with git push origin main and reads it back with git ls-remote --heads origin main (the guard admits this first push). Until then, while any agent-boundary part is off, preflight cannot read the declaration on origin's default branch and reports it UNVERIFIED." "N13a CLAUDE.md holds the first-push line, whole"
+  hasnt "a person creates the empty repository" "N13a incept's step 3 does not owe the create-and-add"
+  has "Commit the incepted baseline — the FIRST commit" "N13a incept's step 3 still names the first commit"
+}
+cell_n13b() {  # SWAS-1094: origin set but not a GitHub url incept can read: incept leaves the placeholder, and the line owes a real contact
+  mk_origin_dir "https://forge.example/grp/p.git"
+  GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
+  shim_on
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  shim_off
+  unset GIT_ALLOW_PROTOCOL
+  rc_is 0 "N13b a run with a non-GitHub origin exits 0"
+  line_of "- SECURITY.md:"
+  line_has "not a GitHub repository incept could read" "N13b the SECURITY.md line says a real contact is owed"
+  hasnt "there is no origin yet" "N13b no line says there is no origin yet"
+}
+cell_n13c() {  # SWAS-1094: a kit with no SECURITY template keeps the kit's own SECURITY.md; that file never reads as a stamped channel
+  ( cd "$1" && g rm -q templates/SECURITY-TEMPLATE.md && g commit -qm no-template )
+  mk_origin_dir "https://u:SENTINELTOK@github.com/example/p.git"
+  GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
+  shim_on
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  shim_off
+  unset GIT_ALLOW_PROTOCOL
+  has "MISSING the template" "N13c incept took the no-template route"
+  line_of "- SECURITY.md:"
+  line_has "check that SECURITY.md names your project's own disclosure channel" "N13c the SECURITY.md line is the neutral check"
+  line_hasnt "enable private vulnerability reporting on it" "N13c the SECURITY.md line does not read as a stamped channel"
+  hasnt "there is no origin yet" "N13c no line says there is no origin yet"
+}
+cell_n13d() {  # SWAS-1094: an origin url carrying a credential is not a url incept stamps (state a), and it is never printed or written
+  mk_origin_dir "https://u:SENTINELTOK@github.com/example/p.git"
+  GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
+  shim_on
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  shim_off
+  unset GIT_ALLOW_PROTOCOL
+  rc_is 0 "N13d a run with a credential-bearing origin exits 0"
+  line_of "- SECURITY.md:"
+  line_has "not a GitHub repository incept could read" "N13d the SECURITY.md line owes a real contact (state a)"
+  hasnt "SENTINELTOK" "N13d the origin credential is not in the output"
+  file_hasnt "$_d/CLAUDE.md" "SENTINELTOK" "N13d the origin credential is not in CLAUDE.md"
+}
+cell_n13e() {  # SWAS-1089: origin set and a listed name set (nrun's default GIT_CONFIG_NOSYSTEM=1): CLAUDE.md holds the person form of the first-push line, whole, naming the set variable
+  mk_origin_dir "https://github.com/example/p.git"
+  GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
+  shim_on
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  shim_off
+  unset GIT_ALLOW_PROTOCOL
+  rc_is 0 "N13e a run with origin set and a listed name set exits 0"
+  file_has_line "$_d/CLAUDE.md" "- First push: origin is set; the agent commits the baseline after the person's paste; then a person pushes it from their own terminal, from a shell without GIT_CONFIG_NOSYSTEM set, with git push origin main (the guard declines the agent's first push when this session carries a name on its environment list; see the line under \"Start your agent session here\" above), and the agent reads it back with git ls-remote --heads origin main. Until then, while any agent-boundary part is off, preflight cannot read the declaration on origin's default branch and reports it UNVERIFIED." "N13e CLAUDE.md holds the person-form first-push line, whole"
+}
+cell_n13f() {  # SWAS-1089: incept's __listed-names seam fails in the dest (the fixture kit's incept answers it with exit 3; every other incept path is untouched, so steps 1-4 run): new still exits 0, and the first-push line says the admission could not be read
+  mk_dir; _d=$MKD/proj; _ni="$1/scripts/incept.sh"
+  sed 's/then relaunch_listed_names; exit 0; fi/then exit 3; fi/' "$_ni" > "$_ni.seam"
+  if cmp -s "$_ni" "$_ni.seam"; then rm -f "$_ni.seam"; chk 1 "N13f the seam-failing incept was built (the sed script matched nothing)"; return 0; fi
+  cat "$_ni.seam" > "$_ni"; rm -f "$_ni.seam"
+  ( cd "$1" && g add -A && g commit -qm seam-fails )
+  shim_on
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  shim_off
+  rc_is 0 "N13f a failing seam does not end the run"
+  ordered "N13f steps 1-4 run in order" "Step 1 of 4" "Step 2 of 4" "Step 3 of 4" "Step 4 of 4"
+  _fpn="- First push: a person creates the project's empty repository on your forge and adds it as origin; the agent commits the baseline after the person's paste; whether the guard admits the agent's first push could not be read, so if the push is declined with \"the environment check failed\", a person pushes it from their own terminal with git push origin main, and the agent reads it back with git ls-remote --heads origin main. Until then, while any agent-boundary part is off, preflight reports the declaration UNTRUSTED (no origin remote)."
+  has_line "$_fpn" "N13f the output holds the neutral first-push line, whole"
+  file_has_line "$_d/CLAUDE.md" "$_fpn" "N13f CLAUDE.md holds the neutral first-push line, whole"
+  hasnt "the guard admits this first push" "N13f the output does not claim the guard admits the push"
+  file_hasnt "$_d/CLAUDE.md" "the guard admits this first push" "N13f CLAUDE.md does not claim the guard admits the push"
 }
 cell_n11() {  # a real step-4 refusal still stops new: the stub refuses only once incept has written ENGINEERING-PRINCIPLES.md (SWAS-881)
   mk_dir; _w=$MKD
@@ -508,7 +651,9 @@ cell_n11() {  # a real step-4 refusal still stops new: the stub refuses only onc
 cell_n12() {  # SWAS-907 C1: the protection line names --replace --team for a team repository and not for a solo one; the CLAUDE.md lines name the draft
   mk_dir; _dt=$MKD/proj-team; mk_dir; _ds=$MKD/proj-solo
   shim_on
+  NRUN_NOSYS=0   # a plain run: none of the 14 first-push names is set (SWAS-1089), so the first-push line keeps main's form
   nrun "$1" "$HOME_OK" ci /dev/null "$_dt" --stack typescript-node --team team --board md --harness claude-code --name "Team Twelve" --noninteractive
+  NRUN_NOSYS=1
   rc_is 0 "N12 team run exits 0"
   has "sh scripts/branch-protection-apply.sh --replace --team on an unprotected main" "N12 a team owed list names --replace --team"
   has "with an admin credential (docs/operations/forge-identity-switch.md, step 5)" "N12 the protection line names an admin credential and step 5"
@@ -517,6 +662,13 @@ cell_n12() {  # SWAS-907 C1: the protection line names --replace --team for a te
     case "$_ln" in *"docs/inception-draft/PROJECT-CLAUDE.md"*"a person pastes"*) chk 0 "N12 the $_lb line names the draft and the person's paste" ;; *) chk 1 "N12 the $_lb line names the draft and the person's paste (got: $_ln)" ;; esac
   done
   has "the agent commits the baseline after the person's paste, pushes it with git push origin main and reads it back with git ls-remote --heads origin main" "N12 the first-push line names the agent, the push and the read-back"
+  hasnt "a person pushes it from their own terminal" "N12 a plain run's first-push line is not the person form"
+  # N12 twin (SWAS-1089): the redirected form. GIT_CONFIG_NOSYSTEM is set (nrun's default), so the guard will not admit the agent's first push and the owed line says a person pushes.
+  mk_dir; _dn=$MKD/proj-nosys
+  nrun "$1" "$HOME_OK" ci /dev/null "$_dn" --stack typescript-node --team team --board md --harness claude-code --name "Nosys Twelve" --noninteractive
+  rc_is 0 "N12 twin redirected run exits 0"
+  has "the agent commits the baseline after the person's paste; then a person pushes it from their own terminal, from a shell without GIT_CONFIG_NOSYSTEM set, with git push origin main (the guard declines the agent's first push when this session carries a name on its environment list; see the line under \"Start your agent session here\" above), and the agent reads it back with git ls-remote --heads origin main." "N12 twin: the first-push line names the person's push and points at the line under the relaunch label"
+  hasnt "pushes it with git push origin main and reads it back" "N12 twin: the agent-push wording is gone"
   nrun "$1" "$HOME_OK" ci /dev/null "$_ds" --stack typescript-node --team solo --board md --harness claude-code --name "Solo Twelve" --noninteractive
   shim_off
   rc_is 0 "N12 solo run exits 0"
@@ -575,7 +727,7 @@ selftest() {
   if ! ( cd "$KIT0" && g init -q && g add -A -f && g commit -qm base ) >/dev/null 2>&1; then
     echo "FAIL: the fixture kit could not be built"; return 1
   fi
-  _cells="cell_n1 cell_n2 cell_n3 cell_n4 cell_n5 cell_n6 cell_n7 cell_n8 cell_n9 cell_n10 cell_n11 cell_n12"
+  _cells="cell_n1 cell_n2 cell_n3 cell_n4 cell_n5 cell_n6 cell_n7 cell_n8 cell_n9 cell_n10 cell_n11 cell_n12 cell_n13a cell_n13b cell_n13c cell_n13d cell_n13e cell_n13f"
   for _c in $_cells; do
     mk_kit; "$_c" "$KITDIR"
     rm -rf "$KITDIR" "$W"/d[0-9]*   # each cell's dirs go when it ends
@@ -586,17 +738,27 @@ selftest() {
   mutant "drop-step-4" scripts/new.sh '/# MUT-NOSTEP4$/s/.*/:/' cell_n1
   mutant "drop-step4-advisory" scripts/new.sh '/# MUT-STEP4ADV/s/ --boundary-advisory//' cell_n7
   mutant "drop-first-push" scripts/new.sh '/# MUT-FIRSTPUSH$/d' cell_n10
+  mutant "first-push-condition-inverted" scripts/new.sh '/# MUT-FIRSTPUSHCOND$/s/ -n / -z /' cell_n12 cell_n13e
   mutant "drop-boundary-owed" scripts/new.sh '/# MUT-BOUNDARYOWED$/d' cell_n7 cell_n10
+  mutant "boundary-owed-drops-abs-path" scripts/new.sh '/# MUT-BOUNDARYOWED$/s/ From the agent.s shell[^"]*//' cell_n10
   mutant "step4-rc1-reads-green" scripts/new.sh '/MUT-STEP4RC$/s/|| return 1/|| :/' cell_n11
   mutant "swap-export-and-incept" scripts/new.sh '/# MUT-S1$/s/run_export/run_incept/
 /# MUT-S3$/s/run_incept/run_export/' cell_n1 cell_n5
   mutant "continue-after-a-failed-step" scripts/new.sh '/# MUT-CONTINUE$/s/exit 1/:/' cell_n5 cell_n6
   mutant "drop-one-owed-item" scripts/new.sh '/# MUT-OWED$/d' cell_n1
+  mutant "drop-order-miss-owed" scripts/new.sh '/# MUT-ORDERMISS$/d' cell_n1
+  mutant "owed-step-2-drops-merge-gate" scripts/new.sh '/# MUT-OWEDGATE$/s/ --gate merge --rung integration//' cell_n1
   mutant "sixth-prompt" scripts/new.sh 's| # MUT-SIXTH$|; ask "Anything else?" ""  # MUT-SIXTH|' cell_n3
   mutant "map-1-to-team" scripts/new.sh '/# MUT-MAP1$/s/solo/team/' cell_n3
   mutant "write-a-dial" scripts/new.sh '/# MUT-DIAL$/s|)   # MUT-DIAL$|) \&\& { mkdir -p "$DEST/.kit"; echo MERGE_RELATIONSHIP=solo > "$DEST/.kit/dials.conf"; }   # MUT-DIAL|' cell_n1
   mutant "team-owed-drops-team-flag" scripts/new.sh '/# MUT-TEAMPROT$/s/--replace --team/--replace/' cell_n12
   mutant "owed-reads-as-filled-owner" conformance/inception-done.sh 's/(who owns|owed)/who owns/' cell_n1
+  mutant "origin-always-absent" scripts/new.sh '/# MUT-ORIGIN$/s/if git [^;]*; then/if false; then/' cell_n13a
+  mutant "origin-always-present" scripts/new.sh '/# MUT-ORIGIN$/s/if git [^;]*; then/if :; then/' cell_n10
+  mutant "security-reads-origin-not-file" scripts/new.sh '/# MUT-SECSTATE$/s/if grep -qF [^;]*; then/if false; then/' cell_n13b
+  mutant "security-value-without-cmp" scripts/new.sh '/# MUT-SECCMP$/s/ && ! cmp -s [^;]*;/;/' cell_n13c
+  mutant "origin-url-printed" scripts/new.sh '/# MUT-ORIGIN$/s| >/dev/null 2>&1||' cell_n13d
+  mutant "incept-origin-never-set" scripts/incept.sh '/# MUT-ORIGINSET$/s/.*/:/' cell_n13a
   if [ "$SELFTEST_BAD" -eq 0 ]; then echo "new --selftest: OK"; return 0; fi
   echo "new --selftest: FAIL ($SELFTEST_BAD)" >&2; return 1
 }
@@ -604,7 +766,7 @@ selftest() {
 # --- main ---
 if [ "${1:-}" = "--selftest" ]; then selftest; exit $?; fi
 
-DEST=""; STACK=""; TEAM=""; BOARD=""; HARNESS=""; NAME=""; NONINT=0; ANS=""; OWED_APPENDED=0
+DEST=""; STACK=""; TEAM=""; BOARD=""; HARNESS=""; NAME=""; NONINT=0; ANS=""; OWED_APPENDED=0; NEW_ORIGIN=absent; NEW_SECSTATE=a
 while [ $# -gt 0 ]; do
   case "$1" in
     --stack) reqval $# --stack; STACK=$2; shift 2 ;;
@@ -635,6 +797,7 @@ if [ "$NONINT" -eq 1 ]; then require_flags; else prompt_answers; fi
 run_step 1 export run_export   # MUT-S1
 run_step 2 toolchain run_toolchain   # MUT-NOSTEP2
 run_step 3 incept run_incept   # MUT-S3
+read_origin_state
 if append_owed; then OWED_APPENDED=1; else printf '%s\n' "new: could not append the owed list to $DEST/CLAUDE.md (it is not a regular file); the list below is the only copy" >&2; fi
 run_step 4 preflight run_final_preflight   # MUT-NOSTEP4
 print_owed
