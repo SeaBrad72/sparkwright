@@ -7,8 +7,11 @@
 # the verb is listed in `_pending`, which is the one declared exemption (EMPTY since 2026-09-17: the
 # `prepush` engine landed, so that route is asserted live) — and the usage string names the route (both
 # directions: no route unlisted, no listed verb without an arm). Residual ceiling: an arm that does not
-# match the closed grammar (an uppercase/digit verb, `exec` without `sh`, different indentation) is not
-# derived as a route at all, and is caught only if its verb is advertised in the usage string.
+# match the closed grammar (an uppercase/digit verb, `exec` without `sh`, different indentation, any other
+# spelling of the PATH-free arm) is not derived as a route at all, and is caught only if its verb is
+# advertised in the usage string. The grammar is closed to TWO literal forms: `  <verb>) shift; exec sh
+# "$here/..." ...`, and the PATH-free arm (`evidence`: it finds its own directory with builtins and execs
+# /bin/sh, so nothing is looked up on the caller's PATH, a security fix) — the same assertions run on both.
 # ONE PLACE PER ROUTE (C9) still holds for route BEHAVIOUR — the
 # tier-advice / explain routes keep their own *-wired.sh checks (the doctor route's behaviour is held by
 # scripts/doctor.sh --selftest; its wired check was removed by SWAS-626); this file owns the router's
@@ -33,11 +36,32 @@ _pending=''
 _pending="${KIT_VERBS_PENDING-$_pending}"
 [ -z "$_pending" ] || echo "INFO: declared pending exemption(s) — target existence UNVERIFIED for: $_pending"
 
+# _pf: the literal head of the PATH-free arm (after `  <verb>) shift; `). The router's `evidence` arm uses it
+# so that no dirname or sh is looked up on the caller's PATH (a security fix). Matched as a fixed string
+# only — any other spelling is not a route.
+# shellcheck disable=SC2016 # the `$` here are literal text of the router's arm, never expanded
+_pf='case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/'
+
+# router_text <dir>: the router's text with the route-A entry hook (SWAS-1295 T27) taken out of each arm. An arm may
+# call it as the exact literal `sw_route_a_enter "$@"; ` right after `  <verb>) ` and before its `shift; `; any other
+# spelling is left in place, so it is no route (the grammar stays closed). The hook is checked by the router's own selftest (sw_cell_arms).
+router_text() {
+  sed 's/^\(  [a-z][a-z-]*) \)sw_route_a_enter "[$]@"; shift; /\1shift; /' "$1/sparkwright" 2>/dev/null || true
+}
+
 # derive_routes <dir>: the route list, derived from the router's own `case` arms. The grammar is
-# CLOSED — a route is a line `  <verb>) shift; exec sh ...`; anything else in the `case` (the
-# usage/`*` arms) is not a route.
+# CLOSED to two forms — a route is a line `  <verb>) shift; exec sh ...`, or the PATH-free arm
+# `  <verb>) shift; ` + the literal $_pf (either one may carry the hook router_text takes out); anything else in the `case` (the usage/`*` arms) is not a route.
 derive_routes() {
-  grep -E '^  [a-z][a-z-]*\) shift; exec sh ' "$1/sparkwright" 2>/dev/null | sed 's/).*//; s/^ *//'
+  router_text "$1" | while IFS= read -r _dl; do
+    _dv=$(printf '%s\n' "$_dl" | sed -n 's/^  \([a-z][a-z-]*\)) shift; .*/\1/p')
+    [ -n "$_dv" ] || continue
+    _dr=${_dl#"  $_dv) shift; "}
+    case $_dr in
+      'exec sh '*) printf '%s\n' "$_dv" ;;
+      "$_pf"*) printf '%s\n' "$_dv" ;;
+    esac
+  done
 }
 
 # usage_verbs <dir>: the verbs the usage string advertises (`commands: a, b, c`).
@@ -60,13 +84,21 @@ routes_derived() {
   fi
 
   for _v in $_routes; do
-    _arm=$(grep -E "^  $_v\) shift; exec sh " "$_dir/sparkwright")
-    _tail=${_arm#*exec sh }
+    _arm=$(router_text "$_dir" | grep -E "^  $_v\) shift; exec sh " || true)
+    if [ -n "$_arm" ]; then
+      _form=here
+      _tail=${_arm#*exec sh }
+    else
+      # the PATH-free arm: the same literal head the derivation matched
+      _form=ev
+      _arm=$(router_text "$_dir" | grep -F "  $_v) shift; $_pf" | grep -E "^  $_v\) shift; case " | head -n 1)
+      _tail=${_arm#*exec /bin/sh }
+    fi
     _tail=${_tail%%;;*}
     _path=${_tail#\"}; _path=${_path%%\"*}
     _rest=${_tail#*\"*\"}
     _rest=$(printf '%s' "$_rest" | sed 's/^ *//; s/ *$//')
-    _rel=${_path#\$here/}
+    if [ "$_form" = ev ]; then _rel=${_path#\$_ev/}; else _rel=${_path#\$here/}; fi
     _target=$_dir/$_rel
 
     # (1) fixed argv — the arm forwards "$@" and nothing else.
@@ -328,6 +360,44 @@ SW_EOF
     *usage:*|*"start stub"*) echo "FAIL: selftest — absent target fell through ($_fo)"; sfail=1 ;;
     *) echo "PASS: selftest — an absent target does not fall through to usage or another route" ;;
   esac
+
+  # --- FIXTURE K: the PATH-free arm (the `evidence` form) derives a route and runs the same assertions
+  mk_router "$tmp/pathfree" "start, ev" <<'SW_EOF'
+  start) shift; exec sh "$here/start.sh" "$@" ;;
+  ev) shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/ev.sh" "$@" ;;
+SW_EOF
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/pathfree/ev.sh"; chmod +x "$tmp/pathfree/ev.sh"
+  leg "the PATH-free arm derives a route and passes the same assertions" "$tmp/pathfree" pass \
+    "derived routes (2): start ev"
+
+  # --- FIXTURE L: a near-miss spelling of the PATH-free arm (/bin/bash) is NOT a route (closed grammar)
+  mk_router "$tmp/pathfree-bash" "start, ev" <<'SW_EOF'
+  start) shift; exec sh "$here/start.sh" "$@" ;;
+  ev) shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/bash "$_ev/ev.sh" "$@" ;;
+SW_EOF
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/pathfree-bash/ev.sh"; chmod +x "$tmp/pathfree-bash/ev.sh"
+  leg "a near-miss spelling of the PATH-free arm is not a route" "$tmp/pathfree-bash" fail \
+    "usage names 'ev' but the case has no arm"
+
+  # --- FIXTURE M (SWAS-1295 T27): an arm that calls the route-A entry hook first, in both forms, derives a route
+  mk_router "$tmp/hooked" "start, rd, ev" <<'SW_EOF'
+  start) shift; exec sh "$here/start.sh" "$@" ;;
+  rd) sw_route_a_enter "$@"; shift; exec sh "$here/rd.sh" "$@" ;;
+  ev) sw_route_a_enter "$@"; shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/ev.sh" "$@" ;;
+SW_EOF
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/hooked/rd.sh"; chmod +x "$tmp/hooked/rd.sh"
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/hooked/ev.sh"; chmod +x "$tmp/hooked/ev.sh"
+  leg "an arm calling the route-A entry hook derives a route in both forms" "$tmp/hooked" pass \
+    "derived routes (3): start rd ev"
+
+  # --- FIXTURE N: a near-miss spelling of the hook (no quotes around $@) is NOT taken out, so the arm is no route
+  mk_router "$tmp/hooked-miss" "start, rd" <<'SW_EOF'
+  start) shift; exec sh "$here/start.sh" "$@" ;;
+  rd) sw_route_a_enter $@; shift; exec sh "$here/rd.sh" "$@" ;;
+SW_EOF
+  printf '#!/bin/sh\nexit 0\n' > "$tmp/hooked-miss/rd.sh"; chmod +x "$tmp/hooked-miss/rd.sh"
+  leg "a near-miss spelling of the route-A hook is not a route" "$tmp/hooked-miss" fail \
+    "usage names 'rd' but the case has no arm"
 
   [ "$sfail" -eq 0 ] && { echo "OK: sparkwright-verbs selftest"; exit 0; } || { echo "FAIL: sparkwright-verbs selftest"; exit 1; }
 fi

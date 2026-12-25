@@ -1,11 +1,11 @@
 #!/bin/sh
 # adopt.sh — `sparkwright adopt`: compose ONE reviewed patch that wires the kit's guard into an existing repository.
-#   sh scripts/adopt.sh <target-repo> --out <patch-file> --team solo|team [--backlog md|github|jira|ado|linear|gitlab] [--existing] [--ci github|gitlab] [--stack S] [--owner @h] [--name N] [--db] [--tracker-url U] [--tracker-project P] [--replace-guard]
+#   sh scripts/adopt.sh <target-repo> --out <patch-file> --team team [--agent-login L] [--approver L]... [--backlog md|github|jira|ado|linear|gitlab] [--existing] [--ci github|gitlab] [--stack S] [--owner @h] [--name N] [--db] [--tracker-url U] [--tracker-project P] [--replace-guard]
 #   sh scripts/adopt.sh <target-repo> --out <patch-file> --guard-only [--replace-guard]      (the guard and entry-contract patch only)   ·   sh scripts/adopt.sh --selftest
 # Run it from a kit export or checkout, against the repository you are adopting the kit into. It reads the target, builds the patch for
 # .claude/settings.json, the two guard scripts, .gitignore and the kit's entry-contract region in CLAUDE.md and AGENTS.md and, unless --guard-only, the files incept stamps
 # (REQUIRED-CHECKS.md, WAIVER-REGISTER.md (empty), .kit/tracker.conf and JIRA-SETUP.md, the kit workflows, a ci.yml fitted to the repository and its gate-dispositions.txt,
-# CODEOWNERS (inert), .kit/dials.conf), each only when absent, through the kit's own scripts/stamp-lib.sh. The patch opens with a summary of every area.
+# CODEOWNERS (inert), and .kit/dials.conf only when --agent-login is given: team, the agent login and one line per --approver), each only when absent, through the kit's own scripts/stamp-lib.sh. The patch opens with a summary of every area.
 # It applies the patch to a temp copy and checks the result with the kit's guard-wired.sh, agents-brief.sh, ci-gates.sh, tracker-conf.sh and branch-protection.sh, and only then writes the patch to --out, and then a description for the adoption PR beside it (<patch-file>.pr.md; SWAS-1010).
 # The person reads the patch and applies it with git apply. Exit: 0 the patch and its PR body written, or nothing to patch · 1 the self-check refused the patch, or a file could not be written
 # (the patch removed; nothing left behind) · 129/130/143 a signal · 2 usage or a refused input (nothing written). POSIX sh; dash-clean.
@@ -16,7 +16,7 @@ set -eu
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_CONFIG_SYSTEM
 
-usage() { echo "usage: adopt.sh <target-repo> --out <patch-file> (--team solo|team [--backlog B] [--existing] [--ci github|gitlab] [--stack S] [--owner @h] [--name N] [--db] [--tracker-url U] [--tracker-project P] | --guard-only) [--replace-guard] [--selftest]" >&2; exit 2; }
+usage() { echo "usage: adopt.sh <target-repo> --out <patch-file> (--team team [--agent-login L] [--approver L]... [--backlog B] [--existing] [--ci github|gitlab] [--stack S] [--owner @h] [--name N] [--db] [--tracker-url U] [--tracker-project P] | --guard-only) [--replace-guard] [--selftest]" >&2; exit 2; }
 die2() { printf '%s\n' "adopt: $1" >&2; exit 2; }
 die1() { printf '%s\n' "adopt: $1" >&2; exit 1; }
 safe() { printf '%s' "$1" | tr -d '[:cntrl:]' | cut -c1-120; }
@@ -27,10 +27,11 @@ GUARDS="guard.sh guard-core.sh"
 # The set is fixed to the two names every adapter manifest declares today. A kit adapter that declares a third contextFile makes the lock fail closed here (exit 1) until this list grows.
 EC_FILES="CLAUDE.md AGENTS.md"
 PATHS=".claude/settings.json .claude/hooks/guard.sh .claude/hooks/guard-core.sh .gitignore $EC_FILES"   # --guard-only's set; a full run adds PATHS_N below (set_paths)
-WF_KIT="ratification adopter-gates adopter-tracker-gates adopter-trunk-trace solo-go"
-PATHS_N="REQUIRED-CHECKS.md WAIVER-REGISTER.md .kit/tracker.conf .kit/dials.conf JIRA-SETUP.md .github/workflows/ratification.yml .github/workflows/adopter-gates.yml .github/workflows/adopter-tracker-gates.yml .github/workflows/adopter-trunk-trace.yml .github/workflows/solo-go.yml .github/workflows/ci.yml conformance/gate-dispositions.txt .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS"
+WF_KIT="ratification adopter-gates adopter-tracker-gates adopter-trunk-trace solo-go adopter-identity-owner"
+PATHS_N="REQUIRED-CHECKS.md WAIVER-REGISTER.md .kit/tracker.conf .kit/dials.conf JIRA-SETUP.md .github/workflows/ratification.yml .github/workflows/adopter-gates.yml .github/workflows/adopter-tracker-gates.yml .github/workflows/adopter-trunk-trace.yml .github/workflows/solo-go.yml .github/workflows/adopter-identity-owner.yml .github/workflows/ci.yml conformance/gate-dispositions.txt .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS"
 READ_PATHS="package.json package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml"   # read from the target, never patched; a full run dirty-checks the ones the fitted CI reads (SWAS-1009 R8)
 NEW_FILES=""; NEW_DIRS=""; SNAP_PATHS=$PATHS
+AGENT_LOGIN=""; AGENT_GIVEN=0; APPROVERS=""; ONE_ACCOUNT=0   # --agent-login, whether it was given (an empty value is a refusal, not an absence), the space-joined --approver logins, --one-account (refused)
 BACKLOG=md; EXISTING=0; TEAM=""; CI=""; STACK=""; OWNER=""; NAME=""; DB=0; TURL=""; TPROJ=""; GUARD_ONLY=0; DATE=""; KIT_VER=""
 A_R=0; A_W=0; A_T=0; A_J=0; A_K=""; A_C=0; A_D=0; A_O=0; A_S=0; AREAS_NEW=""; ALREADY_EXTRA=""
 TPL="$ROOT/templates/PROJECT-CLAUDE-TEMPLATE.md"
@@ -499,6 +500,7 @@ body_checks() {
   body_check adopter-gates.yml review-lane 'expected green, with its own N/A notice when the base has no review grader. Read its log if it is not.'
   body_check adopter-tracker-gates.yml tracker-board-gates 'never posts on this PR. It runs from the base branch, and the base branch has no such file. This is expected, not a failure.'
   body_check solo-go.yml solo-go-bound 'never posts on this PR, for the same reason. This is expected, not a failure.'   # MUT-SOLOLINE
+  body_check adopter-identity-owner.yml identity-owner 'green, with a notice: the default branch has no identity-owner yet; from the next PR on, an owner-authored PR reds until a second human with write approves.'   # MUT-IOLINE
   body_check ci.yml ci 'gives its real verdict, as on any PR. Fix what it names.'
   if [ "$BODY_N" -eq 0 ]; then body_line 'This patch adds no CI workflow, so it adds no kit check to this PR.'; fi
   body_line ""
@@ -506,18 +508,14 @@ body_checks() {
 body_merge() {
   body_line "## Merging it"
   body_line ""
-  if [ "$TEAM" != solo ]; then
-    body_line 'Merge it with the review your repository requires. Where the repository cannot enforce branch protection (a private repository on GitHub Free), merge it once, by hand, after you have read the diff (docs/adoption/vc-hosts.md, "Declaring solo, in order").'
+  if [ "$A_S" -eq 1 ]; then
+    body_line "This PR carries \`.kit/dials.conf\` with the lines \`MERGE_RELATIONSHIP=team\` and \`AGENT_LOGIN=$AGENT_LOGIN\`$(dial_body_approvers). It declares which account is the agent's; it does not declare the one-account fallback, which only a person at a terminal can do (\`sh scripts/sparkwright one-account\`)."
     body_line ""
-    return 0
   fi
-  body_line 'Your repository is declared solo, so the kit asks for one hand merge (docs/adoption/vc-hosts.md, "Declaring solo, in order"):'
-  body_line ""
-  body_line '1. This PR carries `.kit/dials.conf` with the line `MERGE_RELATIONSHIP=solo`. If the diff does not hold it, create it on this PR.'
-  body_line '2. Run `sh scripts/promotion-verify.sh record` on the head sha of this PR: class `control-plane`, your own words in `--token`, your name in `--go-by`.'
-  body_line '3. Merge this PR yourself, by hand. No `--admin` is needed on a free private repository. From then on the agent merges on your recorded GO.'
+  body_line 'Merge it with the review your repository requires. Where the repository cannot enforce branch protection (a private repository on GitHub Free), merge it once, by hand, after you have read the diff (docs/adoption/vc-hosts.md, "Declaring the one-account fallback, in order").'
   body_line ""
 }
+dial_body_approvers() { if [ -n "$APPROVERS" ]; then printf ', and one `APPROVER=` line for each approver you named'; fi; }
 body_dispositions() {
   has_wf ci.yml || return 0
   body_line "## If you drop a step from your ci.yml"
@@ -592,7 +590,7 @@ render_summary() {  # <form> patch|terminal: the by-area lines, the NOTES and th
     _p="# "
     printf '%s\n' "# sparkwright adopt $KIT_VER proposed changes for $NAME (stack $STACK, backlog $BACKLOG, team $TEAM)" "# Read every area. Applying this patch with git apply is how you accept it." "#"
   fi
-  for _t in guard entry checks waivers tracker workflows ci ci-n dispositions disp-n owners solo skipped kept; do
+  for _t in guard entry checks waivers tracker workflows ci ci-n dispositions disp-n owners dial skipped kept; do
     rec_each "$_t" | while IFS= read -r _l; do
       case "$_t" in
         ci-n|disp-n) sum_line "$_f" "" "$_l" ;;
@@ -842,11 +840,13 @@ bad_value() {  # <flag> <value> <ERE>: refuse (exit 2) a control byte, or a valu
   printf '%s' "$2" | grep -Eq "$3" || die2 "$1 '$(safe "$2")' does not match the pattern $3"
 }
 validate_flags() {  # every value checked at flag parse, before any work; --guard-only needs none of them
+  [ "$ONE_ACCOUNT" -eq 0 ] || die2 "--one-account is refused: adopt has no terminal step, so it cannot confirm the fallback. Apply the patch, then run: sh scripts/sparkwright one-account --agent-login <your login> at a terminal. Nothing was written."   # MUT-ADOPTONEACCT
+  [ "$TEAM" != solo ] || die2 "--team solo is refused: it is the old name of the one-account fallback, and adopt has no terminal step to confirm it. Use --team team, apply the patch, then run: sh scripts/sparkwright one-account --agent-login <your login> at a terminal. Nothing was written."   # MUT-ADOPTSOLOALIAS
   [ "$GUARD_ONLY" -eq 0 ] || return 0
   case "$TEAM" in
-    solo|team) : ;;
-    '') die2 "say --team solo or --team team (solo lets branch protection run at zero approvals with the solo GO check standing in, so the kit will not choose it for you), or pass --guard-only for the guard and entry-contract patch alone" ;;   # MUT-TEAMDEFAULT
-    *) die2 "--team takes solo or team, or pass --guard-only for the guard and entry-contract patch alone" ;;
+    team) : ;;
+    '') die2 "say --team team (and --agent-login <the agent account's login> to propose the dial), or pass --guard-only for the guard and entry-contract patch alone" ;;   # MUT-TEAMDEFAULT
+    *) die2 "--team takes team, or pass --guard-only for the guard and entry-contract patch alone" ;;
   esac
   _bl=" md github jira ado linear gitlab "
   case "$_bl" in
@@ -864,6 +864,20 @@ validate_flags() {  # every value checked at flag parse, before any work; --guar
   if [ -n "$NAME" ]; then bad_value --name "$NAME" '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; fi
   if [ -n "$TURL" ]; then bad_value --tracker-url "$TURL" '^https://[a-z0-9.-]+(:[0-9]{1,5})?$'; fi
   if [ -n "$TPROJ" ]; then bad_value --tracker-project "$TPROJ" '^[A-Z][A-Z0-9_]{0,9}$'; fi
+}
+validate_logins() {  # needs the library (load_lib): every login given passes the library's one rule (a malformed login grants nothing), and no approver is the agent; before any work
+  if [ "$AGENT_GIVEN" -eq 0 ]; then
+    [ -z "$APPROVERS" ] || die2 "--approver needs --agent-login: the dial names the agent account first, and without it no dial is proposed"
+    return 0
+  fi
+  stamp_login_ok "$AGENT_LOGIN" || die2 "--agent-login '$(safe "$AGENT_LOGIN")' is not a valid forge login"
+  _lagent=$(printf '%s' "$AGENT_LOGIN" | tr 'A-Z' 'a-z')
+  set -f
+  for _ap in $APPROVERS; do
+    stamp_login_ok "$_ap" || die2 "--approver '$(safe "$_ap")' is not a valid forge login"
+    [ "$(printf '%s' "$_ap" | tr 'A-Z' 'a-z')" != "$_lagent" ] || die2 "--approver '$(safe "$_ap")' is the agent account; an approver must be a different login"
+  done
+  set +f
 }
 pick_stack_ci_name() {  # needs the target: the stack, the CI host and the name, each defaulted from it or refused
   [ "$GUARD_ONLY" -eq 0 ] || return 0
@@ -1059,7 +1073,7 @@ plan_kept_workflows() {  # the adopter's other workflows are named, never read
     [ -f "$_wf" ] || continue
     _bn=$(basename "$_wf")
     case "$_bn" in
-      *[!A-Za-z0-9._-]*|ci.yml|ratification.yml|adopter-gates.yml|adopter-tracker-gates.yml|adopter-trunk-trace.yml|solo-go.yml) continue ;;
+      *[!A-Za-z0-9._-]*|ci.yml|ratification.yml|adopter-gates.yml|adopter-tracker-gates.yml|adopter-trunk-trace.yml|solo-go.yml|adopter-identity-owner.yml) continue ;;
     esac
     rec kept ".github/workflows/$_bn: yours, not in this patch"
   done
@@ -1077,10 +1091,20 @@ plan_area_files() {  # areas R, W, T, J and S
     if [ -e "$T/base/.kit/tracker.conf" ]; then rec kept ".kit/tracker.conf: yours, not in this patch"; else A_T=1; rec tracker ".kit/tracker.conf: new (jira; base_url and project as given, else the placeholders; state map $_smap)"; fi
     if [ -e "$T/base/JIRA-SETUP.md" ]; then rec kept "JIRA-SETUP.md: yours, not in this patch"; else need_kit_file templates/JIRA-SETUP-TEMPLATE.md; A_J=1; rec tracker "JIRA-SETUP.md: new"; fi
   fi
-  if [ "$TEAM" = solo ]; then
-    if [ -e "$T/base/.kit/dials.conf" ]; then rec kept ".kit/dials.conf: yours, not in this patch"; else A_S=1; rec solo ".kit/dials.conf: new, MERGE_RELATIONSHIP=solo"; fi
+  if [ "$AGENT_GIVEN" -eq 1 ]; then   # MUT-ADOPTSTAMPDEFAULT
+    if [ -e "$T/base/.kit/dials.conf" ]; then
+      rec kept ".kit/dials.conf: yours, not in this patch; to declare the agent account, add the lines MERGE_RELATIONSHIP=team and AGENT_LOGIN=$AGENT_LOGIN$(dial_approver_lines) yourself"
+    else
+      A_S=1; rec dial ".kit/dials.conf: new, MERGE_RELATIONSHIP=team, AGENT_LOGIN=$AGENT_LOGIN$(dial_approver_note)"
+    fi
   fi
 }
+dial_approver_lines() {  # one " and APPROVER=<login>" per --approver, for the kept-dial note
+  set -f
+  for _al in $APPROVERS; do printf ' and APPROVER=%s' "$_al"; done
+  set +f
+}
+dial_approver_note() { if [ -n "$APPROVERS" ]; then printf ', and one APPROVER line for each of: %s' "$APPROVERS"; fi; }
 plan_area_ci_files() {  # areas K, C, D and O: GitHub only
   for _w in $WF_KIT; do
     if [ -e "$T/base/.github/workflows/$_w.yml" ]; then
@@ -1118,7 +1142,6 @@ plan_area_checks() {  # area R's record: the contexts it declares follow area C 
   if [ "$A_C" -eq 1 ]; then R_CI=ci; R_LIST="ci, $R_LIST"; fi   # MUT-CIALWAYS
   R_TBG=""; R_SOLO=""
   if [ "$BACKLOG" = jira ]; then R_TBG=tracker-board-gates; R_LIST="$R_LIST, tracker-board-gates"; fi
-  if [ "$TEAM" = solo ]; then R_SOLO=solo-go-bound; R_LIST="$R_LIST, solo-go-bound"; fi
   [ "$A_R" -eq 1 ] || return 0
   if [ "$CI" = gitlab ]; then
     rec checks "REQUIRED-CHECKS.md: new, the placeholder stays (its names are GitHub check contexts; the protected-branch equivalent is yours)"
@@ -1180,7 +1203,13 @@ compose_areas() {  # the new files, written in the work copy $T/w; the stamping 
       cp "$ROOT/profiles/$STACK/CODEOWNERS" .github/CODEOWNERS
       codeowners_inert .github/CODEOWNERS "$OWNER"
     fi
-    if [ "$A_S" -eq 1 ]; then printf '%s\n' "MERGE_RELATIONSHIP=solo" > .kit/dials.conf; fi
+    if [ "$A_S" -eq 1 ]; then
+      # shellcheck disable=SC2086  # APPROVERS is a space-joined list of logins that validate_logins checked one by one; set -f keeps a [bot] login from glob-expanding
+      STAMP_CALLER=adopt; export STAMP_CALLER   # set here, never taken from the environment
+      set -f
+      dials_conf_write .kit/dials.conf team "$AGENT_LOGIN" $APPROVERS || exit 1
+      set +f
+    fi
   ) || die1 "the brownfield areas could not be composed; nothing was written"
 }
 add_summary() {  # the summary block goes on the top of the patch; git apply ignores the text before the first diff line (the self-check proves it)
@@ -1200,7 +1229,7 @@ check_summary() {  # the run-time grammar: every line before the first diff line
 # --- the selftest: cells A1-A8 of the design (A7 is the entry-contract region, errata E1), A9-A14 and A16-A18 of SWAS-1009's design (A15 is incept's, run elsewhere), A19-A26 of SWAS-1011's design, and their mutants ---
 SELFTEST_BAD=0; SELFTEST_QUIET=0; SEQ=0; OUT=""; RC=0; ARUN_TMP=""
 ARUN_EXTRA=""; CHK_TAG=""; PKGJSON=""; PKGLOCK=0   # ARUN_EXTRA: a flag every arun appends (A18: --guard-only); CHK_TAG: a prefix on every cell line (A18); PKGJSON, PKGLOCK: the fixture package.json text and a lockfile switch
-FULLF="--team solo --backlog jira --tracker-url https://example.atlassian.net --tracker-project EXMP --owner @example-owner --name example-app"   # the flags of a full brownfield run; no value holds a space
+FULLF="--team team --agent-login agent-login --approver approver-one --backlog jira --tracker-url https://example.atlassian.net --tracker-project EXMP --owner @example-owner --name example-app"   # the flags of a full brownfield run; no value holds a space
 chk() {  # <0 ok | 1 bad> <message>
   if [ "$1" -eq 0 ]; then
     [ "$SELFTEST_QUIET" -eq 1 ] || echo "PASS: $CHK_TAG$2"
@@ -1701,7 +1730,7 @@ mk_profile_ci_tail() {  # <dest>: the build artifact upload, its notice and the 
 }
 mk_stamp_fixture() {  # the fixture kit's stamping inputs (design 9): stand-in workflows, a synthetic profile, the templates, the library and the kit's own judges, copied as guard-wired.sh is
   mkdir -p "$KIT0/profiles/typescript-node" "$KIT0/skills"   # skills: an empty kit folder, so the lint folder line (A19, A23) can name it
-  for _sw in ratification adopter-gates adopter-tracker-gates adopter-trunk-trace solo-go; do
+  for _sw in ratification adopter-gates adopter-tracker-gates adopter-trunk-trace solo-go adopter-identity-owner; do
     printf '%s\n' "# COPY & ADAPT: synthetic EXAMPLE_VALUE stand-in for profiles/$_sw.yml" "name: $_sw" > "$KIT0/profiles/$_sw.yml"
   done
   mk_profile_ci "$KIT0/profiles/typescript-node/ci.yml"
@@ -1768,8 +1797,8 @@ cell_a9() {  # one patch; the summary block first, every line of it # -led; no d
   if g -C "$TGT" apply --whitespace=nowarn --check "$P" >/dev/null 2>&1; then chk 0 "A9 git apply --check takes the patch with its summary"; else chk 1 "A9 git apply --check takes the patch with its summary"; fi
 }
 
-a10_full() {  # <kit>: after a Jira, solo run the applied tree holds R, W, T, K, C, D, O and S
-  for _ac in ci control-plane-ratification backlog-presence ceremony-binding loop-state tracker-board-gates solo-go-bound; do
+a10_full() {  # <kit>: after a Jira, team run with an agent login the applied tree holds R, W, T, K, C, D, O and S
+  for _ac in ci control-plane-ratification backlog-presence ceremony-binding loop-state tracker-board-gates; do
     if grep -qx "$_ac" "$TGT/REQUIRED-CHECKS.md" 2>/dev/null; then chk 0 "A10 REQUIRED-CHECKS.md declares $_ac"; else chk 1 "A10 REQUIRED-CHECKS.md declares $_ac"; fi
   done
   file_has "$TGT/REQUIRED-CHECKS.md" "example-app" "A10 REQUIRED-CHECKS.md carries the --name"
@@ -1779,7 +1808,7 @@ a10_full() {  # <kit>: after a Jira, solo run the applied tree holds R, W, T, K,
   file_has "$TGT/.kit/tracker.conf" "base_url=https://example.atlassian.net" "A10 .kit/tracker.conf carries the given url"
   file_has "$TGT/.kit/tracker.conf" "project=EXMP" "A10 .kit/tracker.conf carries the given project"
   exists "$TGT/JIRA-SETUP.md" "A10 JIRA-SETUP.md is proposed"
-  for _aw in ratification adopter-gates adopter-tracker-gates adopter-trunk-trace solo-go; do
+  for _aw in ratification adopter-gates adopter-tracker-gates adopter-trunk-trace solo-go adopter-identity-owner; do
     if cmp -s "$1/profiles/$_aw.yml" "$TGT/.github/workflows/$_aw.yml"; then chk 0 "A10 workflow $_aw.yml is byte-identical to its profile"; else chk 1 "A10 workflow $_aw.yml is byte-identical to its profile"; fi
   done
   exists "$TGT/.github/workflows/ci.yml" "A10 the fitted ci.yml is proposed"
@@ -1788,7 +1817,14 @@ a10_full() {  # <kit>: after a Jira, solo run the applied tree holds R, W, T, K,
   _on=$(awk '!/^[[:space:]]*#/ && !/^[[:space:]]*$/' "$TGT/.github/CODEOWNERS" 2>/dev/null | wc -l | tr -d ' ')
   if [ "$_oa" = 1 ] && [ "$_on" = 1 ]; then chk 0 "A10 CODEOWNERS has one active line, the --owner seed"; else chk 1 "A10 CODEOWNERS has one active line, the --owner seed (seed $_oa, active $_on)"; fi
   file_has "$TGT/.github/CODEOWNERS" "# /.github/" "A10 CODEOWNERS has the kit rules commented out"
-  if [ "$(cat "$TGT/.kit/dials.conf" 2>/dev/null)" = "MERGE_RELATIONSHIP=solo" ]; then chk 0 "A10 .kit/dials.conf holds the one solo line"; else chk 1 "A10 .kit/dials.conf holds the one solo line"; fi
+  if grep -qx 'solo-go-bound' "$TGT/REQUIRED-CHECKS.md" 2>/dev/null; then chk 1 "A10 REQUIRED-CHECKS.md declares no solo-go-bound (the team dial has no fallback)"; else chk 0 "A10 REQUIRED-CHECKS.md declares no solo-go-bound (the team dial has no fallback)"; fi
+  dials_is "A10" "MERGE_RELATIONSHIP=team
+AGENT_LOGIN=agent-login
+APPROVER=approver-one"
+}
+dials_is() {  # <label> <the exact non-comment lines>: the applied .kit/dials.conf holds those lines and no others (the comment lines are the library's)
+  _dg=$(grep -v '^#' "$TGT/.kit/dials.conf" 2>/dev/null || true)
+  if [ "$_dg" = "$2" ]; then chk 0 "$1: .kit/dials.conf holds exactly the team dial, the agent login and the approver lines given"; else chk 1 "$1: .kit/dials.conf holds exactly the team dial, the agent login and the approver lines given (got: $(printf '%s' "$_dg" | tr '\n' ' '))"; fi
 }
 a10_bp_skipped() {  # a tracker backend: the branch-protection leg is skipped and says why, in the output and in the summary's owed list; it did not run
   has "$BP_SKIP_LINE" "$1: the output names the skipped branch-protection leg and what is owed"
@@ -1797,16 +1833,16 @@ a10_bp_skipped() {  # a tracker backend: the branch-protection leg is skipped an
   file_has "$W/a10.sum" "$BP_SKIP_LINE" "$1: the summary's owed list carries the same line"
 }
 cell_a10() {
-  if run_apply "A10 jira solo" "$1" $FULLF; then a10_full "$1"; a10_bp_skipped "A10 jira solo"; fi
-  if run_apply "A10 md solo" "$1" --team solo; then
+  if run_apply "A10 jira team with an agent login" "$1" $FULLF; then a10_full "$1"; a10_bp_skipped "A10 jira team with an agent login"; fi
+  if run_apply "A10 md team" "$1" --team team; then
     has "conformance/branch-protection.sh --declared-only passed" "A10 md: the branch-protection leg ran and passed"
     absent "$TGT/.kit/tracker.conf" "A10 md: no .kit/tracker.conf"
     absent "$TGT/JIRA-SETUP.md" "A10 md: no JIRA-SETUP.md"
     if grep -qx 'tracker-board-gates' "$TGT/REQUIRED-CHECKS.md" 2>/dev/null; then chk 1 "A10 md: no tracker-board-gates line"; else chk 0 "A10 md: no tracker-board-gates line"; fi
   fi
-  if run_apply "A10 jira team" "$1" --team team --backlog jira --tracker-url https://example.atlassian.net --tracker-project EXMP; then
-    a10_bp_skipped "A10 jira team"
-    absent "$TGT/.kit/dials.conf" "A10 team: no .kit/dials.conf"
+  if run_apply "A10 jira team, no agent login" "$1" --team team --backlog jira --tracker-url https://example.atlassian.net --tracker-project EXMP; then
+    a10_bp_skipped "A10 jira team, no agent login"
+    absent "$TGT/.kit/dials.conf" "A10 team without --agent-login: no .kit/dials.conf"
     if grep -qx 'solo-go-bound' "$TGT/REQUIRED-CHECKS.md" 2>/dev/null; then chk 1 "A10 team: no solo-go-bound line"; else chk 0 "A10 team: no solo-go-bound line"; fi
   fi
 }
@@ -2041,20 +2077,20 @@ a17_strict() {  # <kit>: a package.json that fails the strict test exits 0, refu
 cell_a17() {  # refusals: exit 2, nothing written (the exit-1 tracker-conf.sh leg has no value that passes the parse pattern and fails that script)
   _k17=$1
   mk_js; a17_case "no --team" "--team"
-  a17_case "an unknown --backlog" "" --team solo --backlog nosuch
-  a17_case "--existing with md" "" --team solo --existing
-  a17_case "an unknown --stack" "" --team solo --stack nosuch
-  a17_case "a --name that fails its pattern" "" --team solo --name "bad name!"
-  a17_case "a --tracker-url that is not https" "" --team solo --backlog jira --tracker-url http://example.atlassian.net --tracker-project EXMP
-  a17_case "a --tracker-url with an uppercase host (erratum E1)" "" --team solo --backlog jira --tracker-url https://Example.atlassian.net --tracker-project EXMP
-  a17_case "a --tracker-project that fails its pattern" "" --team solo --backlog jira --tracker-url https://example.atlassian.net --tracker-project lower
-  mk_repo; a17_case "no package.json and no --stack" "--stack" --team solo
+  a17_case "an unknown --backlog" "" --team team --backlog nosuch
+  a17_case "--existing with md" "" --team team --existing
+  a17_case "an unknown --stack" "" --team team --stack nosuch
+  a17_case "a --name that fails its pattern" "" --team team --name "bad name!"
+  a17_case "a --tracker-url that is not https" "" --team team --backlog jira --tracker-url http://example.atlassian.net --tracker-project EXMP
+  a17_case "a --tracker-url with an uppercase host (erratum E1)" "" --team team --backlog jira --tracker-url https://Example.atlassian.net --tracker-project EXMP
+  a17_case "a --tracker-project that fails its pattern" "" --team team --backlog jira --tracker-url https://example.atlassian.net --tracker-project lower
+  mk_repo; a17_case "no package.json and no --stack" "--stack" --team team
   mk_js; printf 'EXAMPLE\n' > "$TGT/.gitlab-ci.yml"; commit_all "$TGT" gl
-  a17_case "a .gitlab-ci.yml with no --ci" "--ci" --team solo
+  a17_case "a .gitlab-ci.yml with no --ci" "--ci" --team team
   mk_js; ln -s "$W/ext$SEQ.rc" "$TGT/REQUIRED-CHECKS.md"; commit_all "$TGT" link
-  a17_case "a symlinked REQUIRED-CHECKS.md" "symbolic link" --team solo
+  a17_case "a symlinked REQUIRED-CHECKS.md" "symbolic link" --team team
   mk_js; printf 'EXAMPLE\n' > "$TGT/REQUIRED-CHECKS.md"; commit_all "$TGT" rc; printf 'EXAMPLE edited\n' > "$TGT/REQUIRED-CHECKS.md"
-  a17_case "a dirty REQUIRED-CHECKS.md" "commit the copy-in first" --team solo
+  a17_case "a dirty REQUIRED-CHECKS.md" "commit the copy-in first" --team team
   a17_strict "$1"
 }
 
@@ -2304,6 +2340,13 @@ cell_ad1() {  # a full run writes two files, the patch and <patch>.pr.md: both m
   if cmp -s "$W/ad1.before" "$W/ad1.after"; then chk 0 "AD1 the target is byte-for-byte unchanged"; else chk 1 "AD1 the target is byte-for-byte unchanged"; fi
   has "/p.patch.pr.md" "AD1 the report's next steps name the PR body"
 }
+cell_sx04() {  # SX04: the neutral notice is printed before the patch is written, with no detection of who owns the repo; a run that only prints it still writes the same two files
+  mk_js
+  arun "$1" "$TGT" --out "$P" $FULLF
+  rc_is 0 "SX04 the verb exits 0"
+  has "adoption is a proposal to this repo's owners: if the repo is not yours, open it as a PR for the team to review and merge." "SX04 the output carries the neutral notice"
+  exists "$P" "SX04 the patch is still written"
+}
 cell_ad2() {  # an existing <patch>.pr.md refuses (exit 2), the file is left as it was, and no patch is written
   mk_js; printf 'EXAMPLE_VALUE\n' > "$P.pr.md"
   arun "$1" "$TGT" --out "$P" $FULLF
@@ -2355,15 +2398,16 @@ cell_b3() {  # a target that keeps its own ci.yml: the body still gives the disp
   file_has "$P.pr.md" "conformance/gate-dispositions.txt" "B3 the body still gives the dispositions rule"
   file_lacks "$P.pr.md" "stamped" "B3 the body does not call the adopter's own ci.yml stamped"
 }
-B_CHECKS="control-plane-ratification backlog-presence loop-state ceremony-binding review-lane tracker-board-gates solo-go-bound ci"   # the design's section 3 table
+B_CHECKS="control-plane-ratification backlog-presence loop-state ceremony-binding review-lane tracker-board-gates solo-go-bound identity-owner ci"   # the design's section 3 table
 cell_b1() {  # the body names every check of the table, the three hand-merge steps and the dispositions rule
   mk_js; arun "$1" "$TGT" --out "$P" $FULLF
   rc_is 0 "B1 the verb exits 0"
   [ "$RC" -eq 0 ] || return 0
   for _bc in $B_CHECKS; do file_has "$P.pr.md" "\`$_bc\`" "B1 the body names $_bc"; done
-  file_has "$P.pr.md" "MERGE_RELATIONSHIP=solo" "B1 hand-merge step 1: the dial file"
-  file_has "$P.pr.md" "promotion-verify.sh record" "B1 hand-merge step 2: record your GO"
-  file_has "$P.pr.md" "Merge this PR yourself, by hand" "B1 hand-merge step 3: merge it by hand"
+  file_has "$P.pr.md" "MERGE_RELATIONSHIP=team" "B1 the body names the team dial the PR carries"
+  file_has "$P.pr.md" "AGENT_LOGIN=agent-login" "B1 the body names the agent login the PR carries"
+  file_lacks "$P.pr.md" "MERGE_RELATIONSHIP=solo" "B1 the body never names the solo dial"
+  file_has "$P.pr.md" "Merge it with the review your repository requires" "B1 the body says how to merge"
   file_has "$P.pr.md" "conformance/gate-dispositions.txt" "B1 the body names the dispositions file"
   file_has "$P.pr.md" "\`na\` line" "B1 the body states the dispositions rule"
 }
@@ -2380,6 +2424,48 @@ cell_b2() {  # the body lists only the checks whose workflow file the applied tr
   if [ "$RC" -eq 0 ]; then
     for _bc in $B_CHECKS; do file_lacks "$P.pr.md" "\`$_bc\`" "B2 --guard-only: the body does not name $_bc"; done
   fi
+}
+
+
+# --- cells of the account model (SWAS-1084 PR 5a): adopt never declares the one-account fallback; it stamps exactly the team dial it is given ---
+cell_acct_oneacct() {  # --one-account is refused: rc 2, the verb named, nothing written
+  mk_js; arun "$1" "$TGT" --out "$P" --team team --one-account
+  refused "adopt-one-account-refused" "sparkwright one-account"
+}
+cell_acct_teamsolo() {  # --team solo is refused the same way: it is the alias of the fallback
+  mk_js; arun "$1" "$TGT" --out "$P" --team solo
+  refused "adopt-team-solo-refused" "sparkwright one-account"
+}
+cell_acct_stamp() {  # the patch's .kit/dials.conf reads exactly team, the agent, and each approver in order
+  mk_js
+  if do_apply "adopt-stamp-agent-approvers" "$1" $FULLF --approver approver-two; then
+    dials_is "adopt-stamp-agent-approvers" "MERGE_RELATIONSHIP=team
+AGENT_LOGIN=agent-login
+APPROVER=approver-one
+APPROVER=approver-two"
+    file_has "$P" "[dial]" "adopt-stamp-agent-approvers: the summary names the dial area"
+  fi
+}
+cell_acct_nodial() {  # no --agent-login: no dial is proposed (C10, stamp exactly what is given)
+  mk_js
+  if do_apply "adopt-no-agent-login-no-dial" "$1" --team team; then
+    absent "$TGT/.kit/dials.conf" "adopt-no-agent-login-no-dial: the applied tree holds no .kit/dials.conf"
+    if patch_has_path "$P" .kit/dials.conf; then chk 1 "adopt-no-agent-login-no-dial: no hunk for .kit/dials.conf"; else chk 0 "adopt-no-agent-login-no-dial: no hunk for .kit/dials.conf"; fi
+  fi
+}
+cell_acct_badlogin() {  # a login that fails the library's rule is refused before any work (C6); so is an approver equal to the agent, and an approver with no agent
+  mk_js
+  _long=$(awk 'BEGIN { for (i = 0; i < 40; i++) printf "a" }')
+  for _bad in "a b" "a'b" "$_long" "" "a:b"; do
+    arun "$1" "$TGT" --out "$P" --team team --agent-login "$_bad"
+    refused "adopt-agent-login-malformed-refused (agent '$_bad')" "--agent-login"
+  done
+  arun "$1" "$TGT" --out "$P" --team team --agent-login agent-login --approver "a b"
+  refused "adopt-agent-login-malformed-refused (approver 'a b')" "--approver"
+  arun "$1" "$TGT" --out "$P" --team team --agent-login agent-login --approver Agent-Login
+  refused "adopt-agent-login-malformed-refused (approver equal to the agent)" "--approver 'Agent-Login'"
+  arun "$1" "$TGT" --out "$P" --team team --approver approver-one
+  refused "adopt-agent-login-malformed-refused (approver with no agent)" "--approver needs --agent-login"
 }
 
 apply_sed() {  # <label> <kit dir> <sed script>: the script is applied to the kit's adopt.sh; rc 1 (and a red) when it matched nothing or the result does not parse
@@ -2429,7 +2515,7 @@ selftest() {
   CANON=$(extract_canon "$KIT0/conformance/guard-wired.sh") || { echo "FAIL: GW_CANON could not be read from conformance/guard-wired.sh"; return 1; }
   mk_kit_settings "$KIT0/.claude/settings.json"
   mk_stamp_fixture
-  for _c in cell_a9 cell_a10 cell_a11 cell_a12 cell_a13 cell_a14 cell_a16 cell_a17 cell_a18 cell_a19 cell_a20 cell_a21 cell_a22 cell_a23 cell_a24 cell_a25 cell_a26 cell_ad1 cell_ad2 cell_ad3 cell_ad4 cell_ad5 cell_ad6 cell_b1 cell_b2 cell_b3; do   # A18 runs A1-A8 under --guard-only
+  for _c in cell_a9 cell_a10 cell_a11 cell_a12 cell_a13 cell_a14 cell_a16 cell_a17 cell_a18 cell_a19 cell_a20 cell_a21 cell_a22 cell_a23 cell_a24 cell_a25 cell_a26 cell_ad1 cell_ad2 cell_ad3 cell_ad4 cell_ad5 cell_ad6 cell_b1 cell_b2 cell_b3 cell_sx04 cell_acct_oneacct cell_acct_teamsolo cell_acct_stamp cell_acct_nodial cell_acct_badlogin; do   # A18 runs A1-A8 under --guard-only
     mk_kit; "$_c" "$KITDIR"
     rm -rf "$KITDIR" "$W"/t[0-9]* "$W"/o[0-9]* "$W"/f[0-9]* "$W"/ext* "$W"/plain*
   done
@@ -2453,6 +2539,7 @@ selftest() {
   selftest_mutants_1009
   selftest_mutants_1011
   selftest_mutants_1010
+  selftest_mutants_1084
   if [ "$SELFTEST_BAD" -eq 0 ]; then echo "adopt --selftest: OK"; return 0; fi
   echo "adopt --selftest: FAIL ($SELFTEST_BAD)" >&2; return 1
 }
@@ -2472,7 +2559,12 @@ selftest_mutants_1009() {  # the standing mutants of the brownfield areas (SWAS-
   mutant "upload-and-provenance-kept-without-a-build" '/# MUT-KEEPUPLOAD$/s/DROP_PROV=1/DROP_PROV=0/;/# MUT-KEEPUPLOAD$/s/drop_blk "\$N_UP"/:/' cell_a11
   mutant "live-ci-line-without-area-c" '/# MUT-CIALWAYS$/s/\[ "\$A_C" -eq 1 \]/[ -n "$A_R" ]/' cell_a13
   mutant "owners-checks-only-the-github-dir" '/# MUT-OWNERSDIR$/s, CODEOWNERS docs/CODEOWNERS; do,; do,' cell_a13
-  mutant "team-defaults-to-solo" "/# MUT-TEAMDEFAULT\$/s/.*/    '') TEAM=solo ;;/" cell_a17
+  mutant "team-defaults-to-team" "/# MUT-TEAMDEFAULT\$/s/.*/    '') TEAM=team ;;/" cell_a17
+}
+selftest_mutants_1084() {  # the account model, PR 5a (SWAS-1084): adopt never declares the fallback and stamps only what it is given; each is a one-line sed of its tagged line and must red the cell it names
+  mutant "adopt-accepts-one-account" '/# MUT-ADOPTONEACCT$/s/.*/  :   # MUT-ADOPTONEACCT/' cell_acct_oneacct
+  mutant "adopt-reads-team-solo-as-team" '/# MUT-ADOPTSOLOALIAS$/s/.*/  [ "$TEAM" != solo ] || TEAM=team   # MUT-ADOPTSOLOALIAS/' cell_acct_teamsolo
+  mutant "adopt-proposes-a-dial-without-an-agent-login" '/# MUT-ADOPTSTAMPDEFAULT$/s/\[ "\$AGENT_GIVEN" -eq 1 \]/true/' cell_acct_nodial
 }
 selftest_mutants_1011() {  # the standing mutants of the lint and test command detector (SWAS-1011, design 7.3); each is a one-line sed of its tagged line and must red the cells it names
   mutant "package-json-edited-in-the-work-copy" '/# MUT-PKGEDIT$/s/   # MUT-PKGEDIT$/; printf "{}\\n" > package.json   # MUT-PKGEDIT/' cell_a20
@@ -2499,7 +2591,9 @@ selftest_mutants_1010() {  # the standing mutants of the PR body (SWAS-1010 PR 4
   mutant "M-AD6 signal-keeps-the-files" '/# MUT-PARTTRAP$/s/rm -f "\$OUTREAL" "\$PRB"; //' cell_ad6
   mutant "M-B3 body-calls-own-ci-stamped" '/## If you drop a step from your ci.yml/s/your ci.yml/the stamped ci.yml/' cell_b3
   mutant "M-B1 body-omits-solo-go-bound" '/# MUT-SOLOLINE$/s/.*/  :/' cell_b1
+  mutant "M-B1 body-omits-identity-owner" '/# MUT-IOLINE$/s/.*/  :/' cell_b1
   mutant "M-B2 body-lists-every-workflow-whatever-the-tree-holds" '/# MUT-HOLDS$/s/.*/has_wf() { return 0; }/' cell_b2
+  mutant "M-SX04 adoption-notice-dropped" '/# MUT-ADOPTNOTICE$/s/.*/  :/' cell_sx04
 }
 
 # --- main ---
@@ -2514,6 +2608,12 @@ while [ $# -gt 0 ]; do
     --existing) EXISTING=1; shift ;;
     --db) DB=1; shift ;;
     --team) [ $# -ge 2 ] || die2 "--team requires a value"; TEAM=$2; shift 2 ;;
+    --agent-login) [ $# -ge 2 ] || die2 "--agent-login requires a value"; AGENT_LOGIN=$2; AGENT_GIVEN=1; shift 2 ;;
+    --approver)
+      [ $# -ge 2 ] || die2 "--approver requires a value"
+      case "$2" in ''|*[[:space:]]*|*[[:cntrl:]]*) die2 "--approver '$(safe "$2")' is not a valid forge login" ;; esac
+      APPROVERS="${APPROVERS:+$APPROVERS }$2"; shift 2 ;;
+    --one-account) ONE_ACCOUNT=1; shift ;;
     --backlog) [ $# -ge 2 ] || die2 "--backlog requires a value"; BACKLOG=$2; shift 2 ;;
     --ci) [ $# -ge 2 ] || die2 "--ci requires a value"; CI=$2; shift 2 ;;
     --stack) [ $# -ge 2 ] || die2 "--stack requires a value"; STACK=$2; shift 2 ;;
@@ -2532,6 +2632,7 @@ validate_flags
 need_tools
 read_wiring
 load_lib
+validate_logins
 check_target
 pick_stack_ci_name
 set_paths
@@ -2569,6 +2670,7 @@ compose_body
 if [ "$GUARD_ONLY" -eq 0 ]; then add_summary; fi   # MUT-GUARDONLYNOTE
 verify_applied   # MUT-NOCHECK
 if [ "$GUARD_ONLY" -eq 0 ]; then check_summary; fi
+printf '%s\n' "adoption is a proposal to this repo's owners: if the repo is not yours, open it as a PR for the team to review and merge." >&2   # MUT-ADOPTNOTICE
 write_out
 trap 'rm -rf "$T"; rm -f "$OUTREAL" "$PRB"; exit 129' HUP   # between the patch and the body, a signal leaves neither file behind
 trap 'rm -rf "$T"; rm -f "$OUTREAL" "$PRB"; exit 130' INT

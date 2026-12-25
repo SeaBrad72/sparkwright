@@ -8,6 +8,7 @@
 - **Assets at risk:** [data, credentials, money, availability, safety]
 - **Data classification:** [public / internal / confidential / PII / children's data] — [why]
 - **Entry points / actors:** [users, agents, services, admins]
+  - Name who owns the repository and the agent's identity. The agent holds push only and never admin. Say whether approver and author can be one account.
 
 ## Trust boundaries
 - [boundary 1 — e.g. internet → app; what crosses it; what is validated]
@@ -38,7 +39,7 @@
 |---|---|---|
 | ASI01 Goal hijack (injection redirects the agent) | | prompt-injection defense; treat tool output as untrusted |
 | ASI02 Tool misuse | | MCP capability policy + guard |
-| ASI03 Identity / privilege abuse | | scoped short-lived tokens + containment |
+| ASI03 Identity / privilege abuse | | scoped short-lived tokens + containment; the agent's own limited account, which never owns the repository (`docs/operations/separation-of-duties.md`) |
 | ASI05 Unexpected code execution | | guard deny-matrix + sandboxed FS |
 | ASI06 Memory / context poisoning | | [platform — validate persisted context] |
 | ASI09 Human-agent trust exploitation | | ratify on evidence, not a polished agent rationale |

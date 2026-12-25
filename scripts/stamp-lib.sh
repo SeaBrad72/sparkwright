@@ -7,14 +7,19 @@
 # statements, so it cannot be sourced. These functions moved here, with no change in behaviour, so
 # adopt reuses incept's stamping code instead of keeping a copy that nothing locks.
 #
+# Account model (SWAS-1084 PR 5a): stamp_login_ok is the one login rule every stamp uses (its case lines equal
+# pv_rel_login_ok's in scripts/promotion-verify.sh, held equal by a pin), and dials_conf_write writes .kit/dials.conf.
+#
 # DEFINITIONS ONLY: this file defines functions, plus the one constant PIPELINE_ORIGIN_MARKER, and runs
 # nothing when sourced. POSIX sh, dash-clean, safe under `set -eu`. No global IFS change and no
 # one-line case/esac. The functions use relative paths, so the caller sets the cwd.
 # What it changes: nothing by itself; it defines functions that callers use to write the files they name.
-# Guardrails: definitions only; POSIX sh; the callers keep every write condition. Caller name: the optional variable STAMP_CALLER (default incept) names the caller in the mktemp-failure message.
+# Guardrails: definitions only; POSIX sh; the callers keep every write condition. Caller name: the optional variable STAMP_CALLER (default incept) names the caller in the mktemp-failure message and in the comment line of .kit/dials.conf.
 
-# STAMP_CALLER: the name the mktemp-failure message uses for the caller. Unset means incept, whose text is
-# the original, byte for byte; scripts/adopt.sh sets it to adopt before it calls any function here.
+# STAMP_CALLER: the name the mktemp-failure message and the comment line of .kit/dials.conf use for the caller.
+# dials_conf_write accepts only incept or adopt and returns 1 on anything else. Each caller sets it itself
+# (scripts/incept.sh and scripts/adopt.sh), never from the environment. Unset still reads as incept, whose
+# mktemp-failure text is the original, byte for byte.
 _stamp_tmp_fail() {  # <dir> — a failed mktemp STOPS the caller (exit 1); there is no fallback name (SWAS-754)
   _stf_c=${STAMP_CALLER:-incept}
   if [ "$_stf_c" = incept ]; then
@@ -128,10 +133,59 @@ codeowners_inert() {  # <file> <owner> — inert transform: comment every rule, 
 
 # REQUIRED-CHECKS.md — replace ONLY the pristine `<your-check-name>` placeholder line with the declared
 # contexts (a brownfield file with real entries is never touched). Args: FILE, the `ci` line, the
-# tracker-board-gates line ('' for none), the solo-go-bound line ('' for none; incept passes '').
+# tracker-board-gates line ('' for none), the solo-go-bound line ('' for none; incept passes the line its declaration
+# earns, see scripts/incept.sh near its required_checks_fill call). identity-owner is always printed, LAST.
 required_checks_fill() {  # <file> <ci> <tbg> <solo>
-  awk -v ci="$2" -v tbg="$3" -v solo="${4:-}" '$0=="<your-check-name>"{print ci; print "control-plane-ratification"; print "backlog-presence"; print "ceremony-binding"; print "loop-state"; if (tbg != "") print tbg; if (solo != "") print solo; next}1' "$1" > "$1.tmp" && mv "$1.tmp" "$1" \
-    || { rm -f "$1.tmp"; echo "${STAMP_CALLER:-incept}: could not fill $1 — declare ci, control-plane-ratification, backlog-presence, ceremony-binding, loop-state${3:+, $3} by hand (inception-done will name them)" >&2; }
+  _rcf_io="identity-owner"   # MUT-IOUNDECLARED
+  awk -v ci="$2" -v tbg="$3" -v solo="${4:-}" -v io="$_rcf_io" '$0=="<your-check-name>"{print ci; print "control-plane-ratification"; print "backlog-presence"; print "ceremony-binding"; print "loop-state"; if (tbg != "") print tbg; if (solo != "") print solo; if (io != "") print io; next}1' "$1" > "$1.tmp" && mv "$1.tmp" "$1" \
+    || { rm -f "$1.tmp"; echo "${STAMP_CALLER:-incept}: could not fill $1 — declare ci, control-plane-ratification, backlog-presence, ceremony-binding, loop-state${3:+, $3}${4:+, $4}, identity-owner by hand (inception-done will name them)" >&2; }
+}
+
+# stamp_login_ok <login> -> rc 0 iff it is a well-formed declared login: a core of 1 to 39 bytes of [A-Za-z0-9-], plus an optional
+# literal `[bot]` suffix, stripped once. Prints nothing. This is pv_rel_login_ok's rule: the `case` lines below are byte-identical to
+# that function's once leading space and any trailing `# MUT-...` comment are trimmed, and conformance/promotion-verify-wired.sh
+# (stamp-login-gate-parity) holds them equal. A shape check only: it proves a value cannot carry injected text, not that the account exists.
+stamp_login_ok() {
+  _lov="$1"
+  case "$_lov" in
+    *\[bot\]) _lov="${_lov%\[bot\]}" ;;
+  esac
+  case "$_lov" in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;   # MUT-STAMPLOGINRANGE
+  esac
+  [ "${#_lov}" -le 39 ]
+}
+
+# dials_conf_write <dest> <team|one-account> <agent> [<approver>...] -> writes .kit/dials.conf: a two-line comment naming the stamping
+# caller (STAMP_CALLER, default incept), MERGE_RELATIONSHIP=<rel>, AGENT_LOGIN=<agent>, then one APPROVER=<login> line per approver given
+# and never one that was not given. It re-checks the relationship and every login (stamp_login_ok) and returns 1 on a bad one, writing
+# nothing. The write goes through mktemp beside the target, then mv; a failed mktemp stops the caller (_stamp_tmp_fail).
+dials_conf_write() {
+  [ "$#" -ge 3 ] || return 1
+  _dcw_dest=$1; _dcw_rel=$2; _dcw_agent=$3
+  shift 3
+  case "${STAMP_CALLER:-incept}" in   # R1: the caller name lands in a comment line, so only the two real callers are accepted
+    incept|adopt) : ;;
+    *) return 1 ;;
+  esac
+  case "$_dcw_rel" in
+    team|one-account) : ;;
+    *) return 1 ;;
+  esac
+  stamp_login_ok "$_dcw_agent" || return 1
+  for _dcw_a in "$@"; do
+    stamp_login_ok "$_dcw_a" || return 1
+  done
+  _dcw_tmp=$(mktemp "$(dirname "$_dcw_dest")/.dials.XXXXXX" 2>/dev/null) || { _stamp_tmp_fail "$(dirname "$_dcw_dest")"; }
+  {
+    printf '%s\n' "# .kit/dials.conf, stamped by ${STAMP_CALLER:-incept}. Read by the promotion verbs and doctor."
+    printf '%s\n' "# Change a value only through a reviewed PR; the merge relationship and the identities are governed."
+    printf 'MERGE_RELATIONSHIP=%s\n' "$_dcw_rel"
+    printf 'AGENT_LOGIN=%s\n' "$_dcw_agent"
+    for _dcw_a in "$@"; do
+      printf 'APPROVER=%s\n' "$_dcw_a"
+    done
+  } > "$_dcw_tmp" && mv "$_dcw_tmp" "$_dcw_dest"
 }
 
 # TBG-TRACKER-CONF: write .kit/tracker.conf for the jira backend, per design §5. `--existing` (F1's jira

@@ -1838,9 +1838,9 @@ FAIL: required-check context(s) declared in REQUIRED-CHECKS.md but not live on m
   # st_mkfix is not WAIVED (st_mkfix removes the register), so (w3)'s lines still hold. The mutant (drop the rm in st_mkfix)
   # is HAND-CHECKED: st_mkfix sits below the oracle marker, so no sweep mutant reaches it.
   echo "--- (w3h) a register-carrying template: a plain clone is WAIVED (liveness); a st_mkfix fixture is not (negative) ---"
-  git clone -q "$WORK/tmpl" "$WORK/tmplreg"; _bpw_reg "$WORK/tmplreg" branch-protection-plan @jdoe "$_bpD0" "$_bpD60"
+  st_clone "$WORK/tmpl" "$WORK/tmplreg"; _bpw_reg "$WORK/tmplreg" branch-protection-plan @jdoe "$_bpD0" "$_bpD60"
   git -C "$WORK/tmplreg" add WAIVER-REGISTER.md; git -C "$WORK/tmplreg" -c user.email=selftest@kit -c user.name=selftest commit -qm register
-  d="$WORK/w3h-live"; git clone -q "$WORK/tmplreg" "$d"; st_install_hook "$d"; st_gh "$d"
+  d="$WORK/w3h-live"; st_clone "$WORK/tmplreg" "$d"; st_install_hook "$d"; st_gh "$d"
   st_bpstub "$d" 2 "UNVERIFIED: protection endpoint returned non-200 on me/repo: $_plan_cause — run in CI or authenticate gh. (NOT a pass.)"
   st_real "$d" surface; st_has "WAIVED: branch protection — NOT ENFORCED"; st_hasnt "OUTSTANDING: branch protection"
   d=$(st_mkfix w3h-neg claude-code "$WORK/tmplreg"); st_install_hook "$d"; st_gh "$d"
@@ -2520,9 +2520,19 @@ st_rc()    { if [ "$RC" = "$1" ]; then printf '    ok  : rc %s\n' "$RC"; else pr
 #   satisfies every leg — a cheap local re-clone of the once-cloned template (or of [template]), with the register
 #   removed (WAIVER-REGISTER.md never survives into a fixture: SWAS-1008), the four adopter
 #   files stamped and CLAUDE.md carrying real (non-placeholder) header fields + the harness value.
+# st_clone <src> <dst>: the fixture clone (SWAS-1295 P3b-E27, SWAS-1389). A local clone whose worktree leaves out the trees no gate leg or cell
+#   reads: the kit-only, export-ignored records (docs/plans/, docs/reviews/, docs/kit-internals/; no adopter tree holds them) and the guard
+#   battery (conformance/agent-autonomy*). Every fixture used to be a FULL checkout of the kit tree, and at the P3b tree's size the selftest's
+#   hundreds of fixtures exhausted the CI runner's disk ("No space left on device" at dr11). The objects are the template's (a local clone
+#   hard-links them), and HEAD is unchanged: these paths are only absent from the worktree (skip-worktree), never deleted.
+st_clone() {
+  git clone -q --no-checkout "$1" "$2" || return 1
+  git -C "$2" sparse-checkout set --no-cone '/*' '!/docs/plans/' '!/docs/reviews/' '!/docs/kit-internals/' '!/conformance/agent-autonomy*' || return 1
+  git -C "$2" checkout -q || return 1
+}
 st_mkfix() {
   _d="$WORK/$1"
-  git clone -q "${3:-$WORK/tmpl}" "$_d" || { echo "inception-done --selftest: FAIL — st_mkfix cannot clone the template"; return 1; }
+  st_clone "${3:-$WORK/tmpl}" "$_d" || { echo "inception-done --selftest: FAIL — st_mkfix cannot clone the template"; return 1; }
   rm -f "$_d/WAIVER-REGISTER.md"   # hermetic: a fixture never inherits the template's (an adopter's) waiver register (SWAS-1008)
   : > "$_d/ENGINEERING-PRINCIPLES.md"; : > "$_d/RUNBOOK.md"; : > "$_d/.env.example"
   {

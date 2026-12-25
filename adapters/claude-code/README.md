@@ -22,7 +22,7 @@ This adapter declares Claude Code's binding to the universal governance layer. I
 | `history-protection` | **floor** | Universal `pre-push` hook covers this; Claude Code has no git-push surface to add to |
 | `review-roles` | **native** | Dedicated subagents (`reviewer.md`, `security-reviewer.md`) enforce builder ≠ reviewer |
 | `mcp-gate` | **native** | `guard_check_mcp` + `mcp-policy.json` gate MCP tool calls inline |
-| `orchestration` | **native** | `.claude/agents/orchestrator.md` + `engineer.md` dispatch the kit's seats as native subagents |
+| `orchestration` | **native** | `.claude/agents/orchestrator.md` + `engineer.md` + `builder.md` (edit-only builder, no shell tool) dispatch the kit's seats as native subagents |
 | `model-tiering` | **native** | the proof is that `.claude/agents/orchestrator.md` exists, the dispatch surface that reads the tier map; it does not check what that file says |
 
 These seven are the whole contract — the dimension set is **closed**, so a key outside them is a manifest FAIL.

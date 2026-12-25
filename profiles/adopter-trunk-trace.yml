@@ -13,25 +13,38 @@
 # `pull_request` only, and its four jobs are required-check names. Had a `push:` trigger been added
 # there, a push to a PR's head branch would start an adopter-gates run in which those four jobs SKIP,
 # and GitHub reports a skipped required check as success on that head sha: a red gate could read green
-# after one more push. In its own file, a push run holds only `trunk-trace`, which is never a required
-# context, so no required job can skip on a push.
+# after one more push. In its own file, a push run holds only `trunk-read`, `trunk-trace` and `trunk-judge`, none
+# ever a required context, so no required job can skip on a push.
 #
-# ⚠️ NEVER BIND `trunk-trace` AS A REQUIRED CONTEXT. It never runs on a pull request, so a bound
-# context would wait forever. incept does not add it to REQUIRED-CHECKS.md; do not add it yourself.
+# ⚠️ NEVER BIND `trunk-read`, `trunk-trace` OR `trunk-judge` AS A REQUIRED CONTEXT. None of them runs on a pull
+# request, so a bound context would wait forever. incept does not add any of them to REQUIRED-CHECKS.md; do not add them yourself.
 #
 # HONEST CEILING — READ BEFORE TRUSTING A GREEN.
 #   * DETECTIVE, AFTER THE MERGE. The job reports on commits that have already landed. It never prevents
 #     one, and a note binds, it does not authenticate (D-240805-3): a fabricated note satisfies it.
-#   * OBSERVE BY DEFAULT. As shipped, the job prints its verdict and exits 0 whatever the trace found
-#     (see the dial below). It can only red once you flip TRUNK_TRACE_MODE to enforce.
+#   * OBSERVE BY DEFAULT, EXCEPT T1 AND T2. As shipped, the trace verdict exits 0 whatever the trace found
+#     (see the dial below); it can only red once you flip TRUNK_TRACE_MODE to enforce. The identity legs
+#     (the trunk-judge job) differ: T1 and T2 red in either mode; T3 and TF follow the dial; T4 and T5 never red.
 #   * SQUASH MERGES ONLY. The trace pairs each trunk commit with a note by tree and walks all parents. A
 #     merge-commit or rebase merge, or a squash of a head that was not up to date, reds, because the tree
-#     differs or the feature commits have no note. The kit's documented merge is a squash pinned with
-#     --match-head-commit (`promotion-verify.sh land` and `actuate`).
+#     differs or the feature commits have no note, unless its land record is a behind-disjoint land whose
+#     patch trace recomputes and matches (then it binds by patch, from the PR heads fetched below). The
+#     kit's documented merge is a squash pinned with --match-head-commit (`promotion-verify.sh land` and
+#     `actuate`).
 #   * FORKS. A push event never comes from a fork, and a fork's own copy of this file runs against the
 #     fork's trunk and notes, not yours.
-#   * FETCH COST. The job fetches the whole trunk history to walk 10 commits, so its run time grows with
-#     your history [estimate, not measured].
+#   * FETCH COST. A push to the default branch runs three jobs. trunk-trace fetches the whole trunk history
+#     to walk 10 commits, so its run time grows with your history [estimate, not measured]. It also fetches
+#     every PR head (refs/pull/*/head), so its run time grows with your PR count too [estimate, not
+#     measured]. trunk-judge checks out the full history of all branches and tags (fetch-depth: 0) and no
+#     PR head, so its run time grows with your history and your branch and tag count [estimate, not
+#     measured]. trunk-read makes API calls only and checks out nothing.
+#   * THE JUDGE IS THE PUSHED TREE'S OWN CODE. The trunk-judge job runs scripts/sod-check.sh and
+#     scripts/promotion-verify.sh from the pushed tree, and this YAML itself also comes from the pushed
+#     tree. So a commit can rewrite its own judge, or remove T5. T5 flags a commit that touches the judge
+#     unless that commit also changes T5. The preventive control is PR-time review of these control-plane
+#     files, not this job. For that reason trunk-judge is its own job: it holds no token reference of any
+#     kind and fetches no PR head, so the pushed tree's code never runs beside a credential or a PR head.
 #   * REACH, NOT RUNTIME. conformance/adopter-gates-parity.sh proves this source is present, marked,
 #     wired, stack-neutral and installed universally. It does NOT run this YAML on GitHub's runners; only
 #     a live run does.
@@ -44,16 +57,20 @@
 # ── THE trunk-trace OBSERVE/ENFORCE DIAL ──
 #     TRUNK_TRACE_MODE: observe   (DEFAULT — the trace's verdict is printed; the job always exits 0)
 #     TRUNK_TRACE_MODE: enforce   (the trace's rc is the job's exit; a recordless recent commit REDS the run)
+# The identity legs follow the same dial: T3 and TF red under enforce and read as a notice under observe.
+# T1 and T2 red in either mode, and T4 and T5 never red.
 # It ships `observe` because a fresh project has no GO notes, and imported history (brownfield commits
 # from before adoption) has none either, so the trace reds on those by design. incept's baseline commit
 # (the trunk's only root, committed before any GO can exist) reads as the baseline: it is counted on its
 # own line and never reds by itself. Observe covers only the
-# VERDICT (the trace's rc 1 or 2). A failed fetch, a failed shallow test, a failed credential drop or a
+# VERDICT (the trace's rc 1 or 2) and the dial-following legs T3 and TF. A failed fetch, a failed shallow test, a failed credential drop or a
 # missing default-branch ref exits non-zero in either mode: those are real errors, not findings.
 # The observe state carries its named exit condition (D-240811-2.1).
 #
-# Cost, said plainly: on a private repository each push to the default branch bills about one job-minute
-# [estimate]; a push to any other branch starts a run in which the job is skipped (no billed minutes).
+# Cost, said plainly: on a private repository each push to the default branch bills three jobs (trunk-read,
+# trunk-trace and trunk-judge, the last with its full-history checkout of all branches and tags), about three
+# job-minutes in all [estimate, not measured]; a push to any other branch starts a run in which the jobs are
+# skipped (no billed minutes).
 name: Adopter Trunk Trace
 
 on:
@@ -77,14 +94,102 @@ env:
   TRUNK_TRACE_MODE: observe
 
 jobs:
+  # ── trunk-read ──────────────────────────────────────────────────────────────────────────────────
+  # The one job that talks to the forge. It asks GitHub which merged pull request produced the pushed
+  # commit, and who merged it, then hands on gated logins as job outputs for the identity legs in
+  # trunk-judge. It holds the file's one token reference (the read step's env, read-only permissions),
+  # has no checkout and runs no repository code, so that token never sits beside code from the pushed
+  # tree (as shipped; the YAML itself comes from the pushed tree). It NEVER FAILS THE RUN: every outcome, a failed read included, is an output and the step
+  # exits 0, because a read that fails on a repository that names no agent must not red it.
+  # Its login gate is a copy of promotion-verify.sh's login rule, pinned byte for byte by
+  # conformance/adopter-gates-parity.sh. Same default-branch filter as trunk-trace.
+  trunk-read:
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      read: ${{ steps.read.outputs.read }}
+      kind: ${{ steps.read.outputs.kind }}
+      author: ${{ steps.read.outputs.author }}
+      merger: ${{ steps.read.outputs.merger }}
+      actor: ${{ steps.read.outputs.actor }}
+    steps:
+      - name: Read the merged pull request and the pusher from the forge
+        id: read
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.after }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          emit() {  # <read> <kind> <author> <merger> <actor>: write the five outputs once, then end the step with 0
+            printf '%s=%s\n' read "$1" >> "$GITHUB_OUTPUT"
+            printf '%s=%s\n' kind "$2" >> "$GITHUB_OUTPUT"
+            printf '%s=%s\n' author "$3" >> "$GITHUB_OUTPUT"
+            printf '%s=%s\n' merger "$4" >> "$GITHUB_OUTPUT"
+            printf '%s=%s\n' actor "$5" >> "$GITHUB_OUTPUT"
+            echo "trunk-read: read=$1 kind=$2 author=$3 merger=$4 actor=$5"
+            exit 0
+          }
+          login_ok() {
+            _lov="$1"
+            case "$_lov" in
+              *\[bot\]) _lov="${_lov%\[bot\]}" ;;
+            esac
+            case "$_lov" in
+              ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
+            esac
+            [ "${#_lov}" -le 39 ]
+          }
+          case "$REPO" in ''|*[!-._/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ]*) emit "failed api" "" "" "" "" ;; esac
+          case "$SHA" in ''|*[!0123456789abcdef]*) emit "failed api" "" "" "" "" ;; esac
+          [ "${#SHA}" = 40 ] || emit "failed api" "" "" "" ""
+          # The match: a merged PR whose merge commit is exactly the pushed sha, on the default branch.
+          # The list's order never decides. An empty match gets two more reads, 10 s apart (index lag).
+          tries=0
+          while :; do
+            tries=$((tries + 1))
+            list=$(gh api "repos/$REPO/commits/$SHA/pulls" --paginate --jq '.[] | select(.merged_at != null and .merge_commit_sha == env.SHA and .base.ref == env.DEFAULT_BRANCH) | "\(.number) \(.user.login // "")"') || emit "failed api" "" "" "" ""
+            [ -z "$list" ] || break
+            [ "$tries" -lt 3 ] || break
+            sleep 10
+          done
+          if [ -n "$list" ]; then
+            count=$(printf '%s\n' "$list" | wc -l | tr -d ' ')
+            [ "$count" = 1 ] || emit "failed multi-match" "" "" "" ""
+            case "$list" in *" "*) ;; *) emit "failed gate" "" "" "" "" ;; esac
+            num=${list%% *}
+            author=${list#* }
+            case "$num" in ''|*[!0123456789]*) emit "failed gate" "" "" "" "" ;; esac
+            merger=$(gh api "repos/$REPO/pulls/$num" --jq '.merged_by.login // ""') || emit "failed merged-by" "" "" "" ""
+            [ -n "$merger" ] || emit "failed merged-by" "" "" "" ""
+            login_ok "$author" && login_ok "$merger" && login_ok "$ACTOR" || emit "failed gate" "" "" "" ""
+            emit ok pr "$author" "$merger" "$ACTOR"
+          fi
+          # No merged PR after the retries: a bot pusher is bot-no-pr; any other pusher made a direct push.
+          case "$ACTOR" in
+            *\[bot\]) emit bot-no-pr "" "" "" "" ;;
+          esac
+          login_ok "$ACTOR" || emit "failed gate" "" "" "" ""
+          echo "no merged PR produced $(printf '%.8s' "$SHA"); judged as a direct push by $ACTOR"
+          emit ok direct "" "" "$ACTOR"
   # ── trunk-trace ─────────────────────────────────────────────────────────────────────────────────
   # The gate in `if:` is the push-to-default-branch filter: GitHub's `on.push.branches` cannot name "the
   # default branch", and a literal `main` would leave a repository whose default is `master` or `trunk`
   # silently unchecked. A push to any other branch starts a run in which this job skips.
   #
-  # CREDENTIALS. The checkout credential is kept for the two fetches only, then the SWAS-250 drop below
-  # removes it before any repository script runs. No API token is bound anywhere in this job: on an
-  # adopter layout the trace reads git only. The drop block is byte-identical to ceremony-binding's in
+  # CREDENTIALS. The checkout credential is kept for the three fetches only (the trunk, the GO ledger and
+  # the PR heads), then the SWAS-250 drop below removes it before any repository script runs. No API token is bound anywhere in this job: on an
+  # adopter layout the trace reads git only. The file holds three jobs. The first, trunk-read, holds the file's one token
+  # reference and runs no repository code as shipped (the YAML itself comes from the pushed tree). The
+  # last, trunk-judge, runs repository code but holds no token reference of any kind and fetches no PR
+  # head; it takes trunk-read's outputs through needs and env only. This job is the middle one: it holds
+  # the PR-heads fetch and needs neither of the others. The
+  # drop block is byte-identical to ceremony-binding's in
   # adopter-gates.yml (locked by conformance/adopter-gates-parity.sh); keep commentary here, never inside it.
   #
   # NO SHORT NAMES. The trunk is fetched into a full ref and read by it (`--from refs/remotes/origin/...`),
@@ -114,6 +219,7 @@ jobs:
             *) echo "trunk-trace: unexpected answer ($shallow) to the shallow test - refusing"; exit 1 ;;
           esac
           git fetch --no-tags origin '+refs/notes/*:refs/notes/*'
+          git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*/head' || echo "::notice title=trunk-trace::the PR heads could not be fetched; a behind-disjoint land reads UNRESOLVABLE"
           git show-ref --verify -q "refs/remotes/origin/${DEFAULT_BRANCH}" || exit 1
           # CRED-DROP-BEGIN (SWAS-250)
           set -f
@@ -234,3 +340,199 @@ jobs:
           fi
           # THE EXIT STAYS ON ITS OWN LINE — the kit's parity locks anchor this exact literal.
           [ "$rc" = 0 ] || exit 1
+  # ── trunk-judge ─────────────────────────────────────────────────────────────────────────────────
+  # The identity legs: they judge the declaration (.kit/dials.conf and CLAUDE.md at the pushed tip and at
+  # `before`) against the identities trunk-read hands on. This job runs the pushed tree's own code
+  # (scripts/promotion-verify.sh rel-read, scripts/sod-check.sh --owner), so it is its own job and holds
+  # nothing a credential could ride on: NO token reference of any kind, NO PR-heads fetch, no other fetch.
+  # Its checkout (persist-credentials: false) leaves no credential in the repository config, and the
+  # full-history checkout (fetch-depth: 0) is the only history it reads: the BEFORE..AFTER range scan and
+  # the declaration at `before` need the pushed branch's commits, and the judge reads no note and no PR head.
+  # Same push-to-default-branch filter as trunk-trace, plus !cancelled() so a failed or skipped trunk-read
+  # still reaches the 'failed outputs' path below instead of silently skipping the judge. A push to any
+  # other branch starts a run in which this job skips.
+  trunk-judge:
+    runs-on: ubuntu-24.04
+    needs: trunk-read
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The identity legs. Every value reaches this body through env: only. The token-holding read ran in
+      # trunk-read; this step runs repository code, so it holds no token and calls no forge. T1 and T2
+      # red in either mode; T3 and TF follow TRUNK_TRACE_MODE; T4 and T5 never red (scripts/sod-check.sh).
+      - name: Identity legs - the declaration against the forge's identities
+        env:
+          TRUNK_READ: ${{ needs.trunk-read.outputs.read }}
+          TRUNK_KIND: ${{ needs.trunk-read.outputs.kind }}
+          TRUNK_AUTHOR: ${{ needs.trunk-read.outputs.author }}
+          TRUNK_MERGER: ${{ needs.trunk-read.outputs.merger }}
+          TRUNK_ACTOR: ${{ needs.trunk-read.outputs.actor }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          CREATED: ${{ github.event.created }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_OWNER: ${{ github.event.repository.owner.login }}
+          REPO_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+        run: |
+          set +e
+          case "$TRUNK_TRACE_MODE" in
+            enforce) mode=enforce ;;
+            *) mode=observe ;;
+          esac
+          # 1. The skew probe: the judge needs the owner mode marker in sod-check.sh and the rel-read verb in promotion-verify.sh.
+          if [ ! -f scripts/sod-check.sh ] || ! grep -q -- '# KIT-MODE: owner' scripts/sod-check.sh || [ ! -f scripts/promotion-verify.sh ] || ! grep -q -- '# KIT-MODE: rel-read' scripts/promotion-verify.sh; then
+            echo "identity legs: NOT CHECKED (profiles/ and scripts/ out of step)"
+            if [ "$mode" = enforce ]; then
+              printf '::error title=%s::%s\n' "identity legs: NOT CHECKED" "profiles/ and scripts/ are out of step, so the identity legs did not run."
+              exit 1
+            fi
+            printf '::notice title=%s::%s\n' "identity legs: NOT CHECKED" "profiles/ and scripts/ are out of step, so the identity legs did not run. Update the three kit files together."
+            exit 0
+          fi
+          chk_login() {  # one login: a non-empty core of the listed bytes, plus an optional literal [bot] suffix (charset only)
+            _c="$1"
+            case "$_c" in *\[bot\]) _c="${_c%\[bot\]}" ;; esac
+            case "$_c" in ''|*[!-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ]*) return 1 ;; esac
+          }
+          chk_set() {  # a set of logins, single spaces, at least one
+            _cs=''
+            set -f
+            for _a in $1; do
+              chk_login "$_a" || { set +f; return 1; }
+              _cs="${_cs:+$_cs }$_a"
+            done
+            set +f
+            [ -n "$_cs" ] && [ "$_cs" = "$1" ]
+          }
+          is_sha() {  # 40 lowercase hex
+            case "$1" in ''|*[!0123456789abcdef]*) return 1 ;; esac
+            [ "${#1}" = 40 ]
+          }
+          parse_rr() {  # <file> <rc>: the strict parse of rel-read's five lines into P_*; rc 1 on anything else
+            [ "$2" = 0 ] || return 1
+            [ "$(sed -n '$=' "$1")" = 5 ] || return 1
+            l1=$(sed -n 1p "$1"); l2=$(sed -n 2p "$1"); l3=$(sed -n 3p "$1"); l4=$(sed -n 4p "$1"); l5=$(sed -n 5p "$1")
+            [ "$l1" = 'rel-read: v1' ] || return 1
+            case "$l2" in
+              'rel: fallback') P_REL=fallback ;;
+              'rel: team') P_REL=team ;;
+              *) return 1 ;;
+            esac
+            P_AGENT=''
+            case "$l3" in
+              'agent: undeclared') P_AGENT_ST=undeclared ;;
+              'agent: malformed') P_AGENT_ST=malformed ;;
+              'agent: ok '*) P_AGENT=${l3#agent: ok }; chk_login "$P_AGENT" || return 1; P_AGENT_ST=ok ;;
+              *) return 1 ;;
+            esac
+            P_APP=''
+            case "$l4" in
+              'approvers: undeclared') P_APP_ST=undeclared ;;
+              'approvers: malformed') P_APP_ST=malformed ;;
+              'approvers: malformed-agent') P_APP_ST=malformed-agent ;;
+              'approvers: ok '*) P_APP=${l4#approvers: ok }; chk_set "$P_APP" || return 1; P_APP_ST=ok ;;
+              *) return 1 ;;
+            esac
+            case "$l5" in
+              'owner: held'|'owner: demoted'|'owner: not-judged') ;;
+              *) return 1 ;;
+            esac
+            return 0
+          }
+          # 2. Check the read outputs: closed sets, and logins that are empty or well formed.
+          out_ok=1
+          case "$TRUNK_READ" in
+            ok|'failed api'|'failed gate'|'failed multi-match'|'failed merged-by'|bot-no-pr) ;;
+            *) out_ok=0 ;;
+          esac
+          case "$TRUNK_KIND" in pr|direct|'') ;; *) out_ok=0 ;; esac
+          for v in "$TRUNK_AUTHOR" "$TRUNK_MERGER" "$TRUNK_ACTOR"; do
+            [ -z "$v" ] || chk_login "$v" || out_ok=0
+          done
+          if [ "$TRUNK_READ" = ok ]; then
+            case "$TRUNK_KIND" in
+              pr) { [ -n "$TRUNK_AUTHOR" ] && [ -n "$TRUNK_MERGER" ] && [ -n "$TRUNK_ACTOR" ]; } || out_ok=0 ;;
+              direct) [ -n "$TRUNK_ACTOR" ] || out_ok=0 ;;
+              *) out_ok=0 ;;
+            esac
+          fi
+          if [ "$out_ok" = 0 ]; then
+            TRUNK_READ='failed outputs'; TRUNK_KIND=''; TRUNK_AUTHOR=''; TRUNK_MERGER=''; TRUNK_ACTOR=''
+          fi
+          echo "identity legs: trunk-read said: $TRUNK_READ"
+          # The owner pair comes from the push payload; a bad value is left empty, and sod-check.sh fails closed on it.
+          SOD_OWNER=$REPO_OWNER
+          chk_login "$SOD_OWNER" || SOD_OWNER=''
+          case "$REPO_OWNER_TYPE" in
+            User|Organization) SOD_OWNER_TYPE=$REPO_OWNER_TYPE ;;
+            *) SOD_OWNER_TYPE='' ;;
+          esac
+          SOD_TIP_REL=error; SOD_TIP_AGENT=''; SOD_TIP_AGENT_ST=undeclared
+          SOD_TIP_DECL_APPROVERS=''; SOD_TIP_DECL_APPROVERS_ST=undeclared
+          SOD_BEFORE_REL=error; SOD_BEFORE_AGENT=''; SOD_BEFORE_AGENT_ST=undeclared
+          SOD_BEFORE_DECL_APPROVERS=''; SOD_BEFORE_DECL_APPROVERS_ST=undeclared
+          # 3. The first push: before is forty zeros, or the ref was just created. Before is not read.
+          first=0
+          case "$BEFORE" in 0000000000000000000000000000000000000000) first=1 ;; esac
+          [ "$CREATED" != true ] || first=1
+          if [ "$first" = 1 ]; then
+            SOD_BEFORE_REL=none
+          fi
+          # 4. rel-read at the tip, and at before.
+          sh scripts/promotion-verify.sh rel-read --tip "$AFTER" --branch "$DEFAULT_BRANCH" --repo-owner "$REPO_OWNER" --repo-owner-type "$REPO_OWNER_TYPE" > "$RUNNER_TEMP/rel-read-tip.out" 2>/dev/null
+          tip_rc=$?
+          if parse_rr "$RUNNER_TEMP/rel-read-tip.out" "$tip_rc"; then
+            SOD_TIP_REL=$P_REL; SOD_TIP_AGENT=$P_AGENT; SOD_TIP_AGENT_ST=$P_AGENT_ST
+            SOD_TIP_DECL_APPROVERS=$P_APP; SOD_TIP_DECL_APPROVERS_ST=$P_APP_ST
+          else
+            echo "identity legs: the reading at the tip is unusable (rc=$tip_rc), so T1 and T2 cannot run"
+          fi
+          if [ "$first" = 0 ] && is_sha "$BEFORE"; then
+            sh scripts/promotion-verify.sh rel-read --tip "$BEFORE" --branch "$DEFAULT_BRANCH" --repo-owner "$REPO_OWNER" --repo-owner-type "$REPO_OWNER_TYPE" > "$RUNNER_TEMP/rel-read-before.out" 2>/dev/null
+            before_rc=$?
+            if parse_rr "$RUNNER_TEMP/rel-read-before.out" "$before_rc"; then
+              SOD_BEFORE_REL=$P_REL; SOD_BEFORE_AGENT=$P_AGENT; SOD_BEFORE_AGENT_ST=$P_AGENT_ST
+              SOD_BEFORE_DECL_APPROVERS=$P_APP; SOD_BEFORE_DECL_APPROVERS_ST=$P_APP_ST
+            else
+              echo "identity legs: the reading at before is unusable (rc=$before_rc), so T3 cannot compare"
+            fi
+          fi
+          # 5. The range, shas only. A before that is not an ancestor (a force push) cannot be compared.
+          t3_touch=0
+          t5_touch=0
+          if [ "$first" = 0 ]; then
+            if is_sha "$BEFORE" && is_sha "$AFTER" && git merge-base --is-ancestor "$BEFORE" "$AFTER" 2>/dev/null; then
+              t3_files=$(git log --first-parent --format= --name-only "$BEFORE..$AFTER" -- .kit/dials.conf CLAUDE.md) || SOD_BEFORE_REL=error
+              t5_files=$(git log --first-parent --format= --name-only "$BEFORE..$AFTER" -- .github/workflows/adopter-trunk-trace.yml profiles/adopter-trunk-trace.yml scripts/sod-check.sh scripts/promotion-verify.sh scripts/gh-tls.sh) || SOD_BEFORE_REL=error
+              [ -z "$t3_files" ] || t3_touch=1
+              [ -z "$t5_files" ] || t5_touch=1
+            else
+              echo "identity legs: before is not an ancestor of after, so the parent declaration cannot be compared"
+              SOD_BEFORE_REL=error
+            fi
+          fi
+          # 6. The comparison: a pure function of these states (scripts/sod-check.sh).
+          SOD_READ=$TRUNK_READ; SOD_KIND=$TRUNK_KIND; SOD_PR_AUTHOR=$TRUNK_AUTHOR; SOD_MERGER=$TRUNK_MERGER; SOD_ACTOR=$TRUNK_ACTOR
+          SOD_FIRST_PUSH=$first; SOD_T3_TOUCH=$t3_touch; SOD_T5_TOUCH=$t5_touch
+          export SOD_OWNER SOD_OWNER_TYPE SOD_TIP_REL SOD_TIP_AGENT SOD_TIP_AGENT_ST SOD_TIP_DECL_APPROVERS SOD_TIP_DECL_APPROVERS_ST
+          export SOD_BEFORE_REL SOD_BEFORE_AGENT SOD_BEFORE_AGENT_ST SOD_BEFORE_DECL_APPROVERS SOD_BEFORE_DECL_APPROVERS_ST
+          export SOD_READ SOD_KIND SOD_PR_AUTHOR SOD_MERGER SOD_ACTOR SOD_FIRST_PUSH SOD_T3_TOUCH SOD_T5_TOUCH
+          CI=true SOD_MODE="$mode" sh scripts/sod-check.sh --owner > "$RUNNER_TEMP/sod-owner.out" 2>&1
+          legs_rc=$?
+          cut -b1-200 "$RUNNER_TEMP/sod-owner.out" | sed 's/^/| /'
+          { printf 'identity legs (the declaration against the forge identities):\n\n'; cut -b1-200 "$RUNNER_TEMP/sod-owner.out" | sed 's/^/| /; s/^/    /'; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if grep -q '^[A-Z0-9]*: NOTICE' "$RUNNER_TEMP/sod-owner.out"; then
+            printf '::notice title=%s::%s\n' "identity legs: a leg needs a look" "See the NOTICE lines in the identity legs log. T3 and TF follow the dial; T4 and T5 never red."
+          fi
+          case "$legs_rc" in
+            0) exit 0 ;;
+            *)
+              printf '::error title=%s::%s\n' "identity legs: a leg is RED" "See the leg lines in the identity legs log."
+              exit 1
+              ;;
+          esac

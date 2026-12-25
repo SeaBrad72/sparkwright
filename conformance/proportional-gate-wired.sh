@@ -307,11 +307,24 @@ _tj_block_tainted() {
     # ARGUMENTS carry a `$`-expansion — catches `git checkout "$SHA"`, `git -c … checkout $HEAD_SHA`,
     # `git merge --no-edit "$SHA"`, `git restore --source="$SHA" -- .`, not just the literal
     # `head`/`HEAD_SHA`/`FETCH_HEAD` tokens the base rule above already covers.
+    # `git merge-base` is read-only ancestry (it never touches the working tree) and is excluded BY NAME:
+    # the merge arm reads the line with `merge-base` blanked ONLY where it directly follows `git` and its
+    # `-option` words (`git merge-base`, `git --no-pager merge-base`), so a read-only `git merge-base` does not
+    # taint, a real `git merge "$X"` on the same line still does, and a `merge-base` anywhere else (an argument
+    # such as `git $(echo merge-base) "$X"`) is left in place and still taints (SWAS-1084 PR 4, owner ruling "1189 rule (b): (i)").
+    # An option that takes a value (`git -c k=v merge-base`) is not blanked: it taints, the safe direction.
+    case "$_tjt_l" in
+      *merge-base*) _tjt_nb=$(printf '%s\n' "$_tjt_l" | sed -E 's/(git([[:space:]]+-[^[:space:]]+)*[[:space:]]+)merge-base/\1 /g') ;;
+      *) _tjt_nb=$_tjt_l ;;
+    esac
     case "$_tjt_l" in
       *git*checkout*'$'*|*git*switch*'$'*|*git*reset*'$'*|*git*worktree*'$'*|*git*archive*'$'*|*git*show*'$'*|*git*cat-file*'$'*)
         echo TAINT; continue ;;
-      *git*merge*'$'*|*git*pull*'$'*|*git*cherry-pick*'$'*|*git*restore*'$'*|*git*apply*'$'*|*git*read-tree*'$'*|*git*stash*'$'*)
+      *git*pull*'$'*|*git*cherry-pick*'$'*|*git*restore*'$'*|*git*apply*'$'*|*git*read-tree*'$'*|*git*stash*'$'*)
         echo TAINT; continue ;;
+    esac
+    case "$_tjt_nb" in
+      *git*merge*'$'*) echo TAINT; continue ;;
     esac
     # `git apply` with NO `$`-expansion on the same line (piped from `gh pr diff`, r2's shape —
     # the diff TEXT carries the head content, not a shell variable this line-scanner can see) — and
@@ -906,8 +919,8 @@ _job_if_canon() { _job_if "$1" "$2" | sed 's/[[:space:]]*#.*$//' | tr -d '[:spac
 # NO comment strip, so a trailing comment reds, exactly as the inline compare it replaces did.
 _pg_if_pr_guarded() { [ "$(_job_if "$1" "$2" | tr -d '[:space:]')" = "$CI_IF_PR_GUARDED_CANONICAL" ]; }
 
-# _pg_docs_lock <file> -> 0 iff every `conformance-docs-<n>` LEG carries exactly the push-graded-only `if:` and the `conformance-docs` JOIN carries
-# exactly `!cancelled()` plus that clause (SWAS-409). Each break is printed as a FAIL line naming the job. No legs at all is a break too: the join
+# _pg_docs_lock <file> -> 0 iff every `conformance-docs-<n>` LEG carries exactly the push-graded clause plus the records-only clause (SWAS-1421) and the
+# `conformance-docs` JOIN carries exactly `!cancelled()`, the changes-success clause and those two clauses (SWAS-409, SWAS-1421); never the docs-only clause. Each break is printed as a FAIL line naming the job. No legs at all is a break too: the join
 # would grade nothing, and the docs-only/push-graded skips would keep standing on a job that no longer exists.
 _pg_docs_lock() {
   _pd_bad=0
@@ -917,14 +930,14 @@ _pg_docs_lock() {
   fi
   for _pd_ctx in $_pd_legs; do
     _pd_cif=$(_job_if_canon "$1" "$_pd_ctx")
-    [ "$_pd_cif" = "$CI_IF_PUSH_GRADED_CANONICAL" ] || {
-      echo "FAIL: $1's $_pd_ctx job-level \`if:\` is '$_pd_cif', not exactly \`if: needs.changes.outputs.push_graded != 'true'\`. That is the ONE clause a docs leg may carry: the push-graded skip is sound because the graded PR's own run ran this very job. THE DOCS-ONLY CLAUSE IS FORBIDDEN HERE — on a docs-only PR the docs legs are the only jobs grading the change (every check that can read a .md was moved into them), so skipping one there would leave that lane graded by nothing and would falsify the push-graded induction's premise. Removing the \`if:\` entirely reds too: the leg would re-run on every push over a tree the PR already graded"; _pd_bad=1; }
+    [ "$_pd_cif" = "$CI_IF_DOCS_LEG_CANONICAL" ] || {
+      echo "FAIL: $1's $_pd_ctx job-level \`if:\` is '$_pd_cif', not exactly \`if: needs.changes.outputs.push_graded != 'true' && needs.changes.outputs.records_only != 'true'\`. Those are the TWO clauses a docs leg may carry: the push-graded skip is sound because the graded PR's own run ran this very job, and the records-only skip is sound because a change confined to the three export-ignored record folders cannot alter the adopter export these legs prove (the records-checks job runs the two checks that do read those folders; SWAS-1421). THE DOCS-ONLY CLAUSE IS FORBIDDEN HERE — on a docs-only PR the docs legs are the only jobs grading the change (every check that can read a .md was moved into them), so skipping one there would leave that lane graded by nothing and would falsify the push-graded induction's premise. Removing the \`if:\` entirely reds too: the leg would re-run on every push over a tree the PR already graded"; _pd_bad=1; }
   done
   _has_job_key "$1" "$CI_IF_PUSH_GRADED_JOIN" || {
     echo "FAIL: $1 has no job keyed exactly '$CI_IF_PUSH_GRADED_JOIN' — the docs join is the name the aggregator and the push-graded induction bind to; a renamed key leaves them pointed at nothing"; _pd_bad=1; }
   _pd_jif=$(_job_if_canon "$1" "$CI_IF_PUSH_GRADED_JOIN")
   [ "$_pd_jif" = "$CI_IF_PUSH_GRADED_JOIN_CANONICAL" ] || {
-    echo "FAIL: $1's $CI_IF_PUSH_GRADED_JOIN job-level \`if:\` is '$_pd_jif', not exactly \`if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' }}\`. The join must run when a leg failed or was cancelled (a plain needs: join is SKIPPED then, and its explicit per-leg result check never runs), and it carries the same one clause as the legs: no docs-only clause, and no other"; _pd_bad=1; }
+    echo "FAIL: $1's $CI_IF_PUSH_GRADED_JOIN job-level \`if:\` is '$_pd_jif', not exactly \`if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.push_graded != 'true' && needs.changes.outputs.records_only != 'true' }}\`. The join must run when a leg failed or was cancelled (a plain needs: join is SKIPPED then, and its explicit per-leg result check never runs), and it carries the same two clauses as the legs: no docs-only clause, and no other"; _pd_bad=1; }
   return "$_pd_bad"
 }
 
@@ -961,10 +974,14 @@ CI_IF_PR_GUARDED_CANONICAL="if:github.event_name=='pull_request'||github.ref!='r
 #                 is SKIPPED when a leg fails, which would hide the red from the join's own verdict — and its canonical form is pinned too.
 CI_IF_PUSH_GRADED_ONLY="conformance-docs"   # the LEG job keys are <this>-<n>; the join keeps this name (CI_IF_PUSH_GRADED_JOIN)
 CI_IF_PUSH_GRADED_CANONICAL="if:needs.changes.outputs.push_graded!='true'"
+# SWAS-1421 (the records-only lane): every docs LEG carries the push-graded clause AND the records-only clause, in that order, and still never the
+# docs-only clause. A PR whose every path sits in the three export-ignored record folders (docs/reviews/, docs/plans/, docs/architecture/) cannot
+# change the adopter export these legs prove, so they skip whole and the `records-checks` job runs the two checks that read those folders instead.
+CI_IF_DOCS_LEG_CANONICAL="if:needs.changes.outputs.push_graded!='true'&&needs.changes.outputs.records_only!='true'"
 CI_IF_PUSH_GRADED_JOIN="conformance-docs"
 # SWAS-382 S3: the join also carries needs.changes.result == 'success'. When the runtime gate skips `changes` (a draft's cheap run, a gate error) every leg skips with it, and a join that runs
 # under !cancelled() would run anyway and red on skipped legs; the clause makes the join skip with `changes`. A `changes` that FAILED still reds the aggregator (no skip is authorised then).
-CI_IF_PUSH_GRADED_JOIN_CANONICAL="if:\${{!cancelled()&&needs.changes.result=='success'&&needs.changes.outputs.push_graded!='true'}}"
+CI_IF_PUSH_GRADED_JOIN_CANONICAL="if:\${{!cancelled()&&needs.changes.result=='success'&&needs.changes.outputs.push_graded!='true'&&needs.changes.outputs.records_only!='true'}}"   # SWAS-1421: plus the records-only clause
 
 _posts_nothing() {
   # `[[:space:]]+`, NOT `*`: a YAML permissions entry is always `checks: write`, and the zero-space
@@ -1531,6 +1548,10 @@ selftest() {
     done
     _has_job_key profiles/ratification.yml control-plane-ratification || {
       echo "FAIL: profiles/ratification.yml has no job keyed exactly 'control-plane-ratification' — the adopter's §13 required context would have nothing to report it"; st=1; }
+    _has_job_key profiles/adopter-identity-owner.yml identity-owner || {
+      echo "FAIL: profiles/adopter-identity-owner.yml has no job keyed exactly 'identity-owner' — the adopter's required context would have nothing to report it"; st=1; }
+    [ -z "$(_job_if profiles/adopter-identity-owner.yml identity-owner)" ] || {
+      echo "FAIL: profiles/adopter-identity-owner.yml's 'identity-owner' job carries a job-level if: — a skipped required job reads green (a skip is a bypass)"; st=1; }
   fi
 
   # (7b) MUTANT LEGS for (6)/(7). Fixtures, never the live tree: an anchor that has only ever been run
@@ -1637,8 +1658,10 @@ selftest() {
     printf '  conformance-docs:\n    needs:\n      - changes\n      - conformance-docs-1\n      - conformance-docs-2\n    if: %s\n    steps:\n      - run: echo x\n' "$1"
   }
   _pg_pgc="needs.changes.outputs.push_graded != ${_pg_q}true${_pg_q}"
-  _pg_doc="needs.changes.outputs.docs_only != ${_pg_q}true${_pg_q} && $_pg_pgc"
-  _pg_jif="\${{ !cancelled() && needs.changes.result == ${_pg_q}success${_pg_q} && $_pg_pgc }}"
+  _pg_rec="needs.changes.outputs.records_only != ${_pg_q}true${_pg_q}"   # SWAS-1421: the records-only clause
+  _pg_lif="$_pg_pgc && $_pg_rec"   # the sound leg clause: push-graded, then records-only
+  _pg_doc="needs.changes.outputs.docs_only != ${_pg_q}true${_pg_q} && $_pg_lif"
+  _pg_jif="\${{ !cancelled() && needs.changes.result == ${_pg_q}success${_pg_q} && $_pg_lif }}"
   _pg_jold="\${{ !cancelled() && $_pg_pgc }}"   # the shape that stood before S3: PGL-7 requires it to red
   _pg_try() {  # <name> <want: ok|a job name> <file> -> the lock's verdict on a fixture
     if _pg_o=$(_pg_docs_lock "$3" 2>&1); then _pg_rc=0; else _pg_rc=1; fi
@@ -1649,30 +1672,43 @@ selftest() {
       echo "PASS: mutant $1 — _pg_docs_lock reds, naming '$2'"
     else echo "FAIL: mutant $1 — _pg_docs_lock must red naming $2 (rc=$_pg_rc): $_pg_o"; st=1; fi
   }
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 "$_pg_pgc"; _pg_join "$_pg_jif"; } > "$_mx/pgl-ok.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_jif"; } > "$_mx/pgl-ok.yml"
   _pg_try PGL-0 ok "$_mx/pgl-ok.yml"
   # PGL-1 (load-bearing): the docs-only clause on LEG 2 — the doc-sensitive checks would stop running on the one lane where nothing else grades a `.md`.
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 "$_pg_doc"; _pg_join "$_pg_jif"; } > "$_mx/pgl-1.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_doc"; _pg_join "$_pg_jif"; } > "$_mx/pgl-1.yml"
   _pg_try PGL-1 conformance-docs-2 "$_mx/pgl-1.yml"
   # PGL-2: a leg whose `if:` was removed — it would re-run on every push over a tree the PR already graded.
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 ""; _pg_join "$_pg_jif"; } > "$_mx/pgl-2.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 ""; _pg_join "$_pg_jif"; } > "$_mx/pgl-2.yml"
   _pg_try PGL-2 conformance-docs-2 "$_mx/pgl-2.yml"
   # PGL-3: the join without `!cancelled()` — a failed leg would SKIP the join, and its explicit per-leg result check would never run (Q5).
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 "$_pg_pgc"; _pg_join "$_pg_pgc"; } > "$_mx/pgl-3.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_lif"; } > "$_mx/pgl-3.yml"
   _pg_try PGL-3 "!cancelled()" "$_mx/pgl-3.yml"
   # PGL-4: the join carrying the docs-only clause (behind `!cancelled()`).
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 "$_pg_pgc"; _pg_join "\${{ !cancelled() && $_pg_doc }}"; } > "$_mx/pgl-4.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "\${{ !cancelled() && $_pg_doc }}"; } > "$_mx/pgl-4.yml"
   _pg_try PGL-4 "conformance-docs job-level" "$_mx/pgl-4.yml"
   # PGL-5: no `conformance-docs-<n>` leg at all (the legs renamed or deleted).
-  { printf 'jobs:\n'; _pg_leg conformance-docs-v2 "$_pg_pgc"; _pg_join "$_pg_jif"; } > "$_mx/pgl-5.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-v2 "$_pg_lif"; _pg_join "$_pg_jif"; } > "$_mx/pgl-5.yml"
   _pg_try PGL-5 "no job keyed conformance-docs-<n>" "$_mx/pgl-5.yml"
   # PGL-6/PGL-7 (SWAS-382 S3, SWAS-536): the join also needs `needs.changes.result == 'success'`. When the gate skips `changes` (a draft, a gate error) every leg
   # skips with it, and a join that runs under `!cancelled()` would otherwise run and red on skipped legs. PGL-6 is the sound join with the clause (green);
   # PGL-7 is the join WITHOUT it (the shape that stood before S3), which must now red, naming the clause.
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 "$_pg_pgc"; _pg_join "$_pg_jif"; } > "$_mx/pgl-6.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_jif"; } > "$_mx/pgl-6.yml"
   _pg_try PGL-6 ok "$_mx/pgl-6.yml"
-  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_pgc"; _pg_leg conformance-docs-2 "$_pg_pgc"; _pg_join "$_pg_jold"; } > "$_mx/pgl-7.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_jold"; } > "$_mx/pgl-7.yml"
   _pg_try PGL-7 "needs.changes.result" "$_mx/pgl-7.yml"
+  # SWAS-1421 PGD-R1..R5 (the records-only clause). R1 is the sound shape: both legs and the join carry the records clause (green). R2 drops it from leg 2 only
+  # (kills a lock that reads only leg 1). R3 drops it from the join only. R4 adds the docs-only clause to leg 1 while the records clause stays (the docs-only
+  # ban still holds). R5 keeps the records clause and drops the push-graded one (the older rule still holds).
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_jif"; } > "$_mx/pgd-r1.yml"
+  _pg_try PGD-R1 ok "$_mx/pgd-r1.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_pgc"; _pg_join "$_pg_jif"; } > "$_mx/pgd-r2.yml"
+  _pg_try PGD-R2 conformance-docs-2 "$_mx/pgd-r2.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "\${{ !cancelled() && needs.changes.result == ${_pg_q}success${_pg_q} && $_pg_pgc }}"; } > "$_mx/pgd-r3.yml"
+  _pg_try PGD-R3 "conformance-docs job-level" "$_mx/pgd-r3.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "needs.changes.outputs.docs_only != ${_pg_q}true${_pg_q} && $_pg_lif"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_jif"; } > "$_mx/pgd-r4.yml"
+  _pg_try PGD-R4 conformance-docs-1 "$_mx/pgd-r4.yml"
+  { printf 'jobs:\n'; _pg_leg conformance-docs-1 "$_pg_rec"; _pg_leg conformance-docs-2 "$_pg_lif"; _pg_join "$_pg_jif"; } > "$_mx/pgd-r5.yml"
+  _pg_try PGD-R5 conformance-docs-1 "$_mx/pgd-r5.yml"
 
   # ── mutants for the RENDERING anchors (RATIFICATION-WAITING-IS-GREEN, 2026-08-28; rebuilt after
   # review round 1, finding 3 — see the note above the helpers). The CLEAN fixture is the obedient
@@ -2072,6 +2108,33 @@ selftest() {
   _tj_block_has_head_checkout "$_tj_blk" || { echo "FAIL: mutant — a job checking out head.sha must be DETECTED as a head checkout"; st=1; }
   _tj_block_has_tracker_secret "$_tj_headonly" "$_tj_blk" && { echo "FAIL: mutant — a job with no secret token must not be flagged as carrying one"; st=1; }
   rm -rf "$(dirname "$_tj_secretonly")" 2>/dev/null || true
+  # SWAS-1084 PR 4: rule (b)'s merge arm excludes `git merge-base` (read-only ancestry) only where it directly follows `git`
+  # and its `-option` words, and nothing else.
+  # Cell MB-1: a block whose only git line is merge-base is NOT a head checkout. Cells MB-2..MB-5: a real `git merge`
+  # still is, bare, with a flag, with a -c option, and beside a merge-base on the same line. Cells MB-6, MB-7: a merge-base
+  # token that does NOT follow `git` (an argument inside `$(...)`) is not blanked, so `git $(echo merge-base) "$X"` still
+  # taints. Mutants are applied by hand to the check (this file's style): MB-M1 reverts the arm to the old broad
+  # `*git*merge*'$'*` (kills MB-1); MB-M2 drops the merge arm altogether (kills MB-2..MB-7); MB-M3 skips any line that
+  # mentions merge-base (kills MB-5, MB-6, MB-7); MB-M4 reverts the sed to the old blank-everywhere form
+  # `sed 's/merge-base/ /g'` (kills MB-6 and MB-7: the line loses its only `merge`).
+  # RESIDUAL (not flagged, by either form): `m=merge-base; git ${m%-base} "$SHA"` names no `merge` after `git`, so the
+  # line scanner never sees the verb; it is the same indirection class as the ceiling stated at the top of this rule.
+  # So is a merge run through another command, e.g. `git merge-base "$A" "$B" | xargs git merge` (newly green here,
+  # as `echo "$S" | xargs git checkout` already was).
+  _tj_mb=$(printf '      - run: |\n          git merge-base --is-ancestor "$BEFORE" "$AFTER"\n')
+  _tj_block_has_head_checkout "$_tj_mb" && { echo "FAIL: cell MB-1 — a block whose only git line is merge-base (read-only) must NOT be flagged as a head checkout"; st=1; }
+  _tj_mb=$(printf '      - run: |\n          git merge "$SHA"\n')
+  _tj_block_has_head_checkout "$_tj_mb" || { echo "FAIL: cell MB-2 — \`git merge \"\$SHA\"\` must still be flagged as a head checkout"; st=1; }
+  _tj_mb=$(printf '      - run: |\n          git merge --no-edit "$SHA"\n')
+  _tj_block_has_head_checkout "$_tj_mb" || { echo "FAIL: cell MB-3 — \`git merge --no-edit \"\$SHA\"\` must still be flagged as a head checkout"; st=1; }
+  _tj_mb=$(printf '      - run: |\n          git -c x=y merge "$SHA"\n')
+  _tj_block_has_head_checkout "$_tj_mb" || { echo "FAIL: cell MB-4 — \`git -c x=y merge \"\$SHA\"\` must still be flagged as a head checkout"; st=1; }
+  _tj_mb=$(printf '      - run: |\n          git merge-base "$A" "$B" && git merge "$A"\n')
+  _tj_block_has_head_checkout "$_tj_mb" || { echo "FAIL: cell MB-5 — a merge-base and a real \`git merge \"\$A\"\` on the SAME line must still be flagged as a head checkout"; st=1; }
+  _tj_mb=$(printf '      - run: |\n          git $(echo merge-base) "$X"\n')
+  _tj_block_has_head_checkout "$_tj_mb" || { echo "FAIL: cell MB-6 — \`git \$(echo merge-base) \"\$X\"\` (merge-base NOT directly after git) must still be flagged as a head checkout"; st=1; }
+  _tj_mb=$(printf '      - run: |\n          IFS=-; git $(echo merge-base) "$X"\n')
+  _tj_block_has_head_checkout "$_tj_mb" || { echo "FAIL: cell MB-7 — \`IFS=-; git \$(echo merge-base) \"\$X\"\` must still be flagged as a head checkout"; st=1; }
 
   # ── FIX-ROUND B-1 EVASION CORPUS (2026-09-22 security seat, NO-GO) — every one of these MUST red
   # tj_pairing_leg through the REAL entry point (TJ_FLEET_GLOBS pointed at ONE fixture at a time),

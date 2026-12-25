@@ -51,6 +51,96 @@ The rest of the ~81-86 CI-derived `core-live` checks no longer run by default; o
 
 The mechanics (the lock, the cache keys, the board arm, the touched-readers budget) are in the header of `conformance/prepush-lane.sh` and its `--help`.
 
+## Reproduce a CI red — `prepush --job <ci-job-id>`
+
+When one CI job is red, run just that job's steps instead of the whole lane:
+
+```sh
+sh scripts/sparkwright prepush --job conformance-docs-1      # the job id is its key in the workflow file
+```
+
+- **What it runs.** Exactly what the lane derives from that one job of `ci.yml` (the same derivation as above), plain and in file order. It is not the touched subset: every `--selftest` line of the job runs, touched or not, as CI runs it. A heavy line runs behind the heavy-arm lock and the memory floor, under its row's `budget-s`. A twin row that accounts a step of the job runs too.
+- **What it names, never skips.** A step the lane cannot run prints `CI-ONLY: <what> — <reason>`. The last line is `PARITY-JOB <id>: PASS` (rc 0; it reads `PASS (K step(s) name no conformance script: not run here)` when the job has such steps), `PARTIAL (N run green; M CI-only: <reasons>)`, `RED (…)` or `UNVERIFIED (…)` (rc 1). **PARTIAL is not green**: it says part of the job ran. A job that ran nothing is `UNVERIFIED`, never `PASS`. `--best-effort` moves the rc to 0 and changes no word.
+- **Shards and joins.** A matrix (shard) job runs its unsharded arm once, with no `--shard` operand: the arm `SHARD_ARMS` in `conformance/prepush-lane.sh` names for it (the touched selftests, the green-on-clone arm or the agent-autonomy heavy row). A shard with no arm (`cf-verify-enforced-shard`, `non-vacuity`, the `artifact-gate` shards) is `CI-ONLY`, and the line names the command to run by hand (a person, or CI; refused for agents in a dev clone). A shard job's map label still applies: a `partial` or `ci-only` row reads `PARTIAL` even when its arm is green, and the `selftests` arm adds a CI-only item for the untouched selftests. A join whose label below is `aggregator` runs each of its legs (the needs named `<id>-<n>`) as a job of its own, and names every other need `CI-ONLY`.
+- **The ceiling.** A step that never names `conformance/` (an action, a `gh` call, a `scripts/` call) is invisible to the lane, so a `PASS` does not cover it. The run prints how many such steps the job has (`not a conformance step (not run, not graded here): K`). Only a job of `ci.yml` is derived; a job of any other workflow is `CI-ONLY` today.
+- **Who can type it.** `--job` is an argument of the lane. In a dev clone the guard admits `prepush` only bare, with `--warranted` or with `--slow` (G1, `docs/operations/runtime-guards.md`), so **an agent in a dev clone cannot type `--job` until SWAS-1455 widens G1**. A person at a terminal can.
+- **The table.** One row per job of every PR-triggered workflow: how far `--job` reaches it, and why not all the way. The commands are never written here; the lane derives them. The table below is rendered from `conformance/ci-local-map.tsv`, and `sh scripts/sparkwright prepush --census` reds when it differs, byte for byte, or when a row is missing, stale or mislabelled. Edit the TSV, never this block.
+
+<!-- ci-local-map:begin -->
+| workflow | job | local | reason |
+|---|---|---|---|
+| ci.yml | `gate` | ci-only | forge-api: gh api reads the PR and its events; the base commit ci-gate-state decides |
+| ci.yml | `changes` | ci-only | forge-api: gh api PR files and run and jobs JSON; writes the job outputs |
+| ci.yml | `conformance-core` | partial | base-commit: union-ratchet needs the PR base; the rest runs under --job |
+| ci.yml | `h2-face` | partial | cross-job-artifact: matrix face leg, uploads records for h2-hermetic; unsharded = touched selftests |
+| ci.yml | `h2-hermetic` | ci-only | cross-job-artifact: joins the face records |
+| ci.yml | `conformance-docs-1` | job | - |
+| ci.yml | `conformance-docs-2` | partial | forge-api: security-channel-live needs a token; the incept loop is a block |
+| ci.yml | `conformance-docs` | partial | aggregator: shard-join of the two legs; --job runs conformance-docs-1 and -2 |
+| ci.yml | `records-checks` | job | - |
+| ci.yml | `conformance-selftests-1` | partial | linux-sandbox: guard-wired --sandbox-enforce needs bwrap and sysctl |
+| ci.yml | `conformance-selftests-2` | partial | not-derived: scripts/ selftest steps are outside what the lane derives |
+| ci.yml | `conformance-selftests-3` | partial | not-derived: the gh-tls selftest is a scripts/ step outside what the lane derives |
+| ci.yml | `conformance-selftests-4` | partial | vendor-tool:semgrep: the SAST parse-coverage step; scripts/ steps are not derived |
+| ci.yml | `conformance-selftests` | partial | aggregator: shard-join; --job runs legs 1-4; the --legs check is a twin |
+| ci.yml | `cf-doctor` | job | - |
+| ci.yml | `cf-export` | ci-only | not-derived: the steps carry a step-level if on a changes output |
+| ci.yml | `cf-verify-enforced-shard` | ci-only | cross-job-artifact: matrix shard; unsharded = verify.sh --require |
+| ci.yml | `cf-verify-enforced` | ci-only | cross-job-artifact: merges the shard records |
+| ci.yml | `cf-goc-rows` | partial | cross-job-artifact: matrix shard; unsharded = the green-on-clone arm |
+| ci.yml | `cf-goc-battery` | partial | cross-job-artifact: as cf-goc-rows |
+| ci.yml | `cf-green-on-clone` | ci-only | cross-job-artifact: joins the rows and battery records |
+| ci.yml | `cf-export-claims` | ci-only | not-derived: a step-level if on a changes output; the --exports arm runs it |
+| ci.yml | `cf-claims` | partial | forge-api: the drift-green input comes from the drift-watch runs API |
+| ci.yml | `guard-battery-shard` | partial | cross-job-artifact: matrix shard; unsharded = the agent-autonomy heavy row |
+| ci.yml | `guard-battery` | ci-only | cross-job-artifact: joins the shard records and grades the cells |
+| ci.yml | `guard-delta` | ci-only | base-commit: the pristine guard core comes from HEAD^1 |
+| ci.yml | `boundary-redteam` | ci-only | linux-sandbox: pinned sandbox runtime, bwrap, sysctl |
+| ci.yml | `conformance` | ci-only | aggregator: the required aggregator over needs |
+| ci.yml | `ci-time-report` | ci-only | forge-api: gh api run jobs |
+| ci.yml | `nightly-report` | ci-only | schedule-only: gh issue create and comment |
+| ci.yml | `non-vacuity` | ci-only | cross-job-artifact: matrix shard; unsharded = non-vacuity.sh |
+| ci.yml | `bootstrap` | ci-only | not-derived: git archive, incept and inception-done run in one block |
+| ci.yml | `secret-scan` | partial | vendor-tool:gitleaks: binary download; the range scan runs locally |
+| ci.yml | `sast` | partial | vendor-tool:semgrep: the network ruleset step; the sites check runs locally |
+| ci.yml | `sbom` | ci-only | vendor-tool:uv: setup-uv, export, incept |
+| ci.yml | `artifact-gate-shard` | ci-only | cross-job-artifact: matrix shard inside an incepted artifact |
+| ci.yml | `artifact-gate` | ci-only | cross-job-artifact: verify --merge join |
+| ci.yml | `artifact-gate-gitlab-shard` | ci-only | cross-job-artifact: as artifact-gate-shard |
+| ci.yml | `artifact-gate-gitlab` | ci-only | cross-job-artifact: join |
+| ci.yml | `artifact-gate-brownfield-shard` | ci-only | cross-job-artifact: as artifact-gate-shard |
+| ci.yml | `artifact-gate-brownfield` | ci-only | cross-job-artifact: join, PP-NEG, upload |
+| ci.yml | `a1-premise` | ci-only | not-derived: scripts/a1-premise.sh steps, runnable by hand |
+| ci.yml | `a1-premise-full` | ci-only | not-derived: as a1-premise, over every other profile |
+| ci.yml | `plant-proof` | ci-only | cross-job-artifact: planted-tree proof over merged records |
+| ci.yml | `shape-c-proof` | ci-only | cross-job-artifact: as plant-proof |
+| ci.yml | `aa-undef-proof` | ci-only | cross-job-artifact: unset-defer agent-autonomy |
+| ci.yml | `repo-ownership` | partial | not-derived: the second step runs on an export in a block |
+| ci.yml | `docs-links` | partial | not-derived: the changelog fragment check is a scripts/ step in a block |
+| ci.yml | `backlog-presence` | partial | forge-api: PR number and live contexts; the twin runs locally |
+| ci.yml | `threat-obligation` | job | - |
+| ci.yml | `uat-obligation` | job | - |
+| ci.yml | `a11y-obligation` | job | - |
+| ci.yml | `ceremony-binding` | partial | forge-api: PR scope and ls-remote; the twin runs locally |
+| ci.yml | `review-lane` | partial | forge-api: fetch of refs/pull/N/head; the twin runs locally |
+| ci.yml | `loop-state` | partial | forge-api: gh api contexts; the twin runs locally |
+| ratification.yml | `control-plane-ratification` | ci-only | forge-api: gh api PR files and reviews |
+| branch-protection-live.yml | `branch-protection-live` | ci-only | hosted-secret: the KIT_PROTECTION_READ secret |
+| golden-path.yml | `golden-path` | ci-only | vendor-tool:docker: incept, npm, docker build and boot |
+| golden-path.yml | `golden-path-profiles` | ci-only | vendor-tool:docker: 6-stack matrix boot |
+| golden-path.yml | `go-paths` | ci-only | base-commit: diff from the PR base sha |
+| golden-path.yml | `go-first-push` | ci-only | vendor-tool:golangci-lint-action |
+| golden-path.yml | `generator-golden-path` | ci-only | not-derived: new-profile runs in an export under a working directory |
+| golden-path.yml | `containment-audit` | ci-only | vendor-tool:docker |
+| golden-path.yml | `orchestrator-loop` | ci-only | not-derived: a block with scripts/ lines, runnable by hand |
+| golden-path.yml | `image-vuln` | ci-only | vendor-tool:trivy-action |
+| golden-path.yml | `otlp-backend` | ci-only | vendor-tool:docker: a real OTel collector |
+| golden-path.yml | `trace-query` | ci-only | vendor-tool:docker: Jaeger |
+| golden-path.yml | `live-flip` | ci-only | vendor-tool:docker |
+| adopter-tracker-gates.yml | `tracker-board-gates` | ci-only | hosted-secret: the tracker-live environment and Jira |
+| adopter-tracker-gates.yml | `tracker-board-drift` | ci-only | schedule-only: daily cron and dispatch |
+<!-- ci-local-map:end -->
+
 ## Why it matters for agentic work
 An agent's inner loop is the same loop. A fast pre-commit means an agent (or human) gets format/lint/type errors back in seconds instead of waiting on a CI round-trip — **more iterations per minute, fewer broken commits, less wasted CI**. It also keeps the commit history clean (no "fix lint" follow-up commits).
 

@@ -18,8 +18,14 @@
 #               placeholder rows ([action] etc.). Emits Ready-row stubs to stdout.
 # POSIX sh; dash-clean.
 # What it changes: `new` writes a postmortem stub to <out>/<ID>.md (default postmortems/); `to-backlog` is read-only (emits row stubs to stdout).
-# Guardrails: No-clobber on the output file; reads templates/POSTMORTEM-TEMPLATE.md; to-backlog only reads the file it is given.
+# Guardrails: No-clobber on the output file; reads templates/POSTMORTEM-TEMPLATE.md; to-backlog only reads the file it is given; `new` refuses an --id holding / or equal to . or .. (usage, 2) and refuses (12, before it creates anything) a resolved <out>/<ID>.md inside a team's clone (contributor mode).
 set -eu
+PM_SCRIPTS=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+PM_SELF="$PM_SCRIPTS/$(basename "$0")"
+KM_LIB="$PM_SCRIPTS/kit-mode-lib.sh"
+# shellcheck source=/dev/null
+. "$KM_LIB"
+kit_mode_kit_root "$0"   # before the cd: the kit root is where this copy lives
 cd "$(dirname "$0")/.."
 
 # ---------------------------------------------------------------------------
@@ -37,6 +43,21 @@ EOF
 }
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# Contributor mode (SWAS-1291, design 3): a write into a team's clone is refused, status 12, before anything is created.
+km_refuse() {  # <verb> <destination> <answer> <reason> <instead>
+  _kr_dst=$(printf '%s' "$2" | tr -d '[:cntrl:]'); _kr_why=
+  case "$3" in "contributor unverified "*) _kr_why=", or: could not be read: ${3#contributor unverified }" ;; esac
+  printf "%s: contributor mode (%s's default branch does not carry the kit%s) — %s refused: %s. Instead: %s.\n" "$1" "$_kr_dst" "$_kr_why" "$1" "$4" "$5" >&2
+  exit 12
+}
+km_gate() {  # <verb> <path judged> <destination shown> <reason> <instead>: step 0, then the path's own answer; only adopted, local and own go on
+  _kg_rc=0; _kg_ans=$(kit_mode_step0) || _kg_rc=$?
+  if [ "$_kg_rc" -eq 0 ]; then _kg_ans=$(kit_mode_file "$2") || _kg_rc=$?; fi
+  case "$_kg_rc" in 0|4|5) return 0 ;; esac
+  kit_mode_valid_answer "$_kg_ans" || _kg_ans="contributor unverified file"
+  km_refuse "$1" "$3" "$_kg_ans" "$4" "$5"
+}
 
 # ---------------------------------------------------------------------------
 # mode: new
@@ -80,12 +101,16 @@ cmd_new() {
     *) printf 'error: --severity must be one of P0 P1 P2 P3 (got: %s)\n' "$_severity" >&2; usage ;;
   esac
 
+  case "$_id" in */*|.|..) printf 'error: --id must be a file name: no /, and not . or ..\n' >&2; usage ;; esac   # MUT-PMID
+
   _template="templates/POSTMORTEM-TEMPLATE.md"
   [ -f "$_template" ] || die "template not found: $_template"
 
   _dest="${_out}/${_id}.md"
   [ -f "$_dest" ] && die "target already exists (no-clobber): $_dest"
 
+  # the judged path is the resolved <out>/<id>.md (never --out alone), judged before the mkdir so a refusal creates nothing
+  km_gate postmortem "$_dest" "$_out" "it would write the postmortem into that clone" "write it in your records dir, outside the team's clone"   # MUT-PMJUDGE
   mkdir -p "$_out"
 
   # FIX 2: values are passed via ENVIRON[] (export then read ENVIRON["key"] in awk BEGIN)
@@ -232,9 +257,76 @@ cmd_to_backlog() {
 # ---------------------------------------------------------------------------
 # selftest
 # ---------------------------------------------------------------------------
+pm_fail() { echo "postmortem --selftest: FAIL ($1)" >&2; _fail=1; }
+pm_mkkit() {  # <dir> <real|rec>: a kit copy (this script, the lib, the template); rec is a stub lib that records each judged path and answers $KM_ANS
+  mkdir -p "$1/scripts" "$1/templates"
+  cp "$PM_SELF" "$1/scripts/postmortem.sh"
+  cp templates/POSTMORTEM-TEMPLATE.md "$1/templates/POSTMORTEM-TEMPLATE.md"
+  if [ "$2" = real ]; then cp "$KM_LIB" "$1/scripts/kit-mode-lib.sh"; return 0; fi
+  kit_mode_stub_lib "$KM_LIB" "$1/scripts/kit-mode-lib.sh" adopted
+  cat >> "$1/scripts/kit-mode-lib.sh" <<'RECEOF'
+
+kit_mode_step0() { return 0; }
+kit_mode_file() { printf '%s %s\n' "$(pwd -P)" "$1" >> "$KM_REC"; printf '%s\n' "$KM_ANS"; kit_mode_status "$KM_ANS"; }
+RECEOF
+}
+pm_run() {  # <kit> <answer> <args...>: new --id INC-1, run from <cell>/cwd, output in <cell>/out
+  _pk=$1; _pa=$2; shift 2
+  (cd "$_cw/cwd" && KM_REC="$_cw/rec" KM_ANS="$_pa" sh "$_pk/scripts/postmortem.sh" new --id INC-1 --severity P1 --title t "$@") > "$_cw/out" 2>&1
+}
+pm_cell() {  # <kit dir (rec lib unless the cell says real)> <PM01..PM05>: one cell; each asserts the status and that the state is unchanged after a refusal
+  _cw="$_tmpdir/cell-$2"; rm -rf "$_cw"; mkdir -p "$_cw/cwd" "$_cw/team"; _rc=0
+  case "$2" in
+    PM01)  # --out in a contributor tree that does not exist yet: refused 12, the resolved <out>/<id>.md judged, nothing created
+      pm_run "$1" "contributor definite" --out "$_cw/team/newdir" || _rc=$?
+      [ "$_rc" = 12 ] || pm_fail "PM01 contributor: expected 12, got $_rc"
+      [ ! -e "$_cw/team/newdir" ] && [ -z "$(ls -A "$_cw/team")" ] || pm_fail "PM01 the refusal created something"
+      _pr=$(cat "$_cw/rec" 2>/dev/null) || _pr=
+      [ "${_pr#* }" = "$_cw/team/newdir/INC-1.md" ] || pm_fail "PM01 the judged path is not the resolved <out>/<id>.md (got: ${_pr#* })"
+      grep -qF "Instead: write it in your records dir, outside the team's clone." "$_cw/out" || pm_fail "PM01 the Instead text is missing"
+      if grep -q '!' "$_cw/out" || grep -qiE 'dev clone|parent Q|P[0-9]+[ab]?[ .,)]' "$_cw/out"; then pm_fail "PM01 the message holds a kit-only escape, a bang or a P-number"; fi
+      _rc=0; pm_run "$1" "contributor unverified file" --out "$_cw/team/newdir" || _rc=$?
+      [ "$_rc" = 12 ] || pm_fail "PM01 unverified: expected 12, got $_rc"
+      grep -qF "could not be read: file" "$_cw/out" || pm_fail "PM01 the unverified step is not named"
+      [ ! -e "$_cw/team/newdir" ] || pm_fail "PM01 the unverified refusal created the dir" ;;
+    PM02)  # a relative --out is judged after the cd, against the kit root, not the caller's directory
+      pm_run "$1" "contributor definite" --out rel/sub || _rc=$?
+      [ "$_rc" = 12 ] || pm_fail "PM02 expected 12, got $_rc"
+      _pr=$(cat "$_cw/rec" 2>/dev/null) || _pr=
+      [ "${_pr%% *}" = "$(cd "$1" && pwd -P)" ] || pm_fail "PM02 the path was judged outside the kit root (cwd: ${_pr%% *})"
+      [ "${_pr#* }" = "rel/sub/INC-1.md" ] || pm_fail "PM02 the judged path is not <out>/<id>.md (got: ${_pr#* })"
+      [ ! -e "$1/rel" ] && [ ! -e "$_cw/cwd/rel" ] || pm_fail "PM02 the refusal created a dir" ;;
+    PM03)  # an --id that could leave --out is a usage refusal (2): never judged, nothing written
+      for _pi in "../../team/newdir/INC-1" . .. a/b; do
+        _rc=0; rm -f "$_cw/rec"; pm_run "$1" "contributor definite" --out "$_cw/team/newdir" --id "$_pi" || _rc=$?
+        [ "$_rc" = 2 ] || pm_fail "PM03 --id $_pi: expected usage 2, got $_rc"
+        [ ! -e "$_cw/rec" ] || pm_fail "PM03 --id $_pi was judged instead of refused as usage"
+        [ ! -e "$_cw/team/newdir" ] && [ ! -e "$1/team" ] || pm_fail "PM03 --id $_pi created something"
+      done ;;
+    PM04)  # an export-shaped copy (no .git, the principles marker): own, so it writes
+      printf '# Engineering Principles & Definition of Done\n' > "$1/CLAUDE.md"
+      (cd "$_cw/cwd" && sh "$1/scripts/postmortem.sh" new --id INC-1 --severity P1 --title t) > "$_cw/out" 2>&1 || _rc=$?
+      [ "$_rc" = 0 ] || pm_fail "PM04 own: expected 0, got $_rc"
+      [ -f "$1/postmortems/INC-1.md" ] || pm_fail "PM04 the stub was not written under the kit root" ;;
+    PM05)  # a local repo (a git dir with no remote at all) still writes
+      git init -q "$_cw/loc" > /dev/null 2>&1 || { pm_fail "PM05 no git for the fixture"; return 0; }
+      (cd "$_cw/cwd" && sh "$1/scripts/postmortem.sh" new --id INC-1 --severity P1 --title t --out "$_cw/loc/pm") > "$_cw/out" 2>&1 || _rc=$?
+      [ "$_rc" = 0 ] || pm_fail "PM05 local: expected 0, got $_rc"
+      [ -f "$_cw/loc/pm/INC-1.md" ] || pm_fail "PM05 the stub was not written in a local repo" ;;
+  esac
+}
+pm_mut() {  # <tag> <sed expr> <cell>: a one-line mutant of a copy of this script, which the named cell must red
+  _pmm="$_tmpdir/mut-$1"; rm -rf "$_pmm"; pm_mkkit "$_pmm" rec
+  sed "$2" "$PM_SELF" > "$_pmm/scripts/postmortem.sh"
+  if cmp -s "$PM_SELF" "$_pmm/scripts/postmortem.sh"; then pm_fail "mutant $1 changed nothing"; return 0; fi
+  _sv=$_fail; _fail=0; pm_cell "$_pmm" "$3" 2> /dev/null; _red=$_fail; _fail=$_sv
+  [ "$_red" -ne 0 ] || pm_fail "mutant $1 survived $3"
+}
+
 selftest() {
   _fail=0
-  _tmpdir="$(mktemp -d)"
+  unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_EXEC_PATH GIT_SSH
+  _tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX")"
   trap 'rm -rf "$_tmpdir"' EXIT
 
   # --- fixture: postmortem with 2 real rows + 1 placeholder + 1 empty-action ---
@@ -394,6 +486,16 @@ PMEOF3
   printf '%s\n' "$_header_line" | grep -q 'Postmortem' || {
     echo "postmortem --selftest: FAIL (T8: header line was split or truncated — backslash-n became newline)" >&2; _fail=1
   }
+
+  # ---- PM01-PM05 (SWAS-1291 S12b): contributor mode, by copy: a recording stub lib answers contributor; the real lib answers own and local ----
+  pm_mkkit "$_tmpdir/kit-rec" rec
+  pm_mkkit "$_tmpdir/kit-real" real
+  for _pc in PM01 PM02 PM03; do pm_cell "$_tmpdir/kit-rec" "$_pc"; done
+  pm_cell "$_tmpdir/kit-real" PM04
+  pm_cell "$_tmpdir/kit-real" PM05
+  pm_mut "out-alone-judged" '/# MUT-PMJUDGE$/s/"\$_dest"/"$_out"/' PM01
+  pm_mut "slash-admitted-in-id" '/# MUT-PMID$/s,\*/\*|,,' PM03
+  pm_mut "write-not-judged" '/# MUT-PMJUDGE$/s/.*/  :/' PM01
 
   [ "$_fail" -eq 0 ] && { echo "postmortem --selftest: OK"; exit 0; } || exit 1
 }

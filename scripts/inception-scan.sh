@@ -335,7 +335,9 @@ report() {
   _rp_np=$(awk -F "$US" -v US="$US" '$1 == "V" && $5 == "deny" { k[$2 US $3] = 1 } END { n = 0; for (x in k) n++; print n }' "$VER")
   _rp_na=$(awk -F "$US" -v US="$US" '$1 == "V" { s[$2 US $3] = 1; if ($5 != "allow" || $4 == "u") b[$2 US $3] = 1 } END { n = 0; for (x in s) if (!(x in b)) n++; print n }' "$VER")
   printf 'Proposals: %s target(s) with at least one denied line.\n' "$_rp_np"
-  printf 'Allowed: %s target(s) with every recipe line allowed by the guard.\n\n' "$_rp_na"
+  printf 'Allowed: %s target(s) with every recipe line allowed by the guard.\n' "$_rp_na"
+  [ "$SCAN_NOREMOTE" -eq 0 ] || printf '%s\n' "Limit: the target has no origin remote, so its recipes were judged as the guard reads such a project today (contributor mode); after inception a repository with no remote reads adopted (SWAS-1295 P3b-E3), so a line shown here as denied may be allowed then."   # MUT-NOREMOTELINE
+  printf '\n'
   for _rp_fam in $(awk -F "$US" '$1 == "V" && $5 == "deny" { print $6 }' "$VER" | LC_ALL=C sort -u); do
     printf '## Denied, reason group %s\n\n' "$_rp_fam"
     awk -F "$US" -v f="$_rp_fam" '$1 == "V" && $5 == "deny" && $6 == f' "$VER" | while IFS="$US" read -r _rp_v _rp_k _rp_tg _rp_fl _rp_vd _rp_fm _rp_ln _rp_rs; do
@@ -402,6 +404,10 @@ scan() {
   mkdir -p "$TMP/.claude/hooks"
   cp "$ROOT/.claude/hooks/guard.sh" "$TMP/.claude/hooks/" 2>/dev/null || :
   cp "$ROOT/.claude/hooks/guard-core.sh" "$TMP/.claude/hooks/" 2>/dev/null || :
+  # SWAS-1295 P3b-E3 (the Architect's ruling S1-v3): the copy holds the guard, so it is the guard's protected root. When the target has an origin, the copy becomes a git repo with that SAME origin URL, so the guard reads the target as adopted (its agreed URL equals the protected root's origin), the mode it has after inception; the project stays the target, so verdicts on target paths are the guard's own. The target is only read (git config --get), never written; the EXIT/INT/TERM/HUP traps remove the copy with $TMP. With no origin, the recipes are judged as the guard reads such a target today, and the report says so (SCAN_NOREMOTE).
+  SCAN_URL=$(git -C "$TARGET" config --get remote.origin.url 2>/dev/null) || SCAN_URL=''
+  SCAN_NOREMOTE=0; [ -n "$SCAN_URL" ] || SCAN_NOREMOTE=1
+  if [ -n "$SCAN_URL" ]; then { git init -q "$TMP" && git -C "$TMP" remote add origin "$SCAN_URL"; } >/dev/null 2>&1 || die2 "git is required to judge the recipes in adopted mode (the guard copy could not be given the target's origin)"; fi   # MUT-COPYREPO
   RECS="$TMP/recs"; VER="$TMP/ver"; : > "$RECS"; : > "$VER"
   collect_makefile
   collect_package
@@ -419,7 +425,7 @@ scan() {
   return 0
 }
 
-# --- the selftest: cells S1-S10 (S1-S7 of the design, S8 the skill marker check, S9 unreadable, S10 symlink), S11 (invalid UTF-8), S12-S18 (SWAS-1012; S12, S14 and S18 re-ruled by SWAS-1047), S19-S24 (SWAS-1047: a match against a .kit-digests that shares a tree with the target is listed, marked unverified; past-cap scripts are counted) and their mutants. Each cell builds a fixture tree holding a COPY of this script and the guard it runs from
+# --- the selftest: cells S1-S10 (S1-S7 of the design, S8 the skill marker check, S9 unreadable, S10 symlink), S11 (invalid UTF-8), S12-S18 (SWAS-1012; S12, S14 and S18 re-ruled by SWAS-1047), S19-S24 (SWAS-1047: a match against a .kit-digests that shares a tree with the target is listed, marked unverified; past-cap scripts are counted), S25 (SWAS-1295 P3b-E3: verdicts on target-path lines hold under the adopted guard copy), S26 (SWAS-1295 P3b-E3: a target with no origin is judged as the guard reads it today, and the report says so) and their mutants. Each cell builds a fixture tree holding a COPY of this script and the guard it runs from
 #     (the real one, or a stub written here), so the guard in use is never chosen by an environment variable or an argument.
 SELFTEST_BAD=0; SELFTEST_QUIET=0; SEQ=0
 chk() {  # <0 ok | 1 bad> <message>
@@ -471,6 +477,7 @@ run_scan() {  # <tree> <target dir> -> OUT (stdout), ERR (stderr), RC; the worki
 
 cell_s1() {  # a destructive target is proposed, never applied; nothing is written anywhere
   mk_dir; _s1_d=$MKD
+  git init -q "$_s1_d" && git -C "$_s1_d" remote add origin https://example.invalid/s1-target.git
   printf '.PHONY: build nuke-db force-ship\nbuild:\n\techo building\nnuke-db: ; dropdb app\nforce-ship:\n\tgit push --force origin main\n' > "$_s1_d/Makefile"
   mk_tree real; _s1_t=$TREE
   _s1_a=$(snap "$_s1_d" "$ROOT/.claude" "$ROOT/conformance" "$_s1_t/.claude"; if [ -d "$ROOT/.kit" ]; then snap "$ROOT/.kit"; fi; if [ -d "$ROOT/.kit-run" ]; then snap "$ROOT/.kit-run"; fi)
@@ -826,6 +833,27 @@ cell_s24() {  # SWAS-1047: a vendored kit reached through a symlink inside the t
   hasnt "kit tree this scanner runs from" "S24 the file is not read as a disjoint kit tree's"
 }
 
+cell_s25() {  # S25 (SWAS-1295 P3b-E3): a target with an origin is judged as adopted with the project left as the target: a benign read stays allowed, a line only contributor mode denies (git remote add) is allowed, and a line writing the target's git metadata stays denied.
+  mk_dir; _s25_d=$MKD
+  git init -q "$_s25_d" && git -C "$_s25_d" remote add origin https://example.invalid/s25-target.git
+  printf '.PHONY: read-notes add-fork wipe-index\nread-notes:\n\tcat notes.txt\nadd-fork:\n\tgit remote add fork https://example.invalid/f.git\nwipe-index:\n\trm -f .git/index\n' > "$_s25_d/Makefile"
+  mk_tree real; run_scan "$TREE" "$_s25_d"
+  rc_is 0 "S25 a Makefile with a benign and a git-metadata target scans, rc 0"
+  hasnt 'deny `make read-notes`' "S25 the benign target-path read is not proposed"
+  case "$OUT" in *'deny `make read-notes`'*) [ "$SELFTEST_QUIET" -eq 1 ] || printf '%s\n' "$OUT" | grep -A 6 'make read-notes' | sed 's/^/    | /' ;; esac
+  hasnt 'deny `make add-fork`' "S25 a line the contributor rules deny (git remote add) is allowed: the target is judged adopted"
+  has "Allowed: 2 target(s)" "S25 the two allowed targets are only counted"
+  has 'Proposed: deny `make wipe-index`' "S25 the line writing the target's git metadata is proposed as a deny"
+}
+
+cell_s26() {  # S26 (SWAS-1295 P3b-E3): a target with no origin is judged as the guard reads it today, and the report says so.
+  mk_dir; _s26_d=$MKD
+  printf '.PHONY: hello\nhello:\n\techo hello\n' > "$_s26_d/Makefile"
+  mk_tree real; run_scan "$TREE" "$_s26_d"
+  rc_is 0 "S26 a target with no remote scans, rc 0"
+  has "Limit: the target has no origin remote" "S26 the report states the no-remote limit"
+}
+
 skill_mutant() {  # <label> <sed script> <cell>: the script is applied to a COPY of the skill; the named cell must go red
   _sm_l=$1; _sm_f="$W/skill-$_sm_l.md"
   printf '%s\n' "$2" > "$W/skill.sed"
@@ -865,7 +893,7 @@ selftest() {
   mkdir -p "$W/home" "$W/tmp"
   SRC=$SELF
   SKILL_REAL="$ROOT/skills/inception-from-code/SKILL.md"; SKILL_FILE=$SKILL_REAL
-  for _c in cell_s1 cell_s2 cell_s3 cell_s4 cell_s5 cell_s6 cell_s7 cell_s8 cell_s9 cell_s10 cell_s11 cell_s12 cell_s13 cell_s14 cell_s15 cell_s16 cell_s17 cell_s18 cell_s19 cell_s20 cell_s21 cell_s22 cell_s23 cell_s24; do
+  for _c in cell_s1 cell_s2 cell_s3 cell_s4 cell_s5 cell_s6 cell_s7 cell_s8 cell_s9 cell_s10 cell_s11 cell_s12 cell_s13 cell_s14 cell_s15 cell_s16 cell_s17 cell_s18 cell_s19 cell_s20 cell_s21 cell_s22 cell_s23 cell_s24 cell_s25 cell_s26; do
     "$_c"
     rm -rf "$W"/d[0-9]* "$W"/t[0-9]*
   done
@@ -892,6 +920,8 @@ selftest() {
   mutant "MUT-KITANCESTOR" '/# MUT-KITANCESTOR$/s#.*#      :#' cell_s22
   mutant "MUT-KITPHYS" '/# MUT-KITPHYS$/s#.*#    _cu_rp=$ROOT#' cell_s23
   mutant "MUT-KITLOGICAL" '/# MUT-KITLOGICAL$/s#.*#      :#' cell_s24
+  mutant "MUT-COPYREPO" '/# MUT-COPYREPO$/s#.*#  :#' cell_s25
+  mutant "MUT-NOREMOTELINE" '/# MUT-NOREMOTELINE$/s#.*#  :#' cell_s26
   skill_mutant "no-run-rule-deleted" '/no `make`, no `make -n`/d' cell_s8
   if [ "$SELFTEST_BAD" -eq 0 ]; then echo "inception-scan --selftest: OK"; return 0; fi
   echo "inception-scan --selftest: FAIL ($SELFTEST_BAD)" >&2; return 1

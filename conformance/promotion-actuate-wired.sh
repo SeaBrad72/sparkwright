@@ -32,6 +32,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 # promotion-verify-wired.sh's resolution.
 VERIFY="$SCRIPT_DIR/promotion-verify.sh"
 [ -f "$VERIFY" ] || VERIFY="$SCRIPT_DIR/../scripts/promotion-verify.sh"
+VERIFY_SRC="$VERIFY"   # the source script, kept because later blocks point VERIFY at fixture copies
 GUARD="$SCRIPT_DIR/../.claude/hooks/guard-core.sh"
 [ -f "$GUARD" ]  || GUARD="$SCRIPT_DIR/../guard-core.sh"
 VERIFY_SH="$SCRIPT_DIR/verify.sh"
@@ -165,6 +166,41 @@ _mkwiring() {  # <verify-omit> <guard-omit> <reg-omit> -> echoes a dir holding v
   printf '%s\n' "$_d"
 }
 
+# SWAS-1291 P3a (S8a): `land` (and `record` without --no-push, and `sync`) are judged for contributor mode before their first write, and the real lib calls a
+# fixture whose remote is a LOCAL path `contributor unverified url`. So the gate this selftest drives is a COPY of the scripts dir beside a STUB lib
+# (kit_mode_stub_lib: only the final answer is fixed; step 0 and the re-check stay real) plus the lib's fixture-only URL relaxation (the line ending
+# MUT-PATHURL-FIXTURE), as board-claim's selftest does. pva_mkscripts <real scripts dir> <dest root> <adopted|contributor-definite>: <dest>/scripts is the
+# copy; every other top-level entry of the real root is symlinked in, so the layout facts the gate reads (conformance/, .github/, .kit/) stay visible.
+pva_mkscripts() {
+  _pm_src="$1"; _pm_dst="$2"
+  mkdir -p "$_pm_dst/scripts" || return 1
+  cp -R "$_pm_src/." "$_pm_dst/scripts/" || return 1
+  _pm_root="$(cd -- "$_pm_src/.." && pwd)"
+  for _pm_e in "$_pm_root"/* "$_pm_root"/.[!.]*; do
+    [ -e "$_pm_e" ] || [ -L "$_pm_e" ] || continue
+    _pm_b="$(basename "$_pm_e")"
+    [ "$_pm_b" = scripts ] && continue
+    [ -e "$_pm_dst/$_pm_b" ] || ln -s "$_pm_e" "$_pm_dst/$_pm_b" || return 1
+  done
+  [ -f "$_pm_src/kit-mode-lib.sh" ] || return 0
+  # shellcheck source=/dev/null
+  ( . "$_pm_src/kit-mode-lib.sh"; kit_mode_stub_lib "$_pm_src/kit-mode-lib.sh" "$_pm_dst/scripts/lib.stub" "$3" ) || return 1
+  sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only/' "$_pm_dst/scripts/lib.stub" > "$_pm_dst/scripts/kit-mode-lib.sh" && rm -f "$_pm_dst/scripts/lib.stub"
+}
+# Every single-file copy of the gate (cp <anything>/promotion-verify.sh <dest>) in the selftest below gets the STUB lib beside it, so a copy that runs a judged verb
+# is judged adopted, never refused for want of a lib. A no-op outside the selftest (PVA_LIB is empty until the selftest builds the stub copy).
+cp() {
+  command cp "$@" || return $?
+  [ -n "${PVA_LIB:-}" ] || return 0
+  _cp_src=""; _cp_dst=""
+  for _cp_a in "$@"; do
+    case "$_cp_a" in -*) ;; *) if [ -z "$_cp_src" ]; then _cp_src="$_cp_a"; fi; _cp_dst="$_cp_a" ;; esac
+  done
+  case "$(basename -- "$_cp_src")" in promotion-verify.sh) ;; *) return 0 ;; esac
+  if [ -d "$_cp_dst" ]; then _cp_dir="$_cp_dst"; else _cp_dir="$(dirname -- "$_cp_dst")"; fi
+  command cp "$PVA_LIB" "$_cp_dir/kit-mode-lib.sh"
+}
+
 # INVARIANT: an accumulator assignment (a NAME followed by '=' then the digit one) must never appear
 # above the ^selftest() marker, comments included — mutate() has no lexer and would count it as a
 # phantom accumulator, drifting ACC. Keep any such token strictly below the marker.
@@ -173,6 +209,11 @@ selftest() {
   # SWAS-537: land and actuate merge only on exact-head CI evidence, so every cell that reaches a merge needs a
   # forge that answers it. This default `gh` (first on PATH for the whole selftest) says "light run, exact head";
   # an LE cell flips $EVD/mode for ITS run, and a cell with its own shim delegates the evidence calls here.
+  # SWAS-1291 P3a (S8a): the gate under test is a COPY beside the adopted stub lib (see pva_mkscripts); VERIFY_SRC stays the real script. The copy lives
+  # in a temp dir removed with the selftest's own cleanup below (PVA_ROOT).
+  PVA_ROOT="$(mktemp -d)"
+  pva_mkscripts "$(cd -- "$(dirname "$VERIFY")" && pwd)" "$PVA_ROOT" adopted || { fail "the stub-lib scripts copy could not be built"; return 1; }
+  VERIFY="$PVA_ROOT/scripts/promotion-verify.sh"; PVA_LIB="$PVA_ROOT/scripts/kit-mode-lib.sh"
   EVD="$(_mkevgh)"; PATH="$EVD:$PATH"; export PATH EVD
   # ---------------------------------------------------------------------------------------
   # WIRING coverage: 1 liveness (all six surfaces present) + 6 negatives (each omits exactly one
@@ -453,6 +494,28 @@ selftest() {
     fail "CLAIM-RELEASE-NOADAPTER: rc=$RC boardsh=$([ -f "$D/.board-sh-ran" ] && echo RAN || echo no) released=[$(cat "$D/.released" 2>/dev/null)] OUT=[$OUT]"
   fi
 
+  # SWAS-1409 A1-OPEN: actuate shares pv_release_claim -> pv_close_card_jira with land. A jira-declared repo whose board.sh
+  # (a stub) answers with an OPEN line ends actuate on the kept-open tail, rc 0 - the OPEN case is tested before 'no claim'.
+  # board.sh is stubbed here, so this cell proves only promotion-verify's mapping; the real land.keep_open=on board path
+  # (open-items, Ready, the OPEN line) is proved by LAND-KEPT-OPEN C1-OPEN/KEEP/UNREAD below, which run the real board.sh.
+  D="$(mkrepo)" || { fail "fixture build (actuate kept-open)"; return 1; }
+  X="$(cat "$D/.X")"
+  write_note "$D" "$X" "Reviewer B [authenticated: github-review]"
+  ( cd "$D" && git notes --ref=promotions append -m 'kit-row: ROW-X' "$X" ) >/dev/null 2>&1
+  _mk_release_fixture "$D" 0
+  mkdir -p "$D/conformance"; cp "$(dirname "$VERIFY")/../conformance/backlog-lib.sh" "$D/conformance/backlog-lib.sh"
+  printf 'Backlog backend: jira\n' > "$D/CLAUDE.md"
+  printf '#!/bin/sh\necho "board release: no claim to release on ROW-X."\necho "board release: OPEN — '"'"'ROW-X'"'"' keeps 2 unticked checklist item(s); card goes to '"'"'Selected for Development'"'"'."\nexit 0\n' > "$D/scripts/board.sh"; chmod +x "$D/scripts/board.sh"
+  MC="$(_act_stub "$D" "$X")"
+  run_actuate "$D/scripts/promotion-verify.sh" "$D" feat "$X" "$MC"
+  if [ "$RC" = 0 ] && _has "$OUT" "keeps 2 unticked checklist item(s)" \
+     && _has "$OUT" "board card on 'ROW-X' kept open" && ! _has "$OUT" "board card on 'ROW-X' Done" \
+     && [ "$(printf '%s\n' "$OUT" | tail -1)" = 'board: kept open — see the line above' ]; then
+    pass "ACTUATE-KEPT-OPEN (SWAS-1409 A1): actuate on jira with a kept-open answer says 'kept open', never 'Done', and ends 'board: kept open — see the line above' (rc 0)"
+  else
+    fail "ACTUATE-KEPT-OPEN: rc=$RC OUT=[$OUT]"
+  fi
+
   # security Low 1: a kit-row outside [A-Z0-9][A-Z0-9-]* releases and closes NOTHING, is not echoed, and prints no
   # paste-able command.
   D="$(mkrepo)" || { fail "fixture build (bad-row)"; return 1; }
@@ -513,9 +576,10 @@ selftest() {
   write_note "$D" "$X" "Reviewer B [authenticated: github-review]"
   _act_origin "$D"
   GHS="$(mktemp -d)"
-  printf '#!/bin/sh\ncase "$1" in api) exec "%s/gh" "$@" ;; esac\nprintf "%%s\\n" "$*" > "%s/.gh-argv"\n' "$EVD" "$D" > "$GHS/gh"; chmod +x "$GHS/gh"
+  printf '#!/bin/sh\ncase "$1" in api) exec "%s/gh" "$@" ;; repo) printf "acme/kit\\thttps://github.example/acme/kit\\n"; exit 0 ;; esac\nprintf "%%s\\n" "$*" > "%s/.gh-argv"\n' "$EVD" "$D" > "$GHS/gh"; chmod +x "$GHS/gh"
   if OUT="$( cd "$D" && PATH="$GHS:$PATH" sh "$VERIFY" actuate --ref feat --approved-sha "$X" 2>&1 )"; then RC=0; else RC=$?; fi
-  if [ "$RC" = 0 ] && [ "$(cat "$D/.gh-argv" 2>/dev/null)" = "pr merge feat --squash --match-head-commit $X" ]; then
+  # SWAS-1291 P3a (E11): the merge is bound to the target the stub's repo-view answer names, so the recorded argv ends ` -R github.example/acme/kit`.
+  if [ "$RC" = 0 ] && [ "$(cat "$D/.gh-argv" 2>/dev/null)" = "pr merge feat --squash --match-head-commit $X -R github.example/acme/kit" ]; then
     pass "ACT-PIN-DEFAULT: the default actuate merge carries --match-head-commit <asha> (gh shim argv: pr merge feat --squash --match-head-commit <asha>)"
   else
     fail "ACT-PIN-DEFAULT: rc=$RC argv=[$(cat "$D/.gh-argv" 2>/dev/null)] OUT=[$OUT]"
@@ -584,9 +648,9 @@ selftest() {
   write_note "$D" "$X" "Reviewer B [authenticated: github-review]"
   _act_origin "$D"
   GHS="$(mktemp -d)"
-  printf '#!/bin/sh\ncase "$1" in api) exec "%s/gh" "$@" ;; esac\nprintf "%%s\\n" "$*" > "%s/.gh-argv"\n' "$EVD" "$D" > "$GHS/gh"; chmod +x "$GHS/gh"
+  printf '#!/bin/sh\ncase "$1" in api) exec "%s/gh" "$@" ;; repo) printf "acme/kit\\thttps://github.example/acme/kit\\n"; exit 0 ;; esac\nprintf "%%s\\n" "$*" > "%s/.gh-argv"\n' "$EVD" "$D" > "$GHS/gh"; chmod +x "$GHS/gh"
   if OUT="$( cd "$D" && PATH="$GHS:$PATH" sh "$VERIFY" actuate --ref feat --approved-sha "$(printf '%s' "$X" | cut -c1-12)" 2>&1 )"; then RC=0; else RC=$?; fi
-  if [ "$RC" = 0 ] && [ "$(cat "$D/.gh-argv" 2>/dev/null)" = "pr merge feat --squash --match-head-commit $X" ]; then
+  if [ "$RC" = 0 ] && [ "$(cat "$D/.gh-argv" 2>/dev/null)" = "pr merge feat --squash --match-head-commit $X -R github.example/acme/kit" ]; then
     pass "ACT-FULLSHA: an abbreviated --approved-sha -> the default merge pins the FULL sha (gh shim argv)"
   else
     fail "ACT-FULLSHA: rc=$RC argv=[$(cat "$D/.gh-argv" 2>/dev/null)] OUT=[$OUT]"
@@ -647,8 +711,8 @@ selftest() {
   # GO note (write_snote, all 13 lines), and asserts its OWN refusal line plus that the merge stub never ran. Liveness is
   # SOLO-LIVE: the same note under a base that does not declare solo is refused by the team bar (BASE-*, GOV-*, UNDECLARED).
   # ---------------------------------------------------------------------------------------
-  _solo_cell SOLO-LIVE merge "merge relationship: solo (origin/main" MERGE_RELATIONSHIP=solo NONE "the owner [self-asserted]" release-candidate AUTO
-  _solo_cell SOLO-LIVE-GOV merge "merge relationship: solo (origin/main" MERGE_RELATIONSHIP=solo '- **Governance** (§ solo/team): solo — the human admin-merges' "the owner [self-asserted]" release-candidate AUTO
+  _solo_cell SOLO-LIVE merge "merge relationship: one account (below the minimum), old spelling solo (origin/main" MERGE_RELATIONSHIP=solo NONE "the owner [self-asserted]" release-candidate AUTO
+  _solo_cell SOLO-LIVE-GOV merge "merge relationship: one account (below the minimum), old spelling solo (origin/main" MERGE_RELATIONSHIP=solo '- **Governance** (§ solo/team): solo — the human admin-merges' "the owner [self-asserted]" release-candidate AUTO
   for _g in '(none recorded)' 'the owner' 'the owner [signed: gpg]' ' [self-asserted]'; do
     _solo_cell "SOLO-NEG-GOBY('$_g')" refuse "go-by" MERGE_RELATIONSHIP=solo NONE "$_g" release-candidate AUTO
   done
@@ -681,14 +745,17 @@ selftest() {
   SN_KIND=REMOTE
   _solo_cell BASE-UNFETCHED-NEG refuse "git fetch origin" MERGE_RELATIONSHIP=solo NONE "the owner [self-asserted]" release-candidate AUTO
   SN_KIND=""
+  # SWAS-1151: BASE-UNFETCHED-NEG keeps its verdict and text: its unreadable base reads team and its self-asserted note is refused there, before the new ancestry test (design 4.6) is reached.
+  # Its unfetched-tip shape is ALSO the fixture of the new refusal cell L1151-ACT-UNREADABLE (below, with the _le_* helpers), whose note clears the bar so the ancestry test is what refuses.
 
   # BASE-NEG-APPROVED-TREE: the APPROVED TREE carries `solo` and the base does not -> the team bar applies (a PR cannot choose
   # its own bar). The head commit adds .kit/dials.conf=solo; the note is solo-shaped and bound to that head.
   SD="$(mkrepo)" || { fail "fixture build (BASE-NEG-APPROVED-TREE)"; return 1; }
   ( cd "$SD" && mkdir .kit && printf 'MERGE_RELATIONSHIP=solo\n' > .kit/dials.conf && git add .kit/dials.conf && git commit -qm 'declare solo in the PR' && git rev-parse HEAD > .X )
+  _act_base "$SD" NONE NONE   # the head is rebuilt on the base: read its sha and record its GO only after
   SX="$(cat "$SD/.X")"
   write_snote "$SD" "$SX" "the owner [self-asserted]" release-candidate AUTO
-  _act_base "$SD" NONE NONE; SMC="$(_act_stub "$SD" "$SX")"
+  SMC="$(_act_stub "$SD" "$SX")"
   run_actuate "$VERIFY" "$SD" feat "$SX" "$SMC"
   if [ "$RC" != 0 ] && [ ! -f "$SD/.invoked" ] && _has "$OUT" 'does not meet the control-plane bar' \
      && _has "$OUT" 'merge relationship: team'; then
@@ -702,9 +769,10 @@ selftest() {
   # pointer, NOT step 2's label refusal (reds if the class arm moves back after step 2). ACT-CP-SOLO: the same in a solo repo.
   for _cpb in NONE MERGE_RELATIONSHIP=solo; do
     SD="$(mkrepo)" || { fail "fixture build (ACT-CP-ORDER)"; return 1; }
+    _act_base "$SD" "$_cpb" NONE
     SX="$(cat "$SD/.X")"
     write_snote "$SD" "$SX" "the owner [self-asserted]" release-candidate AUTO control-plane "Reviewer B [committer]"
-    _act_base "$SD" "$_cpb" NONE; SMC="$(_act_stub "$SD" "$SX")"
+    SMC="$(_act_stub "$SD" "$SX")"
     run_actuate "$VERIFY" "$SD" feat "$SX" "$SMC"
     if [ "$RC" = 1 ] && [ ! -f "$SD/.invoked" ] \
        && _has "$OUT" 'promotion-verify.sh land --ref <PR number> --approved-sha' \
@@ -872,6 +940,14 @@ selftest() {
   } > "$CASES"
   if (
        set +e
+       # SWAS-1295: the live hook (guard.sh) always sets PROTECTED_ROOT to the tree that holds it before it calls the core; without it the
+       # mode read fails closed to contributor, where the raw gh api routes are refused (E5, contributor mode only). These fixtures pin the
+       # full-mode verdicts, so the root is set the way guard.sh sets it: this kit tree, physical.
+       # shellcheck disable=SC2034  # read by the guard core sourced on the next line (its mode read), which shellcheck cannot follow
+       PROTECTED_ROOT=$(CDPATH='' cd "$SCRIPT_DIR/.." 2>/dev/null && pwd -P || printf '')
+       # The harness also always sets CLAUDE_PROJECT_DIR (the launch dir), and the write-target rules (T16) read the mode from it. Without it
+       # and with no cwd argument that read fails closed to contributor, and a plain redirect to /tmp reds as t16-unplaceable. Set as the harness would: the same tree.
+       CLAUDE_PROJECT_DIR=$PROTECTED_ROOT; export CLAUDE_PROJECT_DIR
        # shellcheck source=/dev/null
        . "$GUARD"
        _gf=0
@@ -886,6 +962,8 @@ selftest() {
          if [ "$_rc" -eq 0 ]; then _got=ALLOW; else _got=DENY; fi
          if [ "$_got" != "$_exp" ]; then
            echo "GUARDFAIL: expected=$_exp got=$_got | $_kind $_pl"; _gf=1
+           # the head of the guard's own reason, so a red names the rule that fired without a second run
+           printf 'GUARDFAIL reason head: %.240s\n' "$(printf '%s' "$_r" | tr '\n' ' ')"
          fi
        done < "$CASES"
        exit $_gf ); then
@@ -1311,10 +1389,13 @@ AWK
   printf 'In Progress' > "$LDR/state"
   _lv="$VERIFY"; VERIFY="$LDR/c/scripts/promotion-verify.sh"
   STUB_STATE_FILE="$LDR/state" LAND_TRACKER_READER=false; export STUB_STATE_FILE LAND_TRACKER_READER
+  # SWAS-1409 off-default lock: the fixture conf has no land.keep_open, so 2 unticked items change nothing and open-items is never asked
+  STUB_UNTICKED=2; export STUB_UNTICKED
   _land_run "$_lg" reviewer-login SeaBrad72
-  if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ "$(cat "$LDR/state")" = Done ] \
+  unset STUB_UNTICKED
+  if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ "$(cat "$LDR/state")" = Done ] && [ ! -f "$LDR/state.oi" ] \
      && [ "$(printf '%s\n' "$OUT" | tail -1)" = 'board: closed' ]; then
-    pass "LAND-CARD-CLOSE (C1 +): tracker land -> merge ran, the card reads Done (post-read), the last line is 'board: closed' (rc 0)"
+    pass "LAND-CARD-CLOSE (C1 +): tracker land -> merge ran, the card reads Done (post-read), the last line is 'board: closed' (rc 0); with no land.keep_open key 2 unticked items change nothing and open-items is never called"
   else
     fail "LAND-CARD-CLOSE: rc=$RC merged=$([ -f "$LDMARK" ] && echo yes || echo no) state=[$(cat "$LDR/state")] OUT=[$OUT]"
   fi
@@ -1322,10 +1403,11 @@ AWK
   _mkland_jira_fx || { VERIFY="$_lv"; unset STUB_STATE_FILE LAND_TRACKER_READER; fail "C1n: fixture build"; return 1; }
   _lg="$(_mkgh "$(_L_json "$_L_REV")" '"SeaBrad72"')"   # the review JSON binds THIS fixture's sha
   printf 'In Progress' > "$LDR/state"; VERIFY="$LDR/c/scripts/promotion-verify.sh"
-  STUB_STATE_FILE="$LDR/state" STUB_TRANSITION_FAIL=1; export STUB_STATE_FILE STUB_TRANSITION_FAIL
+  # SWAS-1409 off-default lock (E2) holds on the failing path too: 2 unticked items, no key, open-items never asked
+  STUB_STATE_FILE="$LDR/state" STUB_TRANSITION_FAIL=1 STUB_UNTICKED=2; export STUB_STATE_FILE STUB_TRANSITION_FAIL STUB_UNTICKED
   _land_run "$_lg" reviewer-login SeaBrad72
-  unset STUB_TRANSITION_FAIL
-  if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ "$(cat "$LDR/state")" != Done ] \
+  unset STUB_TRANSITION_FAIL STUB_UNTICKED
+  if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ "$(cat "$LDR/state")" != Done ] && [ ! -f "$LDR/state.oi" ] \
      && _has "$OUT" 'WARN' && _has "$OUT" 'sh scripts/board.sh release AB-1 --stale' \
      && [ "$(printf '%s\n' "$OUT" | tail -1)" = 'board: NOT CLOSED — see the WARN above' ]; then
     pass "LAND-CARD-CLOSE-FAIL (C1 -): a failed card move is rc 0 (merge kept), a WARN naming 'board.sh release AB-1 --stale', the card not Done, tail 'board: NOT CLOSED'"
@@ -1334,6 +1416,28 @@ AWK
   fi
   unset STUB_STATE_FILE LAND_TRACKER_READER; VERIFY="$_lv"
   rm -rf "$LDR" "$_lg" 2>/dev/null || true
+
+  # SWAS-1409 C1-OPEN / C1-KEEP / C1-UNREAD: a repo that opted in (land.keep_open=on) - land merges, then the card stays
+  # open at Ready on unticked items, on the kit-keep-open label alone, or on an unreadable checklist (fail-safe).
+  for _ko in 'C1-OPEN|STUB_UNTICKED=2|keeps 2 unticked checklist item(s)' 'C1-KEEP|STUB_KEEPOPEN=yes|carries the kit-keep-open label' \
+             'C1-UNREAD|STUB_OI_FAIL=1|could not read the checklist'; do
+    _ko_n=${_ko%%|*}; _ko_r=${_ko#*|}; _ko_e=${_ko_r%%|*}; _ko_w=${_ko_r#*|}
+    LDKEEP=1 _mkland_jira_fx || { fail "$_ko_n: fixture build"; continue; }
+    _lg="$(_mkgh "$(_L_json "$_L_REV")" '"SeaBrad72"')"
+    printf 'In Progress' > "$LDR/state"; VERIFY="$LDR/c/scripts/promotion-verify.sh"
+    STUB_STATE_FILE="$LDR/state" LAND_TRACKER_READER=false; export STUB_STATE_FILE LAND_TRACKER_READER
+    export "${_ko_e?}"
+    _land_run "$_lg" reviewer-login SeaBrad72
+    unset STUB_UNTICKED STUB_KEEPOPEN STUB_OI_FAIL
+    if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ "$(cat "$LDR/state")" = 'Selected for Development' ] && _has "$OUT" "$_ko_w" \
+       && _has "$OUT" "board card on 'AB-1' kept open" && [ "$(printf '%s\n' "$OUT" | tail -1)" = 'board: kept open — see the line above' ]; then
+      pass "LAND-KEPT-OPEN ($_ko_n, SWAS-1409): land.keep_open=on + $_ko_e -> merge ran, the card reads Ready (not Done), the output says '$_ko_w', tail 'board: kept open — see the line above' (rc 0)"
+    else
+      fail "LAND-KEPT-OPEN $_ko_n: rc=$RC merged=$([ -f "$LDMARK" ] && echo yes || echo no) state=[$(cat "$LDR/state")] OUT=[$OUT]"
+    fi
+    unset STUB_STATE_FILE LAND_TRACKER_READER; VERIFY="$_lv"
+    rm -rf "$LDR" "$_lg" 2>/dev/null || true
+  done
 
   # L5: an ORDINARY record (the self-asserted default, no --go-by) writes a 13-line note whose line 5 reads
   # `go-by: (none recorded)`, and trace recovers it. With --go-by the line carries the name, labelled
@@ -1447,6 +1551,7 @@ AWK
     # origin would refuse on the note and never reach the base read this leg pins.
     _mo="$MD/.origin.git"; mkdir -p "$_mo"; git -C "$_mo" init -q --bare
     git -C "$MD" remote add origin "$_mo"
+    MGA_NOMAIN=0; if [ "${5:-}" = nobase ]; then MGA_NOMAIN=1; fi   # SWAS-1151: _act_origin (mga_act) must not give a `nobase` origin the main it deliberately lacks
     if [ "${5:-}" != nobase ]; then git -C "$MD" push -q origin "$(cat "$MD/.G"):refs/heads/main"; fi
     git -C "$MD" update-ref refs/remotes/origin/main "$(cat "$MD/.G")"
     write_note "$MD" "$MX" "Reviewer B [authenticated: github-review]"
@@ -1466,7 +1571,7 @@ AWK
   }
   mga_act() {   # -> RC, OUT. The ambient redirection/dial env is scrubbed; $MGA_ENVX re-adds a leg's own.
     rm -f "$MD/.invoked"
-    _act_origin "$MD"   # the GO note is read from ORIGIN: publish the leg's (possibly rewritten) note first
+    ACT_NOMAIN="${MGA_NOMAIN:-0}"; _act_origin "$MD"; unset ACT_NOMAIN   # the GO note is read from ORIGIN: publish the leg's (possibly rewritten) note first
     if OUT="$( cd "$MD/${MGA_SUB:-}" && env -u KIT_RUNAWAY_SANDBOX -u RUNAWAY_TALLY -u RUNAWAY_BUDGET_CONFIG -u RUNAWAY_METERING_GATE \
           HOME="$MH" $MGA_ENVX "$MGA_SH" "$MGA_K/scripts/promotion-verify.sh" actuate --ref feat --approved-sha "$MX" \
           --merge-cmd "$(_act_stub "$MD" "$MX")" 2>&1 )"; then RC=0; else RC=$?; fi
@@ -2098,8 +2203,20 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
   fi
   _le_ev light --pr 12x --approved-sha "$X"
   if [ "$RC" = 2 ]; then pass "EV4a: a non-digit --pr -> rc 2"; else fail "EV4a: rc=$RC OUT=[$OUT]"; fi
-  _le_ev light --pr 260 --approved-sha "$(printf '%s' "$X" | LC_ALL=C tr 'a-f' 'A-F')"
-  if [ "$RC" = 2 ] && _grepx "$X" -q '[a-f]'; then pass "EV4b: an uppercase --approved-sha -> rc 2"; else fail "EV4b: rc=$RC OUT=[$OUT]"; fi
+  # The id holds no F: a macOS UTF-8 bracket range [0-9a-f] admits A to E but never F (SWAS-1218).
+  _le_ev light --pr 260 --approved-sha ABCDE0123456789ABCDE0123456789ABCDE01234
+  if [ "$RC" = 2 ]; then pass "EV4b: an uppercase --approved-sha -> rc 2"; else fail "EV4b: rc=$RC OUT=[$OUT]"; fi
+  # CF1218-BYTE: reads only the literal [!0-9a-f] text, outside comment lines (a code line with a trailing comment holding the text is still flagged: conservative). Holds on every platform.
+  if [ ! -f "$VERIFY_SRC" ]; then fail "CF1218-BYTE: $VERIFY_SRC is missing"
+  else
+    _cf_rc=0; _cf_hits=$(grep -nF -e '[!0-9a-f]' "$VERIFY_SRC") || _cf_rc=$?
+    case $_cf_rc in 0|1) ;; *) fail "CF1218-BYTE: grep rc=$_cf_rc on $VERIFY_SRC"; _cf_hits="" ;; esac
+    if [ "$_cf_rc" -le 1 ]; then
+      _cf_bad=$(_grepx "$_cf_hits" -v '^[0-9][0-9]*:[[:space:]]*#' || true)
+      if [ -z "$_cf_bad" ]; then pass "CF1218-BYTE: promotion-verify.sh holds no [!0-9a-f] range outside a comment"
+      else fail "CF1218-BYTE: promotion-verify.sh still holds the range [!0-9a-f]: $_cf_bad"; fi
+    fi
+  fi
   _le_ev light --pr 260
   if [ "$RC" = 2 ]; then pass "EV4c: a missing --approved-sha -> rc 2"; else fail "EV4c: rc=$RC OUT=[$OUT]"; fi
   # EV5 (H1): in an adopter layout (the gate's checkout AND the repository it runs in) the verb prints the N/A line and exits 0, whatever the forge says.
@@ -2154,6 +2271,33 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
   else fail "FXS-kit: the judge does not separate a kit tree's skips from an adopter tree's"; fi
   if _fxskip_ok "$(_fxfacts "$(dirname "$VERIFY")/..")" "$_FXSKIPS"; then pass "FXS-kit: this tree skipped $_FXSKIPS cell group(s) and reads $(_fxkind)"
   else fail "FXS-kit: a KIT tree skipped $_FXSKIPS cell group(s)"; fi
+
+  # =====================================================================================
+  # SWAS-1291 P3a (S8b): the gh writes. PV09: the default merge is bound to the target `gh repo view` names (-R <host>/<owner>/<repo>, a fork-shaped answer on another host) and,
+  # with no readable target, is today's command; PV10: a contributor gh target is refused with status 12 before any write; PV11: a custom --merge-cmd receives KIT_BOUND_REPO, and
+  # the caller's own value never leaks through; PV12: the solo-go re-run POST takes the literal path and --hostname; PV13/PV14: the same for `land`. Each MUT-PV-GH* tag has a mutant.
+  # =====================================================================================
+  _PVG_RV="$(printf 'acme/kit\thttps://ghes.example/acme/kit')"
+  pvg_act "PV09-actuate-default-merge-bound-to-the-judged-target" default adopted "$_PVG_RV" pvg_ok_bound
+  pvg_act "PV09b-actuate-an-unreadable-gh-target-is-refused-12-with-gh-target-and-makes-no-merge" default adopted - pvg_ok_gtarget
+  pvg_act "PV09bm-mutant-actuate-unreadable-target-ignored" default adopted - pvg_ok_gtarget '/# MUT-PV-GHTARGET$/s/.*/  pv_gh_target || return 0/'
+  pvg_act "PV09m-mutant-actuate-merge-not-bound" default adopted "$_PVG_RV" pvg_ok_bound '/# MUT-PV-GHBIND-ACT$/s/.*/  :/'
+  pvg_act "PV10-actuate-refused-12-when-the-gh-target-is-contributor" default ghdef "$_PVG_RV" pvg_ok_refused
+  pvg_act "PV10m1-mutant-actuate-gh-target-not-judged" default ghdef "$_PVG_RV" pvg_ok_refused '/# MUT-PV-GHJUDGE$/s/.*/  _pga=adopted/'
+  pvg_act "PV10m2-mutant-actuate-judgement-never-called" default ghdef "$_PVG_RV" pvg_ok_refused '/# MUT-PV-GHCALL-ACT$/s/.*/  :/'
+  pvg_act "PV11-actuate-custom-merge-cmd-receives-KIT_BOUND_REPO" custom adopted "$_PVG_RV" pvg_ok_env
+  PVG_FORGE=forged-by-the-caller
+  pvg_act "PV11b-actuate-passes-the-target-it-bound-never-the-callers-own-KIT_BOUND_REPO" custom adopted "$_PVG_RV" pvg_ok_env
+  PVG_FORGE=
+  pvg_act "PV11m-mutant-actuate-KIT_BOUND_REPO-not-exported" custom adopted "$_PVG_RV" pvg_ok_env '/# MUT-PV-GHENV$/s/.*/  :/'
+  pvg_rerun "PV12a-solo-go-rerun-POST-bound-to-the-judged-target" bound
+  pvg_act "PV12b-actuate-with-no-library-refuses-rc-2-and-makes-no-merge" default nolib "$_PVG_RV" pvg_ok_nolib
+  pvg_act "PV12bm-mutant-actuate-no-library-goes-on" default nolib "$_PVG_RV" pvg_ok_nolib '/# MUT-PV-GHNOLIB$/s/.*/  if false; then/'
+  pvg_rerun "PV12m-mutant-rerun-POST-not-bound" bound '/# MUT-PV-GHBIND-RERUN$/s/.*/  if false; then/'
+  pvg_land "PV13-land-refused-12-when-the-gh-target-is-contributor" ghdef "$_PVG_RV" pvg_ok_lrefused
+  pvg_land "PV13m-mutant-land-judgement-never-called" ghdef "$_PVG_RV" pvg_ok_lrefused '/# MUT-PV-GHCALL-LAND$/s/.*/  :/'
+  pvg_land "PV14-land-default-merge-bound-to-the-judged-target" adopted "$_PVG_RV" pvg_ok_lbound
+  pvg_land "PV14m-mutant-land-merge-not-bound" adopted "$_PVG_RV" pvg_ok_lbound '/# MUT-PV-GHBIND-LAND$/s/.*/  :/'
 
   # =====================================================================================
   # SWAS-727 — ONE-ACT APPROVAL (GO_ACT / GO_GIVERS; design 2026-11-06-one-act-approval-727-design.md, tests 1-12). The origin default
@@ -2250,7 +2394,7 @@ GO_GIVERS=owner-rev' NONE "$_RV_APP" '"SeaBrad72"' owner-rev
   _rv_cell RV12a-solo-ignores-review-no-go-by-refused - 1 "$_RV_NOGO" 'MERGE_RELATIONSHIP=solo
 GO_ACT=review
 GO_GIVERS=owner-rev' NONE "$_RV_APP" '"SeaBrad72"' owner-rev
-  _rvp _rv_post_plain RV12b-solo-typed-GO-merges-as-before - 0 'merge relationship: solo' 'MERGE_RELATIONSHIP=solo
+  _rvp _rv_post_plain RV12b-solo-typed-GO-merges-as-before - 0 'merge relationship: one account (below the minimum), old spelling solo' 'MERGE_RELATIONSHIP=solo
 GO_ACT=review
 GO_GIVERS=owner-rev' NONE "$_RV_APP" '"SeaBrad72"' owner-rev --token 'GO: land #260' --go-by 'the owner'
   # 2'. the PR cannot choose its own bar: the head's tree declares review, origin's main does not, so the typed GO is still demanded
@@ -2262,6 +2406,7 @@ GO_GIVERS=owner-rev' NONE "$_RV_APP" '"SeaBrad72"' owner-rev --token 'GO: land #
   # 6'. `actuate` in review mode merges nothing and points at land; separate adds G2 and G1; absent, solo, the environment and a plan gate keep today's bar.
   _rv_act() {  # <label> <merge|refuse> <needle> <dial text|NONE> <note-kind: plain|go-equal|go-other|go-plan> — one actuate on a fresh fixture
     D="$(mkrepo)" || { fail "$1: fixture build"; return 0; }
+    _act_base "$D" "$4" NONE
     X="$(cat "$D/.X")"
     case "$5" in
       plain)    write_note "$D" "$X" "Reviewer B [authenticated: github-review]" ;;
@@ -2269,7 +2414,6 @@ GO_GIVERS=owner-rev' NONE "$_RV_APP" '"SeaBrad72"' owner-rev --token 'GO: land #
       go-other) write_snote "$D" "$X" "the owner [self-asserted]" release-candidate AUTO ordinary "Reviewer B [authenticated: github-review]" ;;
       go-plan)  write_snote "$D" "$X" "the owner [self-asserted]" plan-record AUTO ordinary "Reviewer B [authenticated: github-review]" ;;
     esac
-    _act_base "$D" "$4" NONE
     run_actuate "$VERIFY" "$D" feat "$X" "$(_act_stub "$D" "$X")"
     if [ "$2" = merge ]; then
       if [ "$RC" = 0 ] && [ -f "$D/.invoked" ] && _has "$OUT" "$3"; then pass "$1: actuate merged"; else fail "$1: rc=$RC invoked=$(invoked "$D") OUT=[$OUT]"; fi
@@ -2288,7 +2432,7 @@ GO_GIVERS=owner-rev' NONE "$_RV_APP" '"SeaBrad72"' owner-rev --token 'GO: land #
   _rv_act RV11e-an-environment-variable-cannot-turn-review-on-for-actuate merge 'OK: actuated' NONE plain
   unset GO_ACT GO_GIVERS
   _rv_act RV8c-actuate-plan-gate-stays-typed-in-review-mode merge 'OK: actuated' "$_RV_DIAL" go-plan
-  _rv_act RV12c-actuate-solo-ignores-both-dials merge 'merge relationship: solo' 'MERGE_RELATIONSHIP=solo
+  _rv_act RV12c-actuate-solo-ignores-both-dials merge 'merge relationship: one account (below the minimum), old spelling solo' 'MERGE_RELATIONSHIP=solo
 GO_ACT=review
 GO_GIVERS=owner-rev' go-other
 
@@ -2307,7 +2451,18 @@ GO_GIVERS=owner-rev' go-other
   _RVGATE='design review'; _rv_cell RVH5-948-unlisted-design-space-review-is-refused-rc-2 - 2 "land: invalid --gate 'design review'" "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev; _RVGATE=""
   # L: line comments on the review hold the approval; a failed comments read is a hold, never a one-act GO; zero comments is one-act.
   _RV_COMMENTS='[{"id":1,"body":"x"}]'; _rv_cell RVL1-line-comments-hold-an-empty-body-approval - 2 'LAND HELD: review 5551' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev; _RV_COMMENTS=""
-  _RV_COMMENTSERR=1; _rv_cell RVL2-failed-comments-read-is-a-hold - 2 'LAND HELD: review 5551' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev; _RV_COMMENTSERR=0
+  # SWAS-1253: a failed read of the approval's own line comments says so (never "carries a comment") and names the re-run cure, only when a re-run could land. Mutants, each a
+  # sed over ONE line of the gate copy: the flag copied back into PV_FR_OWN (m1, _RV_NOT) · the re-run line dropped (m2, _RV_ALSO) · the wrong
+  # flag set (m3, the main phrase and _RV_NOT) · no flag set, so the approval merges (m4, rc 0 not 2).
+  _RV_COMMENTSERR=1; _RV_ALSO='re-run land once the forge is reachable'; _RV_NOT='carries a comment'
+  _rv_cell RVL2-failed-comments-read-is-a-hold - 2 'its line comments could not be read' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev
+  _rv_cell RVL2m1-mutant-read-failure-copied-into-a-comment 's/then PV_FR_OWNERR=1; fi$/then PV_FR_OWNERR=1; PV_FR_OWN=1; fi/' 2 'its line comments could not be read' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev
+  _rv_cell RVL2m2-mutant-rerun-cure-dropped 's/^\( *\)echo "           A forge read failed: .*$/\1:/' 2 'its line comments could not be read' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev
+  _rv_cell RVL2m3-mutant-read-failure-sets-the-comment-flag 's/then PV_FR_OWNERR=1; fi$/then PV_FR_OWN=1; fi/' 2 'its line comments could not be read' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev
+  _rv_cell RVL2m4-mutant-read-failure-sets-no-flag 's/then PV_FR_OWNERR=1; fi$/then :; fi/' 2 'its line comments could not be read' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev
+  _RV_ALSO='a comment may hold a condition'; _RV_NOT='re-run land'
+  _rv_cell RVL2b-a-real-comment-wins-over-a-failed-read - 2 'carries a comment, and its line comments could not be read' "$_RV_DIAL" NONE "$_RV_HELD" '"SeaBrad72"' owner-rev
+  _RV_COMMENTSERR=0; _RV_ALSO=""; _RV_NOT=""
   _RV_COMMENTS='[]'; _rvp _rv_post_oneact RVL3-zero-line-comments-is-one-act - 0 'GO = forge review 5551 by owner-rev' "$_RV_DIAL" NONE "$_RV_APP" '"SeaBrad72"' owner-rev; _RV_COMMENTS=""
   # SWAS-747 (design 2026-11-07-review-go-later-comment-747-design.md): a COMMENTED review by a GO_GIVERS login that is not provably BEFORE the
   # approval holds it (words, or line comments; a failed or unparsable read holds); a new empty-body approval after it is one act again.
@@ -2335,9 +2490,10 @@ GO_GIVERS=owner-rev' go-other
   _RV_C5571='[{"id":1,"body":"x"}]'; _rvc RVC3-later-line-comment-holds - 2 "$_RC_HELD" "[$_RC_A,$(_rvc_r 5571 owner-rev COMMENTED @SHA@ '' "$_T2")]"; _RV_C5571=""
   _RV_BERR5571=1; _rvc RVC4a-later-body-read-error-holds - 2 "$_RC_HELD" "[$_RC_A,$_RC_LATER]"
   _rvc RVCm3-mutant-body-read-error-read-as-no-comment 's/^  if ! _fr_body_read "\$1" "\$2"; then return 2; fi$/  if ! _fr_body_read "$1" "$2"; then return 1; fi/' 2 "$_RC_HELD" "[$_RC_A,$_RC_LATER]"; _RV_BERR5571=0
-  _RV_CERR5571=1; _rvc RVC4b-later-comments-read-error-holds - 2 "$_RC_HELD" "[$_RC_A,$_RC_EMPTY]"
+  _RV_CERR5571=1; _RV_ALSO='re-run land once the forge is reachable'; _rvc RVC4b-later-comments-read-error-holds - 2 "$_RC_HELD" "[$_RC_A,$_RC_EMPTY]"; _RV_ALSO=""
   _rvc RVCm7-mutant-failed-comments-read-counts-as-zero 's/^\(  if ! _lh_c=.*; then \)return 2; fi$/\1_lh_c=0; fi/' 2 "$_RC_HELD" "[$_RC_A,$_RC_EMPTY]"; _RV_CERR5571=0
-  _rvc RVC4c-later-row-non-digit-id-holds - 2 "$_RC_HELD" "[$_RC_A,$(_rvc_r '"55x1"' owner-rev COMMENTED @SHA@ "$_RC_WORDS" "$_T2")]"
+  _RV_NOT='re-run land'; _rvc RVC4c-later-row-non-digit-id-holds - 2 "$_RC_HELD" "[$_RC_A,$(_rvc_r '"55x1"' owner-rev COMMENTED @SHA@ "$_RC_WORDS" "$_T2")]"; _RV_NOT=""
+  _RV_COMMENTSERR=1; _RV_NOT='re-run land'; _rvc RVC4d-own-read-failure-beside-a-bad-later-row-names-no-rerun - 2 "$_RC_HELD" "[$_RC_A,$(_rvc_r '"55x1"' owner-rev COMMENTED @SHA@ "$_RC_WORDS" "$_T2")]"; _RV_NOT=""; _RV_COMMENTSERR=0
   _RC_BEFORE="$(_rvc_r 5570 owner-rev COMMENTED @SHA@ "$_RC_WORDS" "$_T0")"
   _RV_POST=_rv_post_oneact; _rvc RVC5-commented-before-the-approval-is-one-act - 0 'GO = forge review 5551 by owner-rev' "[$_RC_BEFORE,$_RC_A]"
   _rvc RVCm4-mutant-provably-before-test-dropped 's/^        if (i < ap && stamp.*$/        if (0) continue/' 0 'GO = forge review 5551 by owner-rev' "[$_RC_BEFORE,$_RC_A]"
@@ -2366,7 +2522,7 @@ GO_GIVERS=owner-rev second-rev'
   _RC_WAIT_EARLY="$(_rvc_r 5571 owner-rev COMMENTED @SHA@ "$_RC_WORDS" "$_T1")"
   _rvc RVC16-approval-id-matched-twice-holds - 2 "$_RC_HELD" "[$_RC_A,$_RC_WAIT_EARLY,$_RC_ZERO]"
   _rvc RVCm8-mutant-approval-id-compared-as-numbers 's/if (("" \$5) == ("" ENVIRON\["FR_ID"\])) { ap = n; at = \$6; hits++ }/if ($5 == ENVIRON["FR_ID"]) { ap = n; at = $6 }/' 2 "$_RC_HELD" "[$_RC_A,$_RC_WAIT_EARLY,$_RC_ZERO]"
-  _rvc RVC17-approval-id-on-two-rows-holds - 2 "$_RC_HELD" "[$_RC_A,$(_rvc_r 5551 owner-rev COMMENTED @SHA@ '' "$_T2")]"
+  _RV_NOT='re-run land'; _rvc RVC17-approval-id-on-two-rows-holds - 2 "$_RC_HELD" "[$_RC_A,$(_rvc_r 5551 owner-rev COMMENTED @SHA@ '' "$_T2")]"; _RV_NOT=""
   # SWAS-756 (errata E1, folded into 747): a second GO_GIVERS login's later review of ANY posted state holds on its words, like a COMMENTED one.
   # The selected approval is owner-rev's 5551; the dial lists two logins, so a cell passes only for the reason it states (the state, the login, the time).
   _RC_DIAL2='GO_ACT=review
@@ -2473,6 +2629,39 @@ GO_GIVERS=owner-rev second-rev'
   # SWAS-1084 V1: the actuate call site's mutant, here with the other copy-and-mutate cells (the _le_* helpers exist from here). It deletes the
   # `pv_owner_session_ok actuate || return 1` line; the owner-session cell (`actuate-owner-session-refused`, earlier) must then fail.
   _v1act_cell actuate-owner-session-refused-MUT-V1ACTCALL '/MUT-V1ACTCALL$/d'
+  # SWAS-1084 PR 3, Task 3: A5 in V1 for `actuate` (the shared helper), the exact fallback line, and the D6 notice in actuate's team arm.
+  _a5act_line actuate-rel-one-account-line "$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=v1-human')" ""
+  _a5act_cell actuate-v1-agent-not-owner-refused - "$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login')" session refuse "ACTUATE REFUSED: 'V1-Session' owns this repository"
+  _a5act_cell actuate-v1-agent-not-owner-refused-MUT-A5VERB '/MUT-A5VERB/d' "$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login')" session refuse "ACTUATE REFUSED: 'V1-Session' owns this repository"
+  _a5act_ho actuate-handover-after-demotion-anchor - "$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=v1-human')" present
+  _a5act_ho actuate-handover-after-demotion - "$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login')" absent
+  _a5act_ho actuate-handover-after-demotion-MUT-HOORDER-ACT '/^  pv_handover actuate .*MUT-HO-REL$/d;s@^  pv_owner_session_ok actuate || return 1 .*@  pv_handover actuate; pv_owner_session_ok actuate || return 1@' "$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login')" absent
+  # SWAS-1280: only `land` fetches origin's tip in the relationship read (step 0a, errata E1); `actuate`'s step 1c does not. The mutant turns the verb condition off, so 1c fetches too.
+  _l1280_verb_cell L1280-VERB -
+  _l1280_verb_cell M1280-VERB '/MUT-1280-VERB$/ s/\[ "\$_mrv" = land ]/:/'
+  _A5N="actuate: NOTICE - the approving login 'third-login' is not an APPROVER in .kit/dials.conf on origin's default branch (2 declared); this is a notice, and the merge goes on."
+  _a5act_cell actuate-approver-undeclared-notice - "$(printf 'MERGE_RELATIONSHIP=team\nAPPROVER=bee-one\nAPPROVER=bee-two')" - merge "$_A5N" third-login
+  _a5act_cell actuate-approver-undeclared-notice-MUT-D6REFUSE '/MUT-D6REFUSE$/s/return 0/return 1/' "$(printf 'MERGE_RELATIONSHIP=team\nAPPROVER=bee-one\nAPPROVER=bee-two')" - merge "$_A5N" third-login
+
+  # SWAS-1151 (design 4.6, ERRATUM FOLDED #2 E2-6, E2-7, E2-8): `actuate` refuses a head that origin's default-branch tip is not an ancestor of, ALWAYS (the dial or not), after the land lease and before the merge, and takes the
+  # land lease MANDATORILY under LAND_BEHIND=disjoint. Every refusal cell asserts the refusal's OWN text (never a bare rc), that the merge stub never ran, and (RACE, BEHIND with the dial on) that the lease went back.
+  # Every cell runs through a kit-layout COPY of the gate with a stub checkout-lease.sh beside it (Q3); a sed script makes it a MUTANT of that copy, which passes only when the same assertion then FAILS.
+  _a1151_cell "L1151-ACT-NOTOKEN (the dial set to disjoint on origin, and no lease argument) -> rc 5, the no-lease refusal, the lease never taken, the merge stub never ran" nolease -
+  _a1151_cell "L1151-ACT-RACE: main moves while the lease is being taken -> refused as not an ancestor (the test runs AFTER the lease), the lease returned, the merge stub never ran" race -
+  _a1151_cell "L1151-ACT-BEHIND(dial on): the head is behind origin's main, the lease held -> the 4.6 refusal, the lease returned, the merge stub never ran" behindon -
+  _a1151_cell "L1151-ACT-BEHIND(dial off): the head is behind origin's main, the dial absent -> the SAME 4.6 refusal (always on), the merge stub never ran" behindoff -
+  _a1151_cell "L1151-ACT-NOMAIN: origin has no main (ACT_NOMAIN=1) -> refused, the tip could not be read, naming the remedy (fetch origin's main)" nomain -
+  _a1151_cell "L1151-ACT-PARENTLESS: origin's main is a parentless base, not an ancestor of the head -> the 4.6 refusal" parentless -
+  _a1151_cell "L1151-ACT-UNREADABLE (BASE-UNFETCHED-NEG's fixture, with a note that clears the bar): the tip is on origin but not in this clone -> the relationship line says 'git fetch origin' AND the 4.6 refusal names fetch origin's main" unreadable -
+  _a1151_cell "L1151-ACT-REPLACE: a planted refs/replace graft that makes a non-ancestor look like an ancestor does NOT make actuate merge (the ancestry read ignores replace objects)" replace -
+  _a1151_cell "M1151-ACTLEASE: actuate's lease take removed, so a dial-on actuate with no lease argument would merge (the NOTOKEN cell must then fail)" nolease '/MUT-1151-ACTLEASE$/s/pv_land_lease_take actuate || return \$?/:/'
+  _a1151_cell "M1151-ACTORDER: the ancestry test moved BEFORE the lease, so a main push during the lease wait is missed (the RACE cell must then fail)" race 's/^  pv_land_lease_take actuate || return \$?   # MUT-1151-ACTLEASE$/  pv_actuate_uptodate "$asha" || return 1; pv_land_lease_take actuate || return $?/;s/^  pv_actuate_uptodate "\$asha" || return 1   # MUT-1151-ACTORDER$/  :/'
+  _a1151_cell "M1151-ACT(NOMAIN): the ancestry refusal removed (the NOMAIN cell must then fail)" nomain '/MUT-1151-ACT$/s/if \[ "\$_au_ok" = 1 \]; then return 0; fi/return 0/'
+  _a1151_cell "M1151-ACT(PARENTLESS): the ancestry refusal removed (the PARENTLESS cell must then fail)" parentless '/MUT-1151-ACT$/s/if \[ "\$_au_ok" = 1 \]; then return 0; fi/return 0/'
+  _a1151_cell "M1151-ACT(UNREADABLE): the ancestry refusal removed (the UNREADABLE cell must then fail)" unreadable '/MUT-1151-ACT$/s/if \[ "\$_au_ok" = 1 \]; then return 0; fi/return 0/'
+  _a1151_cell "M1151-ACT(BEHIND, dial on): the ancestry refusal removed (the BEHIND dial-on cell must then fail)" behindon '/MUT-1151-ACT$/s/if \[ "\$_au_ok" = 1 \]; then return 0; fi/return 0/'
+  _a1151_cell "M1151-ACT(BEHIND, dial off): the ancestry refusal removed (the BEHIND dial-off cell must then fail)" behindoff '/MUT-1151-ACT$/s/if \[ "\$_au_ok" = 1 \]; then return 0; fi/return 0/'
+  _a1151_cell "M1151-ACTREPL: the ancestry read made replace-aware (the per-call flag removed AND the gate-wide export unset on that call), so a planted graft passes (the REPLACE cell must then fail)" replace '/MUT-1151-ACTREPL$/s/git --no-replace-objects -C/env -u GIT_NO_REPLACE_OBJECTS git -C/'
 
   _unv_end || st=1
   rm -f "$_unv_f"
@@ -2629,6 +2818,8 @@ case "$*" in
   # SWAS-1084 V1: the session-login and repository-owner reads. The DEFAULT is a session that is not the owner (a non-owner User); the file
   # `v1` beside this shim set to `session` makes the owner the session's own login (in another case).
   "api user"*) echo "v1-session" ;;
+  # SWAS-1291 (S8b, E11): the gh target the merge is judged against; an adopted-looking one, so the cells that never asked about it keep their result.
+  "repo view"*) printf 'acme/kit\thttps://github.example/acme/kit\n' ;;
   "api repos/{owner}/{repo} "*)
     if [ "$(cat "$d/v1" 2>/dev/null)" = session ]; then printf 'V1-Session\nUser\n'; else printf 'v1-human\nUser\n'; fi ;;
   *) exit 1 ;;
@@ -2659,6 +2850,8 @@ _mkgh() {
 #!/bin/sh
 # fake gh — answers `gh api <path> [--jq <filter>] [flags]` and nothing else.
 # SWAS-537: the exact-head evidence calls (the PR's draft/head read, the workflow runs, a run's jobs) are the default forge's.
+# SWAS-1291 (S8b, E11): the gh target the merge is judged against, an adopted-looking one.
+case "$*" in "repo view"*) printf 'acme/kit\thttps://github.example/acme/kit\n'; exit 0 ;; esac
 case "$*" in *draft*|*/actions/*) exec "$EVD/gh" "$@" ;; esac
 _p=""; _f="."
 while [ $# -gt 0 ]; do
@@ -2747,6 +2940,13 @@ _act_origin() {
   if [ "${ACT_LOCAL_ONLY:-0}" != 1 ] && git -C "$1" rev-parse -q --verify refs/notes/promotions >/dev/null 2>&1; then
     git -C "$1" push -q -f origin refs/notes/promotions:refs/notes/promotions >/dev/null 2>&1 || echo "FAIL: fixture could not publish the GO note to origin" >&2
   fi
+  # SWAS-1151 (ERRATUM FOLDED #2, E2-6): origin also carries a realistic `main`, the head ref's parent, so it is an ancestor of the head. Only when origin has no main yet
+  # (a later call must not undo _act_base's), and ACT_NOMAIN=1 keeps today's main-less origin. The check reads the origin the repository ACTUALLY has (a fixture such as mga_fx
+  # brings its own `.origin.git`, not `.act-origin.git`), so a fixture that already pushed, moved or withheld its own main is never touched.
+  if [ "${ACT_NOMAIN:-0}" != 1 ] && _ao_l="$(git -C "$1" ls-remote origin refs/heads/main 2>/dev/null)" && [ -z "$_ao_l" ]; then
+    _ao_m="$(git -C "$1" rev-parse -q --verify 'refs/heads/feat^' 2>/dev/null || true)"
+    if [ -n "$_ao_m" ]; then git -C "$1" push -q origin "$_ao_m:refs/heads/main" >/dev/null 2>&1 || echo "FAIL: fixture could not publish main to origin" >&2; fi
+  fi
 }
 # _act_stub <dir> <sha> [move-head-to] — writes <dir>/.stub.sh (touches <dir>/.invoked, records its argv in
 #    <dir>/.argv, and optionally moves the head ref `feat` to <move-head-to> AFTER step 0 has passed) and echoes the
@@ -2787,7 +2987,27 @@ _act_mktip() {
   _mt_t="$(printf '%s' "$_mt_ents" | git -C "$1" mktree)"
   git -C "$1" commit-tree "$_mt_t" -m 'base'
 }
-# _act_base <dir> <dial-line|NONE> <claude-md-line|NONE> — publishes that BASE commit as origin's refs/heads/main. SN_KIND=LINK
+# _act_headon <dir> <base> — rebuilds the history of the head ref `feat` on top of <base> with plumbing (no checkout): each commit keeps its tree, author,
+#    committer, dates and message, only its parent changes (the root's parent becomes <base>). `feat` (and any other branch or pull ref that pointed at the old
+#    head) moves to the rebuilt head and <dir>/.X holds its sha. The history is linear in every fixture.
+_act_headon() {
+  _ah_old="$(git -C "$1" rev-parse refs/heads/feat)"
+  _ah_prev="$2"
+  for _ah_c in $(git -C "$1" rev-list --topo-order --reverse "$_ah_old"); do
+    _ah_t="$(git -C "$1" rev-parse "$_ah_c^{tree}")"
+    _ah_m="$(git -C "$1" log -1 --format=%B "$_ah_c")"
+    _ah_prev="$(GIT_AUTHOR_NAME="$(git -C "$1" log -1 --format=%an "$_ah_c")" GIT_AUTHOR_EMAIL="$(git -C "$1" log -1 --format=%ae "$_ah_c")" \
+      GIT_AUTHOR_DATE="$(git -C "$1" log -1 --format=%aI "$_ah_c")" GIT_COMMITTER_NAME="$(git -C "$1" log -1 --format=%cn "$_ah_c")" \
+      GIT_COMMITTER_EMAIL="$(git -C "$1" log -1 --format=%ce "$_ah_c")" GIT_COMMITTER_DATE="$(git -C "$1" log -1 --format=%cI "$_ah_c")" \
+      git -C "$1" commit-tree "$_ah_t" -p "$_ah_prev" -m "$_ah_m")"
+  done
+  git -C "$1" for-each-ref --format='%(objectname) %(refname)' | while read -r _ah_o _ah_r; do
+    case "$_ah_r" in refs/notes/*) continue ;; esac
+    if [ "$_ah_o" = "$_ah_old" ]; then git -C "$1" update-ref "$_ah_r" "$_ah_prev"; fi
+  done
+  printf '%s\n' "$_ah_prev" > "$1/.X"
+}
+# _act_base <dir> <dial-line|NONE> <claude-md-line|NONE> — publishes that BASE commit as origin's refs/heads/main, then rebuilds the head on it (_act_headon). SN_KIND=LINK
 #    makes `.kit` a symlink; SN_KIND=REMOTE builds and pushes the commit from a SECOND repo, so the tip is on origin but its
 #    objects are NOT in <dir> (the unfetched-tip shape). NONE+NONE still pushes a main (a plain base that declares nothing).
 _act_base() {
@@ -2796,11 +3016,14 @@ _act_base() {
     _ab_x="$(mktemp -d)"
     git init -q "$_ab_x"; git -C "$_ab_x" config user.email other@example.com; git -C "$_ab_x" config user.name other
     _ab_c="$(_act_mktip "$_ab_x" "$2" "$3")"
-    git -C "$_ab_x" push -q "$1/.act-origin.git" "$_ab_c:refs/heads/main"
+    git -C "$_ab_x" push -q -f "$1/.act-origin.git" "$_ab_c:refs/heads/main"
     rm -rf "$_ab_x"
   else
     _ab_c="$(_act_mktip "$1" "$2" "$3" "${SN_KIND:-}")"
     git -C "$1" push -q -f origin "$_ab_c:refs/heads/main"
+    # SWAS-1151 (E2-6, E2-7): the published base is a TRUE ancestor of the head. The head is rebuilt on top of it (same trees, authors and messages, new parents),
+    # so a caller must call _act_base BEFORE it reads the head's sha (<dir>/.X) and records the head's GO.
+    _act_headon "$1" "$_ab_c"
     if [ "${SN_KIND:-}" = GOVGONE ]; then   # GOVGONE: delete CLAUDE.md's loose blob from <dir> AFTER the push, so its read fails with rc 128
       _ab_g="$(printf '%s\n' "$3" | git -C "$1" hash-object --stdin)"
       rm -f "$1/.git/objects/$(printf '%s' "$_ab_g" | cut -c1-2)/$(printf '%s' "$_ab_g" | cut -c3-)"
@@ -2835,9 +3058,9 @@ write_snote() {
 _solo_cell() {
   _sc_l="$1"; _sc_w="$2"; _sc_n="$3"; _sc_dial="$4"; _sc_gov="$5"
   _sc_d="$(mkrepo)" || { fail "$_sc_l: fixture build"; return 0; }
+  _act_base "$_sc_d" "$_sc_dial" "$_sc_gov"
   _sc_x="$(cat "$_sc_d/.X")"
   write_snote "$_sc_d" "$_sc_x" "$6" "$7" "$8" "${9-ordinary}" "${10:-Author A [committer]}"
-  _act_base "$_sc_d" "$_sc_dial" "$_sc_gov"
   run_actuate "$VERIFY" "$_sc_d" feat "$_sc_x" "$(_act_stub "$_sc_d" "$_sc_x")"
   if [ "$_sc_w" = merge ]; then
     if [ "$RC" = 0 ] && [ -f "$_sc_d/.invoked" ] && _has "$OUT" "$_sc_n" \
@@ -2861,11 +3084,12 @@ _solo_cell() {
 _sga_cell() {
   _sg_l="$1"; _sg_m="$2"; _sg_k="$3"; _sg_w="$4"; _sg_n="$5"; _sg_cnt="${6:-}"   # a 6th argument: the needle must be a whole line, exactly that many times
   _sg_d="$(mkrepo)" || { fail "$_sg_l: fixture build"; return 0; }
-  _sg_x="$(cat "$_sg_d/.X")"
-  write_snote "$_sg_d" "$_sg_x" "the owner [self-asserted]" release-candidate AUTO ordinary "Author A [committer]"
   SN_WF=1; [ "$_sg_k" != nowf ] || SN_WF=0
   _act_base "$_sg_d" MERGE_RELATIONSHIP=solo NONE
   SN_WF=""
+  _sg_x="$(cat "$_sg_d/.X")"
+  write_snote "$_sg_d" "$_sg_x" "the owner [self-asserted]" release-candidate AUTO ordinary "Author A [committer]"
+  _act_origin "$_sg_d"   # the note is written AFTER _act_base rebuilt the head, so publish it here (the defmerge kind runs the verb without run_actuate)
   _sg_c=failure; if [ "$_sg_k" = green ] || [ "$_sg_k" = numref ] || [ "$_sg_k" = defmerge ]; then _sg_c=success; fi
   printf '{"check_runs":[{"id":1,"app":{"slug":"github-actions"},"check_suite":{"id":101},"status":"completed","conclusion":"%s"}]}\n' "$_sg_c" > "$_sg_d/.cr.json"
   printf '{"workflow_runs":[{"id":11,"path":".github/workflows/solo-go.yml","event":"pull_request_target","check_suite_id":101,"run_attempt":1,"status":"completed","conclusion":"%s","pull_requests":[{"number":260,"base":{"ref":"main"}}]}]}\n' "$_sg_c" > "$_sg_d/.wr.json"
@@ -2907,7 +3131,9 @@ _sga_cell() {
   fi
   PATH="$_sg_p"; unset PROMOTION_VERIFY_SG_POLL
   if [ "$_sg_k" = defmerge ]; then
-    if [ "$RC" = 0 ] && [ "$(cat "$_sg_d/.argv" 2>/dev/null)" = "$(printf '%s' "$_sg_n" | sed "s/@SHA@/$_sg_x/")" ]; then _sg_r=0; else _sg_r=1; fi
+    # SWAS-1291 P3a (S8b/E11): the default merge now carries the bind ` -R <host>/<owner>/<repo>` (the stub's repo-view answer); the argv must equal the expected one, with or without exactly that suffix.
+    _sg_e="$(printf '%s' "$_sg_n" | sed "s/@SHA@/$_sg_x/")"; _sg_a="$(cat "$_sg_d/.argv" 2>/dev/null)"
+    if [ "$RC" = 0 ] && { [ "$_sg_a" = "$_sg_e" ] || [ "$_sg_a" = "$_sg_e -R github.example/acme/kit" ]; }; then _sg_r=0; else _sg_r=1; fi
   elif [ "$_sg_w" = merge ]; then
     if [ "$RC" = 0 ] && [ -f "$_sg_d/.invoked" ] && _has "$OUT" "$_sg_n" && { [ -z "$_sg_cnt" ] || [ "$(printf '%s\n' "$OUT" | grep -cxF "$_sg_n")" = "$_sg_cnt" ]; }; then _sg_r=0; else _sg_r=1; fi
   elif [ "$RC" != 0 ] && [ ! -f "$_sg_d/.invoked" ] && _has "$OUT" "$_sg_n"; then _sg_r=0; else _sg_r=1; fi
@@ -2920,9 +3146,9 @@ _sga_cell() {
 _hot_cell() {
   _ho_l="$1"; _ho_m="$2"
   _ho_d="$(mkrepo)" || { fail "$_ho_l: fixture build"; return 0; }
+  _act_base "$_ho_d" "$3" "$4"
   _ho_x="$(cat "$_ho_d/.X")"
   write_note "$_ho_d" "$_ho_x" "Reviewer B [authenticated: github-review]"
-  _act_base "$_ho_d" "$3" "$4"
   _ho_g="$VERIFY"; _ho_mut=0
   if [ "$_ho_m" != - ]; then
     _ho_mut=1; _le_pvcopy "$_ho_d/pv" 1 1; _fxlay "$_ho_d" 1 1
@@ -2981,6 +3207,281 @@ _v1act_cell() {
   rm -rf "$_va_d" 2>/dev/null || true
 }
 
+# _a5act_cell <label> <sed|-> <dial text|NONE> <session|-> <merge|refuse> <needle> [<approver id> = Reviewer B] — SWAS-1084 PR 3, Task 3: one TEAM-bar `actuate`
+#    (an authenticated note by that approver) on an origin whose main carries the dial. session: the forge's owner IS the session's own login (V1-Session).
+#    merge: rc 0, the stub ran, and the needle is a whole line of OUT, exactly once. refuse: rc 1, the stub never ran, OUT carries the needle. The owner
+#    and agent logins are placeholders; the default forge (_mkevgh) answers the owner `v1-human`, a User. A sed script makes it a MUTANT over a kit-layout
+#    COPY of the gate; it passes only when the assertion then FAILS.
+_a5act_cell() {
+  _a5_l="$1"; _a5_m="$2"; _a5_dial="$3"; _a5_v="$4"; _a5_w="$5"; _a5_n="$6"; _a5_id="${7:-Reviewer B}"
+  _a5_d="$(mkrepo)" || { fail "$_a5_l: fixture build"; return 0; }
+  _act_base "$_a5_d" "$_a5_dial" NONE   # SWAS-1151: the head is rebuilt on the base, so read its sha and record its GO only after
+  _a5_x="$(cat "$_a5_d/.X")"
+  write_note "$_a5_d" "$_a5_x" "$_a5_id [authenticated: github-review]"
+  _a5_g="$VERIFY"; _a5_mut=0
+  if [ "$_a5_m" != - ]; then
+    _a5_mut=1; _le_pvcopy "$_a5_d/pv" 1 1; _fxlay "$_a5_d" 1 1
+    if ! _le_mutate "$_a5_d/pv/scripts/promotion-verify.sh" "$_a5_m"; then fail "$_a5_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_a5_d" 2>/dev/null || true; return 0; fi
+    _a5_g="$_a5_d/pv/scripts/promotion-verify.sh"
+  fi
+  if [ "$_a5_v" = session ]; then printf 'session' > "$EVD/v1"; fi
+  run_actuate "$_a5_g" "$_a5_d" feat "$_a5_x" "$(_act_stub "$_a5_d" "$_a5_x")"
+  rm -f "$EVD/v1"
+  if [ "$_a5_w" = merge ]; then
+    if [ "$RC" = 0 ] && [ -f "$_a5_d/.invoked" ] && [ "$(printf '%s\n' "$OUT" | grep -cxF -e "$_a5_n")" = 1 ]; then _a5_r=0; else _a5_r=1; fi
+  elif [ "$RC" = 1 ] && [ ! -f "$_a5_d/.invoked" ] && _has "$OUT" "$_a5_n"; then _a5_r=0; else _a5_r=1; fi
+  _le_judge "$_a5_l" "$_a5_mut" "$_a5_r"
+  rm -rf "$_a5_d" 2>/dev/null || true
+}
+
+# _a5act_ho <label> <sed|-> <dial text> <present|absent> — SWAS-1084 PR 3 (security L4): a fallback-shaped `actuate`; the handover line ($_HOL) must be in OUT
+#    (present: the agent is the owner, the anchor) or absent (a demotion: the agent is not the owner, so V1 turns the fallback to team before it prints).
+#    A sed script makes it a MUTANT over a kit-layout COPY of the gate; it passes only when the assertion then FAILS.
+_a5act_ho() {
+  _ah_l="$1"; _ah_m="$2"
+  _ah_d="$(mkrepo)" || { fail "$_ah_l: fixture build"; return 0; }
+  _act_base "$_ah_d" "$3" NONE   # SWAS-1151: the head is rebuilt on the base, so read its sha and record its GO only after
+  _ah_x="$(cat "$_ah_d/.X")"
+  write_snote "$_ah_d" "$_ah_x" "the owner [self-asserted]" release-candidate AUTO ordinary "Author A [committer]"
+  _ah_g="$VERIFY"; _ah_mut=0
+  if [ "$_ah_m" != - ]; then
+    _ah_mut=1; _le_pvcopy "$_ah_d/pv" 1 1; _fxlay "$_ah_d" 1 1
+    if ! _le_mutate "$_ah_d/pv/scripts/promotion-verify.sh" "$_ah_m"; then fail "$_ah_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_ah_d" 2>/dev/null || true; return 0; fi
+    _ah_g="$_ah_d/pv/scripts/promotion-verify.sh"
+  fi
+  run_actuate "$_ah_g" "$_ah_d" feat "$_ah_x" "$(_act_stub "$_ah_d" "$_ah_x")"
+  case "$OUT" in *'merge relationship: '*) _ah_ran=1 ;; *) _ah_ran=0 ;; esac
+  if [ "$_ah_ran" = 1 ] && { { [ "$4" = present ] && _has "$OUT" "$_HOL"; } || { [ "$4" = absent ] && ! _has "$OUT" "$_HOL"; }; }; then _ah_r=0; else _ah_r=1; fi
+  _le_judge "$_ah_l" "$_ah_mut" "$_ah_r"
+  rm -rf "$_ah_d" 2>/dev/null || true
+}
+
+# _a5act_line <label> <dial text> <spelling words> — SWAS-1084 PR 3, Task 2/3: a solo-bar `actuate` on a fallback base whose AGENT_LOGIN is the forge's owner
+#    prints the exact fallback line, <spelling words> being "" or ", old spelling solo", and merges (rc 0, the stub ran).
+_a5act_line() {
+  _al_l="$1"
+  _al_d="$(mkrepo)" || { fail "$_al_l: fixture build"; return 0; }
+  _act_base "$_al_d" "$2" NONE   # SWAS-1151: the head is rebuilt on the base, so read its sha and record its GO only after
+  _al_x="$(cat "$_al_d/.X")"
+  write_snote "$_al_d" "$_al_x" "the owner [self-asserted]" release-candidate AUTO ordinary "Author A [committer]"
+  run_actuate "$VERIFY" "$_al_d" feat "$_al_x" "$(_act_stub "$_al_d" "$_al_x")"
+  _al_s="$(git --git-dir="$_al_d/.act-origin.git" rev-parse refs/heads/main | cut -c1-8)"
+  _al_line="$(printf 'actuate: merge relationship: one account (below the minimum)%s (origin/main %s) — the recorded GO is self-asserted' "$3" "$_al_s")"
+  if [ "$RC" = 0 ] && [ -f "$_al_d/.invoked" ] && [ "$(printf '%s\n' "$OUT" | grep -cxF -e "$_al_line")" = 1 ]; then _al_r=0; else _al_r=1; fi
+  _le_judge "$_al_l" 0 "$_al_r"
+  rm -rf "$_al_d" 2>/dev/null || true
+}
+
+# _l1280_verb_cell <label> <sed|-> — SWAS-1280: an `actuate` that reaches step 1c while origin's tip is NOT in the clone makes no helper fetch (only `land` fetches the tip in the relationship read).
+#    Origin's main is moved one commit past its tip with a commit made directly in the bare origin (as _a1151_leasestub's race does), after the GO note is published; a git wrapper first on PATH for the run logs
+#    every fetch argv that carries --no-write-fetch-head (the helper's). Passes when OUT carries the relationship line (1c was reached), the log is empty, and the new tip is still absent from the clone.
+#    A sed script makes it a MUTANT over a kit-layout COPY of the gate (the verb condition off, so 1c fetches too); it passes only when the assertion then FAILS. The actuate outcome after 1c is not judged.
+_l1280_verb_cell() {
+  _vb_l="$1"; _vb_m="$2"
+  _vb_d="$(mkrepo)" || { fail "$_vb_l: fixture build"; return 0; }
+  _act_base "$_vb_d" NONE NONE
+  _vb_x="$(cat "$_vb_d/.X")"
+  write_snote "$_vb_d" "$_vb_x" "the owner [self-asserted]" release-candidate AUTO ordinary "Author A [committer]"
+  _vb_g="$VERIFY"; _vb_mut=0
+  if [ "$_vb_m" != - ]; then
+    _vb_mut=1; _le_pvcopy "$_vb_d/pv" 1 1; _fxlay "$_vb_d" 1 1
+    if ! _le_mutate "$_vb_d/pv/scripts/promotion-verify.sh" "$_vb_m"; then fail "$_vb_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_vb_d" 2>/dev/null || true; return 0; fi
+    _vb_g="$_vb_d/pv/scripts/promotion-verify.sh"
+  fi
+  _act_origin "$_vb_d"   # publishes the GO note now, so the origin commit below is made after it (run_actuate's own call is idempotent)
+  _vb_o="$_vb_d/.act-origin.git"
+  _vb_t="$(git --git-dir="$_vb_o" rev-parse refs/heads/main)"
+  _vb_n="$(GIT_AUTHOR_NAME=r GIT_AUTHOR_EMAIL=r@x GIT_COMMITTER_NAME=r GIT_COMMITTER_EMAIL=r@x git --git-dir="$_vb_o" commit-tree "$(git --git-dir="$_vb_o" rev-parse "$_vb_t^{tree}")" -p "$_vb_t" -m newer)"
+  git --git-dir="$_vb_o" update-ref refs/heads/main "$_vb_n"
+  mkdir -p "$_vb_d/.w1280"
+  printf '%s\n' '#!/bin/sh' "real='$(command -v git)'" "log='$_vb_d/.fetch.log'" > "$_vb_d/.w1280/git"
+  cat >> "$_vb_d/.w1280/git" <<'EOF'
+case " $* " in
+  *" fetch "*"--no-write-fetch-head"*) printf '%s\n' "$*" >> "$log" ;;
+esac
+exec "$real" "$@"
+EOF
+  chmod +x "$_vb_d/.w1280/git"
+  _vb_p="$PATH"; PATH="$_vb_d/.w1280:$PATH"
+  run_actuate "$_vb_g" "$_vb_d" feat "$_vb_x" "$(_act_stub "$_vb_d" "$_vb_x")"
+  PATH="$_vb_p"
+  case "$OUT" in *'merge relationship: '*) _vb_ran=1 ;; *) _vb_ran=0 ;; esac
+  if [ "$_vb_ran" = 1 ] && [ ! -s "$_vb_d/.fetch.log" ] && ! git -C "$_vb_d" cat-file -e "${_vb_n}^{commit}" 2>/dev/null; then _vb_r=0; else _vb_r=1; fi
+  _le_judge "$_vb_l" "$_vb_mut" "$_vb_r"
+  rm -rf "$_vb_d" 2>/dev/null || true
+}
+
+# _a1151_adv <dir> — origin's main moves one commit past its tip (a new tree: one added file; the commit exists in <dir> too), so a head built on the old tip is BEHIND it.
+_a1151_adv() {
+  _aa_o="$1/.act-origin.git"
+  _aa_m="$(git --git-dir="$_aa_o" rev-parse refs/heads/main)"
+  _aa_b="$(printf 'newer\n' | git -C "$1" hash-object -w --stdin)"
+  _aa_t="$( { git -C "$1" ls-tree "$_aa_m^{tree}"; printf '100644 blob %s\tnewer.txt\n' "$_aa_b"; } | git -C "$1" mktree )"
+  _aa_c="$(GIT_AUTHOR_NAME=n GIT_AUTHOR_EMAIL=n@x GIT_COMMITTER_NAME=n GIT_COMMITTER_EMAIL=n@x git -C "$1" commit-tree "$_aa_t" -p "$_aa_m" -m newer)"
+  git -C "$1" push -q -f origin "$_aa_c:refs/heads/main"
+}
+# _a1151_leasestub <dir> <race 0|1> — the stub checkout-lease.sh beside the gate COPY in <dir>/pv (Q3: never an environment seam in the gate): `gate` answers 0; `acquire` touches <dir>/.acquired, prints a lease-token line and,
+#    with race=1, first moves origin's main one commit (a commit that is NOT in the clone) and touches <dir>/.raced; `release` appends its argv to <dir>/.released.
+_a1151_leasestub() {
+  printf '%s\n' '#!/bin/sh' "D='$1'" 'case "$1" in' '  gate) exit 0 ;;' '  acquire)' '    : > "$D/.acquired"' '    if [ -f "$D/.race" ]; then' \
+    '      o="$D/.act-origin.git"' '      m=$(git --git-dir="$o" rev-parse refs/heads/main)' '      t=$(git --git-dir="$o" rev-parse "$m^{tree}")' \
+    '      c=$(GIT_AUTHOR_NAME=r GIT_AUTHOR_EMAIL=r@x GIT_COMMITTER_NAME=r GIT_COMMITTER_EMAIL=r@x git --git-dir="$o" commit-tree "$t" -p "$m" -m race)' \
+    '      git --git-dir="$o" update-ref refs/heads/main "$c"' '      : > "$D/.raced"' '    fi' '    echo "lease-token: stub-lease" ;;' \
+    '  release) printf "%s\n" "$*" >> "$D/.released" ;;' 'esac' 'exit 0' > "$1/pv/scripts/checkout-lease.sh"
+  if [ "$2" = 1 ]; then : > "$1/.race"; fi
+}
+# _a1151_cell <label> <kind> <sed|-> — SWAS-1151 (design 4.6): one `actuate` through a kit-layout COPY of the gate with the stub lease beside it. kind: nolease | race | behindon | behindoff | nomain | parentless | unreadable | replace.
+#    The dial kinds (nolease, race, behindon) put LAND_BEHIND=disjoint on origin's main (_act_base: the head is rebuilt ON that base, so it is a true ancestor); race and behindon pass a lease token. A sed script makes it a MUTANT of the copy.
+_a1151_cell() {
+  _ax_l="$1"; _ax_k="$2"; _ax_m="$3"
+  _ax_d="$(mkrepo)" || { fail "$_ax_l: fixture build"; return 0; }
+  _ax_dial=NONE; _ax_tok=""; _ax_race=0
+  case "$_ax_k" in nolease|race|behindon) _ax_dial=LAND_BEHIND=disjoint ;; esac
+  case "$_ax_k" in race|behindon) _ax_tok=tok1151 ;; esac
+  if [ "$_ax_k" = race ]; then _ax_race=1; fi
+  case "$_ax_k" in
+    nolease|race|behindon) _act_base "$_ax_d" "$_ax_dial" NONE ;;
+    unreadable) SN_KIND=REMOTE; _act_base "$_ax_d" MERGE_RELATIONSHIP=solo NONE; SN_KIND="" ;;
+  esac
+  _ax_x="$(cat "$_ax_d/.X")"
+  if [ "$_ax_k" = unreadable ]; then write_snote "$_ax_d" "$_ax_x" "the owner [self-asserted]" release-candidate AUTO ordinary "Reviewer B [authenticated: github-review]"
+  else write_note "$_ax_d" "$_ax_x" "Reviewer B [authenticated: github-review]"; fi
+  case "$_ax_k" in
+    nomain) ACT_NOMAIN=1; _act_origin "$_ax_d"; ACT_NOMAIN=0 ;;
+    *) _act_origin "$_ax_d" ;;
+  esac
+  case "$_ax_k" in
+    behindon|behindoff) _a1151_adv "$_ax_d" ;;
+    parentless|replace)
+      _ax_p="$(_act_mktip "$_ax_d" NONE NONE)"; git -C "$_ax_d" push -q -f origin "$_ax_p:refs/heads/main"
+      if [ "$_ax_k" = replace ]; then git -C "$_ax_d" replace --graft "$_ax_x" "$_ax_p"; fi ;;
+  esac
+  _ax_g="$_ax_d/pv/scripts/promotion-verify.sh"; _ax_mut=0
+  _le_pvcopy "$_ax_d/pv" 1 1; _fxlay "$_ax_d" 1 1; _a1151_leasestub "$_ax_d" "$_ax_race"
+  if [ "$_ax_m" != - ]; then
+    _ax_mut=1
+    if ! _le_mutate "$_ax_g" "$_ax_m"; then fail "$_ax_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_ax_d" 2>/dev/null || true; return 0; fi
+  fi
+  _ax_mc="$(_act_stub "$_ax_d" "$_ax_x")"
+  if [ -n "$_ax_tok" ]; then set -- --lease-token "$_ax_tok"; else set --; fi
+  if OUT="$( cd "$_ax_d" && sh "$_ax_g" actuate --ref feat --approved-sha "$_ax_x" --merge-cmd "$_ax_mc" "$@" 2>&1 )"; then RC=0; else RC=$?; fi
+  _ax_r=1
+  _ax_t="ACTUATE REFUSED: origin's main tip"
+  _ax_w="actuate merges only an up-to-date head (it writes no land record)"
+  case "$_ax_k" in
+    nolease)
+      if [ "$RC" = 5 ] && [ ! -f "$_ax_d/.invoked" ] && [ ! -f "$_ax_d/.acquired" ] && _has "$OUT" "actuate: REFUSED — LAND_BEHIND=disjoint is set on origin's main" \
+         && _has "$OUT" "holds no checkout lease token" && _has "$OUT" "nothing was merged"; then _ax_r=0; fi ;;
+    race|behindon|behindoff|parentless|replace)
+      if [ "$RC" = 1 ] && [ ! -f "$_ax_d/.invoked" ] && _has "$OUT" "$_ax_t " && _has "$OUT" "is not an ancestor of the approved head" && _has "$OUT" "$_ax_w" && _has "$OUT" "Nothing was merged."; then _ax_r=0; fi
+      if [ "$_ax_r" = 0 ] && { [ "$_ax_k" = race ] || [ "$_ax_k" = behindon ]; } && { [ ! -f "$_ax_d/.acquired" ] || [ ! -f "$_ax_d/.released" ]; }; then _ax_r=1; fi
+      if [ "$_ax_r" = 0 ] && [ "$_ax_k" = race ] && [ ! -f "$_ax_d/.raced" ]; then _ax_r=1; fi ;;
+    nomain)
+      if [ "$RC" = 1 ] && [ ! -f "$_ax_d/.invoked" ] && _has "$OUT" "ACTUATE REFUSED: origin's main tip could not be read" && _has "$OUT" "$_ax_w" \
+         && _has "$OUT" "Fetch origin's main" && _has "$OUT" "Nothing was merged."; then _ax_r=0; fi ;;
+    unreadable)
+      if [ "$RC" = 1 ] && [ ! -f "$_ax_d/.invoked" ] && _has "$OUT" "git fetch origin" && _has "$OUT" "$_ax_t " && _has "$OUT" "is not an ancestor of the approved head" && _has "$OUT" "$_ax_w" \
+         && _has "$OUT" "fetch origin's main first" && _has "$OUT" "Nothing was merged."; then _ax_r=0; fi ;;
+  esac
+  _le_judge "$_ax_l" "$_ax_mut" "$_ax_r"
+  rm -rf "$_ax_d" 2>/dev/null || true
+}
+
+# ── SWAS-1291 P3a (S8b): the gh writes are judged against the gh TARGET (`gh repo view --json nameWithOwner,url`) and bound to it. A gate COPY in a kit layout runs beside a gh PATH shim:
+#    `repo view` answers the file `rv` (post-jq text: <owner/repo><TAB><url>, or nothing when the target cannot be read), `pr merge` and the re-run POST are recorded in `merge` / `post`,
+#    and every other call goes to the default forge (actuate) or to _mkgh's shim (land). The library beside the copy is the adopted stub; `ghdef` appends a kit_mode_gh that answers
+#    `contributor definite` (only that answer is replaced, as the stub library does). A cell with a sed script is a MUTANT of the copy and passes only when its assertion then FAILS.
+pvg_shim() {  # <dir> <repo-view answer|-> [<_mkgh shim dir>]
+  mkdir -p "$1"; rm -f "$1/rv" "$1/merge" "$1/post"
+  if [ "$2" != - ]; then printf '%s\n' "$2" > "$1/rv"; fi
+  { printf '%s\n' '#!/bin/sh' "d='$1'" "g='${3:-}'" 'case "$*" in' \
+      '  "repo view"*) [ -f "$d/rv" ] || exit 1; cat "$d/rv"; exit 0 ;;' \
+      '  "pr merge"*) printf "%s\n" "$*" >> "$d/merge"; exit 0 ;;' \
+      '  *rerun-failed-jobs*) printf "%s\n" "$*" >> "$d/post"; exit 0 ;;' 'esac' \
+      'if [ -n "$g" ]; then exec "$g/gh" "$@"; fi' \
+      'case "$*" in *draft*|*/actions/*|"api user"*|"api repos/{owner}/{repo} "*) exec "$EVD/gh" "$@" ;; esac' 'exit 1'; } > "$1/gh"
+  chmod +x "$1/gh"
+}
+pvg_lib() {  # <gate copy dir> <adopted|ghdef|nolib>: nolib removes the library beside the copy
+  if [ "$2" = nolib ]; then rm -f "$1/scripts/kit-mode-lib.sh"; return 0; fi
+  [ "$2" = ghdef ] || return 0
+  printf '\nkit_mode_gh() { printf "contributor definite\\n"; return 1; }\n' >> "$1/scripts/kit-mode-lib.sh"
+}
+pvg_exec() {  # <gate> <shim dir> <dir> <verb args...> -> RC, OUT; PVG_FORGE, when set, is a KIT_BOUND_REPO the caller's environment already carries
+  _px_g="$1"; _px_s="$2"; _px_d="$3"; shift 3
+  if OUT="$( cd "$_px_d" && if [ -n "${PVG_FORGE:-}" ]; then KIT_BOUND_REPO="$PVG_FORGE"; export KIT_BOUND_REPO; fi; PATH="$_px_s:$PATH"; PROMOTION_NOTES_REF=promotions; export PATH PROMOTION_NOTES_REF; sh "$_px_g" "$@" 2>&1 )"; then RC=0; else RC=$?; fi
+}
+pvg_ok_bound()    { [ "$RC" = 0 ] && [ "$(grep -c . "$_pa_sh/merge" 2>/dev/null)" = 1 ] && grep -qxF -e "pr merge feat --squash --match-head-commit $X -R ghes.example/acme/kit" "$_pa_sh/merge"; }
+pvg_ok_gtarget()  { [ "$RC" = 12 ] && [ ! -f "$_pa_sh/merge" ] && [ ! -f "$D/.invoked" ] && _has "$OUT" "actuate: contributor mode (the repository's default branch does not carry the kit, or: could not be read: gh-target) — actuate refused: performs the merge (gh pr merge --squash). Instead: the team merges."; }
+pvg_ok_refused()  { [ "$RC" = 12 ] && [ ! -f "$_pa_sh/merge" ] && [ ! -f "$D/.invoked" ] && _has "$OUT" "actuate: contributor mode (the repository's default branch does not carry the kit) — actuate refused: performs the merge (gh pr merge --squash). Instead: the team merges."; }
+pvg_ok_nolib()    { [ "$RC" = 2 ] && [ ! -f "$_pa_sh/merge" ] && [ ! -f "$D/.invoked" ] && _has "$OUT" "actuate: scripts/kit-mode-lib.sh is missing beside this script; nothing was changed."; }
+pvg_ok_env()      { [ "$RC" = 0 ] && [ -f "$D/.invoked" ] && [ ! -f "$_pa_sh/merge" ] && [ "$(cat "$D/.bound" 2>/dev/null)" = ghes.example/acme/kit ]; }
+pvg_ok_envclear() { [ "$RC" = 0 ] && [ -f "$D/.invoked" ] && [ "$(cat "$D/.bound" 2>/dev/null)" = unset ]; }
+# pvg_act <label> <default|custom> <adopted|ghdef> <repo-view answer|-> <assertion fn> [<sed script> = a mutant] : one actuate through a gate COPY (a custom merge command records $KIT_BOUND_REPO in $D/.bound)
+pvg_act() {
+  _pa_l="$1"; _pa_mode="$2"; _pa_lib="$3"; _pa_rv="$4"; _pa_fn="$5"; _pa_sed="${6:-}"
+  D="$(mkrepo)" || { fail "$_pa_l: fixture build"; return 0; }
+  X="$(cat "$D/.X")"; write_note "$D" "$X" "Reviewer B [authenticated: github-review]"
+  _le_pvcopy "$D/pv" 1 1; _fxlay "$D" 1 1; pvg_lib "$D/pv" "$_pa_lib"
+  _pa_mut=0
+  if [ -n "$_pa_sed" ]; then
+    _pa_mut=1
+    if ! _le_mutate "$D/pv/scripts/promotion-verify.sh" "$_pa_sed"; then fail "$_pa_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$D" 2>/dev/null || true; return 0; fi
+  fi
+  _pa_sh="$D/.pvgsh"; pvg_shim "$_pa_sh" "$_pa_rv"; _act_origin "$D"
+  if [ "$_pa_mode" = custom ]; then
+    printf '#!/bin/sh\n: > "%s/.invoked"\nprintf "%%s\\n" "${KIT_BOUND_REPO-unset}" > "%s/.bound"\n' "$D" "$D" > "$D/.bstub.sh"
+    pvg_exec "$D/pv/scripts/promotion-verify.sh" "$_pa_sh" "$D" actuate --ref feat --approved-sha "$X" --merge-cmd "sh $D/.bstub.sh --match-head-commit $X"
+  else
+    pvg_exec "$D/pv/scripts/promotion-verify.sh" "$_pa_sh" "$D" actuate --ref feat --approved-sha "$X"
+  fi
+  if "$_pa_fn"; then _pa_r=0; else _pa_r=1; fi
+  _le_judge "$_pa_l" "$_pa_mut" "$_pa_r"
+  rm -rf "$D" 2>/dev/null || true
+}
+pvg_ok_lrefused() { [ "$RC" = 12 ] && [ ! -f "$_pl_sh/merge" ] && [ -z "$(_land_note)" ] && [ -z "$(_land_onote)" ] && _has "$OUT" "land: contributor mode (the repository's default branch does not carry the kit) — land refused: merges the pull request (gh pr merge --squash). Instead: the team merges."; }
+pvg_ok_lbound()   { [ "$RC" = 0 ] && [ "$(grep -c . "$_pl_sh/merge" 2>/dev/null)" = 1 ] && grep -qxF -e "pr merge 260 --squash --match-head-commit $LDX -R ghes.example/acme/kit" "$_pl_sh/merge"; }
+# pvg_land <label> <adopted|ghdef> <repo-view answer|-> <assertion fn> [<sed script> = a mutant] : one land with the DEFAULT merge command through a gate COPY
+pvg_land() {
+  _pl_l="$1"; _pl_lib="$2"; _pl_rv="$3"; _pl_fn="$4"; _pl_sed="${5:-}"
+  _mkland_fx || { fail "$_pl_l: fixture build"; return 0; }
+  _fxlay "$LDR/c" 1 1; _le_pvcopy "$LDR/pv" 1 1; pvg_lib "$LDR/pv" "$_pl_lib"
+  _pl_mut=0
+  if [ -n "$_pl_sed" ]; then
+    _pl_mut=1
+    if ! _le_mutate "$LDR/pv/scripts/promotion-verify.sh" "$_pl_sed"; then fail "$_pl_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$LDR" 2>/dev/null || true; return 0; fi
+  fi
+  _lg="$(_mkgh "$(_L_json "$_L_REV")" '"SeaBrad72"')"
+  _pl_sh="$LDR/.pvgsh"; pvg_shim "$_pl_sh" "$_pl_rv" "$_lg"
+  pvg_exec "$LDR/pv/scripts/promotion-verify.sh" "$_pl_sh" "$LDR/c" land --ref 260 --approved-sha "$LDX" --approved-by reviewer-login --gate release-candidate \
+    --rung rc --class control-plane --scope "PR #260" --token "GO: land #260" --go-by SeaBrad72
+  if "$_pl_fn"; then _pl_r=0; else _pl_r=1; fi
+  _le_judge "$_pl_l" "$_pl_mut" "$_pl_r"
+  rm -rf "$LDR" "$_lg" 2>/dev/null || true
+}
+# pvg_rerun <label> <bound|unbound> [<sed script> = a mutant] : pv_gh_rerun, read out of the gate COPY and run against the shim, must ask for exactly the argv (the literal path and --hostname when bound, today's placeholder path when not)
+pvg_rerun() {
+  _pr_l="$1"; _pr_b="$2"; _pr_sed="${3:-}"
+  _pr_d="$(mktemp -d)"; _le_pvcopy "$_pr_d/pv" 1 1; _pr_mut=0
+  if [ -n "$_pr_sed" ]; then
+    _pr_mut=1
+    if ! _le_mutate "$_pr_d/pv/scripts/promotion-verify.sh" "$_pr_sed"; then fail "$_pr_l: the mutant script changed nothing (it no longer matches the gate)"; rm -rf "$_pr_d" 2>/dev/null || true; return 0; fi
+  fi
+  _pr_fn="$(sed -n '/^pv_gh_rerun()/,/^}/p' "$_pr_d/pv/scripts/promotion-verify.sh")"
+  if [ -z "$_pr_fn" ]; then fail "$_pr_l: pv_gh_rerun is not in the gate"; rm -rf "$_pr_d" 2>/dev/null || true; return 0; fi
+  pvg_shim "$_pr_d/sh" -
+  if [ "$_pr_b" = bound ]; then _pr_want='api --hostname ghes.example -X POST repos/acme/kit/actions/runs/4242/rerun-failed-jobs'
+  else _pr_want='api -X POST repos/{owner}/{repo}/actions/runs/4242/rerun-failed-jobs'; fi
+  # shellcheck disable=SC2034  # read by the eval'd pv_gh_rerun
+  ( eval "$_pr_fn"; PV_GH_BOUND=""; PV_GH_HOST=""; PV_GH_SLUG=""
+    if [ "$_pr_b" = bound ]; then PV_GH_BOUND=ghes.example/acme/kit; PV_GH_HOST=ghes.example; PV_GH_SLUG=acme/kit; fi
+    PATH="$_pr_d/sh:$PATH"; pv_gh_rerun 4242 ) >/dev/null 2>&1 || :
+  RC=0; OUT="the re-run asked [$(cat "$_pr_d/sh/post" 2>/dev/null)], wanted [$_pr_want]"
+  if [ "$(cat "$_pr_d/sh/post" 2>/dev/null)" = "$_pr_want" ]; then _pr_r=0; else _pr_r=1; fi
+  _le_judge "$_pr_l" "$_pr_mut" "$_pr_r"
+  rm -rf "$_pr_d" 2>/dev/null || true
+}
+
 # ── GO-IDENTITY-AND-LAND-SOD land fixtures. `land` records THROUGH origin and refuses --no-push, so these
 #    legs need a real bare origin (a throwaway under mktemp; PROMOTION_NOTES_REF names the fixture ledger,
 #    so nothing here can touch the real one). The approved commit X is authored by `Author A`, which is
@@ -3018,6 +3519,8 @@ _mkland_jira_fx() {
     mkdir -p .kit scripts conformance
     printf 'Backlog backend: jira\n' > CLAUDE.md
     printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nflavour=cloud\nauth=basic\nproject=AB\nstate.ready=Selected for Development\nstate.in-progress=In Progress\nstate.done=Done\n' > .kit/tracker.conf
+    # SWAS-1409: LDKEEP=1 opts the fixture repo in (land.keep_open=on); unset, the conf is exactly as before
+    if [ "${LDKEEP:-0}" = 1 ]; then printf 'land.keep_open=on\n' >> .kit/tracker.conf; fi
     cp "$_jsrc/../conformance/backlog-lib.sh" conformance/backlog-lib.sh
     cp "$_jsrc/board.sh" "$_jsrc/tracker-conf.sh" scripts/
     cp "$_jsrc/../conformance/ci-classify-changes.sh" conformance/   # SWAS-537: the gate's evidence leg resolves the classifier beside scripts/
@@ -3028,6 +3531,7 @@ _mkland_jira_fx() {
 case "$1" in
   get-issue) printf 'key\t%s\n' "$5"; printf 'status-name\t%s\n' "$(cat "$STUB_STATE_FILE")"; exit 0 ;;
   transition) [ "${STUB_TRANSITION_FAIL:-0}" = 1 ] && exit 1; printf '%s' "$6" > "$STUB_STATE_FILE"; exit 0 ;;
+  open-items) : > "$STUB_STATE_FILE.oi"; [ "${STUB_OI_FAIL:-0}" = 1 ] && exit 2; printf 'unticked\t%s\nkeep-open\t%s\n' "${STUB_UNTICKED:-0}" "${STUB_KEEPOPEN:-no}"; exit 0 ;;
   *) exit 2 ;;
 esac
 JIRA_STUB
@@ -3062,7 +3566,7 @@ _land_onote() { git --git-dir="$LDR/origin.git" notes --ref=promotions show "$LD
 _RV_DIAL='GO_ACT=review
 GO_GIVERS=owner-rev'
 _RV_SHA0='0123456789012345678901234567890123456789'
-_RV_COMMENTS=""; _RV_COMMENTSERR=0
+_RV_COMMENTS=""; _RV_COMMENTSERR=0; _RV_ALSO=""; _RV_NOT=""
 _RV_C5571=""; _RV_CERR5571=0; _RV_BERR5571=0   # SWAS-747: the per-id files of review 5571 (its line comments, a failed comments read, a failed body read)
 _RV_POST=""; _RV_PRE=""; _RVV=""; _RVKIT=0; _RVGATE=""; _RVRUNG=""; _RVCLS=""
 # _rv_pre_treedial — the PR's own head commit declares `review` in its tree (a PR must not choose its own bar); LDX moves to that head.
@@ -3094,6 +3598,8 @@ _rv_none() { [ ! -f "$LDMARK" ] && [ -z "$(_land_note)" ] && [ -z "$(_land_onote
 # _rv_cell <label> <sed-script|-> <expect-rc> <needle> <dial|NONE> <CLAUDE.md line|NONE> <reviews-json> <pr-author-json> <approved-by> [land args…]
 #    expect-rc 0: land merged, the note is on origin, OUT carries the needle, and (when set) the function named in $_RV_POST also holds.
 #    any other rc: that rc, OUT carries the needle, and NOTHING was written or merged. A sed-script (not `-`) makes it a mutant cell.
+#    SWAS-1253: in BOTH branches OUT must also carry $_RV_ALSO (a second phrase) and must NOT carry $_RV_NOT, when each is set.
+_rv_extra_ok() { { [ -z "$_RV_ALSO" ] || _has "$OUT" "$_RV_ALSO"; } && { [ -z "$_RV_NOT" ] || ! _has "$OUT" "$_RV_NOT"; }; }
 _rv_cell() {
   _cl="$1"; _cm="$2"; _ce="$3"; _cn="$4"; _cdial="$5"; _cgov="$6"; _crev="$7"; _cau="$8"; _cby="$9"; shift 9
   _RVV="$VERIFY"; _RVKIT=0; _cmut=0; _cd=""
@@ -3112,8 +3618,8 @@ _rv_cell() {
   if [ "$_RV_BERR5571" = 1 ]; then : > "$_lg/bodyerr-5571"; fi
   _rv_run "$_lg" "$_cby" "$@"
   if [ "$_ce" = 0 ]; then
-    if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ -n "$(_land_onote)" ] && _has "$OUT" "$_cn" && { [ -z "$_RV_POST" ] || "$_RV_POST"; }; then _cr=0; else _cr=1; fi
-  elif [ "$RC" = "$_ce" ] && _rv_none && _has "$OUT" "$_cn"; then _cr=0; else _cr=1; fi
+    if [ "$RC" = 0 ] && [ -f "$LDMARK" ] && [ -n "$(_land_onote)" ] && _has "$OUT" "$_cn" && _rv_extra_ok && { [ -z "$_RV_POST" ] || "$_RV_POST"; }; then _cr=0; else _cr=1; fi
+  elif [ "$RC" = "$_ce" ] && _rv_none && _has "$OUT" "$_cn" && _rv_extra_ok; then _cr=0; else _cr=1; fi
   _le_judge "$_cl" "$_cmut" "$_cr"
   _RVV=""; _RVKIT=0
   rm -rf "$LDR" "$_lg" "$_cd" 2>/dev/null || true
@@ -3212,7 +3718,9 @@ case "${1:-}" in
   --selftest)
     [ -f "$VERIFY" ] || { echo "FAIL: missing actuate producer $VERIFY"; exit 1; }
     [ -f "$GUARD" ]  || { echo "FAIL: missing guard core $GUARD"; exit 1; }
-    selftest; exit $? ;;
+    _sr=0; selftest || _sr=$?
+    rm -rf "${PVA_ROOT:-/nonexistent-pva}" 2>/dev/null || true   # SWAS-1291 (S8a): the stub-lib scripts copy the selftest drives
+    exit "$_sr" ;;
   "")
     wiring; exit $? ;;
   *)

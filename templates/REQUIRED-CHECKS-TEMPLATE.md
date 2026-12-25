@@ -27,12 +27,13 @@ characters (`*`, `?`, `[`), a leading `-`, and control characters are rejected t
 FAILing by naming the offending line.
 
 **Inception fills this block for you (GitHub CI):** `scripts/incept.sh` replaces the placeholder with
-the five contexts it just installed — `ci` (every profile's CI job key), `control-plane-ratification`
-(`ratification.yml`), and `backlog-presence`, `ceremony-binding` + `loop-state`
-(`adopter-gates.yml`) — so the gates the kit installs are the gates your protection requires. Bind
+the six contexts it just installed — `ci` (every profile's CI job key), `control-plane-ratification`
+(`ratification.yml`), `backlog-presence`, `ceremony-binding` + `loop-state`
+(`adopter-gates.yml`), and `identity-owner` (`adopter-identity-owner.yml`) — so the gates the kit installs are the gates your protection requires.
+`identity-owner` reads `na` under a declared one-account fallback and blocks nothing until `sh scripts/branch-protection-apply.sh --apply`. A customised REQUIRED-CHECKS.md adds it by hand, in this order: take `.github/workflows/adopter-identity-owner.yml` (from the `kit-update` patch, or copy `profiles/adopter-identity-owner.yml` to that path); list `identity-owner` here in a PR and merge it; then run `--apply`. Bind
 them once after the first CI run with `sh scripts/branch-protection-apply.sh --replace` on an unprotected `main` (first time), `--apply` once it is protected; until then
 `inception-done` names the unbound ones. Adding this file by hand in a brownfield GitHub repo?
-Declare the same five if you installed those workflows. A solo-declared repository (`MERGE_RELATIONSHIP=solo`) adds a sixth, `solo-go-bound` (`solo-go.yml`, installed too), by hand in a PR: with it declared and installed, `--replace` can write the solo-agent profile (`docs/adoption/vc-hosts.md`). On GitLab this file stays a placeholder — its
+Declare the same six if you installed those workflows. A repository that declares the one-account fallback (`MERGE_RELATIONSHIP=one-account` with `AGENT_LOGIN`; `solo` is the old spelling, read as `one-account` for one release) adds one more, `solo-go-bound` (`solo-go.yml`, installed too), by hand in a PR: with it declared and installed, `--replace` can write the solo-agent profile (`docs/adoption/vc-hosts.md`). On GitLab this file stays a placeholder — its
 names are GitHub check contexts; the protected-branch equivalent is adopter-owned
 (`docs/operations/ci-platforms.md`).
 
@@ -43,7 +44,7 @@ exits 0, and GitHub treats that as satisfying a required check, so you would be 
 context that enforces nothing. Flip the mode first, then bind; unbind first, then flip back.
 
 **`tracker-board-gates` — tracker backends only.** On a backend incept stamps a `.kit/tracker.conf` for (today `jira`), `incept` adds
-`tracker-board-gates` (the base-defined trusted job in `adopter-tracker-gates.yml`) as a sixth line:
+`tracker-board-gates` (the base-defined trusted job in `adopter-tracker-gates.yml`) as one more line, before `identity-owner`:
 it is the context that actually governs the board there, and the PR-tree `backlog-presence` job steps
 aside only while the base branch's LIVE protection requires it. **Never declare it on an `md` repo** —
 the job skips there, so it would be a required context that is always green (`branch-protection.sh

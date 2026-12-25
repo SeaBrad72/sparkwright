@@ -1,0 +1,32 @@
+# .kit/trust-files, version 1 (SWAS-1488 D4, errata 2).
+# The files whose bytes must come from accepted history. scripts/kit-trust.sh reads this list from the
+# ACCEPTED commit (never the work tree) and builds, per group, the set of tuples of one commit each.
+# Errata 2: the two script groups are whole directories, so the set is complete by construction. No closure
+# scanner and no per-file list is left to drift.
+# Errata 3 (H2): scripts/sparkwright and scripts/kit-guard have no .sh suffix, so the globs miss them; they are literal entries.
+# Grammar: one path or glob per line under a [group] header; `#` starts a comment; no spaces.
+# A glob may use * and ? in the last path component only. Groups: hook, prepush, credential.
+
+# The hook entry (D4, C1). The launcher always runs the newest accepted copy of these.
+[hook]
+.claude/hooks/guard.sh
+.claude/hooks/guard-core.sh
+.claude/hooks/guard-post.sh
+.claude/mcp-policy.json
+scripts/kit-trust.sh
+
+# The pre-push admission (C2): hooks/pre-push, the core, and every kit script.
+[prepush]
+hooks/pre-push
+.claude/hooks/guard-core.sh
+scripts/*.sh
+conformance/*.sh
+scripts/sparkwright
+scripts/kit-guard
+
+# The credential path (C3): every kit script.
+[credential]
+scripts/*.sh
+conformance/*.sh
+scripts/sparkwright
+scripts/kit-guard

@@ -1,0 +1,49 @@
+# mcp-allow: the MCP tools a contributor session may call (SWAS-1295, P3b)
+#
+# Copy this file to ~/.sparkwright/mcp-allow and edit it. Only a person writes that file.
+# The guard denies the file to Write, Edit and shell writes in every mode.
+#
+# Comments: a line that starts with "#" in column 0, and a blank line, are skipped.
+# A "#" anywhere else is not a comment. Keep a comment on its own line.
+#
+# One line per tool:   <tool> <param>[,<param>]
+#   <tool>   the MCP tool name, as the harness names it (mcp__<server>__<action>).
+#            It must equal the tool name exactly, with no wildcard.
+#   <param>  a key name in the tool's input that holds a local file or directory path. The key
+#            is matched at ANY depth of the input (a key inside an object or inside an array,
+#            such as files[].path, is declared as "path"). Every string under each match is tested.
+#   Put exactly ONE space between the tool and the parameters. Separate parameters
+#   with commas and no spaces, and no empty name (a,,b is wrong). A line that does not fit
+#   (a double space, a tab, a trailing space, an empty name) is malformed: the guard DENIES
+#   that tool, and says the person fixes the file.
+#   A tool that takes no local path is listed alone: <tool>
+#
+# What the guard does with a declared parameter, whatever its value (a relative name such
+# as report.txt, a path that does not exist yet, a directory):
+#   its literal path and its resolved path must both lie inside the clone's outbox,
+#   ~/.sparkwright/repos/<host>/<owner>/<repo>/outbox/<pin key>/, which must already exist.
+#   Anything else is denied. A value with a ".." component is denied. A relative value is denied.
+#   In an unpinned clone there is no outbox, so a declared parameter is denied.
+# A parameter you do NOT declare is not outbox-tested. It is only checked against the
+# credential-location list. A late symlink through an undeclared path parameter is your
+# declaration error, by your act. Declare every top-level path parameter the tool has.
+#
+# The upload and publish parameters to declare. The design names the idea ("the common upload
+# and publish parameters") but gives no fixed list. These are the usual key names. Check each
+# tool's input schema and declare the ones it really has. Add your own:
+#   path  file_path  filepath  file  files  local_path  source_path  upload_path
+#   src  source  directory  dir  folder  artifact_path  attachment  attachments
+#
+# Examples (replace with your own tools; none of these is a default):
+#   mcp__<server>__upload_file path
+#   mcp__<server>__publish_site directory,path
+#   mcp__<server>__upload_files files
+#   mcp__<server>__list_items
+#
+# A server you allow starts by its own command, outside the sandbox. A server started by
+# "npx" or by a relative command runs work-tree code outside the sandbox, with the network
+# and your credentials. The allow-list governs tool calls, not server start-up. Allow a server
+# only when you trust the command that starts it.
+#
+# Give the tool files only through the outbox. The agent writes them there with the Write
+# and Edit tools. Shell writes cannot reach the outbox.

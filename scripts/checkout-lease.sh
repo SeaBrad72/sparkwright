@@ -45,6 +45,9 @@
 #   --lease land: acquire 0 held · 2 usage / origin unreachable / no stable read / `--run` in an opted-in checkout · 3 HELD ·
 #   4 STALE (nothing changed) · 5 the checkout token is missing or wrong, or `--expect-base` is not origin's main. release: 0 · 1 wrong token, no
 #   lease or the delete refused (the lease stays) · 2 usage / unreachable. status: 0 held · 1 free · 2 UNKNOWN (never read as free). break: as above.
+#   12 (SWAS-1291, P3a): contributor mode, from `acquire`, `release` and `break` with `--lease land` only (the remote's default branch does not carry the kit,
+#   or could not be read; or a re-check before a push failed, with nothing pushed or the state the message names); `status --lease land` returns 12 only
+#   when step 0 (the environment) refuses. No other verb and no other lease returns 12.
 #
 # HONEST CEILING — read before quoting the word "lock".
 #   * One holder AMONG COOPERATING CLIENTS. A same-user process is one `update-ref` away from overwriting
@@ -74,7 +77,7 @@
 # POSIX sh; dash-clean. Every git write to a lease ref carries the inline `KIT_LEASE_FRONT_DOOR=1` prefix.
 # What it changes: `acquire` writes refs/local-lease/checkout (create-only); `release`, `sync` (on a
 #   diverged main) and `break` delete it, `sync` writes refs/local-lease/checkout-synced and runs
-#   `git fetch origin main` plus `git merge --ff-only FETCH_HEAD`, `break` appends refs/local-lease-log/checkout
+#   `git fetch origin main` plus `git merge --ff-only` to the sha `ls-remote` read, `break` appends refs/local-lease-log/checkout
 #   first; `status`, `held` and `gate` are read-only. The checkout lease pushes nothing. `--lease land`: `acquire` PUSHES an orphan commit to
 #   refs/leases/land on origin, `release` and `break` DELETE it there (a leased delete), `break` and a refused release PUSH an entry to
 #   refs/leases-log/land first, `acquire` writes one file `kit-lease-machine` (the random machine id) and `kit-lease-host` (a sha256 of a
@@ -94,6 +97,101 @@ export LC_ALL
 _cl_ghtls=$(dirname -- "$0")/gh-tls.sh
 # shellcheck source=scripts/gh-tls.sh
 if [ -f "$_cl_ghtls" ]; then . "$_cl_ghtls"; fi
+
+# SWAS-1291 (P3a, S9): CONTRIBUTOR MODE. The land lease writes refs on the REMOTE (`refs/leases/land`, `refs/leases-log/land`), so its three writers
+# (`acquire`, `release`, `break` with `--lease land`) judge the clone before their first write: a remote whose default branch does not carry the kit (or
+# could not be read) is refused with status 12 and one sentence. An adopted clone behaves as before, except that every land-lease push and every read that
+# decides one runs on the URL the probe tested (a throwaway dir prepped with the probe's own config, kit_mode_git, never the fetch URL), and a re-check
+# runs right before each push. The checkout lease (`--lease checkout`, `sync`, `held`, `gate`, `status`, `doctor-line`) is local and unchanged;
+# `status --lease land` is a read: it runs step 0 (its scratch dir) and judges nothing. This script writes nothing under `<clone>/.kit-run/`
+# (its only files are in the common git dir), so the `.kit-run/` exemption has no site here. A missing library refuses the land writers (rc 2), never passes.
+CL_KMLIB=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)/kit-mode-lib.sh
+CL_KMOK=0
+if [ -f "$CL_KMLIB" ]; then
+  KM_LIB=$CL_KMLIB; export KM_LIB
+  # shellcheck source=scripts/kit-mode-lib.sh
+  . "$CL_KMLIB"
+  kit_mode_kit_root "$0" || true
+  CL_KMOK=1
+fi
+CL_KM_S0=0; CL_KM_ANS=""; CL_KM_TOP=""; CL_KM_URL=""; CL_KM_VERB=""; CL_KM_REFUSED=0
+CL_KM_WRITES="it writes refs/leases/land and refs/leases-log/land on origin"
+# cl_km_say <verb> <what was seen> <what is refused> <what to do instead> — the one refusal sentence (design 3), on stderr
+cl_km_say() { printf 'lease %s: %s — lease %s refused: %s. Instead: %s.\n' "$1" "$2" "$1" "$3" "$4" >&2; }
+# cl_km_step0 <verb> -> rc 0 (CL_ISOROOT made with the explicit template, TMPDIR checked first by step 0; once per call) or 12. No library: nothing to do here.
+cl_km_step0() {
+  [ "$CL_KMOK" = 1 ] || return 0
+  [ "$CL_KM_S0" = 0 ] || return 0
+  if kit_mode_step0 >&2; then :; else   # MUT-CL-STEP0
+    cl_km_say "$1" "contributor mode (the environment could not be read: a git variable, a shell function or a TMPDIR inside a repository is set)" "every write" "unset it and run lease $1 again"
+    return 12
+  fi
+  CL_KM_S0=1
+  CL_ISOROOT=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX" 2>/dev/null || echo '')
+  return 0
+}
+# cl_km_refuse <step> — the sentence of a re-check or a gate that failed
+cl_km_refuse() { cl_km_say "$CL_KM_VERB" "contributor mode (origin's default branch does not carry the kit, or: could not be read: $1)" "$CL_KM_WRITES" "none needed"; }
+# cl_km_record <toplevel> <answer> — in the PARENT shell after an `adopted` answer (kit_mode ran in a subshell): loads the probe's inputs (no network), keeps the tested push URL
+cl_km_record() {
+  CL_KM_TOP=$1; CL_KM_ANS=$2; CL_KM_URL=""
+  if kit_mode_load "$CL_KM_TOP" origin >/dev/null 2>&1 && [ -n "${KM_PUSH_URLS-}" ]; then CL_KM_URL=${KM_PUSH_URLS%"$_nl"}; fi
+}
+# cl_km_enter <verb> -> rc 0 (judged adopted, or nothing to judge) or 12 (refused: one sentence). Before the verb's first write.
+cl_km_enter() {
+  CL_KM_VERB=$1
+  if [ "$CL_KMOK" != 1 ]; then echo "lease: scripts/kit-mode-lib.sh is missing beside this script; nothing was changed." >&2; return 2; fi
+  cl_km_step0 "$1" || return $?
+  _kt=$(git rev-parse --show-toplevel 2>/dev/null) || _kt=$(git rev-parse --absolute-git-dir 2>/dev/null) || return 2
+  if _ka=$(kit_mode "$_kt" origin); then :; fi
+  case "$_ka" in
+    own|local) return 0 ;;   # no remote is named here: the verb's own `no origin` refusal comes before any push
+    adopted) cl_km_record "$_kt" "$_ka"; return 0 ;;
+    "contributor definite") cl_km_say "$1" "contributor mode (origin's default branch does not carry the kit)" "$CL_KM_WRITES" "none needed" ;;
+    *) cl_km_say "$1" "contributor mode (origin's default branch does not carry the kit, or: could not be read: ${_ka#contributor unverified })" "$CL_KM_WRITES" "none needed" ;;
+  esac
+  return 12   # MUT-CL-GATE
+}
+# cl_km_recheck — before EVERY push: steps 0-2 again, locally, and the push URL still the tested one; rc 0, or 12 with the sentence
+cl_km_recheck() {
+  [ -n "$CL_KM_ANS" ] || return 0
+  if kit_mode_recheck "$CL_KM_TOP" origin "$CL_KM_URL" "$CL_KM_ANS"; then return 0; fi   # MUT-CL-RECHECK
+  if _kp=$(_km_pre); then :; else _kp=""; fi
+  case "$_kp" in "contributor unverified "*) cl_km_refuse "${_kp#contributor unverified }" ;; *) cl_km_refuse url ;; esac
+  return 12
+}
+# cl_f2_gate <throwaway dir> — before a form-2 push: the prepped dir's origin must give the tested URL back (no rewrite), then the re-check. rc 0, or 12 (CL_KM_REFUSED=1).
+cl_f2_gate() {
+  [ -n "$CL_KM_ANS" ] || return 0
+  if [ -z "$CL_KM_URL" ] || [ "$1" = . ] || ! kit_mode_norewrite "$1" "$CL_KM_URL"; then CL_KM_REFUSED=1; cl_km_refuse url; return 12; fi
+  if cl_km_recheck; then return 0; fi
+  CL_KM_REFUSED=1
+  return 12
+}
+# cl_f2_push <dir> <git args...> — the form-2 push: through the prepped dir's origin (the tested URL) under the probe's own environment when the clone was judged
+# adopted (the gate runs at the call site, with its message on the terminal); else `git -C <dir>` as it always was.
+cl_f2_push() {
+  _cfd=$1; shift
+  if [ -z "$CL_KM_ANS" ]; then KIT_LEASE_FRONT_DOOR=1 git -C "$_cfd" "$@"; return $?; fi
+  ( KIT_LEASE_FRONT_DOOR=1; export KIT_LEASE_FRONT_DOOR; kit_mode_git "$_cfd" "$@" )
+}
+# cl_fetch_in <dir> <src:dst> — the bounded read fetch of a lease ref into a throwaway dir: on the tested URL (the prepped dir's origin) when judged adopted
+cl_fetch_in() {
+  if [ -n "$CL_KM_URL" ]; then kit_mode_git "$1" fetch -q --no-tags --depth=1 origin "$2" >/dev/null 2>&1; return $?; fi
+  git -C "$1" fetch -q --no-tags --depth=1 "$_lurl" "$2" >/dev/null 2>&1
+}
+# cl_lsr <ls-remote args...> — a read of the remote's refs that DECIDES a write: through kit_mode_git on the tested URL when judged adopted; a failure is never rc 2 (that is "no such ref")
+cl_lsr() {
+  if [ -z "$CL_KM_URL" ]; then git ls-remote "$@"; return $?; fi   # MUT-CL-LSURL
+  _lsd=$(cl_iso) || return 128
+  _lsq=0
+  kit_mode_git "$_lsd" ls-remote "$@" >"$_lsd/out" 2>"$_lsd/err" || _lsq=$?
+  cat "$_lsd/out"
+  { rm -rf "$_lsd" >/dev/null 2>&1; } || :
+  return "$_lsq"
+}
+# cl_lurl_set -> _lurl: the origin URL as configured, or (a clone judged adopted) the remote NAME of the prepped scratch dir, whose url is the tested push URL
+cl_lurl_set() { _lurl=$(cl_url) || return 1; if [ -n "$CL_KM_URL" ]; then _lurl=origin; fi; }   # MUT-CL-F2URL
 
 CL_REF="refs/local-lease/checkout"
 CL_SYNCED="refs/local-lease/checkout-synced"
@@ -290,7 +388,7 @@ cl_tree_checks() { # rc 0 ok · 5 refused (sentence printed)
 }
 cl_origin() { # -> sets CL_OSHA, rc 2 when origin's main cannot be read
   CL_OSHA=""
-  _o=$(git ls-remote --exit-code origin refs/heads/main 2>/dev/null) || return 2   # MUT-UNREACH
+  _o=$(cl_lsr --exit-code origin refs/heads/main 2>/dev/null) || return 2   # MUT-UNREACH
   _o=${_o%%[[:space:]]*}
   case "$_o" in ''|*[!0-9a-f]*) return 2 ;; esac
   CL_OSHA=$_o
@@ -508,8 +606,9 @@ cl_sync() {
   if [ "$CL_MAL" = 1 ]; then cl_err "sync: the lease's LEASE is unreadable or malformed; a human clears $CL_REF."; return 1; fi
   if ! cl_match "$_tok"; then cl_classify; cl_err "sync: REFUSED — that is not the holder's token. $(cl_held_line)."; return 1; fi
   cl_tree_checks || return $?
-  if ! git fetch -q origin main 2>/dev/null; then cl_err "sync: origin is unreachable; nothing was changed."; return 2; fi
-  if ! git merge -q --ff-only FETCH_HEAD >/dev/null 2>&1; then
+  if ! cl_origin || ! git fetch -q origin main 2>/dev/null; then cl_err "sync: origin is unreachable; nothing was changed."; return 2; fi
+  if ! git cat-file -e "$CL_OSHA^{commit}" 2>/dev/null; then cl_err "sync: origin's main ($(printf '%.12s' "$CL_OSHA")) did not arrive in the fetch; nothing was changed. Retry."; return 2; fi   # MUT-1219-OBJ
+  if ! git merge -q --ff-only "$CL_OSHA" >/dev/null 2>&1; then   # MUT-1219-SYNC
     cl_drop "$CL_SHA" || true
     cl_err "sync: REFUSED — local main has diverged from origin's main (a fast-forward is impossible). The lease was released. A human repairs main (push or reset it), then acquires again."
     return 5
@@ -628,13 +727,19 @@ cl_break() {
 # ── THE LAND LEASE (slice B): one holder of `land` on origin ─────────────────────────────────────
 # Taken by a plain push of an orphan commit (no `+`: the forge's non-fast-forward refusal is the lock), returned by a leased delete.
 # Nothing is parsed from origin except by fixed field names, and nothing from origin reaches a terminal except through cl_clean.
-cl_land_init() { [ -n "$CL_ISOROOT" ] || CL_ISOROOT=$(mktemp -d 2>/dev/null || echo ''); }
-cl_iso() { # -> a fresh throwaway git dir (the push and every read run in one, never in the caller's clone)
+cl_land_init() { [ -n "$CL_ISOROOT" ] || CL_ISOROOT=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX" 2>/dev/null || echo ''); }
+cl_iso() { # -> a fresh throwaway git dir (the push and every read run in one, never in the caller's clone); rc 12: the probe's config could not be copied into it
   [ -n "$CL_ISOROOT" ] || return 1
   _id=$(mktemp -d "$CL_ISOROOT/gd.XXXXXX") || return 1
   git init -q "$_id" >/dev/null 2>&1 || return 1
-  # the caller's `url.<base>.insteadOf` rules are copied into the throwaway dir, so the remote URL can be passed as the user wrote it
-  git config --get-regexp '^url\..*\.insteadof$' 2>/dev/null | while read -r _ik _iv; do git -C "$_id" config --add "$_ik" "$_iv"; done || true
+  if [ -n "$CL_KM_URL" ]; then
+    # judged adopted (SWAS-1291 S9): the probe's own flattened config, whose origin is the tested push URL; the caller's `url.*` rules are NOT copied (the probe's config has none)
+    if ! kit_mode_prep "$_id" >/dev/null 2>&1; then { rm -rf "$_id" >/dev/null 2>&1; } || :; return 12; fi
+    git -C "$_id" config commit.gpgsign false >/dev/null 2>&1 || true
+  else
+    # the caller's `url.<base>.insteadOf` rules are copied into the throwaway dir, so the remote URL can be passed as the user wrote it
+    git config --get-regexp '^url\..*\.insteadof$' 2>/dev/null | while read -r _ik _iv; do git -C "$_id" config --add "$_ik" "$_iv"; done || true
+  fi
   printf '%s\n' "$_id"
 }
 # the remote URL as configured (never expanded): the guard masks a URL origin, and this is the shape real use has (https or ssh)
@@ -718,10 +823,10 @@ cl_mymachine() {
 cl_lread() {
   CL_MAL=0; CL_SHA=""; CL_GD=""; _lt=0
   cl_land_init
-  _lurl=$(cl_url) || return 2
+  cl_lurl_set || return 2
   while [ "$_lt" -lt 2 ]; do
     _lt=$((_lt + 1))
-    _lo=0; _lout=$(git ls-remote --exit-code origin "$CL_LREF" 2>/dev/null) || _lo=$?
+    _lo=0; _lout=$(cl_lsr --exit-code origin "$CL_LREF" 2>/dev/null) || _lo=$?
     if [ "$_lo" = 2 ]; then return 1; fi   # MUT-LUNREACH
     [ "$_lo" = 0 ] || return 2
     # only the line that ends in a tab and exactly this ref is the lease (a pattern also matches `<prefix>/refs/leases/land`)
@@ -729,7 +834,7 @@ cl_lread() {
     [ -n "$_lsha" ] || return 1
     cl_token_ok "$_lsha" || return 2
     CL_GD=$(cl_iso) || return 2   # MUT-LTMP
-    git -C "$CL_GD" fetch -q --no-tags --depth=1 "$_lurl" "$CL_LREF:refs/scratch" >/dev/null 2>&1 || continue
+    cl_fetch_in "$CL_GD" "$CL_LREF:refs/scratch" || continue
     _lgot=$(git -C "$CL_GD" rev-parse --verify -q refs/scratch 2>/dev/null || true)
     if [ "$_lgot" = "$_lsha" ]; then   # MUT-LSHAEQ
       CL_SHA=$_lsha
@@ -797,11 +902,12 @@ cl_lacq_laptop() {
   return 0
 }
 cl_lacquire() { # uses the parsed _holder _purpose _pidarg _note _run _xbase _ctok
-  cl_land_init
   if [ -n "$_note" ]; then cl_err "acquire: --note is not written to origin; the land lease is readable by everyone who reads origin."; return 2; fi
+  cl_km_enter "acquire --lease land" || return $?   # MUT-CL-JACQ
+  cl_land_init
   if [ -n "$_run" ]; then cl_lacq_ci || return $?; else cl_lacq_laptop || return $?; fi
   CL_GD=$(cl_iso) || { cl_err "acquire: could not make a scratch area."; return 2; }
-  _lurl=$(cl_url) || { cl_err "acquire: this repository has no origin."; return 2; }
+  cl_lurl_set || { cl_err "acquire: this repository has no origin."; return 2; }
   _lblob=$( { printf 'lease: land\nholder: %s\npurpose: %s\n' "$_holder" "$_purpose"
               [ -z "$_lrun" ] || printf 'run: %s\n' "$_lrun"
               printf 'machine: %s\npid: %s\npid-start: %s\nacquired-at: %s\nttl-s: %s\n' \
@@ -811,7 +917,8 @@ cl_lacquire() { # uses the parsed _holder _purpose _pidarg _note _run _xbase _ct
   _lcommit=$(printf 'land lease: %s (%s)\n' "$_holder" "$_purpose" | cl_ct "$_ltree") || { cl_err "acquire: could not write the lease commit."; return 2; }
   # NO `+`: a second writer's push is refused by the forge as a non-fast-forward, and that refusal is the lock
   _lperr=""
-  if _lperr=$(KIT_LEASE_FRONT_DOOR=1 git -C "$CL_GD" push -q "$_lurl" "$_lcommit:$CL_LREF" 2>&1); then   # MUT-LPUSH
+  if [ -n "$CL_KM_ANS" ]; then cl_f2_gate "$CL_GD" || return 12; fi   # MUT-CL-GACQ
+  if _lperr=$(cl_f2_push "$CL_GD" push -q "$_lurl" "$_lcommit:$CL_LREF" 2>&1); then   # MUT-LPUSH
     printf 'lease-token: %s\n' "$_lcommit"
     printf 'lease: land lease acquired by "%s" for %s (ttl %s min) on origin.\n' "$_holder" "$_purpose" "$(( $(cl_ttl "$_purpose") / 60 ))"
     return 0
@@ -833,9 +940,13 @@ cl_lacquire() { # uses the parsed _holder _purpose _pidarg _note _run _xbase _ct
   esac
 }
 # cl_ldelete <sha> -> the leased delete: it removes the lease only while origin's ref still holds that sha
-cl_ldelete() { KIT_LEASE_FRONT_DOOR=1 git -C "${CL_GD:-.}" push -q --force-with-lease="$CL_LREF:$1" "$_lurl" ":$CL_LREF" >/dev/null 2>&1; }   # MUT-LDEL
+cl_ldelete() {
+  if [ -n "$CL_KM_ANS" ]; then cl_f2_gate "${CL_GD:-.}" || return 12; fi   # MUT-CL-GDEL
+  cl_f2_push "${CL_GD:-.}" push -q --force-with-lease="$CL_LREF:$1" "$_lurl" ":$CL_LREF" >/dev/null 2>&1   # MUT-LDEL
+}
 cl_lrelease() { # uses the parsed _tok
   cl_token_ok "$_tok" || { cl_err "release: --lease-token <sha> is required."; return 2; }
+  cl_km_enter "release --lease land" || return $?   # MUT-CL-JREL
   _lrc=0; cl_lread || _lrc=$?
   case "$_lrc" in 0) ;; 1) cl_err "release: no land lease is held; nothing to release."; return 1 ;; *) cl_lread_msg "$_lrc" release; return 2 ;; esac
   if [ "$CL_MAL" = 1 ]; then cl_err "release: the lease's LEASE is unreadable or malformed; a human clears $CL_LREF on origin."; return 1; fi
@@ -844,6 +955,7 @@ cl_lrelease() { # uses the parsed _tok
     printf 'lease: land lease released (%s, was held by "%s").\n' "$CL_PURPOSE" "$CL_HOLDER"
     return 0
   fi
+  if [ "$CL_KM_REFUSED" = 1 ]; then cl_err "release: nothing was pushed; the land lease on origin is UNCHANGED."; return 12; fi
   # The delete failed. Re-read: a lease that is still the very one we hold was REFUSED (it was MEASURED under `kit-guard install-shims`, whose
   # force-push rule refused a leased delete; SWAS-842 admits this one grammar-exact form, so the refusal is cured and this leg now covers any
   # other refusal); a lease that changed MOVED between the read and the delete.
@@ -867,11 +979,11 @@ cl_lrelease() { # uses the parsed _tok
 cl_llog() {
   case "$2" in ''|*[!a-z-]*) return 1 ;; esac
   _lgd=$(cl_iso) || return 1
-  _lt=""; _lo=0; _lout=$(git ls-remote --exit-code origin "$CL_LLOG" 2>/dev/null) || _lo=$?
+  _lt=""; _lo=0; _lout=$(cl_lsr --exit-code origin "$CL_LLOG" 2>/dev/null) || _lo=$?
   case "$_lo" in
     0) _lt=$(printf '%s\n' "$_lout" | awk -F '\t' -v r="$CL_LLOG" '$2 == r { print $1; exit }')
        [ -n "$_lt" ] || return 1
-       git -C "$_lgd" fetch -q --no-tags --depth=1 "$_lurl" "$CL_LLOG:refs/scratch" >/dev/null 2>&1 || return 1
+       cl_fetch_in "$_lgd" "$CL_LLOG:refs/scratch" || return 1
        [ "$(git -C "$_lgd" rev-parse --verify -q refs/scratch 2>/dev/null || true)" = "$_lt" ] || return 1 ;;
     2) ;;
     *) return 1 ;;
@@ -883,7 +995,8 @@ cl_llog() {
   _lgt=$(printf '100644 blob %s\tLOG\n' "$_lgb" | cl_g mktree) || { CL_GD=$_lsv; return 1; }
   _lgc=$(printf 'break (%s)\n' "$1" | cl_ct "$_lgt" "$_lt") || { CL_GD=$_lsv; return 1; }
   CL_GD=$_lsv
-  KIT_LEASE_FRONT_DOOR=1 git -C "$_lgd" push -q "$_lurl" "$_lgc:$CL_LLOG" >/dev/null 2>&1
+  if [ -n "$CL_KM_ANS" ]; then cl_f2_gate "$_lgd" || return 12; fi   # MUT-CL-GLOG
+  cl_f2_push "$_lgd" push -q "$_lurl" "$_lgc:$CL_LLOG" >/dev/null 2>&1
 }
 
 # ── THE CI HOLDER'S PROOF (B3): the forge says whether its run is over ───────────────────────────
@@ -951,6 +1064,7 @@ cl_ciproof() {
 
 # ── status and break, land lease ─────────────────────────────────────────────────────────────────
 cl_lstatus() {
+  cl_km_step0 "status --lease land" || return $?   # a read: step 0 (its scratch dir), nothing judged
   _lrc=0; cl_lread || _lrc=$?
   case "$_lrc" in
     0) ;;
@@ -981,6 +1095,7 @@ cl_lbreaklog() {
   return 0
 }
 cl_lbreak() { # uses the parsed _reason (20+ characters, checked by the caller)
+  cl_km_enter "break --lease land" || return $?   # MUT-CL-JBRK
   _lrc=0; cl_lread || _lrc=$?
   case "$_lrc" in 0) ;; 1) cl_err "break: no land lease is held."; return 1 ;; *) cl_lread_msg "$_lrc" break; return 2 ;; esac
   if [ "$CL_MAL" = 1 ]; then cl_err "break: the lease's LEASE is unreadable or malformed; a human clears $CL_LREF on origin."; return 1; fi
@@ -1002,6 +1117,7 @@ cl_lbreak() { # uses the parsed _reason (20+ characters, checked by the caller)
   cl_lbreaklog "$_plabel" "$_reason"
   # THE LOG IS PUSHED BEFORE THE DELETE: an untraceable break is what the record exists to prevent
   if ! cl_llog "$_plabel" "$_lcode" "$CL_SHA"; then   # MUT-LLOGFIRST
+    if [ "$CL_KM_REFUSED" = 1 ]; then cl_err "break: nothing was pushed; the land lease and its log on origin are UNCHANGED."; return 12; fi
     cl_err "break: REFUSED — the break could not be logged to $CL_LLOG, so the lease is left alone."
     return 2
   fi
@@ -1009,6 +1125,7 @@ cl_lbreak() { # uses the parsed _reason (20+ characters, checked by the caller)
     printf 'lease: BROKEN — was %s; proof %s; logged to %s.\n' "$(cl_held_line)" "$_plabel" "$CL_LLOG"
     return 0
   fi
+  if [ "$CL_KM_REFUSED" = 1 ]; then cl_err "break: the break WAS logged to $CL_LLOG, but nothing more was pushed; the land lease $CL_LREF on origin is UNCHANGED."; return 12; fi
   cl_llog "$_plabel-FAILED" delete-refused "(not deleted)" || cl_err "break: ALSO the compensating record could not be written; $CL_LLOG claims a break that did not happen. Correct it by hand."
   cl_err "break: FAILED — the lease could not be deleted (it moved, or the delete was refused); a $_plabel-FAILED entry was appended to $CL_LLOG. The lease is unchanged."
   return 1
@@ -1050,13 +1167,39 @@ cl_reset() {
 cl_land() {
   ( cd "$cl_base/B" && git fetch -q origin main && git reset -q --hard FETCH_HEAD && echo "n$$$(cl_now)" >> f.txt && git commit -q -am "land" && git push -q origin main ) >/dev/null 2>&1
 }
-cl_mutant() { # <cell> <marker> <sed-body> -> sets cl_mscript; rc 1 with a FAIL when the copy equals the original
+cl_mutant() { cl_mutant_from "$CL_SELF" "$@"; }   # <cell> <marker> <sed-body> -> sets cl_mscript; rc 1 with a FAIL when the copy equals the original
+# cl_mutant_from <script> <cell> <marker> <sed-body> — the same over any copy of the verb (SWAS-1291 S9: the library beside it, adopted or contributor, goes beside the mutant too)
+cl_mutant_from() {
+  _msrc=$1; shift
   _md="$cl_base/mut-$1"; mkdir -p "$_md"
-  sed "/# MUT-$2\$/$3" "$CL_SELF" > "$_md/checkout-lease.sh"
-  if cmp -s "$CL_SELF" "$_md/checkout-lease.sh"; then cl_fail "$1 mutant $2: did not apply (no line ends with # MUT-$2, or the sed matched nothing)"; return 1; fi
+  sed "/# MUT-$2\$/$3" "$_msrc" > "$_md/checkout-lease.sh"
+  if cmp -s "$_msrc" "$_md/checkout-lease.sh"; then cl_fail "$1 mutant $2: did not apply (no line ends with # MUT-$2, or the sed matched nothing)"; return 1; fi
+  if [ -f "$(dirname -- "$_msrc")/kit-mode-lib.sh" ]; then cp "$(dirname -- "$_msrc")/kit-mode-lib.sh" "$_md/kit-mode-lib.sh"; fi
   cl_mscript="$_md/checkout-lease.sh"
   return 0
 }
+# cl_mkcopy <name> <adopted|contributor-definite|real> [recheckfail] — SWAS-1291 (S9): a copy of this verb beside a library that answers adopted or contributor-definite
+# (kit_mode_stub_lib; step 0 and the probe's prep stay real) with the library's own FIXTURE-ONLY path-URL relaxation (the sed its K cells use at the line tagged
+# MUT-PATHURL-FIXTURE: the selftest remotes are PATHS, which the real library answers `contributor unverified url`), or the real library. `recheckfail` makes
+# kit_mode_recheck fail (the library's own MUT-RECHECK line), so every pre-push re-check refuses. Sets cl_cscript. The selftest's fixtures run from the adopted copy.
+cl_mkcopy() {
+  _cd="$cl_base/copy-$1"; mkdir -p "$_cd"
+  cp "${CL_REAL_SELF:-$CL_SELF}" "$_cd/checkout-lease.sh"
+  if [ -f "$cl_dir/gh-tls.sh" ]; then cp "$cl_dir/gh-tls.sh" "$_cd/gh-tls.sh"; fi
+  case "$2" in
+    real) cp "$cl_klib" "$_cd/kit-mode-lib.sh" ;;
+    *) kit_mode_stub_lib "$cl_klib" "$_cd/kit-mode-lib.stub" "$2"
+       sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$_cd/kit-mode-lib.stub" > "$_cd/kit-mode-lib.sh"
+       rm -f "$_cd/kit-mode-lib.stub" ;;
+  esac
+  if [ "${3:-}" = recheckfail ]; then
+    sed '/# MUT-RECHECK$/s/.*/  return 1/' "$_cd/kit-mode-lib.sh" > "$_cd/kit-mode-lib.rf" && mv "$_cd/kit-mode-lib.rf" "$_cd/kit-mode-lib.sh"
+  fi
+  cl_cscript="$_cd/checkout-lease.sh"
+}
+cl_osnap() { git -C "$cl_o" for-each-ref --format='%(refname) %(objectname)'; }
+cl_csnap() { git -C "$1" for-each-ref --format='%(refname) %(objectname)'; }
+cl_tokof() { printf '%s\n' "$cl_out" | sed -n 's/^lease-token: //p' | head -1; }
 # cl_killed <label> <ran-to-verdict 0|1> <differs-from-expected 0|1> — the mutant arm: it must have RUN to its own verdict AND differ
 cl_killed() {
   if [ "$2" != 1 ]; then cl_fail "$1 (the mutant did not run to its own verdict, so a crash is not a kill); out=[$cl_out]"; return 0; fi
@@ -1158,6 +1301,14 @@ cl_selftest() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null; export GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_DIR GIT_WORK_TREE KIT_GUARD_SELFEDIT KIT_LEASE_FORCE_BREAK KIT_LEASE_FRONT_DOOR 2>/dev/null || true
   cl_dir=$(dirname -- "$CL_SELF")
+  # SWAS-1291 (P3a, S9): the land-lease verbs judge their clone, and the fixtures' remotes are PATHS (the real library answers `contributor unverified url`), so the
+  # cells below run THIS script from an ADOPTED COPY (CL_SELF) beside a stub library with the fixture-only path relaxation (cl_mkcopy). cl_dir stays the real
+  # scripts directory, where kit-guard, the guard core and promotion-verify.sh are looked up; CL_REAL_SELF is the real script (the copies' source).
+  cl_klib="$cl_dir/kit-mode-lib.sh"
+  CL_REAL_SELF=$CL_SELF
+  if [ ! -f "$cl_klib" ]; then cl_fail "the selftest needs scripts/kit-mode-lib.sh beside this script"; return 1; fi
+  cl_mkcopy adopted adopted
+  CL_SELF=$cl_cscript
   # SWAS-903: a non-empty SSL_CERT_FILE makes the gh-tls probe return at once, so the CL14 cells see only their own gh calls in gh.log (the probe's own behaviour is
   # scripts/gh-tls.sh --selftest; CL14p below proves, with a stub library, that the probe runs right before the gh call).
   SSL_CERT_FILE=/fixture/ssl-cert.pem; export SSL_CERT_FILE
@@ -1273,7 +1424,7 @@ cl_selftest() {
     if cl_mutant CL4L CLEAN 's|LC_ALL=C tr -cd .\[:print:\].|cat|'; then
       if [ "$(git -C "$A" symbolic-ref --short HEAD 2>/dev/null)" = "$_bname" ]; then
         cl_acqm "$A" "Lane A" claim
-        cl_killed "CL4 L5 mutant (cl_clean passes every byte) is killed: the bidi byte reaches the refusal" "$([ "$cl_rc" = 5 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"$_bidi"*) echo 1 ;; *) echo 0 ;; esac)"
+        cl_killed "CL4 L5 mutant (cl_clean passes every byte) is killed: the bidi byte reaches the refusal" "$([ "$cl_rc" = 5 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"$_bidi"*) echo 1 ;; (*) echo 0 ;; esac)"
       else cl_fail "CL4 L5 mutant: the fixture could not return to the bidi-named branch (the fixture is broken, so the mutant did not run)"; fi
     fi
   else
@@ -1331,7 +1482,7 @@ cl_selftest() {
   cl_expect_rc 0 "CL4b sync fast-forwards main"
   cl_x "$cl_dir/promotion-verify.sh" "" "$A" record --lease-token "$cl_tokb"
   cl_expect_rc 2 "CL4b after sync record runs (its own usage refusal, not the lease's)"
-  cl_hasnt "CL4b after sync the lease does not refuse" "checkout lease"
+  cl_hasnt "CL4b after sync the lease does not refuse" "record: REFUSED"
   cl_run "$A" release --lease-token "$cl_tokb"
   cl_expect_rc 0 "CL4b release after sync -> rc 0"
   cl_reset "$A"
@@ -1343,6 +1494,97 @@ cl_selftest() {
   cl_run "$A" sync --lease-token "$cl_tok"
   cl_expect_rc 5 "CL4b a diverged main makes sync refuse rc 5"; cl_has "CL4b it names a human repair" "diverged"
   cl_check "CL4b sync released the lease" "$([ -z "$(cl_ref "$A")" ] && echo 1 || echo 0)"
+  cl_reset "$A"
+
+  # ---- CL1219: sync fast-forwards to the sha ls-remote named, never to the shared FETCH_HEAD (SWAS-1219) ------------------
+  # decoyshim: a concurrent fetch. After a real `fetch ... main` it overwrites FETCH_HEAD with the decoy sha kept in decoy1219. nofetchshim: a fetch that exits 0 and brings nothing.
+  mkdir -p "$cl_base/decoyshim" "$cl_base/nofetchshim"
+  printf '#!/bin/sh\nfor _a in "$@"; do _l=$_a; done\nif [ "$1" = fetch ] && [ "$_l" = main ]; then\n  "%s" "$@"; _rc=$?\n  IFS= read -r _d < "%s/decoy1219"\n  printf "%%s\\t\\t%%s\\n" "$_d" decoy > "$("%s" rev-parse --git-path FETCH_HEAD)"\n  exit $_rc\nfi\nexec "%s" "$@"\n' "$cl_realgit" "$cl_base" "$cl_realgit" "$cl_realgit" > "$cl_base/decoyshim/git"
+  printf '#!/bin/sh\nif [ "$1" = fetch ]; then exit 0; fi\nexec "%s" "$@"\n' "$cl_realgit" > "$cl_base/nofetchshim/git"
+  chmod +x "$cl_base/decoyshim/git" "$cl_base/nofetchshim/git"
+  # a: the decoy descends from local main (a side branch's commit): the old code moved main onto it
+  cl_land
+  cl_dec=$(cd "$A" && git commit-tree "$(git rev-parse 'HEAD^{tree}')" -p "$(git rev-parse refs/heads/main)" -m decoy); printf '%s\n' "$cl_dec" > "$cl_base/decoy1219"
+  cl_acq "$A" "Lane A" sync
+  cl_x "$CL_SELF" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+  cl_expect_rc 0 "CL1219a sync with a descendant decoy in FETCH_HEAD -> rc 0"
+  cl_check "CL1219a the shim fired: FETCH_HEAD names the decoy" "$([ "$(git -C "$A" rev-parse --verify -q FETCH_HEAD)" = "$(cat "$cl_base/decoy1219")" ] && echo 1 || echo 0)"
+  cl_oh=$(git -C "$cl_o" rev-parse refs/heads/main)
+  cl_check "CL1219a local main is origin's main, not the decoy" "$([ "$(git -C "$A" rev-parse refs/heads/main)" = "$cl_oh" ] && [ "$cl_oh" != "$cl_dec" ] && echo 1 || echo 0)"
+  cl_reset "$A"
+  if cl_mutant CL1219a 1219-SYNC 's|"\$CL_OSHA"|FETCH_HEAD|'; then
+    cl_land
+    cl_dec=$(cd "$A" && git commit-tree "$(git rev-parse 'HEAD^{tree}')" -p "$(git rev-parse refs/heads/main)" -m decoy); printf '%s\n' "$cl_dec" > "$cl_base/decoy1219"
+    cl_acq "$A" "Lane A" sync
+    cl_x "$cl_mscript" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+    cl_killed "CL1219a mutant (sync merges FETCH_HEAD) is killed: local main moves onto the decoy" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ "$(git -C "$A" rev-parse refs/heads/main)" = "$cl_dec" ] && echo 1 || echo 0)"
+    cl_reset "$A"
+  fi
+  # b: the decoy is not a descendant of local main (a parentless commit): the old code refused "diverged" and released the lease
+  cl_land
+  cl_dec=$(cd "$A" && echo decoy | git commit-tree "$(git rev-parse 'HEAD^{tree}')"); printf '%s\n' "$cl_dec" > "$cl_base/decoy1219"
+  cl_acq "$A" "Lane A" sync
+  cl_x "$CL_SELF" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+  cl_expect_rc 0 "CL1219b sync with an unrelated decoy in FETCH_HEAD -> rc 0"
+  cl_check "CL1219b the shim fired: FETCH_HEAD names the decoy" "$([ "$(git -C "$A" rev-parse --verify -q FETCH_HEAD)" = "$(cat "$cl_base/decoy1219")" ] && echo 1 || echo 0)"
+  cl_check "CL1219b the lease is still held and main is origin's main" "$([ -n "$(cl_ref "$A")" ] && [ "$(git -C "$A" rev-parse refs/heads/main)" = "$(git -C "$cl_o" rev-parse refs/heads/main)" ] && echo 1 || echo 0)"
+  cl_reset "$A"
+  if cl_mutant CL1219b 1219-SYNC 's|"\$CL_OSHA"|FETCH_HEAD|'; then
+    cl_land
+    cl_dec=$(cd "$A" && echo decoy | git commit-tree "$(git rev-parse 'HEAD^{tree}')"); printf '%s\n' "$cl_dec" > "$cl_base/decoy1219"
+    cl_acq "$A" "Lane A" sync
+    cl_x "$cl_mscript" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+    cl_killed "CL1219b mutant (sync merges FETCH_HEAD) is killed: the unrelated decoy reads as diverged, rc 5" "$([ "$cl_rc" = 0 ] || [ "$cl_rc" = 5 ] && echo 1 || echo 0)" "$([ "$cl_rc" = 5 ] && echo 1 || echo 0)"
+    cl_reset "$A"
+  fi
+  # c: the decoy is local main's own commit: the old code marked a stale main as synced
+  cl_land
+  git -C "$A" rev-parse refs/heads/main > "$cl_base/decoy1219"
+  cl_acq "$A" "Lane A" sync; cl_tokc=$cl_tok
+  cl_x "$CL_SELF" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tokc"
+  cl_expect_rc 0 "CL1219c sync with local main's own sha in FETCH_HEAD -> rc 0"
+  cl_check "CL1219c the shim fired: FETCH_HEAD names the decoy" "$([ "$(git -C "$A" rev-parse --verify -q FETCH_HEAD)" = "$(cat "$cl_base/decoy1219")" ] && echo 1 || echo 0)"
+  cl_check "CL1219c local main is origin's main" "$([ "$(git -C "$A" rev-parse refs/heads/main)" = "$(git -C "$cl_o" rev-parse refs/heads/main)" ] && echo 1 || echo 0)"
+  cl_run "$A" held --lease-token "$cl_tokc"
+  cl_expect_rc 0 "CL1219c held passes after the sync"
+  cl_reset "$A"
+  if cl_mutant CL1219c 1219-SYNC 's|"\$CL_OSHA"|FETCH_HEAD|'; then
+    cl_land
+    git -C "$A" rev-parse refs/heads/main > "$cl_base/decoy1219"
+    cl_acq "$A" "Lane A" sync
+    cl_x "$cl_mscript" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+    cl_killed "CL1219c mutant (sync merges FETCH_HEAD) is killed: local main stays behind origin" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ "$(git -C "$A" rev-parse refs/heads/main)" != "$(git -C "$cl_o" rev-parse refs/heads/main)" ] && echo 1 || echo 0)"
+    cl_reset "$A"
+  fi
+  # d: a real divergence is still refused with the decoy in place (the decoy descends from the diverged local main)
+  ( cd "$A" && echo local >> f.txt && git commit -q -am local )
+  cl_land
+  cl_dec=$(cd "$A" && git commit-tree "$(git rev-parse 'HEAD^{tree}')" -p "$(git rev-parse refs/heads/main)" -m decoy); printf '%s\n' "$cl_dec" > "$cl_base/decoy1219"
+  cl_acq "$A" "Lane A" sync
+  cl_x "$CL_SELF" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+  cl_expect_rc 5 "CL1219d a diverged main still makes sync refuse rc 5 with a decoy in FETCH_HEAD"; cl_has "CL1219d it names the divergence" "diverged"
+  cl_check "CL1219d sync released the lease" "$([ -z "$(cl_ref "$A")" ] && echo 1 || echo 0)"
+  cl_reset "$A"
+  if cl_mutant CL1219d 1219-SYNC 's|"\$CL_OSHA"|FETCH_HEAD|'; then
+    ( cd "$A" && echo local >> f.txt && git commit -q -am local )
+    cl_land
+    cl_dec=$(cd "$A" && git commit-tree "$(git rev-parse 'HEAD^{tree}')" -p "$(git rev-parse refs/heads/main)" -m decoy); printf '%s\n' "$cl_dec" > "$cl_base/decoy1219"
+    cl_acq "$A" "Lane A" sync
+    cl_x "$cl_mscript" "$cl_base/decoyshim" "$A" sync --lease-token "$cl_tok"
+    cl_killed "CL1219d mutant (sync merges FETCH_HEAD) is killed: the diverged main fast-forwards onto the decoy, rc 0" "$([ "$cl_rc" = 0 ] || [ "$cl_rc" = 5 ] && echo 1 || echo 0)" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)"
+    cl_reset "$A"
+  fi
+  # e: the fetch brings nothing, so origin's main is not an object here: rc 2, nothing changed, the lease kept
+  cl_land
+  cl_acq "$A" "Lane A" sync; cl_toke=$cl_tok
+  cl_m0=$(git -C "$A" rev-parse refs/heads/main)
+  cl_x "$CL_SELF" "$cl_base/nofetchshim" "$A" sync --lease-token "$cl_toke"
+  cl_expect_rc 2 "CL1219e sync when origin's main did not arrive -> rc 2"; cl_has "CL1219e it says the commit did not arrive" "did not arrive"
+  cl_check "CL1219e the lease is still held and local main is unchanged" "$([ "$(cl_ref "$A")" = "$cl_toke" ] && [ "$(git -C "$A" rev-parse refs/heads/main)" = "$cl_m0" ] && echo 1 || echo 0)"
+  if cl_mutant CL1219e 1219-OBJ 's|if ! git cat-file -e|if false \&\& git cat-file -e|'; then
+    cl_x "$cl_mscript" "$cl_base/nofetchshim" "$A" sync --lease-token "$cl_toke"
+    cl_killed "CL1219e mutant (the object check dropped) is killed: a missing object reads as diverged and the lease is released" "$([ "$cl_rc" = 2 ] || [ "$cl_rc" = 5 ] && echo 1 || echo 0)" "$([ "$cl_rc" = 5 ] && [ -z "$(cl_ref "$A")" ] && echo 1 || echo 0)"
+  fi
   cl_reset "$A"
 
   # ---- CL5: the tree changes between the check and the write -----------------------------------------
@@ -1408,7 +1650,7 @@ cl_selftest() {
   cl_has "CL8 L4 a future-dated lease reads STALE, not live forever" "STALE"
   if cl_mutant CL8f FUTURE 's|-gt \$((_now + 300))|-gt 99999999999|'; then
     cl_runm "$A" status
-    cl_killed "CL8 L4 mutant (the future-date branch dropped) is killed: the future lease reads LIVE" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"reading: LIVE"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL8 L4 mutant (the future-date branch dropped) is killed: the future lease reads LIVE" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"reading: LIVE"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_reset "$A"
   # L4: acquire dates the lease NOW whatever GIT_COMMITTER_DATE says
@@ -1448,7 +1690,7 @@ cl_selftest() {
     cl_has "CL9 L3 under another TZ a live holder still reads STALE (age only), not proven" "STALE (age only"
     if cl_mutant CL9z TZ 's|TZ=UTC0 ||'; then
       if cl_out=$( cd "$A" && TZ=XXX-14 sh "$cl_mscript" status 2>&1 ); then cl_rc=0; else cl_rc=$?; fi
-      cl_killed "CL9 mutant (the TZ pin dropped) is killed: a live holder reads as a reused pid under another TZ" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+      cl_killed "CL9 mutant (the TZ pin dropped) is killed: a live holder reads as a reused pid under another TZ" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
     fi
     cl_reset "$A"
     # a reused pid: the same pid with another start time is not live
@@ -1457,7 +1699,7 @@ cl_selftest() {
     cl_has "CL9 a reused pid (another start time) reads STALE (proven" "STALE (proven"
     if cl_mutant CL9s PIDSTART 's|if \[ -n "\$_ls" \] && \[ "\$CL_PIDSTART" != "(none)" \] && \[ "\$_ls" != "\$CL_PIDSTART" \]; then|if false; then|'; then
       cl_runm "$A" status
-      cl_killed "CL9 mutant (the pid-start comparison dropped) is killed: the reused pid reads live" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 0 ;; *) echo 1 ;; esac)"
+      cl_killed "CL9 mutant (the pid-start comparison dropped) is killed: the reused pid reads live" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 0 ;; (*) echo 1 ;; esac)"
     fi
     cl_reset "$A"
   else
@@ -1537,30 +1779,41 @@ cl_selftest() {
     cl_x "$cl_dir/promotion-verify.sh" "" "$A" "$_v"
     cl_expect_rc 5 "CL12 promotion-verify $_v without the token -> rc 5"
   done
-  cl_x "$cl_dir/board-claim.sh" "" "$A" claim ROW-1 --branch feat/x
+  # SWAS-1291 (S9): board-claim.sh judges its clone before it writes (S6a/S6b), and these fixture remotes are PATHS, which the real library answers `could not be
+  # read: url`. So the board verbs below run from a COPY of the scripts directory whose kit-mode-lib.sh answers `adopted` (kit_mode_stub_lib) with the library's
+  # FIXTURE-ONLY path-URL relaxation (the sed at the line tagged MUT-PATHURL-FIXTURE). The lease gate under test is unchanged; only the judgement is stubbed.
+  cl_bd="$cl_base/bcroot"; mkdir -p "$cl_bd"
+  cp -R "$cl_dir" "$cl_bd/scripts"
+  if [ -d "$cl_dir/../.kit" ]; then cp -R "$cl_dir/../.kit" "$cl_bd/.kit" 2>/dev/null || true; fi
+  if [ -d "$cl_dir/../conformance" ]; then cp -R "$cl_dir/../conformance" "$cl_bd/conformance" 2>/dev/null || true; fi
+  kit_mode_stub_lib "$cl_klib" "$cl_bd/scripts/kit-mode-lib.stub" adopted
+  sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$cl_bd/scripts/kit-mode-lib.stub" > "$cl_bd/scripts/kit-mode-lib.sh"
+  rm -f "$cl_bd/scripts/kit-mode-lib.stub"
+  cl_bs="$cl_bd/scripts"
+  cl_x "$cl_bs/board-claim.sh" "" "$A" claim ROW-1 --branch feat/x
   cl_expect_rc 5 "CL12 board-claim claim without the token -> rc 5"
-  cl_x "$cl_dir/board-claim.sh" "" "$A" release ROW-1
+  cl_x "$cl_bs/board-claim.sh" "" "$A" release ROW-1
   cl_expect_rc 5 "CL12 board-claim release without the token -> rc 5"
-  cl_x "$cl_dir/board-claim.sh" "" "$A" claim-ref ROW-1 --branch feat/x
+  cl_x "$cl_bs/board-claim.sh" "" "$A" claim-ref ROW-1 --branch feat/x
   cl_expect_rc 5 "CL12 board-claim claim-ref without the token -> rc 5"
-  cl_x "$cl_dir/board-claim.sh" "" "$A" release-ref ROW-9
+  cl_x "$cl_bs/board-claim.sh" "" "$A" release-ref ROW-9
   cl_expect_rc 5 "CL12 board-claim release-ref without the token -> rc 5"; cl_has "CL12 it names the next act" "sparkwright lease acquire"
-  cl_x "$cl_dir/board-claim.sh" "" "$A" release-ref ROW-9 --lease-token "$cl_tok12"
+  cl_x "$cl_bs/board-claim.sh" "" "$A" release-ref ROW-9 --lease-token "$cl_tok12"
   cl_expect_rc 1 "CL12 release-ref WITH the holder's token runs as today (no claim -> rc 1)"
   # a claim THROUGH board.sh (the route start takes): without the token rc 5; with it the gate passes (the next refusal is the fixture's own: no board file)
-  cl_x "$cl_dir/board.sh" "" "$A" claim ROW-1 --branch feat/x
+  cl_x "$cl_bs/board.sh" "" "$A" claim ROW-1 --branch feat/x
   cl_expect_rc 5 "CL12 board.sh claim without the token -> rc 5"
-  cl_x "$cl_dir/board.sh" "" "$A" claim ROW-1 --branch feat/x --lease-token "$cl_tok12"
+  cl_x "$cl_bs/board.sh" "" "$A" claim ROW-1 --branch feat/x --lease-token "$cl_tok12"
   cl_expect_rc 2 "CL12 board.sh claim WITH the token passes the lease gate (rc 2 is the fixture's own: no board)"; cl_has "CL12 and reaches the board check" "no board at"
-  cl_x "$cl_dir/start.sh" "" "$A" ROW-1 --branch feat/x --lease-token "$cl_tok12"
+  cl_x "$cl_bs/start.sh" "" "$A" ROW-1 --branch feat/x --lease-token "$cl_tok12"
   cl_expect_rc 2 "CL12 start --lease-token forwards the token (rc 2 is the fixture's own: no board)"; cl_has "CL12 start reaches the board check" "no board at"
-  cl_x "$cl_dir/board-claim.sh" "" "$C" release-ref ROW-9
+  cl_x "$cl_bs/board-claim.sh" "" "$C" release-ref ROW-9
   cl_expect_rc 1 "CL12 in a checkout never enabled, release-ref runs as today (rc 1)"
   cl_hasnt "CL12 and says nothing of the checkout lease" "checkout lease"
   cl_x "$cl_dir/promotion-verify.sh" "" "$C" record
   cl_expect_rc 2 "CL12 in a checkout never enabled, record runs as today (its own usage, rc 2)"
   # C5: the missing-script branch fails closed. A verb copied ALONE (no checkout-lease.sh beside it) refuses rc 5 when the key is set, and runs as today when it is not
-  mkdir -p "$cl_base/alone"; cp "$cl_dir/board-claim.sh" "$cl_dir/promotion-verify.sh" "$cl_base/alone/"
+  mkdir -p "$cl_base/alone"; cp "$cl_bs/board-claim.sh" "$cl_bs/promotion-verify.sh" "$cl_bs/kit-mode-lib.sh" "$cl_base/alone/"   # the adopted stub library goes beside them: the judgement runs first, and the cell tests the lease script's absence
   cl_x "$cl_base/alone/board-claim.sh" "" "$A" release-ref ROW-9
   cl_expect_rc 5 "CL12 C5 board-claim.sh alone, key set -> rc 5"; cl_has "CL12 C5 it says the script is missing" "checkout-lease.sh is missing"
   cl_x "$cl_base/alone/promotion-verify.sh" "" "$A" record
@@ -1570,9 +1823,9 @@ cl_selftest() {
   # C3: `land` releases the row's claim through board-claim.sh; the token stripped at dispatch must reach that release. A stub merge command and a
   # fixture GO note would be needed to run `land` itself, so the cell drives the helper's call shape: the lease-token reaches board-claim.sh's release
   # (it passes the gate and reaches its own no-claim answer, rc 1, where the pre-fix call was refused rc 5)
-  cl_x "$cl_dir/board-claim.sh" "" "$A" release ROW-9 --stale --lease-token "$cl_tok12"
+  cl_x "$cl_bs/board-claim.sh" "" "$A" release ROW-9 --stale --lease-token "$cl_tok12"
   cl_expect_rc 1 "CL12 C3 board-claim release ROW --stale WITH the token passes the gate (no claim -> rc 1)"
-  cl_x "$cl_dir/board-claim.sh" "" "$A" release ROW-9 --stale
+  cl_x "$cl_bs/board-claim.sh" "" "$A" release ROW-9 --stale
   cl_expect_rc 5 "CL12 C3 and without the token it is refused rc 5 (what land's release got before the token was passed on)"
   cl_reset "$A"
   cl_run "$A" gate --verb record
@@ -1590,7 +1843,7 @@ cl_selftest() {
   cl_run "$A" gate --verb record; cl_expect_rc 5 "CL12b the key gone with a log ref present: the gate refuses rc 5"; cl_has "CL12b it says a human restores it" "a human restores it"
   cl_acq "$A" "Lane A" claim; cl_expect_rc 2 "CL12b acquire refuses rc 2"; cl_has "CL12b acquire says the key is missing" "kit.checkoutLease is missing"
   cl_x "$cl_dir/promotion-verify.sh" "" "$A" record;  cl_expect_rc 5 "CL12b record refuses rc 5"
-  cl_x "$cl_dir/board-claim.sh" "" "$A" release-ref ROW-9; cl_expect_rc 5 "CL12b release-ref refuses rc 5"
+  cl_x "$cl_bs/board-claim.sh" "" "$A" release-ref ROW-9; cl_expect_rc 5 "CL12b release-ref refuses rc 5"
   # C4: the line `sparkwright doctor` prints (doctor.sh runs this verb and fails on its rc)
   cl_run "$A" doctor-line; cl_expect_rc 1 "CL12b doctor-line: the key gone beside a log ref -> rc 1"; cl_has "CL12b doctor-line reads FAIL" "lease: FAIL"
   if [ -f "$cl_dir/kit-guard" ] && [ -f "$cl_dir/../.claude/hooks/guard-core.sh" ]; then
@@ -1660,13 +1913,23 @@ cl_selftest() {
   cl_has "CL15 over 4096 bytes: reported MALFORMED" "MALFORMED"
   if cl_mutant CL15 SIZE 's|\[ "\$_sz" -le 4096 \] \|\| return 1|:|'; then
     cl_runm "$A" status
-    cl_killed "CL15 mutant (the size bound dropped) is killed: the oversize lease is shown as held" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *MALFORMED*) echo 0 ;; *) echo 1 ;; esac)"
+    cl_killed "CL15 mutant (the size bound dropped) is killed: the oversize lease is shown as held" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*MALFORMED*) echo 0 ;; (*) echo 1 ;; esac)"
   fi
   cl_reset "$A"
 
   # ---- CL16 (the lease under the guard's shims): the verb's own writes are admitted ----------------------------------
   if [ -f "$cl_dir/kit-guard" ] && [ -f "$cl_dir/../.claude/hooks/guard-core.sh" ]; then
     sh "$cl_dir/kit-guard" install-shims --dir "$cl_base/shims" >/dev/null 2>&1 || true
+    # SWAS-1295 (P3b): CL16 and CL16b test the FULL-mode lease, so for this block the fixture clones A and C declare themselves ADOPTED. The guard reads its mode
+    # from the clone's agreed origin URL, and an `insteadOf` rewrite leaves it no agreed URL (contributor mode, which refuses the lease's own pushes). So the
+    # block runs with the PLAIN bare-directory URL as origin (cl_ourl is that URL until the block ends, so cl_reset keeps it) and the fixture HOME lists that
+    # URL in .sparkwright/adopted-remotes. The https-shaped origin with its insteadOf is put back before CL16c, so every other cell sees the fixture it always had.
+    mkdir -p "$HOME/.sparkwright"; printf '%s\n' "$cl_o" > "$HOME/.sparkwright/adopted-remotes"
+    cl_ourl_keep=$cl_ourl; cl_ourl=$cl_o
+    for _cr in "$A" "$C"; do
+      git -C "$_cr" config --unset-all "url.$cl_o.insteadOf" >/dev/null 2>&1 || true
+      git -C "$_cr" remote set-url origin "$cl_ourl"
+    done
     cl_x "$CL_SELF" "$cl_base/shims" "$A" acquire --holder "Lane A" --purpose claim --pid "$$"
     cl_expect_rc 0 "CL16 under install-shims the verb's own acquire is admitted"
     cl_x "$CL_SELF" "$cl_base/shims" "$A" release --lease-token "$(printf '%s\n' "$cl_out" | sed -n 's/^lease-token: //p' | head -1)"
@@ -1695,6 +1958,12 @@ cl_selftest() {
     cl_x "$CL_SELF" "$cl_base/shims" "$C" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b16"
     cl_expect_rc 0 "CL16b the next acquire under install-shims succeeds, so the next land is not blocked"
     git -C "$cl_o" update-ref -d refs/leases/land; git -C "$cl_o" update-ref -d refs/leases-log/land 2>/dev/null || true   # the fixture origin is clean again
+    # the https-shaped origin and its insteadOf mapping are back for every later cell (the fixture as it was before CL16)
+    cl_ourl=$cl_ourl_keep
+    for _cr in "$A" "$C"; do
+      git -C "$_cr" config "url.$cl_o.insteadOf" "$cl_ourl"
+      git -C "$_cr" remote set-url origin "$cl_ourl"
+    done
   else echo "selftest SKIP: CL16 the shims leg (no kit-guard beside this script)"; fi
 
   # ---- CL16c: the lease's push names the origin URL as configured (https), never the path it resolves to (a path-shaped origin reds this) ----------------
@@ -1703,8 +1972,11 @@ cl_selftest() {
   chmod +x "$cl_base/argvshim/git"
   cl_x "$CL_SELF" "$cl_base/argvshim" "$C" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$(git -C "$cl_o" rev-parse --verify -q refs/heads/main)"
   cl_expect_rc 0 "CL16c the land lease is taken through the https-shaped origin"
-  cl_check "CL16c the push argv names the https URL" "$(grep -qF "$cl_ourl" "$cl_base/argv.log" 2>/dev/null && echo 1 || echo 0)"
-  cl_check "CL16c and not the bare directory it maps to" "$(grep -qF "$cl_o" "$cl_base/argv.log" 2>/dev/null && echo 0 || echo 1)"
+  # SWAS-1291 (S9) CHANGED, and why: a clone judged adopted now pushes from a throwaway dir prepped with the probe's own config, whose remote NAME `origin` carries
+  # the TESTED push URL (design 2: the push goes where `git push <w>` would go, not to the fetch URL as configured). So the argv names `origin`, never the https URL
+  # (it is not given to git any more) and never the bare directory the URL maps to; the URL itself is in the prepped config (CL02a proves it is the push URL).
+  cl_check "CL16c the push argv names the remote origin (whose URL is the tested one)" "$(grep -qE ' push .* origin ' "$cl_base/argv.log" 2>/dev/null && echo 1 || echo 0)"
+  cl_check "CL16c and neither the https URL nor the bare directory it maps to" "$(grep -qF -e "$cl_ourl" -e "$cl_o" "$cl_base/argv.log" 2>/dev/null && echo 0 || echo 1)"
   git -C "$cl_o" update-ref -d refs/leases/land
 
   # ---- CL17: the --holder grammar ------------------------------------------------------------------------------------
@@ -1869,7 +2141,7 @@ cl_selftest() {
       cl_lplant 10 lane-a land "$cl_old21c" "$cl_dp" "${cl_dps:-(none)}" ""
       printf 'FAKE-HWID-B\n' > "$cl_base/hw.id"
       cl_runm "$A" status --lease land
-      cl_killed "CL21c mutant (the old id accepted after a copy) is killed: the dead-pid holder is proven" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+      cl_killed "CL21c mutant (the old id accepted after a copy) is killed: the dead-pid holder is proven" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
     fi
     # CL21d: the host NAME changes, the hardware does not
     printf 'FAKE-HWID-A\n' > "$cl_base/hw.id"; cl_lclear; cl_reset "$A"; cl_hostfp > "$A/.git/kit-lease-host"
@@ -1886,7 +2158,7 @@ cl_selftest() {
       cl_lplant 10 lane-a land "$(cat "$A/.git/kit-lease-machine" 2>/dev/null || true)" "$cl_dp" "${cl_dps:-(none)}" ""
       printf 'fake-host-b\n' > "$cl_base/hw.host"
       cl_runm "$A" status --lease land
-      cl_killed "CL21d mutant (a host-name fingerprint) is killed: a rename loses the proof" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 0 ;; *) echo 1 ;; esac)"
+      cl_killed "CL21d mutant (a host-name fingerprint) is killed: a rename loses the proof" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 0 ;; (*) echo 1 ;; esac)"
     fi
     # CL21e: no hardware source (the shim answers nothing): the host name stands in
     printf 'fake-host-a\n' > "$cl_base/hw.host"; rm -f "$cl_base/hw.id"; cl_lclear; cl_reset "$A"; cl_hostfp > "$A/.git/kit-lease-host"
@@ -1902,7 +2174,7 @@ cl_selftest() {
       cl_lplant 100000 lane-a land "$(cat "$A/.git/kit-lease-machine" 2>/dev/null || true)" "$cl_dp" "${cl_dps:-(none)}" ""
       printf 'fake-host-b\n' > "$cl_base/hw.host"
       cl_runm "$A" status --lease land
-      cl_killed "CL21e mutant (the host name replaced by a constant) is killed: a rename keeps the id and the dead-pid holder is proven" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+      cl_killed "CL21e mutant (the host name replaced by a constant) is killed: a rename keeps the id and the dead-pid holder is proven" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
     fi
     # CL21f: two containers share one machine id and one .git but have separate pid namespaces. The fake machine id and namespace come through the shims
     # (cat answers /etc/machine-id from hw.mid, readlink answers /proc/self/ns/pid from hw.ns); the real ones are never read.
@@ -1923,7 +2195,7 @@ cl_selftest() {
       cl_lplant 100000 lane-a land "$(cat "$A/.git/kit-lease-machine" 2>/dev/null || true)" "$cl_dp" "${cl_dps:-(none)}" ""
       printf 'pid:[4026000002]\n' > "$cl_base/hw.ns"
       cl_runm "$A" status --lease land
-      cl_killed "CL21f mutant (the namespace not mixed in) is killed: another namespace is read as this machine and the holder is proven" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+      cl_killed "CL21f mutant (the namespace not mixed in) is killed: another namespace is read as this machine and the holder is proven" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
     fi
     rm -f "$cl_base/hw.mid" "$cl_base/hw.ns"; printf 'FAKE-HWID-A\n' > "$cl_base/hw.id"; printf 'fake-host-a\n' > "$cl_base/hw.host"
   else
@@ -1977,7 +2249,7 @@ cl_selftest() {
     cl_run "$A" status --lease land; cl_has "CL8c this machine, dead pid, INSIDE the ttl: STALE (proven)" "STALE (proven"
     if cl_mutant CL8c LANYAGE 's|if \[ -n "\$CL_PROOF" \]; then CL_CLASS=STALE-PROVEN; return 0; fi|if [ -n "$CL_PROOF" ] \&\& [ "$CL_AGE" -gt "$CL_TTL" ]; then CL_CLASS=STALE-PROVEN; return 0; fi|'; then
       cl_runm "$A" status --lease land
-      cl_killed "CL8c mutant (the proof gated on the ttl again) is killed: the dead holder reads LIVE" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 0 ;; *) echo 1 ;; esac)"
+      cl_killed "CL8c mutant (the proof gated on the ttl again) is killed: the dead holder reads LIVE" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 0 ;; (*) echo 1 ;; esac)"
     fi
     cl_run "$A" break --lease land --reason "the land process of this lane has exited"
     cl_expect_rc 0 "CL8c a proven break succeeds, inside the ttl"
@@ -1986,6 +2258,10 @@ cl_selftest() {
     # CL16d (SWAS-842): under install-shims `break --lease land` succeeds too. The delete is the same admitted compare-and-swap form, so a proven break and the
     # age-only break through the human dial both end in a delete that lands (Q-842-4: the admission cannot tell the two apart, and the dial's reach is unchanged).
     if [ -d "$cl_base/shims" ]; then
+      # SWAS-1295 (P3b): CL16d tests the FULL-mode break, so like CL16 clone A declares itself adopted for these cells; the https origin and its insteadOf are put back after.
+      cl_ourl_keep=$cl_ourl; cl_ourl=$cl_o
+      git -C "$A" config --unset-all "url.$cl_o.insteadOf" >/dev/null 2>&1 || true
+      git -C "$A" remote set-url origin "$cl_ourl"
       cl_lplant 10 lane-a land "$cl_mid8" "$cl_dp" "${cl_dps:-(none)}" ""
       cl_x "$CL_SELF" "$cl_base/shims" "$A" break --lease land --reason "the land process of this lane has exited"
       cl_expect_rc 0 "CL16d under install-shims a proven break of the land lease succeeds"
@@ -1996,6 +2272,9 @@ cl_selftest() {
       cl_expect_rc 0 "CL16d under install-shims the age-only break through the human dial succeeds too"
       cl_check "CL16d it is logged as FORCED (not -FAILED) and the lease is gone" "$(cl_llogtxt | grep -q '^proof: FORCED$' && [ -z "$(cl_lref)" ] && echo 1 || echo 0)"
       cl_lclear
+      cl_ourl=$cl_ourl_keep
+      git -C "$A" config "url.$cl_o.insteadOf" "$cl_ourl"
+      git -C "$A" remote set-url origin "$cl_ourl"
     else
       echo "selftest SKIP: CL16d the break under the shims (no shims directory, as CL16 found no kit-guard beside this script)"
     fi
@@ -2009,7 +2288,7 @@ cl_selftest() {
   cl_has "CL23 a lease dated ahead reads STALE (age only)" "STALE (age only"; cl_has "CL23 and says the writer clock is ahead" "writer clock ahead"
   if cl_mutant CL23 LCLOCK 's|-gt \$(( \$(cl_now) + 300 ))|-gt 99999999999|'; then
     cl_runm "$A" status --lease land
-    cl_killed "CL23 mutant (the clock line dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"writer clock ahead"*) echo 0 ;; *) echo 1 ;; esac)"
+    cl_killed "CL23 mutant (the clock line dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"writer clock ahead"*) echo 0 ;; (*) echo 1 ;; esac)"
   fi
   cl_lclear
 
@@ -2027,7 +2306,7 @@ cl_selftest() {
   cl_ci "$CL_SELF" status; cl_has "CL14 an in_progress run: LIVE" "reading: LIVE"
   if cl_mutant CL14 LDONE 's#\[ "\$_cs" = completed \] || { CL_WHY="the run is \$_cs, not completed"; return 0; }#:#'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14 mutant (the completed test dropped) is killed: the live run is proven gone" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14 mutant (the completed test dropped) is killed: the live run is proven gone" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   # CL14b: a crafted run is MALFORMED and gh is never called
@@ -2041,7 +2320,7 @@ cl_selftest() {
   if cl_mutant CL14b LRUN 's,\[ -z "\$CL_RUN" \] || cl_run_ok "\$CL_RUN" || return 1,:,'; then
     printf 'lease: land\nholder: train\npurpose: land\nrun: 1;x\nmachine: ci\npid: unproven\npid-start: (none)\nttl-s: 2700\n' > "$cl_base/b14.txt"
     cl_lplant_blob 100000 "$cl_base/b14.txt"; cl_ci "$cl_mscript" status
-    cl_killed "CL14b mutant (the run grammar dropped) is killed: the crafted run is read as a lease" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *MALFORMED*) echo 0 ;; *) echo 1 ;; esac)"
+    cl_killed "CL14b mutant (the run grammar dropped) is killed: the crafted run is read as a lease" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*MALFORMED*) echo 0 ;; (*) echo 1 ;; esac)"
   fi
   cl_lclear
   # CL14p (SWAS-903): the gh-tls probe runs right before the gh call of the CI proof (never before the MALFORMED return above, which makes no gh call).
@@ -2063,21 +2342,21 @@ cl_selftest() {
   cl_ci "$CL_SELF" status; cl_has "CL14c another workflow: no proof (age only)" "STALE (age only"
   if cl_mutant CL14c LWF 's,= "\$CL_TRAIN_WORKFLOW" \],!= "x" ],'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14c mutant (the workflow filter dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14c mutant (the workflow filter dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   cl_ciplant 100000 123/1 completed success -10 50 train feature push
   cl_ci "$CL_SELF" status; cl_has "CL14c a non-main branch: no proof (age only)" "STALE (age only"
   if cl_mutant CL14c2 LBRANCH 's, = main \], != nope ],'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14c mutant (the branch filter dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14c mutant (the branch filter dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   cl_ciplant 100000 123/1 completed success -10 50 train main pull_request
   cl_ci "$CL_SELF" status; cl_has "CL14c a pull_request event: no proof (age only)" "STALE (age only"
   if cl_mutant CL14c3 LEVENT "s,in ''|pull_request|pull_request_target),in ''),"; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14c mutant (the event filter dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14c mutant (the event filter dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   # attempt 1 finished, attempt 2 live, the lease names attempt 2: the forge is asked about attempt 2
@@ -2086,7 +2365,7 @@ cl_selftest() {
   cl_ci "$CL_SELF" status; cl_has "CL14c attempt 2 live (attempt 1 finished): no proof" "STALE (age only"
   if cl_mutant CL14c4 LATT 's,set -- "\$@" --attempt "\$_cat",:,'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14c mutant (--attempt dropped) is killed: attempt 1's end proves attempt 2 gone" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14c mutant (--attempt dropped) is killed: attempt 1's end proves attempt 2 gone" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   # CL14d: gh failing or absent, or a conclusion outside gh's enum: no proof
@@ -2095,13 +2374,13 @@ cl_selftest() {
   printf 'GH_RC=127\n' >> "$cl_base/gh.conf"; cl_ci "$CL_SELF" status; cl_has "CL14d gh absent (not found): no proof (age only)" "STALE (age only"
   if cl_mutant CL14d LGHFAIL 's,|| { CL_WHY="gh could not read run $(cl_clean "$CL_RUN")"; return 0; },|| { CL_PROOF="run $CL_RUN concluded unread"; return 0; },'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14d mutant (a gh failure read as concluded) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14d mutant (a gh failure read as concluded) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_ciplant 100000 123/1 completed weird -10 50 train main push
   cl_ci "$CL_SELF" status; cl_has "CL14d a conclusion outside the enum: no proof" "STALE (age only"; cl_has "CL14d and it is shown as (unrecognised)" "(unrecognised)"
   if cl_mutant CL14d2 LENUM 's,\*) CL_WHY="the conclusion of the run is (unrecognised)"; return 0 ;; esac,*) ;; esac,'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14d mutant (the enum check dropped) is killed: the odd conclusion proves the holder gone" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14d mutant (the enum check dropped) is killed: the odd conclusion proves the holder gone" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   # CL14e: a run that finished before the lease was written cannot be its holder
@@ -2109,7 +2388,7 @@ cl_selftest() {
   cl_ci "$CL_SELF" status; cl_has "CL14e a run that finished 900 s before the lease: no proof (age only)" "STALE (age only"
   if cl_mutant CL14e LDONEAFTER 's,-ge \$((_cct - 300)),-ge 0,'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14e mutant (the finished-after test dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14e mutant (the finished-after test dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   # CL14f: a run created 600 s AFTER the lease cannot be its holder; --expect-base must be origin's main
@@ -2117,7 +2396,7 @@ cl_selftest() {
   cl_ci "$CL_SELF" status; cl_has "CL14f a run created 600 s after the lease: no proof (age only)" "STALE (age only"
   if cl_mutant CL14f LCREATED 's,-le \$((_cct + 300)),-le 99999999999,'; then
     cl_ci "$cl_mscript" status
-    cl_killed "CL14f mutant (the created-before test dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in *"STALE (proven"*) echo 1 ;; *) echo 0 ;; esac)"
+    cl_killed "CL14f mutant (the created-before test dropped) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$(case "$cl_out" in (*"STALE (proven"*) echo 1 ;; (*) echo 0 ;; esac)"
   fi
   cl_lclear
   cl_ci "$CL_SELF" acquire --holder train --purpose land --run 5/1 --expect-base "$cl_zero"
@@ -2230,6 +2509,168 @@ cl_selftest() {
   cl_x "$cl_base/pvdrive.sh" "" "$C"
   cl_expect_rc 0 "CL19d with no land lease held: rc 0"; cl_hasnt "CL19d and no warning" "WARN"
   cl_reset "$A"; cl_reset "$B"
+
+  # ---- CL01-CL03 (SWAS-1291, P3a S9): contributor mode. The land lease's three writers are refused 12 in a clone whose remote does not carry the kit; every other
+  # lease verb is kept; an adopted clone pushes and reads on the URL the probe tested; a re-check runs before each push; step 0 runs for the land verbs.
+  cl_lclear; cl_ghoff
+  cl_mkcopy ctr contributor-definite; cl_ctr=$cl_cscript
+  cl_mkcopy rf adopted recheckfail;   cl_rf=$cl_cscript
+  cl_mkcopy real real;                cl_rl=$cl_cscript
+  cl_b01=$(git -C "$cl_o" rev-parse --verify -q refs/heads/main)
+  # CL01a: acquire (the CI form, in the never-opted-in clone C) is refused rc 12, one sentence, and nothing changes
+  _o1=$(cl_osnap); _c1=$(cl_csnap "$C")
+  cl_ci "$cl_ctr" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"; cl_m1=$cl_out
+  cl_expect_rc 12 "CL01 acquire --lease land in a contributor clone -> rc 12"
+  cl_has "CL01 acquire: the sentence names contributor mode and the destination" "contributor mode (origin's default branch does not carry the kit)"
+  cl_has "CL01 acquire: it names the verb's reason and the team-side action" "refused: it writes refs/leases/land and refs/leases-log/land on origin. Instead: none needed."
+  cl_check "CL01 acquire: origin and the clone are unchanged (no lease, no log)" "$([ "$(cl_osnap)" = "$_o1" ] && [ "$(cl_csnap "$C")" = "$_c1" ] && echo 1 || echo 0)"
+  # CL01b: release, with a lease held by an adopted copy: refused rc 12, the lease untouched
+  cl_ci "$CL_SELF" acquire --holder train --purpose land --run 5/1 --expect-base "$cl_b01"
+  cl_expect_rc 0 "CL01 (setup) the adopted copy takes the land lease"; cl_t1=$(cl_tokof)
+  _o1=$(cl_osnap)
+  cl_ci "$cl_ctr" release --lease-token "$cl_t1"; cl_m2=$cl_out
+  cl_expect_rc 12 "CL01 release --lease land in a contributor clone -> rc 12"
+  cl_check "CL01 release: the lease on origin is untouched" "$([ -n "$cl_t1" ] && [ "$(cl_osnap)" = "$_o1" ] && [ "$(cl_lref)" = "$cl_t1" ] && echo 1 || echo 0)"
+  # CL01c: break, with a CI holder the gh shim proves gone: refused rc 12 before it reads or logs anything
+  cl_lclear; cl_ghon
+  cl_ciplant 100000 123/1 completed success -10 50 train main push
+  _o1=$(cl_osnap)
+  cl_ci "$cl_ctr" break --reason "the train run for this lease has concluded"; cl_m3=$cl_out
+  cl_expect_rc 12 "CL01 break --lease land in a contributor clone -> rc 12"
+  cl_check "CL01 break: the lease and its log on origin are untouched" "$([ "$(cl_osnap)" = "$_o1" ] && [ "$(cl_lref)" = "$cl_lpsha" ] && [ "$(cl_llogn)" = 0 ] && echo 1 || echo 0)"
+  cl_lclear
+  # mutants of the judgement: each call site, and the refusal itself, is killed by the cell above that runs it in a contributor copy
+  if cl_mutant_from "$cl_ctr" CL01a CL-JACQ 's,cl_km_enter "acquire --lease land" || return \$?,:,'; then
+    cl_ci "$cl_mscript" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+    cl_killed "CL01 mutant (acquire not judged) is killed: the contributor clone takes the land lease" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -n "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  if cl_mutant_from "$cl_ctr" CL01a CL-GATE 's,return 12,return 0,'; then
+    cl_ci "$cl_mscript" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+    cl_killed "CL01 mutant (the refusal returns 0) is killed: the contributor clone takes the land lease" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -n "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  if cl_mutant_from "$cl_ctr" CL01b CL-JREL 's,cl_km_enter "release --lease land" || return \$?,:,'; then
+    cl_ci "$CL_SELF" acquire --holder train --purpose land --run 5/1 --expect-base "$cl_b01"; cl_t1=$(cl_tokof)
+    cl_ci "$cl_mscript" release --lease-token "$cl_t1"
+    cl_killed "CL01 mutant (release not judged) is killed: the contributor clone deletes the lease" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -z "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  if cl_mutant_from "$cl_ctr" CL01c CL-JBRK 's,cl_km_enter "break --lease land" || return \$?,:,'; then
+    cl_ghon; cl_ciplant 100000 123/1 completed success -10 50 train main push
+    cl_ci "$cl_mscript" break --reason "the train run for this lease has concluded"
+    cl_killed "CL01 mutant (break not judged) is killed: the contributor clone breaks the lease" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -z "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  # CL01d: the re-check before each push. The `rf` copy answers adopted but its library's re-check always fails: acquire, release and break are refused 12 at their push
+  cl_ghoff
+  _o1=$(cl_osnap)
+  cl_ci "$cl_rf" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"; cl_m4=$cl_out
+  cl_expect_rc 12 "CL01 a failed re-check refuses acquire's push rc 12"
+  cl_has "CL01 and says contributor mode" "contributor mode ("
+  cl_check "CL01 and nothing was pushed" "$([ "$(cl_osnap)" = "$_o1" ] && echo 1 || echo 0)"
+  cl_ci "$CL_SELF" acquire --holder train --purpose land --run 5/1 --expect-base "$cl_b01"; cl_t1=$(cl_tokof)
+  _o1=$(cl_osnap)
+  cl_ci "$cl_rf" release --lease-token "$cl_t1"; cl_m5=$cl_out
+  cl_expect_rc 12 "CL01 a failed re-check refuses release's delete rc 12"
+  cl_has "CL01 release: it says nothing was pushed" "nothing was pushed; the land lease on origin is UNCHANGED"
+  cl_check "CL01 release: the lease is still on origin" "$([ "$(cl_osnap)" = "$_o1" ] && [ "$(cl_lref)" = "$cl_t1" ] && echo 1 || echo 0)"
+  cl_lclear; cl_ghon
+  cl_ciplant 100000 123/1 completed success -10 50 train main push
+  _o1=$(cl_osnap)
+  cl_ci "$cl_rf" break --reason "the train run for this lease has concluded"; cl_m6=$cl_out
+  cl_expect_rc 12 "CL01 a failed re-check refuses break's log push rc 12"
+  cl_has "CL01 break: it says nothing was pushed" "nothing was pushed; the land lease and its log on origin are UNCHANGED"
+  cl_check "CL01 break: the lease and the log on origin are untouched" "$([ "$(cl_osnap)" = "$_o1" ] && [ "$(cl_lref)" = "$cl_lpsha" ] && [ "$(cl_llogn)" = 0 ] && echo 1 || echo 0)"
+  cl_lclear; cl_ghoff
+  if cl_mutant_from "$cl_rf" CL01d CL-RECHECK 's,if kit_mode_recheck [^;]*; then,if true; then,'; then
+    cl_ci "$cl_mscript" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+    cl_killed "CL01 mutant (the re-check dropped) is killed: the failed re-check does not stop the push" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -n "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  if cl_mutant_from "$cl_rf" CL01e CL-GACQ 's,cl_f2_gate "\$CL_GD" || return 12,:,'; then
+    cl_ci "$cl_mscript" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+    cl_killed "CL01 mutant (acquire's push not re-checked) is killed" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -n "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  if cl_mutant_from "$cl_rf" CL01f CL-GDEL 's,cl_f2_gate "\${CL_GD:-.}" || return 12,:,'; then
+    cl_ci "$CL_SELF" acquire --holder train --purpose land --run 5/1 --expect-base "$cl_b01"; cl_t1=$(cl_tokof)
+    cl_ci "$cl_mscript" release --lease-token "$cl_t1"
+    cl_killed "CL01 mutant (release's delete not re-checked) is killed: the lease is deleted" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -z "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  if cl_mutant_from "$cl_rf" CL01g CL-GLOG 's,cl_f2_gate "\$_lgd" || return 12,:,'; then
+    cl_ghon; cl_ciplant 100000 123/1 completed success -10 50 train main push
+    cl_ci "$cl_mscript" break --reason "the train run for this lease has concluded"
+    cl_killed "CL01 mutant (break's log push not re-checked) is killed: an entry reaches the log" "$([ "$cl_rc" = 12 ] || [ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ "$(cl_llogn)" != 0 ] && echo 1 || echo 0)"
+    cl_lclear; cl_ghoff
+  fi
+
+  # CL02: the kept verbs, and the tested URL. (a) the checkout lease, `sync` and a read of the land lease run in a contributor copy as before
+  cl_reset "$A"; _o1=$(cl_osnap)
+  cl_x "$cl_ctr" "" "$A" acquire --holder "Lane A" --purpose claim --pid "$$"
+  cl_expect_rc 0 "CL02 the checkout lease's acquire is kept in a contributor clone"; cl_tk=$(cl_tokof)
+  cl_x "$cl_ctr" "" "$A" sync --lease-token "$cl_tk"
+  cl_expect_rc 0 "CL02 sync is kept in a contributor clone"
+  cl_x "$cl_ctr" "" "$A" status --lease land
+  cl_expect_rc 1 "CL02 status --lease land (a read) is kept in a contributor clone: FREE, rc 1"
+  cl_x "$cl_ctr" "" "$A" release --lease-token "$cl_tk"
+  cl_expect_rc 0 "CL02 the checkout lease's release is kept in a contributor clone"
+  cl_check "CL02 and nothing reached origin" "$([ "$(cl_osnap)" = "$_o1" ] && echo 1 || echo 0)"
+  cl_reset "$A"
+  # (b) an adopted clone with a SEPARATE push URL: the lease is written to the push URL's repository, and every read that decides the write reads it too
+  cl_px="$cl_base/px"; cl_py="$cl_base/py"; D="$cl_base/D"
+  git clone -q --bare "$cl_o" "$cl_px" >/dev/null 2>&1 || true
+  git clone -q --bare "$cl_o" "$cl_py" >/dev/null 2>&1 || true
+  git clone -q "$cl_o" "$D" >/dev/null 2>&1 || true
+  ( cd "$D" && git config user.name "Lane D" && git config user.email d@example.com && git config commit.gpgsign false \
+      && git remote set-url origin "$cl_py" && git remote set-url --push origin "$cl_px" ) >/dev/null 2>&1 || true
+  cl_xlease() { git -C "$1" rev-parse --verify -q refs/leases/land 2>/dev/null || true; }
+  cl_x "$CL_SELF" "" "$D" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+  cl_expect_rc 0 "CL02 an adopted clone with a separate push URL takes the land lease"
+  cl_check "CL02 the lease is in the PUSH URL's repository, not the fetch URL's and not origin" "$([ -n "$(cl_xlease "$cl_px")" ] && [ -z "$(cl_xlease "$cl_py")" ] && [ -z "$(cl_lref)" ] && echo 1 || echo 0)"
+  git -C "$cl_px" update-ref -d refs/leases/land >/dev/null 2>&1 || true
+  if cl_mutant CL02a CL-F2URL 's,_lurl=origin;,:;,'; then
+    cl_x "$cl_mscript" "" "$D" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+    cl_killed "CL02 mutant (the push goes to the fetch URL) is killed: the lease lands on the fetch URL's repository" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -z "$(cl_xlease "$cl_px")" ] && [ -n "$(cl_xlease "$cl_py")" ] && echo 1 || echo 0)"
+    git -C "$cl_py" update-ref -d refs/leases/land >/dev/null 2>&1 || true
+  fi
+  cl_x "$CL_SELF" "" "$D" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+  cl_x "$CL_SELF" "" "$D" acquire --lease land --holder lane-b --purpose land --run 2/1 --expect-base "$cl_b01"
+  cl_expect_rc 3 "CL02 a second acquirer reads the holder from the PUSH URL's repository: HELD rc 3"
+  cl_has "CL02 and names the holder" 'HELD by "lane-a"'
+  if cl_mutant CL02b CL-LSURL 's,if \[ -z "\$CL_KM_URL" \]; then,if true; then,'; then
+    cl_x "$cl_mscript" "" "$D" acquire --lease land --holder lane-b --purpose land --run 2/1 --expect-base "$cl_b01"
+    cl_killed "CL02 mutant (the deciding read goes to the fetch URL) is killed: the held lease reads as free" "$([ "$cl_rc" = 3 ] || [ "$cl_rc" = 2 ] && echo 1 || echo 0)" "$([ "$cl_rc" = 2 ] && echo 1 || echo 0)"
+  fi
+  git -C "$cl_px" update-ref -d refs/leases/land >/dev/null 2>&1 || true
+  git -C "$cl_py" update-ref -d refs/leases/land >/dev/null 2>&1 || true
+
+  # CL03: no refusal text carries a kit-only escape (a `!` bypass, a dev clone, a P-number, a parent Q); step 0 runs for the land verbs; the real library's path refusal reads "url"
+  cl_all="$cl_m1 $cl_m2 $cl_m3 $cl_m4 $cl_m5 $cl_m6"
+  cl_bad=0
+  case "$cl_all" in *'!'*|*"dev clone"*|*"parent Q"*) cl_bad=1 ;; esac
+  if printf '%s' "$cl_all" | grep -Eq '(^|[^A-Za-z])P[0-9]'; then cl_bad=1; fi
+  cl_check "CL03 no refusal text carries a kit-only escape, a P-number or a parent Q" "$([ "$cl_bad" = 0 ] && [ -n "$cl_m1" ] && [ -n "$cl_m6" ] && echo 1 || echo 0)"
+  mkdir -p "$C/.tmpd"; _o1=$(cl_osnap)
+  if cl_out=$( cd "$C" && TMPDIR="$C/.tmpd" sh "$CL_SELF" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01" 2>&1 ); then cl_rc=0; else cl_rc=$?; fi
+  cl_expect_rc 12 "CL03 step 0: a TMPDIR inside a repository refuses acquire --lease land rc 12"
+  cl_has "CL03 and says the environment could not be read" "the environment could not be read"
+  cl_check "CL03 and nothing was written: origin unchanged, no scratch dir in that TMPDIR" "$([ "$(cl_osnap)" = "$_o1" ] && [ -z "$(ls -A "$C/.tmpd" 2>/dev/null)" ] && echo 1 || echo 0)"
+  if cl_out=$( cd "$C" && TMPDIR="$C/.tmpd" sh "$CL_SELF" status --lease land 2>&1 ); then cl_rc=0; else cl_rc=$?; fi
+  cl_expect_rc 12 "CL03 step 0 also runs for status --lease land (its scratch dir): rc 12"
+  if cl_mutant CL03 CL-STEP0 's,kit_mode_step0 >&2,true,'; then
+    if cl_out=$( cd "$C" && TMPDIR="$C/.tmpd" sh "$cl_mscript" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01" 2>&1 ); then cl_rc=0; else cl_rc=$?; fi
+    cl_killed "CL03 mutant (step 0 skipped) is killed: the land lease is taken with a TMPDIR inside the repository" "$([ "$cl_rc" = 0 ] && echo 1 || echo 0)" "$([ -n "$(cl_lref)" ] && echo 1 || echo 0)"
+    cl_lclear
+  fi
+  rm -rf "$C/.tmpd" 2>/dev/null || true
+  _o1=$(cl_osnap)
+  cl_ci "$cl_rl" acquire --holder lane-a --purpose land --run 1/1 --expect-base "$cl_b01"
+  cl_expect_rc 12 "CL03 the real library refuses a path push URL (nothing to verify it by): rc 12"
+  cl_has "CL03 and says it could not be read: url" "could not be read: url"
+  cl_check "CL03 and nothing was pushed" "$([ "$(cl_osnap)" = "$_o1" ] && echo 1 || echo 0)"
+  cl_lclear; cl_ghoff; cl_reset "$A"; cl_reset "$B"
 
   if [ "$cl_fail_n" != 0 ]; then echo "checkout-lease --selftest: FAIL" >&2; return 1; fi
   echo "checkout-lease --selftest: OK (fixtures under $cl_base, removed by the best-effort EXIT trap)"

@@ -91,6 +91,7 @@
 # Usage: sh conformance/prepush-lane.sh [--require | --best-effort]
 #          [--green-on-clone | --exports | --non-vacuity <basename> | --slow | --warranted]
 #          [--base <ref>] [--ci-file <path>] [--verbose]     # NO MODE FLAG = THE RUN
+#        sh conformance/prepush-lane.sh --job <ci-job-id> [--base <ref>] [--verbose] [--best-effort]   # SWAS-1450: ONE CI job's derived steps; the last line is PARITY-JOB <id>: PASS | PARTIAL | RED | UNVERIFIED
 #        sh conformance/prepush-lane.sh --derive | --census [--ci-file <path>] | --selftest | --selftest-group <name> | --help
 #          --selftest-group <name> (SWAS-871): one of the committed groups of this lane's own selftest legs (the ST_GROUPS table below the marker), run in its own process; rc 2 for any other name. The pool runs each group as a unit.
 #        sh conformance/prepush-lane.sh --plan [--base <ref>]                      # the touched-readers selection; executes nothing
@@ -106,10 +107,11 @@
 # THE TOUCHED SELFTESTS (SWAS-811, docs/architecture/2026-11-10-prepush-names-every-selftest-811-design.md): every listed top-level conformance/*.sh, scripts/*.sh or
 #   hooks/pre-push whose comment-stripped text names --selftest is run by ONE call per target (`sh conformance/selftest-hermetic.sh <path>`, both faces): unmeasured targets first, then by
 #   ascending measured time. SWAS-840 (docs/plans/2026-11-12-prepush-selftest-budget-840-plan.md): no budget cuts a target. PREPUSH_SELFTEST_BUDGET_S (raise-only, default 300 s) is only a printed
-#   label (`over the 300 s budget: run anyway`); a call is bounded by ST_CEIL (3600 s, a plain constant), and a kill at it reads UNVERIFIED, never OK and never CI-bound. A target already killed
+#   label (`over the 300 s budget: run anyway`); a call is bounded by ST_CEIL (3600 s of awake time, a plain constant; 2 x for a target in ST_CEIL_WIDE, SWAS-1374), and a kill at it reads UNVERIFIED, never OK and never CI-bound. A target already killed
 #   at the ceiling on these bytes (a censored row of ST_CEIL + 1 s or more) is named UNVERIFIED with no call. The `# touched-selftest roster: N (run: K, CI-bound: M, named: X, unmeasured: U)`
 #   line counts them. Measured face seconds are kept per BLOB sha in the times state (a cache, never evidence): edited bytes are unmeasured again. On an adopter tree a touched scripts/ or
 #   hooks/pre-push selftest is named, not run (kit tree only).
+#   When K is not 0 a `# core-selftest coverage:` line follows the over-budget line (SWAS-541): those K targets were run stripped (face a) and in a fresh clone (face b) on this machine (each row gives its result; a CORE_FACE_TARGETS entry ran only --selftest-core); their plain run on the CI runner is CI's to grade. With K = 0 it is not printed.
 # THE DEFAULT RUN (no --warranted; PREPUSH-CORE-DEFAULT) proves the change's OWN surface, in this order:
 #   the scoped lint of the listing's shell files (shellcheck.sh --listed; the full lock stays in CI) ->
 #   the secret scan of <merge-base>..HEAD (`core-secretscan`: secret-scan-wired.sh --range, the PR-range scan
@@ -159,9 +161,15 @@
 #   --selftest) as `core-board` rows, derived from the registry; a FAIL fails PARITY-CORE, and zero derived
 #   rows, or a registry row naming a board script that was not derived, is a FAIL.
 #   Otherwise: `skipped: board gates — BACKLOG.md not in the diff`.
-# Exit: 0 = PARITY-CORE: OK (or any verdict under --best-effort) / derived / census clean · 1 = a
+# THE --job MODE (SWAS-1450, docs/architecture/2026-12-17-ci-local-map-1450-design.md and its errata E1-E4): `--job <ci-job-id>` runs exactly what the lane DERIVES from that one ci.yml job (conformance/ci-local-map.tsv says how far each job of
+#   every PR-triggered workflow reaches), plain and in file order: core-live lines under CEIL, selftest lines under SELFCEIL (CI runs them plain, so all of them, touched or not), heavy lines behind the heavy-arm lock and the memory floor under
+#   their row's budget-s, and each twin row that accounts a step of the job. A step the lane cannot run is NAMED, never skipped: `CI-ONLY: <what> — <reason>`. A matrix job runs the unsharded arm SHARD_ARMS names for it (--shard is never stripped), or is
+#   CI-ONLY with the manual command; a join whose map word is aggregator runs each need named <id>-<digits> as a job of its own and names every other need CI-ONLY. A step that never names conformance/ is invisible to the scanner: the footer counts
+#   those (`not a conformance step (not run, not graded here): K`). The last line is `PARITY-JOB <id>: PASS` (rc 0) · `PARTIAL (N run green; M CI-only: <reasons>)` · `RED (…)` · `UNVERIFIED (…)` (rc 1); a PARTIAL is never a PASS, and a job that
+#   ran nothing is UNVERIFIED. --best-effort moves the rc to 0 and changes no word. Only a job of ci.yml is derived; every other workflow's job is CI-ONLY today. It takes no other mode, heavy arm, --warranted or --plan (rc 2).
+# Exit: 0 = PARITY-CORE: OK (or any verdict under --best-effort) / derived / census clean / PARITY-JOB PASS · 1 = a
 #       core FAIL or UNVERIFIED, a census red, or a --selftest failure · 2 = --help (the kit's usage
-#       convention), two heavy arms (--warranted included), --require with --best-effort, an unknown
+#       convention), two heavy arms (--warranted included), --job beside a mode, a heavy arm, --warranted or --plan, --job with no id or an id naming no job of a PR-triggered workflow (the job list is printed), --require with --best-effort, an unknown
 #       flag (never forwarded), a --base outside the closed charset or naming no commit, a --ci-file
 #       outside the repo root or
 #       naming nothing, or any other usage error. POSIX sh; dash-clean.
@@ -685,7 +693,142 @@ census() {
   if [ -s "$WORK/twins.err" ]; then
     sed 's/^/# TWIN-TABLE MALFORMED: /' "$WORK/twins.err"; _crc=1
   fi
+  census_jobs || _crc=1   # JMCALL
   return "$_crc"
+}
+
+# =========================================================== SWAS-1450: the CI job map (conformance/ci-local-map.tsv) and its census arm
+# One row per job of every PR-triggered workflow: how far `prepush --job <id>` reaches it. The arm below locks the table to the workflows both ways, to this lane's own derivation, and to its
+# rendering in docs/operations/dev-inner-loop.md (design 2026-12-17-ci-local-map-1450-design.md §2.3; errata E1 the doc block, E3 the reason word not-derived).
+# JOBPROG reads ONE workflow. Per job it prints `id<TAB>first-line<TAB>last-line` (the range runs to the line before the next job key), per need `@needs<TAB>id<TAB>need`, and per column-2 line of any
+# other shape `!<TAB>text` (the callers red on it, never skip it). The job indent is the first non-comment line under `jobs:`, as the scanner reads it, and a key may carry a trailing comment
+# (`cf-doctor:   # cost`): a reader anchored on `:$` misses those four ids. No id reaches awk through -v; the ids are data.
+# shellcheck disable=SC2016  # the awk program is DATA: nothing in it may expand in the shell.
+JOBPROG='
+BEGIN { SQ=sprintf("%c",39); DQ=sprintf("%c",34); jni=-1; inj=0; id="" }
+function fin(e) { if (id != "") printf "%s\t%d\t%d\n", id, first, e; id="" }   # JIFIN
+function needs(v,  n,a,k) { sub(/(^|[ \t]+)#.*$/,"",v); gsub(SQ,"",v); gsub(DQ,"",v); gsub(/[][]/,"",v)
+  n=split(v,a,","); for (k=1; k<=n; k++) { gsub(/[ \t]/,"",a[k]); if (a[k] != "") printf "@needs\t%s\t%s\n", id, a[k] } }   # JINEED
+{ l=$0; sub(/\r$/,"",l); if (l ~ /^[ \t]*$/) next
+  t=l; sub(/^[ \t]+/,"",t); if (substr(t,1,1)=="#") next   # JICOMMENT
+  i=match(l,/[^ ]/)-1
+  if (i==0) { fin(NR-1); inj=(t ~ /^jobs:[ \t]*(#.*)?$/); jni=-1; next }   # JITOP
+  if (!inj) next
+  if (jni<0) jni=i
+  if (i==jni && t !~ /^-/) { fin(NR-1); nb=0; jc=-1; k=t
+    if (t ~ /^[A-Za-z0-9_-]+:[ \t]*(#.*)?$/) { sub(/:.*$/,"",k); id=k; first=NR }   # JIDCOMMENT
+    else printf "!\t%s\n", t   # JIBAD
+    next }
+  if (id=="") next
+  if (jc<0 && i>jni) jc=i
+  if (nb && t ~ /^- /) { v=t; sub(/^- /,"",v); needs(v); next }   # JIBLOCK
+  nb=0
+  if (i==jc && t ~ /^strategy:/) printf "@matrix\t%s\t-\n", id   # JIMATRIX
+  if (i==jc && t ~ /^needs:/) { v=t; sub(/^needs:[ \t]*/,"",v); sub(/(^|[ \t]+)#.*$/,"",v); if (v=="") nb=1; else needs(v) }   # JINEEDS
+}
+END { fin(NR) }
+'
+# PRWF — exit 0 when ONE workflow's top-level `on:` holds pull_request or pull_request_target: the scalar form, the flow form and the block form (a key or a `- ` item); the key may be quoted. Exit 1 when it does not; exit 2 when the key cannot be read (no on: key, or a flow value that runs past its line): the caller reds on it, never skips it.
+# shellcheck disable=SC2016  # the awk program is DATA: nothing in it may expand in the shell.
+PRWF='
+BEGIN { SQ=sprintf("%c",39); DQ=sprintf("%c",34); ONRE="^[" DQ SQ "]?on[" DQ SQ "]?:" }
+function hit(s) { return (s ~ /(^|[^A-Za-z0-9_])pull_request(_target)?([^A-Za-z0-9_]|$)/) }   # PRHIT
+$0 ~ ONRE { seen=1; inon=1; v=$0; sub(ONRE "[ \t]*", "", v); sub(/(^|[ \t]+)#.*$/,"",v); if (hit(v)) f=1; if (v ~ /^[[{]/ && v !~ /[]}]/) bad=1; next }   # PRON
+inon && /^[^ \t#]/ { inon=0 }   # PREND
+inon { t=$0; sub(/^[ \t]+/,"",t); sub(/^-[ \t]+/,"",t); if (t ~ /^pull_request(_target)?:?[ \t]*(#.*)?$/) f=1 }   # PRBLK
+END { if (f) exit 0; if (bad || !seen) exit 2; exit 1 }   # PREXIT
+'
+# pr_workflows — the in-scope workflows, one path per line, relative to the root (the caller is there), *.yml and *.yaml. A symlink, an unreadable file or a file whose on: key cannot be read prints `!<path>`: the census reds on it, never skips it.
+pr_workflows() {
+  for _pw in .github/workflows/*.yml .github/workflows/*.yaml; do   # PRYAML
+    [ -e "$_pw" ] || [ -L "$_pw" ] || continue   # PRGLOB
+    if [ -L "$_pw" ] || [ ! -f "$_pw" ] || [ ! -r "$_pw" ]; then printf '!%s\n' "$_pw"; continue; fi   # PRUNREAD
+    _pwr=0; LC_ALL=C awk "$PRWF" "$_pw" || _pwr=$?   # PRLIST
+    case $_pwr in 0) printf '%s\n' "$_pw" ;; 1) ;; *) printf '!%s\n' "$_pw" ;; esac   # PRRC
+  done
+}
+JM_MAP="conformance/ci-local-map.tsv"
+JM_DOC="docs/operations/dev-inner-loop.md"
+# jm_render <map> — the fixed rendering of the table that the doc block must equal byte for byte (errata E1): the begin marker, a header, one line per row, the end marker.
+jm_render() {
+  printf '%s\n' '<!-- ci-local-map:begin -->' '| workflow | job | local | reason |' '|---|---|---|---|'   # JMRENDB
+  LC_ALL=C awk -F'\t' 'BEGIN { BT=sprintf("%c",96) } /^#/ || /^[ \t]*$/ { next } { print "| " $1 " | " BT $2 BT " | " $3 " | " $4 " |" }' "$1"   # JMRENDR
+  printf '%s\n' '<!-- ci-local-map:end -->'   # JMRENDE
+}
+# JMPROG — three files: the jobs (workflow, id, first, last), the CENPROG mentions mapped to a workflow (workflow, line, basename, kind), then the map. A mention that is neither derived nor accounted by a twin row is a CI-only step.
+# shellcheck disable=SC2016  # the awk program is DATA: nothing in it may expand in the shell.
+JMPROG='
+BEGIN { FS="\t" }
+function red(m) { printf "# MAP %s\n", m; nred++ }
+FNR==1 { nfile++ }
+nfile<3 && /^#/ { next }
+nfile==1 {
+  if ($2=="@needs") { if (index($4, $3 "-") == 1 && substr($4, length($3) + 2) ~ /^[0-9]+$/) LEG[$1,$3]=1; next }   # JMLEG
+  if ($2=="@matrix") { MX[$1,$3]=1; next }   # JMMATRIX
+  if ($2=="!") { red("MALFORMED job line in " $1 ": " $3); next }   # JMMAL
+  if ($2 !~ /^[a-z0-9-]+$/) red("ID CHARSET: job " $2 " in " $1 " is outside [a-z0-9-]+, so --job cannot name it")   # JMIDCS
+  nj++; JW[nj]=$1; JI[nj]=$2; JF[nj]=$3; JL[nj]=$4; LIVE[$1,$2]=1
+  if (!($1 in WFS)) { WFS[$1]=1; nw++ }
+  if (($2 in IDW) && IDW[$2] != $1) red("DUPLICATE ID: job " $2 " is in two workflows, " IDW[$2] " and " $1)   # JMIDDUP
+  IDW[$2]=$1; next }
+nfile==2 {
+  for (n=1; n<=nj; n++) if (JW[n]==$1 && $2+0>=JF[n]+0 && $2+0<=JL[n]+0) {   # JMMENT
+    if ($4=="derived") DER[$1,JI[n]]=1; else if ($4=="twin") TWN[$1,JI[n]]=1; else CX[$1,JI[n]]=1   # JMTWN
+    break }
+  next }
+nfile==3 {
+  if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/) next
+  w=$1; j=$2; l=$3; r=$4
+  if (NF != 4) { red("row " FNR " has " NF " tab-separated fields, not 4"); next }   # JMNF
+  if (l !~ /^(job|partial|ci-only)$/) { red("row " FNR " (" w " " j "): local is not job, partial or ci-only: " l); next }   # JMLOCAL
+  if (r ~ /[^ -~]/ || r ~ /[$`|]/) red("row " FNR " (" w " " j "): the reason holds a control byte, a dollar sign, a backtick or a vertical bar")   # JMCHARS
+  if (l == "job" && r != "-") red("row " FNR " (" w " " j "): a job row carries - as its reason, not " r)   # JMJOBREASON
+  if (w != "ci.yml" && l != "ci-only") red("row " FNR " (" w " " j "): --job derives ci.yml only, so a job of " w " must be ci-only, not " l)   # JMNOTCI
+  if (l != "job" && r == "") red("row " FNR " (" w " " j "): a " l " row needs a reason")   # JMNOREASON
+  if (l != "job" && r != "" && r !~ /^((vendor-tool:[a-z0-9-]+)|forge-api|hosted-secret|linux-sandbox|cross-job-artifact|base-commit|schedule-only|aggregator|not-derived)([: ]|$)/) red("row " FNR " (" w " " j "): the reason word is outside the closed list: " r)   # JMWORD
+  if ((w,j) in ROW) red("row " FNR ": a second row for " w " " j)   # JMDUP
+  nrow++; ROW[w,j]=l; RW[nrow]=w; RJ[nrow]=j; RL[nrow]=l; NL[l]++; next }
+END {
+  for (n=1; n<=nj; n++) if (!((JW[n],JI[n]) in ROW)) red("MISSING: " JW[n] " " JI[n] " has no row")   # JMMISS
+  for (n=1; n<=nrow; n++) if (!((RW[n],RJ[n]) in LIVE)) red("STALE: the row for " RW[n] " " RJ[n] " names no live job")   # JMSTALE
+  for (n=1; n<=nrow; n++) if (RL[n]=="job" && ((RW[n],RJ[n]) in CX)) red("job-but-CI-only: " RW[n] " " RJ[n] " is labelled job but has a CI-only step")   # JMJOBCTX
+  for (n=1; n<=nrow; n++) if (RL[n]=="ci-only" && RW[n]=="ci.yml" && ((RW[n],RJ[n]) in DER)) red("ci-only-but-derivable: " RW[n] " " RJ[n] " is labelled ci-only but has a derivable step")   # JMCIDER
+  nsa=split(ENVIRON["JMSA"], SA, " ")   # JMSAREAD
+  for (n=1; n<=nsa; n++) { k=SA[n]; v=k; sub(/=.*$/,"",k); sub(/^[^=]*=/,"",v)   # JMSALOOP
+    if (v !~ /^manual:/) ARM["ci.yml",k]=1   # JMARMSET
+    if (!(("ci.yml",k) in MX)) red("SHARD ARM STALE: " k " is not a live matrix job of ci.yml")   # JMSHARD
+    if (v !~ /^(selftests|green-on-clone|agent-autonomy|manual:[a-z0-9.+-]+)$/) red("SHARD ARM BAD: the arm of " k " is outside the closed list: " v) }   # JMARM
+  for (n=1; n<=nrow; n++) if (RL[n]=="partial" && !((RW[n],RJ[n]) in DER) && !((RW[n],RJ[n]) in TWN) && !((RW[n],RJ[n]) in LEG) && !((RW[n],RJ[n]) in ARM)) red("partial-but-nothing-runs: " RW[n] " " RJ[n] " is labelled partial but no step of it is derived, twin-accounted, a leg or run by a lane arm: label it ci-only")   # JMPARTIAL
+  nred += ENVIRON["JMDR"] + 0   # JMDR
+  printf "# census jobs: %d workflows · %d jobs · %d rows · %d job · %d partial · %d ci-only · %d red\n", nw, nj, nrow, NL["job"], NL["partial"], NL["ci-only"], nred
+  if (nred > 0) exit 1 }
+'
+# census_jobs — the job arm of --census. Kit tree only (the caller is kit-self). An absent map is RED where golden-path.yml exists (the real kit) and N/A elsewhere; the doc block is RED when its markers are missing, never N/A (E1).
+census_jobs() {
+  _jm=$WORK/jm
+  for _jx in "$JM_MAP" "$JM_DOC"; do
+    if [ -L "$_jx" ] || { [ -e "$_jx" ] && [ ! -f "$_jx" ]; }; then echo "# MAP UNREADABLE: $_jx is a symlink or not a regular file"; return 1; fi   # JMSYM
+  done
+  if [ ! -f "$JM_MAP" ]; then   # JMHASMAP
+    if [ -f .github/workflows/golden-path.yml ]; then echo "# MAP ABSENT: $JM_MAP is missing on a kit tree"; return 1; fi   # JMABSENT
+    echo "N/A: no $JM_MAP"; return 0
+  fi
+  echo '# seeded' > "$_jm.jobs"; echo '# seeded' > "$_jm.ment"
+  pr_workflows > "$_jm.wfs"   # JMSCOPE
+  _jrc=0
+  while IFS= read -r _jw; do
+    case $_jw in '!'*) echo "# MAP UNREADABLE WORKFLOW: ${_jw#!} (a symlink, an unreadable file, or an on: key that cannot be read)"; _jrc=1; continue ;; esac   # JMUNREAD
+    _jb=${_jw##*/}
+    LC_ALL=C awk "$JOBPROG" "$_jw" | JMWF=$_jb awk '{ print ENVIRON["JMWF"] "\t" $0 }' >> "$_jm.jobs"   # JMJOBS
+    { echo '# seeded'; LC_ALL=C awk "$SENSFN$AWKPROG" "$WORK/scripts" "$_jw" "$_jw" || :; } > "$_jm.d"   # JMDERIVE
+    LC_ALL=C awk "$CENPROG" "$WORK/cen.twins" "$_jm.d" "$_jw" > "$_jm.c" || :   # JMCEN
+    JMWF=$_jb awk -F'\t' '$1 ~ /^[0-9]+$/ { k=$3; sub(/:.*$/,"",k); print ENVIRON["JMWF"] "\t" $1 "\t" $2 "\t" k }' "$_jm.c" >> "$_jm.ment"   # JMKIND
+  done < "$_jm.wfs"
+  jm_render "$JM_MAP" > "$_jm.want"; sed -n '/^<!-- ci-local-map:begin -->$/,/^<!-- ci-local-map:end -->$/p' "$JM_DOC" > "$_jm.got" 2>/dev/null || :
+  _jdr=0
+  cmp -s "$_jm.want" "$_jm.got" || { echo "# MAP DOC DRIFT: the block between the ci-local-map markers in $JM_DOC is not the rendering of $JM_MAP (or a marker is missing)"; _jdr=1; }   # JMDOC
+  JMDR=$_jdr JMSA=$SHARD_ARMS LC_ALL=C awk "$JMPROG" "$_jm.jobs" "$_jm.ment" "$JM_MAP" || _jrc=1   # JMRUN
+  return "$_jrc"
 }
 
 # subst_argv <local-argv> — THE one code path that turns a twin row's argv into the argv task 3 will
@@ -773,20 +916,44 @@ BASE_SHA=""; DOCS_ONLY=false; DASH=""; SHIMDIR=""; CEIL=120; FLOOR=6144; FREE=""
 # Plain assignments (no environment knob); the selftest overrides them in a COPY of the lane. ARM_PERL is called by absolute path, never through PATH.
 ARM_PERL=/usr/bin/perl
 ARM_GRACE_S=5; ARM_CONFIRM_S=5; LANE_PGID=""; LANE_PPGID=""; SR_PID=""; ARM_NOTE=""; ARM_CEIL_TXT=""
+# SWAS-1491: the watchdog rewrites <ctl>/wd.n (its pass count) every ARM_WDN_EVERY passes, for the pool's progress line; a plain constant, a selftest scales it in a lane COPY.
+ARM_WDN_EVERY=30
 ARGVLOG=""; UNV=""; MB=""; FAILS=0; RAN=0; HCEIL=3600; SELFCEIL=3600
+# SWAS-1450 (--job): the id and its state. JOB is the typed id (empty = no --job); JOB_LIST is 1 for a bare --job; JOB_WF the workflow file name the job lives in; JB_CIO and JB_WHY count and list the CI-only items; JB_NC sums the steps that name no conformance script.
+JOB=""; JOB_LIST=0; JOB_WF=""; JB_CIO=0; JB_WHY=""; JB_NC=0   # JOBVARS
+# SHARD_ARMS (errata E2): matrix job -> the lane arm that stands for it unsharded, ONE committed literal (a change is a control-plane PR; --census reds a key that is no live matrix job of ci.yml, or an arm outside the list). selftests = the touched selftests (the lane's core-selftest
+# arm); green-on-clone and agent-autonomy = those heavy arms; manual:<script>[+operand...] = no lane arm, the job is CI-ONLY and the output names `sh conformance/<script> <operands>` to run by hand. --shard is never stripped (that would be a new derivation grammar).
+SHARD_ARMS='h2-face=selftests cf-goc-rows=green-on-clone cf-goc-battery=green-on-clone guard-battery-shard=agent-autonomy cf-verify-enforced-shard=manual:verify.sh+--require non-vacuity=manual:non-vacuity.sh artifact-gate-shard=manual:verify.sh+--require artifact-gate-gitlab-shard=manual:verify.sh+--require artifact-gate-brownfield-shard=manual:verify.sh+--require'   # SHARDARMS
 # SWAS-868 (P2, the bounded pool): POOL_J is the final fan-out (1 = today's serial lane). It is DERIVED by pool_j from this machine and never set: no environment or argv name feeds it. POOL_IN is 1 while the pool phase
-# decides and records; POOL_LATE is 1 for a unit reaped under the blocking wait (its clock is not trusted). U_CTL, U_OUT, U_CRASH and UNIT_DIR name one unit's own control dir, output, crash-hit file and scratch dirs
+# decides and records; POOL_KILLED (SWAS-1491) is 1 for a unit the pool itself ended past its poll bound (its watchdog was gone): the decision reads a ceiling kill. POOL_SUSP sums the seconds the pool loop saw the host suspended. U_CTL, U_OUT, U_CRASH and UNIT_DIR name one unit's own control dir, output, crash-hit file and scratch dirs
 # (empty = the single-unit defaults under $WORK); only the pool and its serial tail set them.
-POOL_JF=1; POOL_J=1; POOL_C=""; POOL_F=""; POOL_WHY=""; POOL_IN=0; POOL_ON=0; POOL_LATE=0; POOL_USE=0; PQ=""; PQ_M=0; PQ_U=0; CL_Q=""; RACE_N=0; RI_OKV=OK; ST_KIND=""; ST_SS=""
+POOL_JF=1; POOL_J=1; POOL_C=""; POOL_F=""; POOL_WHY=""; POOL_IN=0; POOL_ON=0; POOL_KILLED=0; POOL_SUSP=0; POOL_USE=0; PQ=""; PQ_M=0; PQ_U=0; CL_Q=""; RACE_N=0; RI_OKV=OK; ST_KIND=""; ST_SS=""
 U_CTL=""; U_OUT=""; U_CRASH=""; UNIT_DIR=""; CL_FEED=""
 _st_lab=""; RI_KIND=""; RI_C=1; RI_NM=""; RI_RX=""; RI_CX=""; _st_tl=0   # read by the pool's save/restore before every decision has set them (set -u)
 # POOL_U_MB: the memory one pooled unit is assumed to take [estimate]. A committed constant, never derived from the run log.
 POOL_U_MB=1536
+# SWAS-1491: the extra seconds, past ARM_GRACE_S + ARM_CONFIRM_S, that the pool waits after it first sees a unit's watchdog gone and the worker still alive (the arm's own leftover kill is still running). A plain constant; a selftest scales it in a lane COPY.
+POOL_GONE_S=30
 # SWAS-811: the touched-selftest budget (PREPUSH_SELFTEST_BUDGET_S may only raise it) and the counts the roster line prints.
 # SWAS-840 (P1 of SWAS-858): the budget no longer selects. It is printed, and a target whose prior time passes it is run anyway and labelled. What bounds a call is ST_CEIL, the runaway ceiling per
 # target: a plain assignment (no environment or argv name; a selftest scales it in a lane COPY), not coupled to SELFCEIL. A kill at it reads UNVERIFIED, never OK and never named CI-bound.
 ST_BUDGET_DEFAULT=300
 ST_CEIL=3600
+# SWAS-1374: a per-target ceiling. A target named in ST_CEIL_WIDE (a fixed in-file list of kit paths, space-separated) gets 2 x ST_CEIL
+# for the call, sized as one ST_CEIL per face (a: stripped env, b: a fresh clone; the reason for the doubling, not a per-face bound: one face may
+# use most of it); every other target keeps ST_CEIL. Every reader of the ceiling asks st_ceil_for: the serial and pooled
+# calls, the hung pre-check (STHUNG, st_hungp) and the UNVERIFIED text; st_decide's PSCEIL and crt_st_fin read the _st_cl they are passed. The cost,
+# stated: a true hang in a listed target is caught after about 2 h locally (2 x ST_CEIL serially; on the pool path up to the poll bound,
+# ceiling x 1.1 + 30 s, about 7950 s); CI is unchanged. Revisit: a wired face over 3000 s [M] -> split it.
+ST_CEIL_WIDE='conformance/promotion-verify-wired.sh'
+st_ceil_for() {   # <target path> -> _scf, that target's runaway ceiling in seconds (a case match, no fork)
+  _scf=$ST_CEIL
+  [ -n "$1" ] || return 0   # an empty path never matches the padded list (security seat)
+  case " $ST_CEIL_WIDE " in
+    *" $1 "*) _scf=$((ST_CEIL * 2)) ;;   # STWIDE
+  esac
+  return 0
+}
 # SWAS-871: the ceiling of the one static `selftest-hermetic.sh --groups <path>` call per touched target that carries a group table: a plain assignment (no environment or argv name; a selftest scales it in a lane COPY).
 GRP_CEIL=30
 STBUD=300; ST_N=0; ST_K=0; ST_U=0; ST_NM=0; ST_EX=0; ST_SC=""; ST_OB=0; ST_H=0
@@ -968,7 +1135,7 @@ bounds_init() {
   fi
   FREE=$(mem_free_mb 2>/dev/null) || FREE=""
   [ "$CEIL" -le "$SELFCEIL" ] || SELFCEIL=$CEIL     # raise-only, and never BELOW the core ceiling
-  note "ceiling: ${CEIL}s/invocation (core-selftest: budget ${STBUD} s, printed, not a cutoff; runaway ceiling ${ST_CEIL} s per target · other core arms ${SELFCEIL}s · heavy arms ${HCEIL}s or their budget-s) · memory floor: ${FLOOR} MB · free: ${FREE:-unreadable} MB · ceiling kill: ${_bi_mode}"
+  note "ceiling: ${CEIL}s/invocation (core-selftest: budget ${STBUD} s, printed, not a cutoff; runaway ceiling ${ST_CEIL} s of awake time per target, $((ST_CEIL * 2)) s for ${ST_CEIL_WIDE} · other core arms ${SELFCEIL}s · heavy arms ${HCEIL}s or their budget-s) · memory floor: ${FLOOR} MB · free: ${FREE:-unreadable} MB · ceiling kill: ${_bi_mode}"
   mem_guard "${FREE-}" "$FLOOR" ||
     note "WARNING: free memory is not above the floor — the core is cheap and still runs; a heavy arm would be refused"
   pool_j; pool_note   # SWAS-868: the provisional J (no lock yet); the start record logs it
@@ -1144,9 +1311,10 @@ hl_release() {
 #   (SWAS-868: verdict RACE in U = a unit that failed in the pool and passed serially; jf= and race= are additive.)
 #   (SWAS-1141: verdicts CRT and CRR in U = a unit whose first run crashed and was re-run once (CRT, the first run's entry) and whose re-run read clean (CRR; a re-run that did not clean-read carries its own verdict, CRASH, FAIL or UNV);
 #   and, after fk=/fktrunc= and only when a re-run fired, crt=<N: the re-runs> crr=<N: of those, the clean ones>. Additive: an older lane's --log-report rejects such a record, as for fk=.)
+#   (SWAS-1491: last, and only when the pool loop saw the host suspended, suspend_s=<N: the seconds its one-second pauses took beyond the pause, summed>. Additive, as above. Ceilings count awake time, so a run with suspend_s= is a run whose wall_s= includes a sleep.)
 #   (SWAS-1044: after race=, fk=<F>[,<F>...]|- and, only when entries were dropped past FK_UMAX, fktrunc=<N>; F = <bucket>:<name>:<p0|->:<p1|->:<o|s>, one per unit that ran: the process ids just before and after its run, an upper bound
 #   on the processes it created, `-` when an id is missing or out of order; o = it ran in the pool, so its window holds its neighbours' processes. Nothing is printed.)
-#   R = <epoch>-<pid>; mode = default|warranted|green-on-clone|exports|slow|non-vacuity|plan; lane = a checksum of the checkout path, not the path itself (tells clones apart); row = HEAD's Kit-Row
+#   R = <epoch>-<pid>; mode = default|warranted|green-on-clone|exports|slow|non-vacuity|plan|job (SWAS-1450: --job; its PASS is logged OK, RED FAIL and PARTIAL UNVERIFIED, no new verdict word); lane = a checksum of the checkout path, not the path itself (tells clones apart); row = HEAD's Kit-Row
 #   trailer; brule = the clauses of the design's rule (3.3) that would fire (battery_rule): none, or a,b-partial,c,d,e joined; U = <bucket>:<name>:<verdict>:<secs>:<rss_kb> (a repeated name
 #   gets #2, #3; verdict OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE|CRT|CRR; no unit argv; rss_kb is `-` when unavailable); rc is `-` for INTERRUPTED (a trap does not know it).
 #   (SWAS-871: a core-selftest unit of a split target is named <path>@<g>, the group in [a-z0-9]+, checked apart from the path's charset by rl_name; --log-report reads that name and prints one `# unit seconds` line per core-selftest unit.)
@@ -1258,6 +1426,7 @@ rl_rotate() {
 # rl_mode — the mode from the parsed flags, never their operands.
 rl_mode() {
   if [ "$PLAN" -eq 1 ]; then printf '%s' plan; return 0; fi
+  if [ -n "$JOB" ]; then printf '%s' job; return 0; fi   # JOBMODE
   if [ "$WARRANTED" -eq 1 ]; then printf '%s' warranted; return 0; fi
   case $HEAVY in
     green-on-clone|exports|slow|non-vacuity) printf '%s' "$HEAVY" ;;
@@ -1391,9 +1560,10 @@ rl_end() {
   _re_jf=$(rl_val num "$POOL_JF")   # RLJF: the J the run actually used (1 unless the pool ran); POOL_J stays what ri_wd reads
   _re_ft=""; [ "$FK_TRUNC" -eq 0 ] || _re_ft=" fktrunc=$FK_TRUNC"
   [ "$CRT_N" -eq 0 ] || _re_ft="$_re_ft crt=$(rl_val num "$CRT_N") crr=$(rl_val num "$CRR_N")"   # SWAS-1141: after fk=/fktrunc=, only when a crash re-run fired
-  rl_emit "$(printf 'v1 end run=%s ts=%s verdict=%s rc=%s wall_s=%s lock=%s lock_wait_s=%s ran=%s fails=%s crash=%s u=%s%s jf=%s race=%s fk=%s%s' \
+  _re_su=""; [ "$POOL_SUSP" -eq 0 ] || _re_su=" suspend_s=$(rl_val num "$POOL_SUSP")"   # SWAS-1491: only when the pool loop saw a suspend
+  rl_emit "$(printf 'v1 end run=%s ts=%s verdict=%s rc=%s wall_s=%s lock=%s lock_wait_s=%s ran=%s fails=%s crash=%s u=%s%s jf=%s race=%s fk=%s%s%s' \
     "$RL_RUN" "$(rl_val num "$_re_now")" "$_re_v" "$(rl_val num "$2")" "$(rl_val num "$((_re_now - RL_T0))")" "$_re_l" "$(rl_val num "$HL_WAIT_S")" \
-    "$(rl_val num "$RAN")" "$(rl_val num "$FAILS")" "$(rl_val num "$CRASH")" "${RL_U:--}" "$_re_t" "$_re_jf" "$(rl_val num "$RACE_N")" "${FK_U:--}" "$_re_ft")"
+    "$(rl_val num "$RAN")" "$(rl_val num "$FAILS")" "$(rl_val num "$CRASH")" "${RL_U:--}" "$_re_t" "$_re_jf" "$(rl_val num "$RACE_N")" "${FK_U:--}" "$_re_ft" "$_re_su")"
   return 0
 }
 # rl_rss_tick <pgid> — ONE sample of the arm group's summed RSS (`ps -o rss`, KB); the largest is kept in $WORK/ctl/rss.peak. Called by the watchdog's once-a-second tick; best-effort.
@@ -1439,10 +1609,11 @@ function oku(s,  m, j, y) {
   m = split(s, y, ",")
   for (j = 1; j <= m; j++) if (y[j] !~ "^[a-z-]+:[-A-Za-z0-9._/#@]+:(OK|FAIL|UNV|CRASH|SKIP|NA|CIB|RACE|CRT|CRR):[0-9]+:([0-9]+|-)$") return 0   # CRTGRAM
   return 1 }
+function okmode() { return okf("mode", "^(default|warranted|green-on-clone|exports|slow|non-vacuity|plan|job)$") }   # JOBGRAM
 function okstart(n) {
   return (n == 16 && okf("run", "^[0-9]+-[0-9]+$") && okf("ts", "^[0-9]+$") && okf("head", "^[0-9a-f]+$") && length(f["head"]) == 40 \
     && okf("base", "^([0-9a-f]+|-)$") && (f["base"] == "-" || length(f["base"]) == 40) && okf("row", "^([A-Z0-9][-A-Z0-9]*|-)$") \
-    && okf("mode", "^(default|warranted|green-on-clone|exports|slow|non-vacuity|plan)$") && okf("ci", "^(default|other)$") && okf("lane", "^[0-9]+$") \
+    && okmode() && okf("ci", "^(default|other)$") && okf("lane", "^[0-9]+$") \
     && okf("os", "^(darwin|linux|other)$") && okf("j", "^[0-9]+$") && okf("free_mb", "^([0-9]+|-)$") && okf("floor_mb", "^[0-9]+$") \
     && okf("listing", "^([0-9]+|-)$") && okf("brule", "^[a-z,-]+$")) }
 function okfk(s,  m, j, y) {
@@ -1454,7 +1625,9 @@ function okend(n,  e) {
   e = 13 + (("trunc" in f) ? 1 : 0) + (("race" in f) ? 1 : 0) + (("jf" in f) ? 1 : 0)   # RLOKEND
   e += (("fk" in f) ? 1 : 0) + (("fktrunc" in f) ? 1 : 0)   # FKREC
   e += (("crt" in f) ? 1 : 0) + (("crr" in f) ? 1 : 0)
+  e += (("suspend_s" in f) ? 1 : 0)   # SWAS-1491
   if ((("crt" in f) && !okf("crt", "^[0-9]+$")) || (("crr" in f) && !okf("crr", "^[0-9]+$"))) return 0
+  if (("suspend_s" in f) && !okf("suspend_s", "^[0-9]+$")) return 0
   if (("fk" in f) && !okfk(f["fk"])) return 0
   if (("fktrunc" in f) && !okf("fktrunc", "^[0-9]+$")) return 0   # FKGRAMT
   return (n == e && (!("trunc" in f) || okf("trunc", "^[0-9]+$")) && (!("race" in f) || okf("race", "^[0-9]+$")) && (!("jf" in f) || okf("jf", "^[0-9]+$")) && okf("run", "^[0-9]+-[0-9]+$") && okf("ts", "^[0-9]+$") \
@@ -1658,7 +1831,12 @@ arm_desc() {
   LC_ALL=C awk -v r="$1" '{ p[$1] = $2; g[$1] = $3 }
     END { m[r] = 1
           do { ch = 0; for (x in p) if (!(x in m) && (p[x] in m)) { m[x] = 1; ch = 1 } } while (ch)
-          for (x in m) if (x != r) print x, g[x] }'
+          for (x in m) if (x != r && x + 0 > 1) print x, g[x] }'   # DESCGATE: no pid at most 1 ever enters a kill or confirm set
+}
+# arm_id_ok <id> — rc 0 only for a plain decimal pid or pgid above 1. The gate in front of every signal and every group test: an empty, signed, zero or one id can mean "every process the user owns" (`kill -- -1`) or init.
+arm_id_ok() {
+  case ${1-} in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -gt 1 ]
 }
 # arm_killset <pgid> <first-snapshot> <second-table> — the pids OUTSIDE the group that are still in the arm's lineage: descended from a first-snapshot
 # pid (or the leader), or re-parented to pid 1 with the SAME pgid as in the first snapshot. A pid that died and was reused fails all three.
@@ -1667,23 +1845,25 @@ arm_killset() {
     BEGIN { n = split(ENVIRON["S1"], L, "\n"); for (i = 1; i <= n; i++) { split(L[i], f, " "); if (f[1] != "") { in1[f[1]] = 1; pg1[f[1]] = f[2] } } }
     function lin(x) { return (p[x] in in1) || p[x] == g || (p[x] == 1 && (x in in1) && q[x] == pg1[x]) }
     { p[$1] = $2; q[$1] = $3 }
-    END { for (x in p) if (q[x] != g && lin(x)) print x }'
+    END { for (x in p) if (x + 0 > 1 && q[x] != g && lin(x)) print x }'   # KSETGATE: a reparented zombie or a hostile table row for pid 1 (or 0) never enters the kill set
 }
 # arm_survivors <pgid> [pid…] — what of the group and the listed pids is still alive (one per line). The confirm calls THIS, and the selftest overrides it.
 arm_survivors() {
   _as_g=$1; shift
-  if kill -s 0 -- "-$_as_g" 2>/dev/null; then
+  if arm_id_ok "$_as_g" && kill -s 0 -- "-$_as_g" 2>/dev/null; then   # SURVGATE
     _as_m=$(arm_ps members | LC_ALL=C awk -v g="$_as_g" '$3 == g { print $1 }')
     if [ -n "$_as_m" ]; then printf '%s\n' "$_as_m"; else printf '%s\n' "-$_as_g"; fi
   fi
   for _as_p in "$@"; do
+    arm_id_ok "$_as_p" || continue   # SURVPGATE
     if kill -s 0 "$_as_p" 2>/dev/null; then printf '%s\n' "$_as_p"; fi
   done
   return 0
 }
 # arm_sig <signal> <pgid> / arm_sigp <signal> <pid> — the two signal acts (arm_kill calls them after arm_pgid_ok).
-arm_sig() { kill -s "$1" -- "-$2" 2>/dev/null || :; }
-arm_sigp() { kill -s "$1" "$2" 2>/dev/null || :; }
+# Both refuse an id that is not a plain number above 1 (arm_id_ok): `kill -- -1` reaches every process the user owns, and pid 1 is init.
+arm_sig() { arm_id_ok "$2" || return 0; kill -s "$1" -- "-$2" 2>/dev/null || :; }   # ARMSIGGATE
+arm_sigp() { arm_id_ok "$2" || return 0; kill -s "$1" "$2" 2>/dev/null || :; }   # ARMSIGPGATE
 # arm_wait_gone <seconds> <pgid> [pid…] — rc 0 as soon as nothing is left, rc 1 when the deadline passes first.
 arm_wait_gone() {
   _aw_dl=$(( $(date +%s) + $1 )); shift
@@ -1786,6 +1966,14 @@ arm_descends() {
 }
 # arm_pid_term <pid> — TERM a pid that is all digits and > 1; anything else signals nothing.
 arm_pid_term() { case ${1-} in ''|*[!0-9]*) return 0 ;; esac; [ "$1" -gt 1 ] || return 0; kill -s TERM "$1" 2>/dev/null || :; }
+# arm_wd_n <ctl dir> <passes> — SWAS-1491: the watchdog's pass count, one number, rewritten in <ctl>/wd.n for the pool's progress line. A link there is never written through (an arm can reach the ctl dir by TMPDIR/.., as with rss.peak).
+arm_wd_n() {
+  [ ! -L "$1/wd.n" ] || return 0   # PLWDNL
+  # a temp file in the same 0700 dir, then a rename: the check above and the write are not two steps an arm can slip a link between (the rename replaces a link, it never writes through one)
+  _wn_t=$(mktemp "$1/wd.n.XXXXXX" 2>/dev/null) || return 0
+  { printf '%s\n' "$2" > "$_wn_t" && mv -f "$_wn_t" "$1/wd.n"; } 2>/dev/null || :
+  return 0
+}
 # run_timed <ceiling> <argv…> — runs the argv as an ARM in its own process group (perl setpgrp, then exec) under a watchdog. Two background jobs
 # live here, and the header's "the only `&`" claim names them (reviewer M-1): the arm, and the watchdog. The `wait` keeps execution strictly serial.
 # On expiry the watchdog writes $WORK/ctl/wd.fired and runs arm_kill (TERM+CONT, grace, re-snapshot, KILL, confirm); the parent then WAITS for it
@@ -1809,6 +1997,7 @@ run_timed() {
       # SWAS-568: the ceiling counts loop passes, not wall time, so each sample (one ps) stretches every ceiling by about 1-5% [E]; the loop is not changed for it.
       [ "$_grp" -ne 1 ] || rl_rss_tick "$_pid"   # RLRSS
       _i=$((_i+1))
+      [ $((_i % ARM_WDN_EVERY)) -ne 0 ] || arm_wd_n "$_rtc" "$_i"   # PLWDN
     done
     : > "$_rtc/wd.fired"
     if [ "$_grp" -eq 1 ]; then ARM_NOTE=$_rtc/kill.note arm_kill "$_pid" leader || :
@@ -1873,6 +2062,24 @@ scrubbed_run() {
     _kgl=${KIT_GUARD_LOG-}; _hb=$RUN_HB
     unset_pfx GH_; unset_pfx GIT_; unset_pfx KIT_; unset_pfx BOARD_CLAIM_; unset_pfx PREPUSH_
     unset_pfx JIRA_   # SWAS-186: the tracker-contract twin's legacy credential pair (JIRA_EMAIL/JIRA_TOKEN); nothing else needs a JIRA_ name
+    unset_pfx CLAUDE_   # SWAS-1415: the agent harness's CLAUDE_* (CLAUDE_PROJECT_DIR places the guard's launch); CI exports none
+    # SWAS-1416 (errata E1): every session/credential prefix of the harnesses on SWAS-1411's command list (the `# harness-row:` markers in
+    # .claude/hooks/guard-core.sh, beside its T22 list). One marker per harness below; PL-HARNESS-ROWS (selftest) reads this set, the guard's set,
+    # and the PREFIXES line below. A new harness adapter updates BOTH lists, plus selftest-hermetic.sh face (a) and agent-autonomy.sh's top loop.
+    # A prefix list, not an allowlist: a keep-only environment is SWAS-1418.
+    # harness-row: claude   (CLAUDE_ above, ANTHROPIC_)
+    # harness-row: codex   (OPENAI_, CODEX_)
+    # harness-row: gemini   (GEMINI_, GOOGLE_GENAI_, and the one exact name GOOGLE_API_KEY)
+    # harness-row: cursor-agent   (CURSOR_)
+    # harness-row: copilot   (adds no prefix: its token is GH_* (stripped above) or GITHUB_TOKEN (left for CI))
+    # harness-row: aider   (AIDER_)
+    # harness-row: opencode   (OPENCODE_)
+    # harness-row: goose   (GOOSE_)
+    # harness-row: amp   (AMP_)
+    # SCRUB-PREFIXES: CLAUDE_ ANTHROPIC_ OPENAI_ CODEX_ GEMINI_ GOOGLE_GENAI_ CURSOR_ AIDER_ OPENCODE_ GOOSE_ AMP_
+    unset_pfx ANTHROPIC_; unset_pfx OPENAI_; unset_pfx CODEX_; unset_pfx GEMINI_; unset_pfx GOOGLE_GENAI_   # SCRUBPFX1
+    unset_pfx CURSOR_; unset_pfx AIDER_; unset_pfx OPENCODE_; unset_pfx GOOSE_; unset_pfx AMP_   # SCRUBPFX2
+    unset GOOGLE_API_KEY 2>/dev/null || :   # SCRUBEXACT: one exact name, not a prefix (unset_pfx would also take GOOGLE_API_KEY_*)
     unset SSH_AUTH_SOCK SSH_ASKPASS BASH_ENV ENV CDPATH NODE_OPTIONS PYTHONPATH PERL5OPT PERL5LIB PERLLIB PERL_USE_UNSAFE_INC RUBYOPT \
           HERMETIC_BASE IFS 2>/dev/null || :
     HOME=${UNIT_DIR:-$WORK}/empty; GH_CONFIG_DIR=${UNIT_DIR:-$WORK}/gh; TMPDIR=${UNIT_DIR:-$WORK}/tmp; LC_ALL=C   # SWAS-428: an arm's TMPDIR is not the work root itself; `$TMPDIR/..` still reaches `$WORK/ctl`, so nothing there is trusted alone (see STCEIL). SWAS-868: a pooled unit's dirs are its own
@@ -2199,7 +2406,7 @@ crt_tail_end() {
 report_inv() { ri_decide "$@"; ri_record "$@"; }
 # SWAS-868: report_inv is split into the DECISION (ri_decide: no output, no counter, no log) and the RECORD (ri_record). The pool decides a unit at its reap and records in queue order; the serial paths call both in a row.
 # ri_wd — at J >= 2 a ceiling reading also needs the watchdog's own marker (P-1): a fast rc 124 under a late clock is no kill. At J = 1 nothing is added.
-ri_wd() { [ "$POOL_J" -lt 2 ] || { [ "$POOL_LATE" -eq 0 ] && [ -e "${U_CTL:-$WORK/ctl}/wd.fired" ]; }; }   # PLWD
+ri_wd() { [ "$POOL_J" -lt 2 ] || [ -e "${U_CTL:-$WORK/ctl}/wd.fired" ]; }   # PLWD
 # ri_decide <bucket> <label> <expect-rc> <ceiling> — sets RI_KIND (crash|ok|unvsec|ceil|fail) and what the row needs (RI_C, RI_NM, RI_RX, RI_CX, CRASH_EV, CRASH_BYLINE).
 ri_decide() {
   RI_KIND=""; RI_C=1; RI_NM=${2% }; RI_RX=""; RI_CX=""
@@ -2208,6 +2415,7 @@ ri_decide() {
   case $RUN_RC in
     124|137|143) [ "$RUN_S" -lt "$4" ] || ! ri_wd || _ri_ceil=1 ;;
   esac
+  [ "$POOL_KILLED" -eq 0 ] || [ "$RUN_RC" -eq 0 ] || _ri_ceil=1   # SWAS-1491: a unit the pool ended past its bound reads a ceiling kill whatever its rc (143 included) # PLKILLED
   if [ "$_ri_ceil" -eq 0 ]; then
     RI_C=0; crash_ev_run || RI_C=$?
     if [ "$RI_C" -ne 1 ]; then
@@ -2478,15 +2686,16 @@ st_gfin() {
 }
 # st_one <candidate line> — run ONE target (both faces) and reconcile what came back: a clean run that neither printed its TARGET line nor an EXCLUDED disposition is a FAIL.
 # SWAS-840: nothing is cut by a budget. Before each call the lane prints the target's prior time ([measured], a [measured floor: killed] row, or unmeasured), and when that time passes
-# the 300 s budget it says `over the 300 s budget: run anyway` (a label, counted in ST_OB). What bounds a call is ST_CEIL. A kill at it is read from the watchdog's own evidence and reads
+# the 300 s budget it says `over the 300 s budget: run anyway` (a label, counted in ST_OB). What bounds a call is the target's ceiling (st_ceil_for, SWAS-1374: ST_CEIL, or 2 x for ST_CEIL_WIDE). A kill at it is read from the watchdog's own evidence and reads
 # UNVERIFIED (never OK, never named CI-bound, never a FAIL); its time is recorded as a censored row (`@selftest-k`, max(ceiling + 1 s, the prior time)). A censored row of at least
-# ST_CEIL + 1 s names the target UNVERIFIED on the same bytes with no call; a lower floor (every row the old 300 s budget left) is printed and the target runs. The heavy-arm lock is
+# the target's ceiling + 1 s names the target UNVERIFIED on the same bytes with no call; a lower floor (every row the old 300 s budget left) is printed and the target runs. The heavy-arm lock is
 # taken lazily, just before the first real call.
 st_one() {
   _st_ms=$(fld 1 "$1"); _st_s=$(fld 2 "$1"); _st_p=$(fld 3 "$1"); _st_bl=$(fld 4 "$1"); _st_kc=$(fld 5 "$1"); _st_g=$(fld 6 "$1"); _st_dn=$_st_p${_st_g:+@$_st_g}
   _st_b12=$(printf '%s' "$_st_bl" | cut -c1-12)
+  st_ceil_for "$_st_p"; _st_cx=$_scf   # SWAS-1374: this target's ceiling, read once
   crt_reset || :
-  if [ "$_st_kc" -eq 1 ] && [ "$_st_s" -ge $((ST_CEIL + 1)) ]; then   # STHUNG
+  if [ "$_st_kc" -eq 1 ] && [ "$_st_s" -ge $((_st_cx + 1)) ]; then   # STHUNG
     RAN=$((RAN+1)); st_bump NM; ST_H=$((ST_H+1))
     printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at >=$_st_s s at $_st_b12 on these bytes [measured floor]; to get out: edit the target, or delete its @selftest-k row in times.tsv, or defer it by a reviewed PR (PREPUSH_NO_CACHE=1 runs it for this run only)"
     unv "core-selftest $_st_dn: killed at >=$_st_s s on these bytes"   # STHUNGUNV
@@ -2504,7 +2713,7 @@ st_one() {
   elif [ "$_st_kc" -eq 1 ]; then _st_pr="prior $_st_s s at $_st_b12 [measured floor: killed]"
   else _st_pr="prior $_st_s s at $_st_b12 [measured]"; fi
   note "core-selftest: $_st_dn — $_st_pr$_st_ov"
-  _st_cl=$ST_CEIL
+  _st_cl=$_st_cx   # STCALL
   if [ -n "$_st_g" ]; then RUN_HB=$BASE; run_inv "$_st_cl" sh conformance/selftest-hermetic.sh --group "$_st_g" "$_st_p"; RUN_HB=""
   else RUN_HB=$BASE; run_inv "$_st_cl" sh conformance/selftest-hermetic.sh "$_st_p"; RUN_HB=""; fi
   ST_EX=0
@@ -2519,8 +2728,8 @@ st_one() {
     [ "$CRT_ON" -eq 0 ] || _st_bl=""   # CRTNR4S
     [ -z "$_st_bl" ] || tr_record @selftest-k "$(st_tk "$_st_bl" "$_st_g")" "$_st_n"   # STREC
     RAN=$((RAN+1)); st_bump NM; ST_H=$((ST_H+1))
-    printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${ST_CEIL} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}$CRT_CX"
-    unv "core-selftest $_st_dn: killed at the ${ST_CEIL} s runaway ceiling"   # STUNV
+    printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${_st_cl} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}$CRT_CX"
+    unv "core-selftest $_st_dn: killed at the ${_st_cl} s runaway ceiling"   # STUNV
     rl_u core-selftest "$_st_dn" UNV run   # RLUNV
     return 0
   fi
@@ -2559,6 +2768,7 @@ selftest_arm() {
   [ "$ST_K" -ne 0 ] || excl_check   # STEXCL2
   note "touched-selftest roster: $ST_N (run: $ST_K, CI-bound: $SELF_NE, named: $ST_NM, unmeasured: $ST_U)"
   note "touched-selftest over budget: $ST_OB run, $ST_H UNVERIFIED at the ceiling"
+  [ "$ST_K" -eq 0 ] || { _st_cv="CI's own --selftest run grades"; ! off_kit || _st_cv="your CI step that runs them grades"; note "core-selftest coverage: the $ST_K touched selftest(s) counted as run were run stripped (face a) and in a fresh clone (face b) on this machine (each row above gives its result); a CORE_FACE_TARGETS entry ran only its --selftest-core cells there; not their plain run on the CI runner's git and OS, which $_st_cv"; }   # STCOVER
   _st_tail="CI's H2 lane grades the faces"; ! off_kit || _st_tail="your CI step that runs it grades them"
   [ "$SELF_NE" -eq 0 ] || note "core-selftest: $SELF_NE touched selftest(s) NOT ENFORCED locally — CI binds them: $SELF_NE_LIST ($_st_tail; this run never claims they ran; the other touched targets are graded explicitly, so an untracked touched selftest script fails here — commit before running the lane)"
 }
@@ -2577,7 +2787,7 @@ pool_save() { for _pv in $POOL_VARS; do eval "pv_set \"\$1\" \"\${_pv%%:*}\" \"\
 pool_load() { for _pv in $POOL_VARS; do eval "${_pv#*:}=\$(pv_get \"\$1\" \"\${_pv%%:*}\")"; done; }
 pool_t1() { date +%s; }   # PLT1
 pool_half() { [ -n "$1" ] && [ $(( $1 * 2 )) -lt "$2" ]; }   # the half-ceiling rule: a MEASURED time (never a pool row) under half the ceiling
-st_hungp() { [ "$_st_kc" -eq 1 ] && [ "$_st_s" -ge $((ST_CEIL + 1)) ]; }
+st_hungp() { st_ceil_for "$_st_p"; [ "$_st_kc" -eq 1 ] && [ "$_st_s" -ge $((_scf + 1)) ]; }   # STHUNGP: the twin of STHUNG, by the target's own ceiling
 pq_line() { printf '%s\n' "$PQ" | sed -n "${1}p"; }
 pq_f() { fld "$2" "$(pq_line "$1")"; }
 cl_key() { printf '%s' "$1${2:+ $2}"; }
@@ -2686,7 +2896,8 @@ pool_loop() {
       _pl_next=$((_pl_next+1))
     done
     if [ -n "$_pl_run" ]; then
-      sleep 1; _pl_left=""; _pl_now=$(date +%s)
+      _pl_s0=$(pool_t1); sleep 1; pool_suspend "$_pl_s0" "$(pool_t1)"   # SWAS-1491: only the pause is timed # PLSUSP
+      _pl_left=""; _pl_now=$(date +%s)
       for _pl_n in $_pl_run; do
         if pool_done "$_pl_n" "$_pl_now"; then pool_reap "$_pl_n"; _pl_nrun=$((_pl_nrun-1)); _pl_done=$((_pl_done+1))
         else _pl_left="$_pl_left $_pl_n"; fi
@@ -2694,7 +2905,7 @@ pool_loop() {
       _pl_run=$_pl_left
     fi
     pool_flush
-    if [ $(( $(date +%s) - _pl_note )) -ge 60 ]; then note "pool: $_pl_done of $PQ_M done"; _pl_note=$(date +%s); fi
+    if [ $(( $(date +%s) - _pl_note )) -ge 60 ]; then pool_progress; _pl_note=$(date +%s); fi   # PLNOTE
   done
 }
 pool_flush() {   # record, in queue order, every unit up to the first one still running
@@ -2711,7 +2922,7 @@ pool_start() {   # <n> — dispatch queue unit n in its own dirs, descriptor 9 c
   _ps_n=$1; _ps_l=$(pq_line "$_ps_n"); _ps_k=$(fld 5 "$_ps_l"); _ps_t=$(fld 6 "$_ps_l"); _ps_a=$(fld 8 "$_ps_l"); _ps_g=$(fld 15 "$_ps_l")
   pool_dirs "u$_ps_n"
   if [ "$_ps_k" = st ]; then
-    set -- sh conformance/selftest-hermetic.sh; [ -z "$_ps_g" ] || set -- "$@" --group "$_ps_g"; set -- "$@" "$_ps_t"; _ps_cl=$ST_CEIL; _ps_hb=$BASE
+    set -- sh conformance/selftest-hermetic.sh; [ -z "$_ps_g" ] || set -- "$@" --group "$_ps_g"; set -- "$@" "$_ps_t"; st_ceil_for "$_ps_t"; _ps_cl=$_scf; _ps_hb=$BASE   # PSCALL
   else
     # the closed-charset argv, single-spaced, becomes ARGV one word at a time (no IFS assignment, no eval)
     set --; _ps_x=$_ps_a
@@ -2722,7 +2933,8 @@ pool_start() {   # <n> — dispatch queue unit n in its own dirs, descriptor 9 c
     set -- sh "conformance/$_ps_t.sh" "$@"; _ps_cl=$CEIL; _ps_hb=""
   fi
   inv_log "$@"; pv_set "$_ps_n" al "${_al# }"; pv_set "$_ps_n" ceil "$_ps_cl"
-  pv_set "$_ps_n" bound "$(( _ps_cl + _ps_cl / 10 + 30 ))"   # the poll bound: ceiling x 1.1 + 30 s (the watchdog counts passes, and its ps stretches wall time)
+  # the poll bound: ceiling x 1.1 + 30 s of WALL time (the watchdog counts passes, and its ps stretches wall time). SWAS-1491: past it the unit is not reaped blind; pool_done asks its watchdog.
+  pv_set "$_ps_n" bound "$(( _ps_cl + _ps_cl / 10 + 30 ))"   # PLBOUND
   pv_set "$_ps_n" t0 "$(date +%s)"
   ( U_CTL=$WORK/ctl/u$_ps_n
     U_OUT=$WORK/u$_ps_n/out
@@ -2733,8 +2945,10 @@ pool_start() {   # <n> — dispatch queue unit n in its own dirs, descriptor 9 c
   pv_set "$_ps_n" pid "$!"
   pv_set "$_ps_n" state run
 }
-# pool_done <n> <now> — rc 0 when the unit's worker has exited: kill -0 fails, or ps shows a zombie (dash does not reap before `wait`, so kill -0 keeps succeeding on an exited child). Past the poll bound the unit is
-# taken by a blocking wait and its clock is not trusted (late): its rc 124/137/143 then reads FAIL, never a ceiling kill. Disclosed: pid reuse is narrowed by the bound, not closed.
+# pool_done <n> <now> — rc 0 when the unit's worker has exited: kill -0 fails, or ps shows a zombie (dash does not reap before `wait`, so kill -0 keeps succeeding on an exited child).
+# SWAS-1491: past the poll bound (wall time) the unit is NOT reaped blind. Its watchdog counts awake time, which stops while the host sleeps, so a live watchdog still owns the unit: the pool keeps polling and the watchdog decides.
+# A watchdog that is gone while the worker lives is given one grace window (the arm's own leftover kill takes up to ARM_GRACE_S + ARM_CONFIRM_S before it removes wd.pid), counted from when it was first seen gone and so
+# in wall time that only lengthens after a sleep; past it pool_kill_unit ends the unit, and the unit is then reaped as a ceiling kill (POOL_KILLED). Disclosed: pid reuse is narrowed by the bound, not closed.
 pool_done() {
   _pd_pid=$(pv_get "$1" pid)
   kill -0 "$_pd_pid" 2>/dev/null || return 0
@@ -2743,16 +2957,147 @@ pool_done() {
     Z*) return 0 ;;   # PLZ
   esac
   [ $(( $2 - $(pv_get "$1" t0) )) -gt "$(pv_get "$1" bound)" ] || return 1
-  pv_set "$1" late 1; return 0
+  if pool_wd_alive "$1"; then pv_set "$1" gone ""; return 1; fi   # PLWDLIVE
+  [ -n "$(pv_get "$1" gone)" ] || pv_set "$1" gone "$2"
+  [ $(( $2 - $(pv_get "$1" gone) )) -gt $(( ARM_GRACE_S + ARM_CONFIRM_S + POOL_GONE_S )) ] || return 1   # PLGONE
+  pool_kill_unit "$1"   # PLKILLUNIT
+  return 0
+}
+# pool_wd_alive <n> — SWAS-1491, the S-3 gate (as pool_trap_kill): rc 0 when unit n's watchdog is a live process. Its pid is read from u<n>/wd.pid (arm_read_pgid: one line of digits, no link) and trusted only if arm_descends
+# proves it a descendant of the lane. It counts as GONE (rc 1) when wd.fired exists, and when its ps state is Z: a fired watchdog whose arm_kill came back NOTCONF is a zombie that kill -0 still sees, and without this rule the pool would poll forever.
+pool_wd_alive() {
+  _wa_c=$WORK/ctl/u$1
+  [ ! -e "$_wa_c/wd.fired" ] || return 1   # PLWDFIRED
+  _wa_p=$(arm_read_pgid "$_wa_c/wd.pid" 2>/dev/null) || return 1
+  arm_descends "$_wa_p" || return 1
+  _wa_s=$(ps -o stat= -p "$_wa_p" 2>/dev/null | tr -d ' ')
+  case $_wa_s in
+    ''|Z*) return 1 ;;   # PLWDZ
+  esac
+  return 0
+}
+# pool_worker_alive <pid> — rc 0 when the pid is a live, unreaped-or-not process that is not a zombie (kill -0 alone sees a zombie).
+pool_worker_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  _wk_s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')
+  case $_wk_s in
+    ''|Z*) return 1 ;;
+  esac
+  return 0
+}
+# pool_mark_killed <ctl dir> — u<n>/pool.killed, written BEFORE any signal to the worker. A link planted there (an arm can reach the ctl dir by TMPDIR/..) is never written through (and never read: the unit then reads as an rc FAIL, which is the forger's own cost).
+pool_mark_killed() {
+  [ ! -L "$1/pool.killed" ] || return 0
+  _pk_t=$(mktemp "$1/pool.killed.XXXXXX" 2>/dev/null) || return 0   # a temp file, then a rename (as arm_wd_n): no check-then-write window
+  mv -f "$_pk_t" "$1/pool.killed" 2>/dev/null || :
+  return 0
+}
+# pool_kill_unit <n> — SWAS-1491: end a unit whose watchdog is gone and whose worker outlived the grace window. The marker goes down first. Then: the arm's pgid, read through the gate (arm_read_pgid + arm_descends, then arm_pgid_ok inside arm_kill),
+# is killed with the leader; no pgid file or a dead leader means the arm already exited, so nothing is killed and the row says so (not a refusal); a pgid that is present but not a proven descendant is NEVER signalled (the note says REFUSED and the
+# unit goes UNV). The worker is then TERMed, and KILLed after ARM_GRACE_S. Disclosed: the worker is the outer subshell, so its own inner subshell (run_timed) may outlive a TERM until its arm is gone.
+# The arm owns arm.pgid and can write any number there, a neighbour unit's arm included: that pgid then fails the descendant gate or is signalled only if it is a proven descendant of the lane, so it fails closed and is no escalation.
+# An arm that blanks or forges arm.pgid (or names a dead pid) is NOT taken to have exited: the worker's descendants are snapshotted before the TERM, and one still alive after it (the pool signals no group it cannot prove) is a tree NOT contained and an UNV.
+pool_kill_unit() {
+  _pz_n=$1; _pz_c=$WORK/ctl/u$1; _pz_snap=""
+  pool_mark_killed "$_pz_c"
+  _pz_g=$(arm_read_pgid "$_pz_c/arm.pgid" 2>/dev/null) || _pz_g=""
+  pv_set "$_pz_n" pkwhy gone
+  if [ -z "$_pz_g" ] || { arm_id_ok "$_pz_g" && ! kill -s 0 "$_pz_g" 2>/dev/null; }; then   # PLNOPGID
+    pv_set "$_pz_n" pkwhy outlived
+    _pz_snap=$(pool_snap "$(pv_get "$_pz_n" pid)")
+  elif arm_id_ok "$_pz_g" && arm_descends "$_pz_g"; then   # PLDESC
+    ARM_NOTE=$_pz_c/kill.note arm_kill "$_pz_g" leader || :
+  else
+    pool_refuse "$_pz_c" "$_pz_g" not_a_proven_descendant
+  fi
+  pool_term_worker "$_pz_n"
+  if [ -n "$_pz_snap" ] && [ -n "$(pool_alive_of $_pz_snap)" ]; then   # PLSNAP
+    pool_refuse "$_pz_c" "" descendants_of_the_unit_survived
+  fi
+  return 0
+}
+# pool_refuse <ctl dir> <pgid|empty> <why_with_underscores> — a REFUSED kill note (arm_note_apply reads it: the row says the tree is NOT contained and the unit goes UNV). Never written through a link.
+pool_refuse() {
+  [ ! -L "$1/kill.note" ] || return 0
+  { printf 'REFUSED %s %s\n' "$(hl_clean "${2:--}")" "$3" > "$1/kill.note"; } 2>/dev/null || :
+  return 0
+}
+# pool_snap <pid> — the pids (above 1) of every descendant of pid in the current process table, one per line.
+pool_snap() {
+  arm_id_ok "${1-}" || return 0
+  arm_ps snap | arm_desc "$1" | LC_ALL=C awk 'NF { print $1 }'
+}
+# pool_alive_of <pid…> — the listed pids that are still live and not zombies.
+pool_alive_of() {
+  for _av_p in "$@"; do
+    arm_id_ok "$_av_p" || continue
+    if pool_worker_alive "$_av_p"; then printf '%s\n' "$_av_p"; fi
+  done
+  return 0
+}
+# pool_term_worker <n> — TERM the unit's worker (a child of the lane: its pid is a lane variable, never read from a file), then KILL it if it is still there after ARM_GRACE_S.
+pool_term_worker() {
+  _wt_p=$(pv_get "$1" pid)
+  arm_id_ok "$_wt_p" || return 0   # POOLWKID: never a pid at most 1, empty or signed
+  arm_descends "$_wt_p" || return 0   # POOLWKGATE: only a proven descendant of the lane is signalled (a worker that is gone from the table is nothing to end)
+  arm_pid_term "$_wt_p"
+  _wt_dl=$(( $(date +%s) + ARM_GRACE_S ))
+  while pool_worker_alive "$_wt_p"; do
+    if [ "$(date +%s)" -ge "$_wt_dl" ]; then kill -s KILL "$_wt_p" 2>/dev/null || :; break; fi
+    arm_nap
+  done
+  return 0
+}
+# pool_killed_read <ctl dir> <bound> — rc 0 when the unit was ended by the pool: u<n>/pool.killed is a regular file, not a link, and the unit's seconds (RUN_S) are past the poll bound (a forger spends the bound).
+pool_killed_read() {
+  [ -f "$1/pool.killed" ] && [ ! -L "$1/pool.killed" ] || return 1
+  [ "$RUN_S" -gt "$2" ]
+}
+# pool_killed_txt <n> — the row text of a unit the pool ended: the kill text (ARM_CEIL_TXT, set by inv_finish from the kill note) follows the pool's own words; an arm that had already exited has no kill text to follow.
+pool_killed_txt() {
+  case $(pv_get "$1" pkwhy) in
+    outlived) ARM_CEIL_TXT="the worker outlived its arm past the pool bound${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}" ;;
+    *) ARM_CEIL_TXT="killed at the pool bound: its watchdog was gone${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}" ;;
+  esac
+}
+# pool_wd_n <n> — the watchdog pass count of unit n from u<n>/wd.n: digits only, `0` when the file is absent, a link, or not a number (the file is the arm's to forge: it is a display, never a decision).
+pool_wd_n() {
+  _wn_f=$WORK/ctl/u$1/wd.n
+  [ -f "$_wn_f" ] && [ ! -L "$_wn_f" ] || { printf '0'; return 0; }
+  _wn_v=$(rl_val num "$(sed -n 1p "$_wn_f" 2>/dev/null)")
+  case $_wn_v in
+    -) _wn_v=0 ;;
+  esac
+  printf '%s' "$_wn_v"
+}
+# pool_progress — the 60 s line: how many units are done and which are still running, at most three names, each with its watchdog pass count (awake seconds, [watchdog passes]) and its ceiling.
+pool_progress() {
+  _gp_s=""; _gp_k=0
+  for _gp_n in $_pl_run; do
+    _gp_k=$((_gp_k+1))
+    if [ "$_gp_k" -gt 3 ]; then continue; fi   # PLTHREE
+    _gp_s="${_gp_s:+$_gp_s, }$(pool_key "$_gp_n") ($(pool_wd_n "$_gp_n") s awake [watchdog passes] / $(pv_get "$_gp_n" ceil))"
+  done
+  [ "$_gp_k" -le 3 ] || _gp_s="$_gp_s, +$((_gp_k - 3)) more"   # PLMORE
+  note "pool: $_pl_done of $PQ_M done${_gp_s:+; running: $_gp_s}"
+}
+# pool_suspend <before> <after> — the loop's one `sleep 1` (and only it, so a slow pool_record or pool_decide never counts) took over 30 s of wall time: the host was suspended. Ceilings count awake time, so say so; the seconds go to the run log (suspend_s=).
+pool_suspend() {
+  case $1$2 in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  _su_d=$(( $2 - $1 ))
+  [ "$_su_d" -gt 30 ] || return 0
+  POOL_SUSP=$((POOL_SUSP + _su_d))
+  note "pool: the host was suspended about $_su_d s (ceilings count awake time)"
 }
 pool_reap() {   # <n> — take the worker's rc, read what it left into parent variables and decide, now (Q-3), then mark it reaped
   _pr_n=$1; _pr_rc=0; _pr_pid=$(pv_get "$_pr_n" pid)
   case $_pr_pid in ''|*[!0-9]*) return 0 ;; esac
-  [ "$(pv_get "$_pr_n" late)" = 1 ] || pv_set "$_pr_n" t1 "$(pool_t1)"
+  pv_set "$_pr_n" t1 "$(pool_t1)"
   wait "$_pr_pid" || _pr_rc=$?
   # shellcheck disable=SC2016  # the single-quoted $$ is for the probe's own shell to expand
   FK_P0=$_pr_pid; FK_OV=1; { FK_P1=$(exec /bin/sh -c 'printf %s "$$"') || FK_P1=; } 2>/dev/null   # FKP1P # FKCALL
-  [ "$(pv_get "$_pr_n" late)" != 1 ] || pv_set "$_pr_n" t1 "$(pool_t1)"
   pool_decide "$_pr_n" "$_pr_rc"
   : > "$WORK/ctl/u$_pr_n/reaped"
 }
@@ -2762,10 +3107,11 @@ pool_decide() {
   _pd_k=$(fld 5 "$_pd_l"); _pd_t=$(fld 6 "$_pd_l"); _pd_a=$(fld 8 "$_pd_l"); _pd_b=$(fld 7 "$_pd_l"); _pd_h=$(fld 10 "$_pd_l"); _pd_lab=$(fld 4 "$_pd_l")
   _pd_c=$(pv_get "$_pd_n" ceil); _pd_g=$(fld 15 "$_pd_l")
   U_CTL=$WORK/ctl/u$_pd_n; U_OUT=$WORK/u$_pd_n/out; U_CRASH=$U_CTL/crash.hit; UNIT_DIR=$WORK/u$_pd_n
-  POOL_LATE=$(pv_get "$_pd_n" late); POOL_LATE=${POOL_LATE:-0}
   RUN_RC=$2; ARM_CEIL_TXT=""; RUN_S=$(( $(pv_get "$_pd_n" t1) - $(pv_get "$_pd_n" t0) ))
+  POOL_KILLED=0; if [ -n "$(pv_get "$_pd_n" pkwhy)" ]; then POOL_KILLED=1; fi   # SWAS-1491: the pool ended this unit past its bound: decided from the lane's own state (pkwhy, set inside pool_kill_unit), never from the arm-writable pool.killed # PLKMARK
   _al=$(pv_get "$_pd_n" al); _pd_u=$UNV; UNV=""
   inv_finish > "$UNIT_DIR/fin.out"
+  [ "$POOL_KILLED" -eq 0 ] || { pool_killed_txt "$_pd_n"; _pd_h=""; }   # the pool's own words lead the kill text; the half test never re-runs a unit the pool ended (no PLHALF defer, no @pool-k)
   pv_set "$_pd_n" unvn "$UNV"; UNV=$_pd_u
   pv_set "$_pd_n" fin "$(cat "$UNIT_DIR/fin.out")"
   RI_KIND=""; ST_KIND=""; ST_EX=0; ST_SS=""; _pd_s=rec
@@ -2787,7 +3133,7 @@ pool_decide() {
   fi
   crt_pool || :   # CRTPOOL
   # times at J >= 2: a clean run only orders the next queue (@pool); a kill the half test does not re-run leaves @pool-k. No @selftest-k and no @selftest row from the pool (P-6).
-  if [ "$_pd_s" = rec ]; then
+  if [ "$_pd_s" = rec ] && [ "$POOL_KILLED" -eq 0 ]; then   # SWAS-1491: a unit the pool ended writes no @pool-k row
     if [ "$ST_KIND" = ceil ] || [ "$RI_KIND" = ceil ]; then pool_pk_write "$_pd_n"; fi
   fi
   if [ "$RI_KIND" = ok ] && [ "$ST_KIND" != ceil ] && [ "$ST_KIND" != neither ]; then
@@ -2796,13 +3142,14 @@ pool_decide() {
   fi
   pv_set "$_pd_n" state "$_pd_s"   # PLSTATE
   pool_save "$_pd_n"
-  U_CTL=""; U_OUT=""; U_CRASH=""; UNIT_DIR=""; POOL_LATE=0
+  U_CTL=""; U_OUT=""; U_CRASH=""; UNIT_DIR=""; POOL_KILLED=0
 }
 # st_decide <path> <ceiling> <label> — the DECISION half of a target's tail (st_one's, for the pool and PL14b): no output, no counter, no record. Sets ST_KIND (ceil | neither | run), ST_EX, ST_SS and, for run, ri_decide's answer.
 st_decide() {
   ST_KIND=""; ST_EX=0; ST_SS=""; _st_cl=$2
   # twin: st_one's STCEIL and STNAMED lines are the serial copy of these two decisions; change both together, and crt_st_fin, the third copy of the neither row
-  if [ "$RUN_RC" -ne 0 ] && [ -e "${U_CTL:-$WORK/ctl}/wd.fired" ] && [ "$POOL_LATE" -eq 0 ] && [ "$RUN_S" -ge "$_st_cl" ]; then ST_KIND=ceil; return 0; fi   # PSCEIL
+  if [ "$POOL_KILLED" -eq 1 ] && [ "$RUN_RC" -ne 0 ]; then ST_KIND=ceil; return 0; fi   # SWAS-1491: a target the pool ended past its bound is a ceiling kill (pool_decide read the marker and the time past the bound); the serial site has no such marker # PSKILLED
+  if [ "$RUN_RC" -ne 0 ] && [ -e "${U_CTL:-$WORK/ctl}/wd.fired" ] && [ "$RUN_S" -ge "$_st_cl" ]; then ST_KIND=ceil; return 0; fi   # PSCEIL
   if [ "$RUN_RC" -eq 0 ] && ! st_named "$1" "${_st_g-}"; then ST_KIND=neither; return 0; fi   # PSNAMED
   ST_KIND=run; _st_lab="$1${_st_g:+@$_st_g} (both faces)"
   [ "$ST_EX" -eq 0 ] || _st_lab="$1${_st_g:+@$_st_g} (excluded with a reason: not run)"
@@ -2826,8 +3173,8 @@ st_apply() {
       _st_n=$((_st_cl + 1)); [ "$_st_ms" -eq 0 ] || [ "$_st_s" -le "$_st_n" ] || _st_n=$_st_s
       [ -z "$_st_bl" ] || [ "$POOL_IN" -eq 1 ] || [ "$CRT_ON" -eq 1 ] || tr_record @selftest-k "$(st_tk "$_st_bl" "$_st_g")" "$_st_n"   # CRTNR4 # PSREC
       RAN=$((RAN+1)); st_bump NM; ST_H=$((ST_H+1))
-      printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${ST_CEIL} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}$CRT_CX"
-      unv "core-selftest $_st_dn: killed at the ${ST_CEIL} s runaway ceiling"   # PSUNV
+      printf '  UNVERIFIED  %-12s %s\n' core-selftest "$_st_dn: killed at the ${_st_cl} s runaway ceiling, not proven locally [measured $RUN_S s]${ARM_CEIL_TXT:+; $ARM_CEIL_TXT}$CRT_CX"
+      unv "core-selftest $_st_dn: killed at the ${_st_cl} s runaway ceiling"   # PSUNV
       rl_u core-selftest "$_st_dn" UNV run   # PSRLUNV
       return 0 ;;
     neither)
@@ -2881,9 +3228,9 @@ pool_tail_one() {
   [ -z "$_pt_crt" ] || crt_tail_first "$_pt_n" || :
   pool_dirs "t$_pt_n"
   U_CTL=$WORK/ctl/t$_pt_n; U_OUT=$WORK/t$_pt_n/out; U_CRASH=$U_CTL/crash.hit; UNIT_DIR=$WORK/t$_pt_n
-  POOL_IN=0; POOL_LATE=0; ST_KIND=""; ST_EX=0; ST_SS=""; RI_KIND=""
+  POOL_IN=0; POOL_KILLED=0; ST_KIND=""; ST_EX=0; ST_SS=""; RI_KIND=""
   if [ "$_pt_k" = st ]; then
-    _st_p=$_pt_t; _st_g=$(fld 15 "$_pt_l"); _st_dn=$_pt_t${_st_g:+@$_st_g}; _st_bl=$(fld 7 "$_pt_l"); _st_kc=$(fld 9 "$_pt_l"); _st_ms=$(fld 13 "$_pt_l"); _st_s=$(fld 14 "$_pt_l"); _st_cl=$ST_CEIL
+    _st_p=$_pt_t; _st_g=$(fld 15 "$_pt_l"); _st_dn=$_pt_t${_st_g:+@$_st_g}; _st_bl=$(fld 7 "$_pt_l"); _st_kc=$(fld 9 "$_pt_l"); _st_ms=$(fld 13 "$_pt_l"); _st_s=$(fld 14 "$_pt_l"); st_ceil_for "$_st_p"; _st_cl=$_scf
     if [ -n "$_st_g" ]; then RUN_HB=$BASE; run_inv "$_st_cl" sh conformance/selftest-hermetic.sh --group "$_st_g" "$_st_p"; RUN_HB=""
     else RUN_HB=$BASE; run_inv "$_st_cl" sh conformance/selftest-hermetic.sh "$_st_p"; RUN_HB=""; fi
     st_decide "$_st_p" "$_st_cl" "$_st_p"
@@ -3369,7 +3716,8 @@ tw_conf_check() {
 }
 # The twin rows: the local argv of a CI shape the grammar refuses. Each one prints its row's REASON,
 # because a twin is a CLAIM about equivalence and the reader must be able to judge it.
-run_twins() {
+# twin_ph_init — the four placeholder values a twin row's argv substitutes (run_twins and --job both call it before their first row); rc 1 when a value carries a newline: nothing is executed and the run is UNVERIFIED.
+twin_ph_init() {
   PH_LISTING=$WORK/listing; PH_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)
   # reviewer M-5: on a DETACHED HEAD `--abbrev-ref HEAD` is the literal string `HEAD`, which is what
   # {branch} then substitutes. Disclosed rather than guessed: a twin whose local argv asks a check
@@ -3381,33 +3729,42 @@ run_twins() {
   if ! ph_newline_ok "$PH_LISTING" "$PH_BRANCH" "$PH_BASE_BOARD" "$PH_HEAD"; then
     unv "newline in a substituted value"
     note "REFUSED: a {listing}/{branch}/{base-board}/{head} value contains a newline — no twin row is executed"
-    return 0
+    return 1
   fi
+  return 0
+}
+run_twins() {
+  twin_ph_init || return 0   # TWPHINIT
   while IFS= read -r _row <&4; do
     [ "$(fld 2 "$_row")" = twin ] || continue
-    _tb=$(fld 1 "$_row"); _tx=$(fld 5 "$_row")
-    set --
-    while IFS= read -r _tk; do set -- "$@" "$_tk"; done <<TWEOF
+    run_twin_row "$_row"   # TWROW
+  done 4< "$WORK/twins.ok"
+}
+# run_twin_row <row> — ONE twin row (SWAS-1450: factored out of run_twins so --job runs just the rows that account a step of its job): its argv from subst_argv, the credential-free conf check, the run, the verdict row and its reason.
+run_twin_row() {
+  _row=$1
+  _tb=$(fld 1 "$_row"); _tx=$(fld 5 "$_row")
+  set --
+  while IFS= read -r _tk; do set -- "$@" "$_tk"; done <<TWEOF
 $(subst_argv "$(fld 4 "$_row")")
 TWEOF
-    _script=$1; shift
-    # SWAS-278a R2 (and security L1): the tracker-contract twin is credential-free only because its --conf names a file that does NOT exist.
-    # If that file exists at run time, in any tree the twin runs in, the row would read it as a conf and could reach the credential library:
-    # refuse the row, named, UNVERIFIED, never run.
-    tw_conf_check first "$_tb" "$@" || :
-    [ "$_tcr" -eq 0 ] || continue
-    case $_tb in loop-state|backlog-presence) RUN_SPLIT=1 ;; esac
-    run_inv "$CEIL" sh "conformance/$_script" "$@"; RUN_SPLIT=0
-    # SWAS-600: a crash is never read as the NOT ENFORCED N/A
-    _tw_c=0; crash_ev_run || _tw_c=$?   # CRTWIN
-    crt_tw "$_script" "$@" || :   # CRTTWIN
-    if [ "$_tw_c" -eq 1 ] && twin_na "$_tb" "$RUN_RC"; then
-      _tw_u=NA; [ "$_crt_rr" -ne 1 ] || _tw_u=$RI_OKV
-      RAN=$((RAN+1)); TN=$((TN+1)); rl_u twin "$_tb" "$_tw_u" run; basename_ok "$TWIN_BE" || TWIN_BE='(unsafe-name)'   # FKRUNC
-      printf "  N/A   %s  NOT ENFORCED only (backend '%s') — CI binds the row leg through tracker-board-gates where that context is required on the base; not verifiable locally%s\n" "$_tb" "$TWIN_BE" "$CRT_CX"; RI_OKV=OK
-    else crt_rep twin "$_tb $(fld 4 "$_row")" "${_tx:-0}" "$CEIL"; fi
-    note "  twin reason: $(fld 7 "$_row")"
-  done 4< "$WORK/twins.ok"
+  _script=$1; shift
+  # SWAS-278a R2 (and security L1): the tracker-contract twin is credential-free only because its --conf names a file that does NOT exist.
+  # If that file exists at run time, in any tree the twin runs in, the row would read it as a conf and could reach the credential library:
+  # refuse the row, named, UNVERIFIED, never run.
+  tw_conf_check first "$_tb" "$@" || :
+  [ "$_tcr" -eq 0 ] || return 0
+  case $_tb in loop-state|backlog-presence) RUN_SPLIT=1 ;; esac
+  run_inv "$CEIL" sh "conformance/$_script" "$@"; RUN_SPLIT=0
+  # SWAS-600: a crash is never read as the NOT ENFORCED N/A
+  _tw_c=0; crash_ev_run || _tw_c=$?   # CRTWIN
+  crt_tw "$_script" "$@" || :   # CRTTWIN
+  if [ "$_tw_c" -eq 1 ] && twin_na "$_tb" "$RUN_RC"; then
+    _tw_u=NA; [ "$_crt_rr" -ne 1 ] || _tw_u=$RI_OKV
+    RAN=$((RAN+1)); TN=$((TN+1)); rl_u twin "$_tb" "$_tw_u" run; basename_ok "$TWIN_BE" || TWIN_BE='(unsafe-name)'   # FKRUNC
+    printf "  N/A   %s  NOT ENFORCED only (backend '%s') — CI binds the row leg through tracker-board-gates where that context is required on the base; not verifiable locally%s\n" "$_tb" "$TWIN_BE" "$CRT_CX"; RI_OKV=OK
+  else crt_rep twin "$_tb $(fld 4 "$_row")" "${_tx:-0}" "$CEIL"; fi
+  note "  twin reason: $(fld 7 "$_row")"
 }
 # Tier 2 — never without its flag (§3.3, ruling §4.2), always behind the memory floor, each arm
 # calling only the check that already exists. `--slow` runs the `heavy` ROWS inside their budget-s;
@@ -3430,6 +3787,192 @@ run_heavy() {
         done 6< "$WORK/q.heavy"
       done 5< "$WORK/twins.ok" ;;
   esac
+}
+
+# ============================================================ SWAS-1450: --job <ci-job-id> (design 2026-12-17-ci-local-map-1450-design.md, errata E2; the header's THE --job MODE says what it runs and what it names)
+# job_ok <id> — the byte-semantic charset test for the typed id ([a-z0-9-]+, never empty, never a leading dash: the basename_ok idiom, whole-string tr -cd so a newline cannot slip through).
+job_ok() {
+  case $1 in '' | -*) return 1 ;; esac   # JOBOK
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -cd 'a-z0-9-')" = "$1" ]   # JOBOK
+}
+# job_rows — one `<workflow file name><TAB><id><TAB><first line><TAB><last line>` per job of every in-scope (PR-triggered) workflow, read by the census's own JOBPROG. The caller is at the root.
+job_rows() {
+  pr_workflows | while IFS= read -r _jw; do
+    case $_jw in '!'*) continue ;; esac   # JOBROWS
+    LC_ALL=C awk "$JOBPROG" "$_jw" | JMWF=${_jw##*/} awk -F'\t' '$1 != "@needs" && $1 != "@matrix" && $1 != "!" { print ENVIRON["JMWF"] "\t" $0 }'   # JOBROWS
+  done
+}
+# job_gate — the typed id must name a job of an in-scope workflow, else rc 2 and the job list (the map's rows, or the live jobs when there is no map). Sets JOB_WF. Runs in the main shell, never in a substitution (its exit must end the run).
+job_gate() {
+  JOB_WF=""
+  [ "$JOB_LIST" -eq 1 ] || JOB_WF=$(job_rows | JBID=$JOB awk -F'\t' '$2 == ENVIRON["JBID"] { print $1; exit }')   # JOBGATE
+  [ -z "$JOB_WF" ] || return 0   # JOBUNK
+  _jg_why="no such job: $JOB"; [ "$JOB_LIST" -eq 0 ] || _jg_why="no job id given"   # JOBWHY
+  printf 'prepush --job: %s; the jobs are:\n' "$_jg_why"
+  if [ -f "$JM_MAP" ]; then LC_ALL=C awk -F'\t' '/^#/ || /^[ \t]*$/ { next } { print $1 " " $2 " " $3 }' "$JM_MAP"   # JOBLIST
+  else job_rows | awk -F'\t' '{ print $1 " " $2 " -" }'; fi   # JOBLIST
+  exit 2
+}
+# jb_ci <what> <reason> — one CI-only item: printed, counted and its reason kept for the verdict. A step the lane cannot run is NAMED, never dropped.
+jb_ci() { JB_CIO=$((JB_CIO+1)); JB_WHY="${JB_WHY:+$JB_WHY; }$2"; printf 'CI-ONLY: %s — %s\n' "$1" "$2"; }   # JOBCIONLY
+# jb_budget <basename> — the heavy row's budget-s, else HCEIL.
+jb_budget() {
+  _jb_bg=$(JBB=$1 awk -F'\t' '$1 == ENVIRON["JBB"] && $2 == "heavy" && $6 ~ /^[0-9]+$/ { print $6; exit }' "$WORK/twins.ok")   # JOBBUD
+  printf '%s' "${_jb_bg:-$HCEIL}"
+}
+# jb_hasbud <basename> — 0 when a heavy row with a numeric budget-s names it (--slow runs only those; any other heavy line is named, not run).
+jb_hasbud() { JBB=$1 awk -F'\t' '$1 == ENVIRON["JBB"] && $2 == "heavy" && $6 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' "$WORK/twins.ok"; }   # JOBHASBUD
+# jb_heavy <basename> <argv> <ceiling> — one heavy-bucket invocation, as --slow runs it: behind the heavy-arm lock and the memory floor.
+jb_heavy() {
+  hl_need heavy || return 0   # JOBHEAVY
+  heavy_allowed "$1" || return 0   # JOBHEAVY
+  exec_check heavy "$1" "$2" 0 "$3"   # JOBHEAVY
+}
+# jb_exec <bucket> <basename> <argv> — one derived line of the job, run plain (CI runs it plain): a heavy line behind the lock under its budget, a selftest line under SELFCEIL, the rest under CEIL.
+jb_exec() {
+  if [ "$1" = heavy ] || is_heavy_row "$2"; then
+    if jb_hasbud "$2"; then jb_heavy "$2" "$3" "$(jb_budget "$2")"   # JOBHEAVYX
+    else jb_ci "$2" "a heavy invocation with no heavy row and no measured budget: --slow names it and never runs it"; fi   # JOBNOBUD
+  elif [ "$1" = selftest ]; then hl_need core-live || return 0; exec_check core-live "$2" "$3" 0 "$SELFCEIL"   # JOBSELFC
+  else hl_need core-live || return 0; exec_check core-live "$2" "$3" 0 "$CEIL"; fi   # JOBLIVE
+}
+# jb_ctx <line> — the grammar reason of the nearest context line of the job at or before <line> (a block scalar's context line is its first line).
+jb_ctx() {
+  _jb_cr=$(JBID=$_jb_id LN=$1 awk -F'\t' '$1 == "context" && $2 == ENVIRON["JBID"] && $3 + 0 <= ENVIRON["LN"] + 0 { r = $5 } END { print r }' "$WORK/derive.out")   # JOBCTX
+  printf '%s' "${_jb_cr:-outside the lane grammar}"
+}
+# jb_twin <line> <basename> — run the FIRST twin row whose ci-shape is on that line of ci.yml (the census accounts the mention by the same shape test, and only its first matching row).
+jb_twin() {
+  [ "$_jb_ph" -eq 0 ] || return 0   # JOBPH
+  _jb_tl=$(sed -n "${1}p" "$ROOT/$_jb_ci")
+  while IFS= read -r _jb_tr <&5; do
+    [ "$(fld 2 "$_jb_tr")" = twin ] && [ "$(fld 1 "$_jb_tr")" = "$2" ] || continue
+    case $_jb_tl in *"$(fld 3 "$_jb_tr")"*) run_twin_row "$_jb_tr"; return 0 ;; esac   # JOBTWIN
+  done 5< "$WORK/twins.ok"
+}
+# JBKPROG — two files: the job's mention lines, then the workflow. Prints how many of the job's steps carry no conformance/ mention (the steps the scanner cannot see: a gh call, a uses: action, a scripts/ call). A step starts at a `- ` at the first step indent under `steps:`.
+# shellcheck disable=SC2016  # the awk program is DATA: nothing in it may expand in the shell.
+JBKPROG='
+FNR==NR { M[$1]=1; next }
+{ l=$0; sub(/\r$/,"",l); t=l; sub(/^[ \t]+/,"",t)
+  if (FNR < ENVIRON["JBF"] + 0 || FNR > ENVIRON["JBL"] + 0 || t == "" || substr(t,1,1) == "#") next
+  i=length(l)-length(t)
+  if (t ~ /^steps:/) { ins=1; sd=-1; next }   # JKSTEPS
+  if (!ins) next
+  if (sd >= 0 && i <= sd && t !~ /^-/) { ins=0; next }   # JKEND
+  if (t ~ /^-/ && (sd < 0 || i == sd)) { sd=i; n++; cur=n }   # JKSTEP
+  if ((FNR in M) && cur && !(cur in H)) { H[cur]=1; hit++ } }   # JKHIT
+END { print n - hit }
+'
+# jb_foot — add this job's count of steps that name no conformance script to JB_NC (printed once, at the end of the run).
+jb_foot() {
+  _jb_kc=$(JBF=$_jf JBL=$_jl LC_ALL=C awk "$JBKPROG" "$WORK/jb.m" "$ROOT/$_jb_ci")   # JOBFOOT
+  case $_jb_kc in ''|*[!0-9]*) _jb_kc=0; unv "step count unreadable" ;; esac   # JOBFOOTNUM
+  JB_NC=$(( ${JB_NC:-0} + _jb_kc ))
+}
+# jb_mapchk — the map row just read for <_jb_id> (label _jb_lab). A map that is a symlink or not a regular file is never read as a map (UNVERIFIED). On a kit tree (golden-path.yml present) a missing or unreadable map, no row for the job, or a label outside job|partial|ci-only is UNVERIFIED too, never a silent no-label; off a kit tree there is no map to hold the job to.
+jb_mapchk() {
+  if [ -L "$JM_MAP" ] || { [ -e "$JM_MAP" ] && [ ! -f "$JM_MAP" ]; }; then unv "the job map $JM_MAP is a symlink or not a regular file"; return 0; fi   # JOBMAPSYM
+  [ -f .github/workflows/golden-path.yml ] || return 0   # JOBKIT
+  if [ ! -f "$JM_MAP" ] || [ ! -r "$JM_MAP" ]; then unv "the job map $JM_MAP is missing or unreadable on a kit tree"; return 0; fi   # JOBMAPGONE
+  case $_jb_lab in job|partial|ci-only) ;; *) unv "the job map has no usable row for $_jb_id (no row, or a label outside job, partial, ci-only)" ;; esac   # JOBMAPLAB
+  return 0
+}
+# jb_aa — the guard-battery shard's unsharded arm: the derived agent-autonomy invocation(s), each under the heavy row's budget; none derived is named, never a silent pass.
+jb_aa() {
+  _jb_an=0
+  while IFS="$TAB" read -r _jb_hb _jb_ha <&6; do
+    [ "$_jb_hb" = agent-autonomy ] || continue
+    _jb_an=$((_jb_an+1)); jb_heavy agent-autonomy "$_jb_ha" "$(jb_budget agent-autonomy)"
+  done 6< "$WORK/q.heavy"
+  [ "$_jb_an" -gt 0 ] || jb_ci "$_jb_id" "no derived agent-autonomy invocation in this tree, so the guard-battery arm has nothing to run"   # JOBAA
+}
+# jb_join — a join runs each need named <id>-<digits> as a job of its own (its legs) and names every other need CI-ONLY.
+jb_join() {
+  LC_ALL=C awk "$JOBPROG" "$ROOT/$_jb_ci" | JBID=$_jb_id awk -F'\t' '$1 == "@needs" && $2 == ENVIRON["JBID"] { print $3 }' > "$WORK/jb.n"   # JOBNEEDS
+  _jb_jid=$_jb_id
+  while IFS= read -r _jb_nd <&6; do
+    case $_jb_nd in ''|*[!A-Za-z0-9_-]*) jb_ci "(a need with an unreadable name)" "a need of the join $_jb_jid is outside [A-Za-z0-9_-]+, so it is neither named nor run"; continue ;; esac   # JOBNEEDCS
+    _jb_sx=${_jb_nd#"$_jb_jid"-}
+    if [ "$_jb_sx" != "$_jb_nd" ] && [ -n "$_jb_sx" ] && [ -z "$(printf '%s' "$_jb_sx" | tr -d '0-9')" ]; then   # JOBLEG
+      note "join $_jb_jid: its leg $_jb_nd"; job_one "$_jb_nd" leg
+    else jb_ci "$_jb_nd" "a need of the join $_jb_jid that is not one of its legs (it is a job of its own: --job $_jb_nd)"; fi
+  done 6< "$WORK/jb.n"
+}
+# job_one <id> <root|leg> — one job of ci.yml: its map label, its derived lines, the CI-only mentions in its line range, and (a matrix job) its unsharded arm or (a join) its legs.
+job_one() {
+  _jb_id=$1; _jb_leg=$2
+  _jb_m=$(JBID=$_jb_id LC_ALL=C awk -F'\t' '$1 !~ /^#/ && $2 == ENVIRON["JBID"] { print $3 "\t" $4; exit }' "$JM_MAP" 2>/dev/null) || _jb_m=""   # JOBMAPROW
+  _jb_lab=${_jb_m%%"$TAB"*}; _jb_why=${_jb_m#*"$TAB"}
+  jb_mapchk   # JOBMAPCHK
+  if [ "$_jb_leg" = root ] && [ "$JOB_WF" != "${CI_DEFAULT##*/}" ]; then   # JOBNOTCI
+    jb_ci "$_jb_id" "${_jb_why:-a job of $JOB_WF, which the lane does not derive}"; return 0
+  fi
+  _jb_r=$(LC_ALL=C awk "$JOBPROG" "$ROOT/$_jb_ci" | JBID=$_jb_id awk -F'\t' '$1 == ENVIRON["JBID"] { print $2 "\t" $3; exit }')   # JOBRANGE
+  _jf=${_jb_r%%"$TAB"*}; _jl=${_jb_r#*"$TAB"}
+  { echo '# seeded'; cat "$WORK/twins.ok"; } > "$WORK/jb.twins"
+  LC_ALL=C awk "$CENPROG" "$WORK/jb.twins" "$WORK/derive.out" "$ROOT/$_jb_ci" > "$WORK/jb.c" || :   # JOBCEN
+  { printf '0\t-\tseed\n'; JBF=$_jf JBL=$_jl awk -F'\t' '$1 ~ /^[0-9]+$/ && $1 + 0 >= ENVIRON["JBF"] + 0 && $1 + 0 <= ENVIRON["JBL"] + 0' "$WORK/jb.c"; } > "$WORK/jb.m"   # JOBMENT
+  jb_foot
+  _jb_sa=""
+  for _jb_p in $SHARD_ARMS; do [ "${_jb_p%%=*}" != "$_jb_id" ] || _jb_sa=${_jb_p#*=}; done   # JOBARM
+  if [ -z "$_jb_sa" ] && LC_ALL=C awk "$JOBPROG" "$ROOT/$_jb_ci" | JBID=$_jb_id awk -F'\t' '$1 == "@matrix" && $2 == ENVIRON["JBID"] { f = 1 } END { exit !f }'; then _jb_sa=none; fi   # JOBMATRIX
+  case $_jb_lab in partial|ci-only) [ -z "$_jb_sa" ] || jb_ci "$_jb_id" "$_jb_why" ;; esac   # JOBSHLAB
+  if [ -n "$_jb_sa" ]; then
+    case $_jb_sa in
+      selftests) local_defer_scan; selftest_arm; jb_ci "$_jb_id" "the untouched selftests and both hermetic faces are CI-only; only the touched selftests ran" ;;   # JOBSELFCI
+      green-on-clone) jb_heavy green-on-clone '' "$HCEIL" ;;
+      agent-autonomy) jb_aa ;;
+      manual:*) jb_ci "$_jb_id" "a matrix shard with no lane arm; run the whole check by hand, with no --shard operand: sh conformance/$(printf '%s' "${_jb_sa#manual:}" | tr + ' ') (a person, or CI; refused for agents in a dev clone)" ;;
+      *) jb_ci "$_jb_id" "a matrix shard with no unsharded arm in SHARD_ARMS" ;;
+    esac   # JOBSHARD
+    return 0
+  fi
+  case $_jb_lab in partial|ci-only) jb_ci "$_jb_id" "$_jb_why" ;; esac   # JOBMAPCI
+  while IFS= read -r _jb_l <&3; do
+    case $_jb_l in '#'*|"context$TAB"*) continue ;; esac
+    [ "$(fld 2 "$_jb_l")" = "$_jb_id" ] || continue   # JOBFILTER
+    jb_exec "${_jb_l%%"$TAB"*}" "$(fld 4 "$_jb_l")" "$(fld 5 "$_jb_l")"
+  done 3< "$WORK/derive.out"
+  while IFS="$TAB" read -r _jb_n _jb_bn _jb_k <&4; do
+    case $_jb_k in
+      twin:*) jb_twin "$_jb_n" "$_jb_bn" ;;
+      exclude:*|ci-copy:*) jb_ci "$_jb_bn (line $_jb_n)" "${_jb_k#*:}" ;;
+      UNACCOUNTED) jb_ci "$_jb_bn (line $_jb_n)" "$(jb_ctx "$_jb_n")" ;;
+    esac   # JOBMENTS
+  done 4< "$WORK/jb.m"
+  case $_jb_why in aggregator*) if [ "$_jb_leg" = root ]; then jb_join; fi ;; esac   # JOBJOIN
+  return 0
+}
+# run_job <ci-file> — --job: run_lane calls it after split_buckets (so derive.out, twins.ok and q.heavy are read), then releases the heavy lock and prints the verdict.
+run_job() {
+  _jb_ci=$1; JB_CIO=0; JB_WHY=""; JB_NC=""; _jb_ph=0
+  twin_ph_init || _jb_ph=1   # JOBPH
+  note "job: $JOB ($JOB_WF)"   # JOBHEAD
+  job_one "$JOB" root
+  [ -z "$JB_NC" ] || note "not a conformance step (not run, not graded here): $JB_NC"   # JOBNC
+}
+# job_verdict — the last line of a --job run, never PARITY-CORE: UNVERIFIED (a precondition or a crash) · RED (a failing unit) · UNVERIFIED (nothing ran) · PARTIAL (something is CI-only; never a PASS) · PASS. --best-effort moves the rc, never the word.
+job_verdict() {
+  _jv_rc=1; _jv_w=UNVERIFIED
+  [ "$TN" -eq 0 ] || jb_ci "twin" "$TN board-bound twin(s) NOT ENFORCED locally — CI binds them"   # JOBVTN
+  [ "$SELF_NE" -eq 0 ] || jb_ci "touched selftest" "$SELF_NE touched selftest(s) NOT ENFORCED locally — CI binds them: $SELF_NE_LIST"   # JOBVSNE
+  if [ -n "$UNV" ] || [ "$CRASH" -gt 0 ]; then
+    _jv_r=$UNV; [ "$CRASH" -eq 0 ] || _jv_r="${UNV:+$UNV; plus }$CRASH unit(s) crashed: $CRASH_LIST"   # JOBVCRASH
+    _jv="PARITY-JOB $JOB: UNVERIFIED ($_jv_r)"   # JOBVUNV
+  elif [ "$FAILS" -gt 0 ]; then _jv="PARITY-JOB $JOB: RED ($FAILS failing unit(s))"; _jv_w=FAIL   # JOBVRED
+  elif [ "$RAN" -eq 0 ] && [ "$JB_CIO" -eq 0 ]; then _jv="PARITY-JOB $JOB: UNVERIFIED (nothing ran: no step of the job is derived)"   # JOBVNONE
+  elif [ "$JB_CIO" -gt 0 ]; then _jv="PARITY-JOB $JOB: PARTIAL ($((RAN - TN)) run green; $JB_CIO CI-only: $JB_WHY)"   # JOBVPART
+  else _jv="PARITY-JOB $JOB: PASS"; _jv_rc=0; _jv_w=OK; fi   # JOBVPASS
+  if [ "$_jv_w" = OK ]; then
+    _jv_q=""; [ "${JB_NC:-0}" -eq 0 ] || _jv_q="$JB_NC step(s) name no conformance script: not run here"   # JOBVCEIL
+    [ "$CRR_N" -eq 0 ] || _jv_q="${_jv_q:+$_jv_q; }$CRR_N unit(s) crashed and passed on one serial re-run: $CRR_LIST"   # JOBVCRR
+    [ -z "$_jv_q" ] || _jv="$_jv ($_jv_q)"
+  elif [ "$CRT_N" -gt 0 ]; then _jv="${_jv%)}; $CRT_N crash re-run(s): $CRT_LIST)"; fi   # JOBVCRT
+  printf '%s\n' "$_jv"
+  [ "$BEST" -eq 0 ] || _jv_rc=0   # JOBVBEST
+  rl_end "$_jv_w" "$_jv_rc"
+  return "$_jv_rc"
 }
 
 # ---- PREPUSH-BATTERY-CHANGE-SCOPED (design §3.1/§3.2; amends C11 per R-C11) --------------------
@@ -4132,6 +4675,7 @@ verdict() {
   # SWAS-784: the git toplevel this run grades (the lane refuses nothing, but the tree it read is now visible)
   _tr=${ROOT:-unknown}; case $_tr in *[[:cntrl:]]*) _tr='<unprintable path>' ;; esac   # a control character in the path would forge a line
   note "tree: $_tr"   # TREELINE
+  if [ -n "$JOB" ]; then job_verdict; return $?; fi   # JOBVERD
   _rc=0; _vw=OK
   # SWAS-600: the printed order is UNV, then CRASH, then FAILS
   if [ "$CRASH" -gt 0 ]; then   # CRVERD
@@ -4166,6 +4710,7 @@ run_lane() {
                                   unv "the twin table is malformed — run --census"; }
   split_buckets
   if [ -n "$UNV" ]; then note "NOT RUN: $UNV"; verdict; return $?; fi
+  if [ -n "$JOB" ]; then run_job "$_ci"; hl_release; verdict; return $?; fi   # JOBRUN
   if [ "$PLAN" -eq 1 ]; then          # SWAS-468: the plan prints the touched-readers selection and executes nothing
     tr_arm "$_ci"; printf 'PLAN: nothing was executed\n'; [ -z "$UNV" ] || { note "UNVERIFIED: $UNV"; rl_end PLAN 1; return 1; }; rl_end PLAN 0; return 0
   fi
@@ -4212,6 +4757,15 @@ main() {
       --warranted) [ -z "$HEAVY" ] || die2 "one heavy arm per invocation (already: --$HEAVY)"
                    [ "$WARRANTED" -eq 0 ] || die2 "one heavy arm per invocation (already: --warranted)"
                    WARRANTED=1 ;;
+      # SWAS-1450: --job takes ONE id, checked whole against the charset, or none (a bare --job, or one followed by a flag, asks for the job list: rc 2). It is exclusive with every mode and heavy arm, checked once after the loop so the order never matters.
+      --job) [ -z "$JOB" ] && [ "$JOB_LIST" -eq 0 ] || die2 "--job given twice"   # JOBARG
+             if [ $# -ge 2 ]; then
+               case $2 in
+                 -*) JOB_LIST=1 ;;
+                 *) job_ok "$2" || die2 "--job takes one job id in [a-z0-9-]+, never a list or a path: $2"
+                    JOB=$2; shift ;;
+               esac
+             else JOB_LIST=1; fi ;;   # JOBARG
       --help|-h) usage; exit 2 ;;
       *) die2 "unknown argument: $1 (never forwarded)" ;;
     esac
@@ -4220,6 +4774,7 @@ main() {
   [ "$_strict" -eq 0 ] || [ "$BEST" -eq 0 ] || die2 "--require and --best-effort are contradictory"
   [ -n "$_mode" ] || _mode=--run
   [ "$PLAN" -eq 0 ] || { [ "$_mode" = --run ] && [ -z "$HEAVY" ] && [ "$WARRANTED" -eq 0 ]; } || die2 "--plan takes no mode and no heavy arm"
+  [ -z "$JOB" ] && [ "$JOB_LIST" -eq 0 ] || { [ "$_mode" = --run ] && [ -z "$HEAVY" ] && [ "$WARRANTED" -eq 0 ] && [ "$PLAN" -eq 0 ]; } || die2 "--job takes no mode, no heavy arm, no --warranted and no --plan"   # JOBEXCL
   case $_mode in
     --selftest) selftest; exit $? ;;
     --selftest-group) selftest "$_sgop"; exit $? ;;
@@ -4227,6 +4782,7 @@ main() {
                 [ "$_ci_given" -eq 1 ] || [ -e "$CI_DEFAULT" ] || [ -L "$CI_DEFAULT" ] ||
                   die2 "this tree has no GitHub Actions CI file ($CI_DEFAULT). The pre-push lane derives its checks from GitHub Actions only, so it checks nothing here; run sh conformance/verify.sh before you push."
                 _rel=$(resolve_ci "$_ci") || exit $?
+                if [ -n "$JOB" ] || [ "$JOB_LIST" -eq 1 ]; then job_gate; fi   # JOBGATEC
                 run_lane "$_rel" ;;
     --census)   root_or_die; cd "$ROOT"
                 off_kit || stg_check || exit 1   # STGCEN
@@ -4302,11 +4858,11 @@ selftest() {
 # ---- SWAS-871: the committed group table and its partition lock (below selftest() on purpose: the non-vacuity sweep starts its oracle at the selftest() line, and stg_check is a test oracle) ----------------------------------------------
 # ST_GROUPS is the ordered list of groups; ST_G_<g> is one single-quoted line of leg names (the legs' function names without the `selftest_` prefix), in the charset [a-z0-9_ ]. selftest-hermetic.sh parses ONLY the ST_GROUPS line, statically, to give the pool its units.
 # The cut is measured (T0 of the plan: one full run, longest-processing-time into six groups of about 146 s each [measured]); a leg added later goes to the lightest group, and stg_check refuses a leg left out or listed twice.
-ST_GROUPS='g1 g2 g3 g4 g5 g6'
+ST_GROUPS='g1 g2 g3 g4 g5 g6 g7'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
 ST_G_g1='grammar continuation block_scalar disqualifiers env_not_applied doc_level census_unbucketed census_denominator twin_stale twin_cishape heavy_rows twin_grammar injection rename newline_charset floor argv verdict shim cache_code_change cache_skip_output_never warranted_goc_scripts warranted_docs_only warranted_operand warranted_busy_ps_fail warranted_floor_refuses_all warranted_router_dial board_gate_zero_rows board_gate_derivation_pin board_gate_symlink board_gate_literal lock_acquire_release lock_acquire_e2e lock_phase_e2e lock_light_unlocked lock_wait lock_stale_note lock_floor_reread lock_foreign_owner lock_holder_sanitised lock_home_scoped lock_no_tool lock_race lock_owner_real lock_holder_symlink lock_kill_zero tripwire_positive tripwire_conf_exists orphan_reuse tr8_gate tr8_gitlab touched_budget crash runlog_lines runlog_fields runlog_interrupt runlog_brule pool_late fk_pid crt_fail crt_os crt_const'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
-ST_G_g2='base twin_not_enforced cache_skip_same_tree cache_heavy_bookkeeping warranted_charset warranted_goc_export_ignored warranted_claims_exact_match board_gate_fails board_gate_underived lock_budget_end lock_symlink lock_child_fd tripwire_old_argv orphan_leftover orphan_leader runlog_secret runlog_rotate runlog_report pool_dirs pool_race pool_log pool_records pool_pk pool_readers fk_wrap crt_only crt_log'
+ST_G_g2='base twin_not_enforced cache_skip_same_tree cache_heavy_bookkeeping warranted_charset warranted_goc_export_ignored warranted_claims_exact_match board_gate_fails board_gate_underived lock_budget_end lock_symlink lock_child_fd tripwire_old_argv orphan_leftover orphan_leader runlog_secret runlog_rotate runlog_report pool_dirs pool_race pool_log pool_records pool_pk pool_readers fk_wrap crt_only crt_log harness_rows'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
 ST_G_g3='ci_copy census_negative newline ceiling budget local_defer no_write shellcheck_scoped cache_bookkeeping warranted_nonvac_nowordsplit_noglob warranted_conflict warranted_busy_ancestor board_gate_passes lock_dir_unsafe cache_off_sparse_filter cache_filter_applied orphan_trap orphan_noperl runlog_unread pool_equal pool_fd pool_report fk_rec crt_reader crt_s2'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
@@ -4315,6 +4871,8 @@ ST_G_g4='ci_file scrub tbudget no_exec_of_context core_live_default twin_carve c
 ST_G_g5='core_selftest troster tname dash bounded_fanout secretscan_scoped parselint_scoped cache_unusable_dir cache_opt_out warranted_nonvac_unregistered warranted_exports_never warranted_busy_numeric_ignored board_gate_selftest_prefix lock_kill9 lock_ancestor_note cache_off_index_tags tripwire_scrub_mutant orphan_ceiling orphan_perl_env touched_failclosed pool_unsettable pool_reap stg stg_log fk_runrows fk_cap crt_paths crt_ok crt_twin'
 # shellcheck disable=SC2034  # read through eval (stg_check, selftest)
 ST_G_g6='docs_only heavy_needs_flag cache_state_dir_modes warranted_claims warranted_serial warranted_fail_continues warranted_busy_own_descendant board_gate_skipped lock_wait_e2e lock_budget_runlevel lock_perl_env cache_producer_skip_line orphan_unconfirmed orphan_guard touched_replay touched_output preflight_case_variant tree runlog_complete pool_ceiling pool_noperl stg_pool state_split fk_intr fk_verdict crt_nosig crt_again crt_bound'
+# shellcheck disable=SC2034  # read through eval (stg_check, selftest)
+ST_G_g7='jobmap_ids jobmap_census job_mode pool_to_alive pool_to_gone pool_to_grace pool_to_nopgid pool_to_refused pool_to_obs'
 # stg_check — the partition lock (R1-R5): every selftest_<leg>() defined below the marker is in exactly one group, every group names only defined legs and has at least one, and the table is well formed. Prints one FAIL line per break and returns 1; run at the start of --selftest and
 # --selftest-group, and by --census on a kit tree. It reads the lane's own text (STG_SELF, the absolute path made before any cd), so a copy with an edited table is judged on its own table.
 STG_SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/$(basename "$0")
@@ -4947,7 +5505,7 @@ selftest_core_selftest() {
   wantnot "core-selftest: and the core-selftest face does not run the untouched one (only the touched-readers arm may, by its measured budget; SWAS-468)" "^  OK    core-selftest .*beta"
   want "core-selftest: beta appears only under touched-readers (the arm's budget, not the core-selftest face)" "^  OK    touched-readers  *beta --selftest "
   sfx "core-selftest: the hermetic call got the ONE touched path under HERMETIC_BASE=the base" "base=[$_csb] argv=[conformance/gamma.sh]" "$(cat "$d/herm.out" 2>/dev/null || echo MISSING)"
-  want "core-selftest: the ceiling line prints the selftest budget (a label, not a cutoff, SWAS-840) and the runaway ceiling, not SELFCEIL" "^# ceiling: 120s/invocation (core-selftest: budget 300 s, printed, not a cutoff; runaway ceiling 3600 s per target · other core arms 3600s · heavy arms 3600s"
+  want "core-selftest: the ceiling line prints the selftest budget (a label, not a cutoff, SWAS-840) and the runaway ceiling, not SELFCEIL" "^# ceiling: 120s/invocation (core-selftest: budget 300 s, printed, not a cutoff; runaway ceiling 3600 s of awake time per target, 7200 s for conformance/promotion-verify-wired.sh · other core arms 3600s · heavy arms 3600s"
 }
 
 # SWAS-442 (C6): verify.sh's hermetic faces are CI-bound locally, and the verdict never claims they ran. The hermetic script is again a
@@ -5051,9 +5609,15 @@ selftest_troster() {
   want "roster/R1: a scripts-only diff gets ONE core-selftest row for the script" "^  OK    core-selftest *scripts/x\.sh (both faces)"
   sfx "roster/R1: the hermetic lane got the one path, as one call" "argv=[scripts/x.sh]" "$(hm)"
   want "roster/R1: the roster line counts it" "^# touched-selftest roster: 1 (run: 1, CI-bound: 0, named: 0, unmeasured: 1)"
+  want "roster/B1: a core run that grades one touched selftest states what it covers (faces a and b; the plain face is CI's)" "^# core-selftest coverage: the 1 touched selftest(s) counted as run were run stripped (face a) and in a fresh clone (face b) on this machine (each row above gives its result); a CORE_FACE_TARGETS entry ran only its --selftest-core cells there; not their plain run on the CI runner's git and OS, which CI's own --selftest run grades"
   trmut r1 -e '/^  selftest_arm   # STARM$/s/.*/  if [ -s "$WORK\/q.sel" ]; then selftest_arm; fi/'
   [ -z "$TRM" ] || { rm -f "$d/herm.out"; rnl "$TRM" "$d" --base "$_stb"
     sfx "roster/R1 mutant: gated on q.sel again, the script's selftest is neither run nor named (the cell is RED)" MISSING "$(hm)"; }
+  # MB1 (SWAS-541) — the coverage statement dropped: B1 reds (the R1 fixture is still the active one)
+  trmut mb1 -e '/# STCOVER$/d'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --base "$_stb"
+    want "roster/MB1: the mutant still ran the target" "^# touched-selftest roster: 1 (run: 1"
+    wantnot "roster/MB1 mutant: with the coverage line deleted the core no longer states what its touched-selftest pass covers (the cell is RED)" "^# core-selftest coverage:"; }
   # R2 — hooks/pre-push is on the roster too
   stfx "$STREC" hooks/pre-push; rn "$d" --base "$_stb"
   want "roster/R2: a hooks/pre-push selftest gets its own core-selftest row" "^  OK    core-selftest *hooks/pre-push (both faces)"
@@ -5064,6 +5628,7 @@ selftest_troster() {
   # R3 — a --selftest named only in a comment is not a roster entry
   stfx "$STREC" scripts/y.sh; printf '#!/bin/sh\n# supports --selftest\nexit 0\n' > "$d/scripts/y.sh"; commit_fx; rn "$d" --base "$_stb"
   want "roster/R3: a comment-only --selftest is not on the roster" "^# touched-selftest roster: 0 (run: 0, CI-bound: 0, named: 0, unmeasured: 0)"
+  wantnot "roster/B2: a core run that grades no touched selftest prints no coverage statement" "^# core-selftest coverage:"
   sfx "roster/R3: and no call is made" MISSING "$(hm)"
   trmut r3 -e '/# STCOMM$/s|sed [^ ]* |cat |'
   [ -z "$TRM" ] || { rnl "$TRM" "$d" --base "$_stb"
@@ -5126,6 +5691,7 @@ selftest_tname() {
   stfx 'exit 0' scripts/x.sh; rn "$d" --base "$_stb"
   sfx "roster/R5: a clean exit with no TARGET line is rc 1" 1 "$DVRC"
   want "roster/R5: and the row says neither run nor named" "^  FAIL  core-selftest *scripts/x\.sh: neither run nor named"
+  wantnot "roster/B3: a failed target is never reported as passed" "^# core-selftest coverage: .*passed"
   trmut r5 -e '/# STNAMED$/s/if .*; then/if false; then/'
   [ -z "$TRM" ] || { rnl "$TRM" "$d" --base "$_stb"
     wantnot "roster/R5 mutant: without the reconciliation the silent run reads OK (the cell is RED)" "neither run nor named"; }
@@ -5192,7 +5758,7 @@ selftest_tbudget() {
   want "B1: and the over-budget line counts them" "^# touched-selftest over budget: 3 run, 0 UNVERIFIED at the ceiling"
   want "B1: each clean run prints the seconds it took" "^# core-selftest: scripts/preflight\.sh took [0-9]* s \[measured, this run\]"
   # B2 — the budget and the runaway ceiling are printed, and the over-budget label is the only thing the budget does
-  want "B2: the ceiling note prints the budget (not a cutoff) and the runaway ceiling" "^# ceiling: 120s/invocation (core-selftest: budget 300 s, printed, not a cutoff; runaway ceiling 3600 s per target"
+  want "B2: the ceiling note prints the budget (not a cutoff) and the runaway ceiling" "^# ceiling: 120s/invocation (core-selftest: budget 300 s, printed, not a cutoff; runaway ceiling 3600 s of awake time per target"
   trmut b1 -e '/# STOVER$/s/.*/  if [ "$_st_ms" -eq 1 ] \&\& [ "$_st_s" -gt "$STBUD" ]; then note "core-selftest: $_st_p named, not run (over budget)"; return 0; fi   # STOVER/'
   [ -z "$TRM" ] || { rm -f "$d/herm.out"; stt "$_h" "$_b1=400" "$_b2=400" "$_b3=400"; strun "$_h" "$TRM"
     sfx "B1 mutant: with the budget skip restored the 400 s targets are named, not run (the cell is RED)" MISSING "$(hm)"; }
@@ -5298,7 +5864,7 @@ selftest_tbudget() {
   sfx "B4: a 301 s floor (today's budget kill) is printed as a floor and the target runs" "argv=[scripts/x.sh]" "$(hm)"
   want "B4: the prior line says it is a floor" "^# core-selftest: scripts/x\.sh — prior 301 s at [0-9a-f]\{12\} \[measured floor: killed\]"
   sfx "B4: and the run is rc 0" 0 "$DVRC"
-  trmut b4a -e '/# STHUNG$/s/ && \[ "\$_st_s" -ge \$((ST_CEIL + 1)) \]//'
+  trmut b4a -e '/# STHUNG$/s/ && \[ "\$_st_s" -ge \$((_st_cx + 1)) \]//'
   [ -z "$TRM" ] || { rm -f "$d/herm.out"; sttk "$_h" "$_bx=301"; strun "$_h" "$TRM"
     sfx "B4 mutant: with the threshold compare dropped the 301 s floor skips the target (the cell is RED)" MISSING "$(hm)"; }
   trmut b4b -e '/# STHUNGUNV$/d'
@@ -5327,6 +5893,46 @@ selftest_tbudget() {
   sfx "B10: and neither line reads a PREPUSH_ name" 0 "$(grep -c -e '^ST_CEIL=.*PREPUSH_' -e '^TR_CAP=.*PREPUSH_' "$LANE" || :)"
   sfx "B10: ST_CEIL is assigned on exactly one line start (it counts every line-start assignment, at any indent; one inside a longer line is not seen)" 1 "$(grep -cE '^[[:space:]]*ST_CEIL=' "$LANE" || :)"
   sfx "B10: TR_CAP is assigned on exactly one line start (the same count)" 1 "$(grep -cE '^[[:space:]]*TR_CAP=' "$LANE" || :)"
+  # WC1-WC4 (SWAS-1374) — the per-target ceiling: the wired target gets 2 x ST_CEIL, every other target keeps ST_CEIL, and every reader asks st_ceil_for
+  wc_lib() {   # <lane copy> <out> — the ceiling constants and the two helpers, extracted to a sourceable file
+    { grep -e '^ST_CEIL=' -e '^ST_CEIL_WIDE=' "$1"; sed -n '/^st_ceil_for() {/,/^}/p' "$1"; grep -e '^st_hungp() {' "$1"; } > "$2"
+  }
+  # shellcheck source=/dev/null
+  wc_ceil() { ( . "$1"; st_ceil_for "$2"; printf '%s' "$_scf" ); }   # <lib> <target>
+  # shellcheck source=/dev/null
+  wc_hung() { ( . "$1"; _st_kc=1; _st_s=$3; _st_p=$2; if st_hungp; then printf hung; else printf runs; fi ); }   # <lib> <target> <censored s>
+  _wc=$WORK/wc-lib.sh; wc_lib "$LANE" "$_wc"
+  sfx "WC1: the wired target's ceiling is 2 x ST_CEIL" 7200 "$(wc_ceil "$_wc" conformance/promotion-verify-wired.sh)"
+  sfx "WC1: any other target keeps ST_CEIL" 3600 "$(wc_ceil "$_wc" conformance/prepush-lane.sh)"
+  sfx "WC1: a path that only ends in the listed one keeps ST_CEIL (a whole-word match)" 3600 "$(wc_ceil "$_wc" x/conformance/promotion-verify-wired.sh)"
+  _wcm=$WORK/wc-lane-m1.sh; sed '/# STWIDE$/d' "$LANE" > "$_wcm"; _wcml=$WORK/wc-lib-m1.sh; wc_lib "$_wcm" "$_wcml"
+  sfx "WC1 mutant: with the wide arm dropped the wired target reads 3600 (the cell is RED)" 3600 "$(wc_ceil "$_wcml" conformance/promotion-verify-wired.sh)"
+  sfx "WC2: a 3800 s censored row does not name the wired target hung (its floor is 7201 s)" runs "$(wc_hung "$_wc" conformance/promotion-verify-wired.sh 3800)"
+  sfx "WC2: the same row names any other target hung" hung "$(wc_hung "$_wc" scripts/x.sh 3800)"
+  sfx "WC2: a 7201 s row names the wired target hung" hung "$(wc_hung "$_wc" conformance/promotion-verify-wired.sh 7201)"
+  _wcm=$WORK/wc-lane-m2.sh; sed '/# STHUNGP:/s/\$((_scf + 1))/$((ST_CEIL + 1))/' "$LANE" > "$_wcm"; _wcml=$WORK/wc-lib-m2.sh; wc_lib "$_wcm" "$_wcml"
+  sfx "WC2 mutant: st_hungp on the bare ST_CEIL names the wired target hung at 3800 s (the cell is RED)" hung "$(wc_hung "$_wcml" conformance/promotion-verify-wired.sh 3800)"
+  sfx "WC2: STHUNG compares with the target's own ceiling" 1 "$(grep -c -e '-ge \$((_st_cx + 1)) \]; then   # STHUNG$' "$LANE" || :)"
+  sfx "WC3: no call site assigns the bare ST_CEIL as its ceiling (serial, pooled and tail calls ask st_ceil_for)" 0 "$(grep -c -e '_cl=\$ST_CEIL' "$LANE" || :)"
+  sfx "WC3: the pooled call asks st_ceil_for" 1 "$(grep -c -e 'st_ceil_for "\$_ps_t"; _ps_cl=\$_scf' "$LANE" || :)"
+  sfx "WC3: the tail call asks st_ceil_for" 1 "$(grep -c -e 'st_ceil_for "\$_st_p"; _st_cl=\$_scf$' "$LANE" || :)"
+  sfx "WC3: the serial call takes the target's ceiling" 1 "$(grep -c -e '^  _st_cl=\$_st_cx   # STCALL$' "$LANE" || :)"
+  sfx "WC4: no UNVERIFIED line prints the bare ST_CEIL (STUNV and PSUNV print the target's ceiling)" 0 "$(grep -c -e 'killed at the \${ST_CEIL} s' "$LANE" || :)"
+  sfx "WC4: both kill lines print _st_cl" 4 "$(grep -c -e 'killed at the \${_st_cl} s runaway ceiling' "$LANE" || :)"
+  sfx "WC3: no call bounds itself by the bare ST_CEIL" 0 "$(grep -c -e 'run_inv "\$ST_CEIL"' "$LANE" || :)"
+  # WC6 (security seat) — ST_CEIL_WIDE is pinned like ST_CEIL (B10): one line-start assignment, a single-quoted literal, no expansion and no PREPUSH_ name
+  sfx "WC6: ST_CEIL_WIDE is assigned on exactly one line start" 1 "$(grep -cE '^[[:space:]]*ST_CEIL_WIDE=' "$LANE" || :)"
+  sfx "WC6: and that line is a single-quoted literal of kit paths" 1 "$(grep -cE "^ST_CEIL_WIDE='[a-z0-9/._ -]+'$" "$LANE" || :)"
+  sfx "WC6: and it reads no PREPUSH_ name" 0 "$(grep -c -e '^ST_CEIL_WIDE=.*PREPUSH_' "$LANE" || :)"
+  # WC5 (behaviour, the serial path) — a lane copy with ST_CEIL=2 and scripts/x.sh in ST_CEIL_WIDE: x.sh is killed at 4 s, y.sh at 2 s (the stub sleeps 6 s)
+  _wc5=$WORK/lane-wc5.sh; sed -e 's/^ST_CEIL=3600$/ST_CEIL=2/' -e "s|^ST_CEIL_WIDE=.*|ST_CEIL_WIDE='scripts/x.sh'|" "$LANE" > "$_wc5"
+  stfx "$STSLEEP" scripts/x.sh scripts/y.sh
+  _h=$WORK/st-hwc5; stt "$_h"; strun "$_h" "$_wc5"
+  want "WC5: the wide target is killed at 2 x the ceiling" "^  UNVERIFIED  core-selftest *scripts/x\.sh: killed at the 4 s runaway ceiling, not proven locally"
+  want "WC5: any other target is killed at the ceiling" "^  UNVERIFIED  core-selftest *scripts/y\.sh: killed at the 2 s runaway ceiling, not proven locally"
+  TRSRC=$_wc5 trmut wc5 -e '/# STCALL$/s/_st_cx/ST_CEIL/'
+  [ -z "$TRM" ] || { _h=$WORK/st-hwc5m; stt "$_h"; strun "$_h" "$TRM"
+    want "WC5 mutant: the serial call on the bare ST_CEIL kills the wide target at 2 s (the cell is RED)" "^  UNVERIFIED  core-selftest *scripts/x\.sh: killed at the 2 s runaway ceiling"; }
   trmut b10b -e 's/^  TR_CAPE=\$TR_CAP; /  TR_CAP=$TR_CAPE; /'
   [ -z "$TRM" ] || sfx "B10 mutant: a second assignment of TR_CAP is counted (the cell is RED)" 2 "$(grep -cE '^[[:space:]]*TR_CAP=' "$TRM" || :)"
   trmut b10 -e 's/^TR_CAP=600$/TR_CAP=${PREPUSH_READERS_CAP_S:-600}/'
@@ -8534,6 +9140,87 @@ selftest_pool_dirs() {
   TRSRC=$LANE_J2 trmut pl3 -e '/# PLUDIR$/d'
   [ -z "$TRM" ] || { rm -f "$d/dirs.alpha" "$d/dirs.beta"; rnl "$TRM" "$d" --warranted
     sfx "PL3 mutant: with the unit dir not handed over both probes share the work root's dirs (the cell is RED)" 3 "$(cat "$d/dirs.alpha" "$d/dirs.beta" 2>/dev/null | sort -u | grep -c . || :)"; }
+  # PL-CLAUDE-SCRUB (SWAS-1415, widened by SWAS-1416 errata E1) - the scrubbed arm drops the agent harness's session and credential names: a probe run with one planted name per prefix of the `# SCRUB-PREFIXES:` list (plus the exact name GOOGLE_API_KEY, and CLAUDE_PROJECT_DIR) exported to an unrelated directory reads every one as unset, and a red names the leaked variable (a missing probe file reads empty, never unset)
+  _clx=$WORK/pl-claude-x; mkdir -p "$_clx"
+  _cl_names='CLAUDE_PROJECT_DIR CLAUDE_X_1415 ANTHROPIC_X_1416 OPENAI_X_1416 CODEX_X_1416 GEMINI_X_1416 GOOGLE_GENAI_X_1416 GOOGLE_API_KEY CURSOR_X_1416 AIDER_X_1416 OPENCODE_X_1416 GOOSE_X_1416 AMP_X_1416'
+  mkcin 'sh conformance/alpha.sh'; mkchk alpha 'for _n in '"$_cl_names"'; do eval "_v=\${$_n-unset}"; printf "%s=%s\n" "$_n" "$_v"; done > "$PWD/claude.alpha"'; commit_fx
+  plcs_run "$LANE_J2"
+  for _cn in $_cl_names; do
+    sfx "PL-CLAUDE-SCRUB: $_cn reads unset in a scrubbed probe" unset "$(sed -n "s/^$_cn=//p" "$d/claude.alpha" 2>/dev/null || :)"
+  done
+  # M1 (SWAS-1416): with OPENAI_ left out of scrubbed_run the planted OPENAI_X_1416 reaches the probe, so the leg above is RED for exactly that name
+  TRSRC=$LANE_J2 trmut plcs1 -e '/# SCRUBPFX1$/s/unset_pfx OPENAI_; //'
+  [ -z "$TRM" ] || { rm -f "$d/claude.alpha"; plcs_run "$TRM"
+    sfx "PL-CLAUDE-SCRUB mutant M1: with OPENAI_ left out of the scrub OPENAI_X_1416 reaches the probe (the cell is RED)" "$_clx" "$(sed -n 's/^OPENAI_X_1416=//p' "$d/claude.alpha" 2>/dev/null || :)"; }
+}
+# plcs_run <lane> - PL-CLAUDE-SCRUB's launch: every name in _cl_names exported to the unrelated directory _clx, then a --warranted run of the fixture $d by <lane>
+plcs_run() {
+  ( for _pn in $_cl_names; do eval "$_pn=\$_clx"; export "${_pn?}"; done; rnl "$1" "$d" --warranted ) > /dev/null 2>&1 || :
+}
+# hr_rows <file> - PL-HARNESS-ROWS: the harness names the file's `# harness-row: <name>` marker lines carry (a marker is the whole line apart from leading blanks and a trailing note), sorted, one per line
+hr_rows() { sed -n 's/^[[:space:]]*# harness-row: \([a-z][a-z-]*\).*$/\1/p' "$1" 2>/dev/null | LC_ALL=C sort -u; }
+# hr_prefixes <lane file> - the prefixes on its one `# SCRUB-PREFIXES:` line (the single source of the prefix list)
+hr_prefixes() { sed -n 's/^[[:space:]]*# SCRUB-PREFIXES: *//p' "$1" 2>/dev/null | sed -n 1p; }
+# hr_tagged <file> <tag> - the file's line ending in `# <tag>`, its double quotes turned to blanks so a quoted word reads as a whole token
+hr_tagged() { grep -e "# $2\$" "$1" 2>/dev/null | tr '"' ' '; }
+# hr_awkprog <file> <tag> - the single-quoted awk program of the file's line ending in `# <tag>` (the code both scrub loops share; the loop's variable name is not part of it)
+hr_awkprog() { grep -e "# $2\$" "$1" 2>/dev/null | sed -n "s/^.*awk -F= \\('[^']*'\\).*\$/\\1/p"; }
+# hr_names <file> <ere> - the words on the file's lines matching <ere>, padded with one blank each side, quotes and semicolons read as blanks (so a name is found as ` NAME `)
+hr_names() { printf ' %s ' "$(grep -E -e "$2" "$1" 2>/dev/null | tr '\042\047;\n' '    ')"; }
+# hr_check <guard-core> <lane> <selftest-hermetic> <agent-autonomy> - one line per break, nothing when the lists agree: (a) a harness in one marker set and not the other; (b) a prefix of the lane's list with no unset_pfx in scrubbed_run (comments dropped, so a mutant's own text cannot satisfy it), or missing from face (a)'s awk test or the battery's top loop; GOOGLE_API_KEY (one exact name) in all three; (c) the battery's SCRUBAA line is live (not commented out) and its awk program is byte-identical to face (a)'s, which HF-CLAUDE-SCRUB tests by behaviour; (d) every prefix has a planted name in the lane's _cl_names, in HF-CLAUDE-SCRUB's list and in the st_fix claude list
+# LIMIT, stated: harness rows are compared by NAME only. A row's parenthesised prefixes are not parsed, so a row whose note names a prefix the scrub does not strip is not caught by the rows; the prefix checks above read the one `# SCRUB-PREFIXES:` line, not the rows.
+hr_check() {
+  _hk_g=$(hr_rows "$1"); _hk_l=$(hr_rows "$2"); _hk_p=$(hr_prefixes "$2")
+  [ -n "$_hk_g" ] || echo "harness rows: none found in $1"
+  [ -n "$_hk_l" ] || echo "harness rows: none found in $2"
+  [ -n "$_hk_p" ] || echo "prefix list: no SCRUB-PREFIXES line in $2"
+  for _hk_n in $_hk_g; do printf '%s\n' "$_hk_l" | grep -qx -e "$_hk_n" || echo "harness $_hk_n: in the guard's list, missing from prepush-lane's"; done
+  for _hk_n in $_hk_l; do printf '%s\n' "$_hk_g" | grep -qx -e "$_hk_n" || echo "harness $_hk_n: in prepush-lane's list, missing from the guard's"; done
+  _hk_h=$(hr_tagged "$3" SCRUBFACEA); _hk_a=$(hr_tagged "$4" SCRUBAA)
+  _hk_b=$(sed -n '/^scrubbed_run() {$/,/^}$/p' "$2" 2>/dev/null | sed 's/#.*//')
+  [ -n "$_hk_b" ] || echo "scrubbed_run: no body found in $2"
+  for _hk_x in $_hk_p; do
+    printf '%s\n' "$_hk_b" | grep -Eq "unset_pfx $_hk_x([;[:space:]]|\$)" || echo "prefix $_hk_x: no unset_pfx in scrubbed_run of $2"
+    case $_hk_h in *" $_hk_x "*) ;; *) echo "prefix $_hk_x: missing from $3" ;; esac
+    case $_hk_a in *" $_hk_x "*) ;; *) echo "prefix $_hk_x: missing from $4" ;; esac
+  done
+  printf '%s\n' "$_hk_b" | grep -Eq '^[[:space:]]*unset GOOGLE_API_KEY([[:space:]]|$)' || echo "name GOOGLE_API_KEY: no exact unset in scrubbed_run of $2"
+  case $_hk_h in *" GOOGLE_API_KEY "*) ;; *) echo "name GOOGLE_API_KEY: missing from $3" ;; esac
+  case $_hk_a in *" GOOGLE_API_KEY "*) ;; *) echo "name GOOGLE_API_KEY: missing from $4" ;; esac
+  _hk_pa=$(hr_awkprog "$3" SCRUBFACEA); _hk_pb=$(hr_awkprog "$4" SCRUBAA)
+  [ -n "$_hk_pa" ] || echo "SCRUBAA: no awk program on the SCRUBFACEA line of $3"
+  [ "$_hk_pb" = "$_hk_pa" ] || echo "SCRUBAA: awk program in $4 differs from face (a)'s in $3"
+  if grep -e '# SCRUBAA$' "$4" 2>/dev/null | grep -Eq '^[[:space:]]*#'; then echo "SCRUBAA: the tagged line in $4 is commented out"; fi
+  _hk_nl=$(hr_names "$2" '^[[:space:]]*_cl_names=')
+  _hk_nh=$(hr_names "$3" '^[[:space:]]*for _cn in .*CLAUDE_PROJECT_DIR')
+  _hk_nf=$(hr_names "$3" '^[[:space:]]*claude\)[[:space:]]*_b=')
+  _hk_ne=$(hr_names "$3" 'CLAUDE_PROJECT_DIR=\$_clx')
+  for _hk_x in $_hk_p GOOGLE_API_KEY; do
+    case $_hk_x in CLAUDE_) _hk_pn=CLAUDE_X_1415 ;; GOOGLE_API_KEY) _hk_pn=GOOGLE_API_KEY ;; *) _hk_pn=${_hk_x}X_1416 ;; esac
+    case $_hk_nl in *" $_hk_pn "*) ;; *) echo "planted $_hk_pn (for $_hk_x): missing from _cl_names in $2" ;; esac
+    case $_hk_nh in *" $_hk_pn "*) ;; *) echo "planted $_hk_pn (for $_hk_x): missing from the HF-CLAUDE-SCRUB list in $3" ;; esac
+    case $_hk_nf in *" $_hk_pn "*) ;; *) echo "planted $_hk_pn (for $_hk_x): missing from the st_fix claude list in $3" ;; esac
+    case $_hk_ne in *" $_hk_pn=\$_clx "*) ;; *) echo "planted $_hk_pn (for $_hk_x): not set on the HF-CLAUDE-SCRUB env-assignment line in $3" ;; esac
+  done
+}
+# PL-HARNESS-ROWS (SWAS-1416 errata E2, E3) - the guard's T22 harness list (SWAS-1411) and this lane's scrub list agree, and every prefix of this lane's list is stripped by face (a) of selftest-hermetic.sh and by agent-autonomy.sh's top loop. The files are read from the lane's own tree (STG_SELF, absolute).
+selftest_harness_rows() {
+  _hr_root=${STG_SELF%/conformance/*} # any file name under conformance/: non-vacuity.sh runs a copy as conformance/.nv-ctl-* (SWAS-1416 full-run fix)
+  _hr_g=$_hr_root/.claude/hooks/guard-core.sh; _hr_h=$_hr_root/conformance/selftest-hermetic.sh; _hr_a=$_hr_root/conformance/agent-autonomy.sh
+  sfx "PL-HARNESS-ROWS: the lane sits under <root>/conformance/ and the three other files are regular files" yes "$([ "$_hr_root" != "$STG_SELF" ] && [ -f "$_hr_g" ] && [ -f "$_hr_h" ] && [ -f "$_hr_a" ] && echo yes || echo no)"
+  sfx "PL-HARNESS-ROWS: the harness rows and the scrub prefixes agree across the guard, the lane, face (a) and the battery" "" "$(hr_check "$_hr_g" "$STG_SELF" "$_hr_h" "$_hr_a")"
+  # M3: the guard-side `amp` marker deleted - the cell reds naming amp
+  TRSRC=$_hr_g trmut hr3 -e '/^# harness-row: amp$/d'
+  [ -z "$TRM" ] || sfx "PL-HARNESS-ROWS mutant M3: with the guard's amp marker deleted the cell names amp (the cell is RED)" "harness amp: in prepush-lane's list, missing from the guard's" "$(hr_check "$TRM" "$STG_SELF" "$_hr_h" "$_hr_a")"
+  # M4: CLAUDE_ dropped from the battery's top loop - the cell names CLAUDE_ and the file
+  TRSRC=$_hr_a trmut hr4 -e '/# SCRUBAA$/s/"CLAUDE_ /"/'
+  [ -z "$TRM" ] || sfx "PL-HARNESS-ROWS mutant M4: with CLAUDE_ dropped from agent-autonomy's loop the cell names CLAUDE_ (the cell is RED)" 1 "$(hr_check "$_hr_g" "$STG_SELF" "$_hr_h" "$TRM" | grep -c '^prefix CLAUDE_: missing from ' || :)"
+  # M6: ` AMP_X_1416` deleted from the HF-CLAUDE-SCRUB `for _cn in` list - the cell names that planted name (the env-assignment line still sets it, so exactly one line)
+  TRSRC=$_hr_h trmut hr6 -e '/for _cn in /s/ AMP_X_1416//'
+  [ -z "$TRM" ] || sfx "PL-HARNESS-ROWS mutant M6: with AMP_X_1416 out of HF-CLAUDE-SCRUB's for list the cell names it (the cell is RED)" 1 "$(hr_check "$_hr_g" "$STG_SELF" "$TRM" "$_hr_a" | grep -c '^planted AMP_X_1416 (for AMP_): ' || :)"
+  # M5 (security finding 1): `== 1` turned to `> 1` in the battery's loop - the loop would strip nothing, and only the awk-program identity with face (a)'s tested line can see it
+  TRSRC=$_hr_a trmut hr5 -e '/# SCRUBAA$/s/== 1/> 1/'
+  [ -z "$TRM" ] || sfx "PL-HARNESS-ROWS mutant M5: with == 1 turned to > 1 in agent-autonomy's loop the awk program differs from face (a)'s (the cell is RED)" 1 "$(hr_check "$_hr_g" "$STG_SELF" "$_hr_h" "$TRM" | grep -c '^SCRUBAA: awk program in .* differs from face' || :)"
 }
 # PL5 - longest first
 selftest_pool_order() {
@@ -8696,7 +9383,7 @@ selftest_pool_fd() {
   [ -z "$TRM" ] || { rm -f "$d/fd9.p.sh" "$d/fd9.q.sh"; hlfx; plr "$_lh" "$TRM"
     sfx "PL11 mutant: with 9>&- removed a pooled unit holds the lock's descriptor (the cell is RED)" yes "$(grep -q open "$d/fd9.p.sh" 2>/dev/null && echo yes || echo no)"; }
 }
-# PL14, PL14b - a fast rc 124 under a late clock; the wd.fired conjunct at function level
+# PL14, PL14b - a fast rc 124 under a late clock; the wd.fired conjunct at function level. SWAS-1491: the `late` flag and its blocking wait are gone (PL-TO1 holds the pool to that); these cells still hold the clock and the conjunct, so the leg keeps its name.
 selftest_pool_late() {
   _c5=$WORK/lane-j2-ceil5.sh; sed 's/ 120 PREPUSH_CEILING_S)/ 5 PREPUSH_CEILING_S)/' "$LANE_J2" > "$_c5"
   sfx "PL14: the CEIL=5 lane copy differs" differs "$(cmp -s "$LANE_J2" "$_c5" && echo same || echo differs)"
@@ -8722,7 +9409,7 @@ selftest_pool_late() {
   pl14run() {   # <fn-file> <touch wd.fired: 0|1> -> "<ri kind>/<st kind>"
     _ec=$(mktemp -d "${TMPDIR:-/tmp}/fx-ec-XXXXXX"); : > "$_ec/out"; [ "$2" -eq 0 ] || : > "$_ec/wd.fired"
     # shellcheck source=/dev/null  # sources a lane copy's extracted decide functions (the path is built at run time)
-    ( . "$1"; POOL_J=2; POOL_LATE=0; U_CTL=$_ec; U_OUT=$_ec/out; U_CRASH=$_ec/crash.hit; RUN_RC=124; RUN_S=10; _st_ms=1; _st_s=1; _st_kc=0; _st_bl=""
+    ( . "$1"; POOL_J=2; POOL_KILLED=0; U_CTL=$_ec; U_OUT=$_ec/out; U_CRASH=$_ec/crash.hit; RUN_RC=124; RUN_S=10; _st_ms=1; _st_s=1; _st_kc=0; _st_bl=""
       ri_decide core-live "x " 0 5; _k1=$RI_KIND; st_decide scripts/x.sh 5 "scripts/x.sh (both faces)"; echo "$_k1/$ST_KIND" )
   }
   pl14fn "$_m"
@@ -8732,6 +9419,265 @@ selftest_pool_late() {
   [ -z "$TRM" ] || { pl14fn "$TRM"; sfx "PL14b mutant: with the conjunct dropped from ri_decide it reads ceil (the cell is RED)" ceil "$(pl14run "$TRM.fn" 0 | cut -d/ -f1)"; }
   trmut pl14b2 -e '/# PSCEIL$/s| \&\& \[ -e "[^"]*wd\.fired" \]||'
   [ -z "$TRM" ] || { pl14fn "$TRM"; sfx "PL14b mutant: with the conjunct dropped from the target tail it reads ceil (the cell is RED)" ceil "$(pl14run "$TRM.fn" 0 | cut -d/ -f2)"; }
+}
+# ---- SWAS-1491 (design docs/architecture/2026-12-22-pool-unit-timeout-1491-design.md section 4, and its errata 1): the pool's poll bound defers to the unit's watchdog. Cells PL-TO1, PL-TO2, PL-TO2b, PL-TO3, PL-TO4 and PL-TO5, each with a MUTANT: a sed on a COPY of a scaled lane.
+# The cells need the arm's own process group (/usr/bin/perl): without it J is 1 and the pool never runs, so each cell says SKIP and stands down.
+pto_perl() { [ -x /usr/bin/perl ] || { echo "SKIP: $1: /usr/bin/perl is absent - the pool-bound cell was NOT exercised"; return 1; }; }
+# pto_lane <out> <ceiling-s> <bound-s> <grace-s> [override-text] — a lane copy of LANE_J2 with every wait scaled down: the per-unit ceiling, the poll bound, ARM_GRACE_S = ARM_CONFIRM_S, the extra gone window (POOL_GONE_S = 1 s), the watchdog's pass-count interval (2 passes)
+# and the progress line (every 2 s). Prints `differs` when the copy differs from the lane.
+pto_lane() {
+  _px_s="s/ 120 PREPUSH_CEILING_S)/ $2 PREPUSH_CEILING_S)/;s/^ARM_GRACE_S=5; ARM_CONFIRM_S=5;/ARM_GRACE_S=$4; ARM_CONFIRM_S=$4;/;s/^POOL_GONE_S=30\$/POOL_GONE_S=1/;s/^ARM_WDN_EVERY=30\$/ARM_WDN_EVERY=2/"
+  _px_s="$_px_s;"'/# PLNOTE$/s/-ge 60/-ge 2/;/# PLBOUND$/s/.*/  pv_set "$_ps_n" bound '"$3"'   # PLBOUND/'
+  LM_SRC=$LANE_J2 lane_mut "$1" "$_px_s" "${5-}"
+}
+# pto_run <lane> — the fixture $d through a lane copy, --warranted (the core-live units run in the pool), under a fresh HOME so the heavy-arm lock is this run's own (_lh) -> DVOUT/DVRC.
+pto_run() { hlfx; DVOUT=$( cd "$d" && env HOME="$_lh" sh "$1" --base HEAD --warranted 2>&1 ) && DVRC=0 || DVRC=$?; }
+pto_ran() { if [ -f "$d/ran.alpha" ]; then wc -l < "$d/ran.alpha" | tr -d ' '; else echo 0; fi; }   # how many times the stub unit alpha started
+pto_live() {   # <pid> -> yes|no: a process that is there and is not a zombie (kill -0 sees a zombie)
+  _pv2=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')
+  case $_pv2 in
+    ''|Z*) echo no ;;
+    *) echo yes ;;
+  esac
+}
+# pto_alpha <gone|nopgid|victim> <sleep-s> — the stub arm of unit alpha: it kills its own watchdog (so the worker outlives a dead watchdog), then (nopgid) blanks its own arm.pgid or (victim) writes the cell's victim pid there, then holds a group of sleepers (their pids in $PWD/k.pids).
+pto_alpha() {
+  printf '%s\n' 'echo x >> "$PWD/ran.alpha"' '_u=$(dirname "$TMPDIR"); _c=$_u/../ctl/${_u##*/}' \
+    '_i=0; while [ ! -s "$_c/wd.pid" ] && [ "$_i" -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; _i=$((_i+1)); done' \
+    'kill "$(cat "$_c/wd.pid")" 2>/dev/null'
+  case $1 in
+    nopgid) printf '%s\n' ': > "$_c/arm.pgid"' ;;
+    victim) printf '%s\n' 'cat "$PWD/victim.pid" > "$_c/arm.pgid"' ;;
+  esac
+  printf '%s\n' "( sleep $2 & echo \$! >> \"\$PWD/k.pids\"; wait ) &" 'echo $! >> "$PWD/k.pids"' 'wait'
+}
+# PL-TO1 (C1, the watchdog is alive): a unit runs past the poll bound (2 s, below its 9 s ceiling) while its watchdog counts on. The pool keeps polling (the progress line, every 2 s, keeps naming the unit) and the unit ends at its
+# watchdog's own ceiling-kill row, once. MUTANT: the old blocking path (the bound reaps the unit, and the pool sits in `wait`) prints nothing while it blocks.
+selftest_pool_to_alive() {
+  pto_perl PL-TO1 || return 0
+  _m=$WORK/lane-to1.sh
+  sfx "PL-TO1: the scaled lane copy differs" differs "$(pto_lane "$_m" 9 2 1)"
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk alpha 'echo x >> "$PWD/ran.alpha"; sleep 100 & wait'; mkchk beta 'exit 0'; commit_fx
+  pto_lane_n() { printf '%s\n' "$DVOUT" | grep -c '^# pool: .* running: ' || :; }
+  pto_run "$_m"
+  sfx "PL-TO1: past its bound the pool kept polling: the progress line named the running unit at least 3 times (not 'the pool printed nothing')" yes "$([ "$(pto_lane_n)" -ge 3 ] && echo yes || echo "n=$(pto_lane_n)")"
+  want "PL-TO1: the unit ended at its watchdog's ceiling-kill row" "^  FAIL  core-live *alpha .*exceeded ceiling"
+  wantnot "PL-TO1: and the pool did not end it" "killed at the pool bound"
+  sfx "PL-TO1: the argv ran once (no tail re-run)" 1 "$(pto_ran)"
+  TRSRC=$_m trmut pto1 -e '/# PLWDLIVE$/s/.*/  return 0   # PLWDLIVE/'
+  [ -z "$TRM" ] || { : > "$d/ran.alpha"; pto_run "$TRM"
+    sfx "PL-TO1 mutant: with the old blocking path (the bound reaps a unit whose watchdog is alive) the pool prints nothing while it waits (the cell is RED)" yes "$([ "$(pto_lane_n)" -lt 3 ] && echo yes || echo no)"; }
+}
+# PL-TO2 (C1, the watchdog is gone): the stub kills its own watchdog, so the worker outlives it. The pool waits out one grace window, kills the unit at the bound, writes pool.killed, and prints the ceiling-kill row naming the unit and `its watchdog was gone`;
+# the process group is gone, the argv ran once, and the heavy-arm lock is free after the run. MUTANT: no kill at the bound leaves the unit running to its own end and the row never says the pool ended it.
+selftest_pool_to_gone() {
+  pto_perl PL-TO2 || return 0
+  _m=$WORK/lane-to2.sh
+  sfx "PL-TO2: the scaled lane copy differs" differs "$(pto_lane "$_m" 120 1 1)"
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk alpha "$(pto_alpha gone 12)"; mkchk beta 'exit 0'; commit_fx
+  pto_run "$_m"
+  want "PL-TO2: the pool ended the unit at its bound: the ceiling-kill row names the unit and says its watchdog was gone" "^  FAIL  core-live *alpha .*exceeded ceiling.*killed at the pool bound: its watchdog was gone"
+  sfx "PL-TO2: the unit's process group is gone" 0 "$(k_alive "$d/k.pids")"; k_reap "$d/k.pids"
+  sfx "PL-TO2: the argv ran once (no tail re-run)" 1 "$(pto_ran)"
+  sfx "PL-TO2: the heavy-arm lock is free after the run (hl_free)" yes "$(hl_free "$_lh" && echo yes || echo no)"
+  TRSRC=$_m trmut pto2 -e '/# PLKILLUNIT$/s/.*/  :   # PLKILLUNIT/'
+  [ -z "$TRM" ] || { : > "$d/ran.alpha"; : > "$d/k.pids"; pto_run "$TRM"
+    wantnot "PL-TO2 mutant: with no kill at the bound the pool never ends the unit and the row never says so (the cell is RED)" "killed at the pool bound"; k_reap "$d/k.pids"; }
+}
+# PL-TO2b (C1, the arm just exited): the stub's arm exits at once and leaves a TERM-ignoring group, so the worker is still in its leftover cleanup (a 3 s grace) when the 1 s bound passes and its watchdog is already gone. The unit is reaped as an ordinary
+# one inside the grace window, with no TERM. MUTANT: no grace window ends the worker at the bound ("the worker outlived its arm"). Second case: a fired watchdog whose arm_kill came back NOTCONF (the signals are stubbed away) is a zombie that kill -0 still sees;
+# it counts as gone and the pool still ends. MUTANT: without the wd.fired and Z rules the pool keeps polling a watchdog that is not there until the arm ends on its own.
+selftest_pool_to_grace() {
+  pto_perl PL-TO2b || return 0
+  _m=$WORK/lane-to2b.sh
+  sfx "PL-TO2b: the scaled lane copy differs" differs "$(pto_lane "$_m" 9 1 3)"
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk beta 'exit 0'
+  mkchk alpha 'echo x >> "$PWD/ran.alpha"
+( trap "" TERM; sleep 8 & echo $! >> "$PWD/k.pids"; wait ) &
+echo $! >> "$PWD/k.pids"
+exit 0'; commit_fx
+  pto_run "$_m"
+  want "PL-TO2b: an arm that just exited is reaped as an ordinary unit inside the grace window" "^  OK    core-live *alpha"
+  wantnot "PL-TO2b: and the pool did not end it" "killed at the pool bound"
+  wantnot "PL-TO2b: nor call it an arm outlived" "outlived its arm"; k_reap "$d/k.pids"
+  TRSRC=$_m trmut pto2b -e '/# PLGONE$/s/.*/  :   # PLGONE/'
+  [ -z "$TRM" ] || { : > "$d/ran.alpha"; : > "$d/k.pids"; pto_run "$TRM"
+    want "PL-TO2b mutant: with no grace window the worker is ended at the bound (the cell is RED)" "outlived its arm past the pool bound"; k_reap "$d/k.pids"; }
+  _mz=$WORK/lane-to2z.sh; _ov='arm_sig() { :; }; arm_sigp() { :; }; arm_survivors() { echo $$; }'   # the stub reports the lane itself as a survivor (never pid 1): the kill is NOT confirmed
+  sfx "PL-TO2b zombie: the scaled lane copy differs" differs "$(pto_lane "$_mz" 3 3 1 "$_ov")"
+  mkchk alpha 'echo x >> "$PWD/ran.alpha"
+( sleep 16 & echo $! >> "$PWD/k.pids"; wait ) &
+echo $! >> "$PWD/k.pids"
+wait'; commit_fx; : > "$d/k.pids"
+  pto_run "$_mz"
+  want "PL-TO2b zombie: a fired watchdog left as a zombie counts as gone, and the pool ends the unit" "^  FAIL  core-live *alpha .*exceeded ceiling.*killed at the pool bound"; k_reap "$d/k.pids"
+  pto_wd_cells
+}
+# pto_wd — pool_wd_alive of a lane copy, alone: a live sleeper's pid in u1/wd.pid (arm_descends stubbed to accept it), wd.fired present when $1 = fired, and ps reading `Z` when $2 = zombie. Prints alive|gone.
+# A real zombie is not made: the lane's shell reaps its own watchdog, so the Z and wd.fired rules cannot be reached by a process fixture that the pool's other tests (arm_descends, a missing pid) would not already call gone.
+pto_wd() {   # <lane copy> <fired|-> <zombie|->
+  _wdd=$(mktemp -d "$WORK/pto-wd.XXXXXX"); mkdir -p "$_wdd/ctl/u1"
+  [ "$2" != fired ] || : > "$_wdd/ctl/u1/wd.fired"
+  sed -n '/^pool_wd_alive() {/,/^}/p' "$1" > "$1.wd"; sleep 30 & _wdp=$!; printf '%s\n' "$_wdp" > "$_wdd/ctl/u1/wd.pid"
+  # shellcheck source=/dev/null  # sources a lane copy's extracted pool_wd_alive (the path is built at run time)
+  _wdr=$( . "$1.wd"; WORK=$_wdd
+    arm_read_pgid() { sed -n 1p "$1"; }; arm_descends() { return 0; }
+    if [ "$3" = zombie ]; then ps() { echo Z; }; fi
+    if pool_wd_alive 1; then echo alive; else echo gone; fi ); k_stop "$_wdp"
+  printf '%s\n' "$_wdr"
+}
+# PL-TO2b zombie rules, each alone. The cases: a live watchdog reads alive (control); wd.fired makes it gone; a Z state makes it gone. MUTANTS: each rule deleted alone reads alive.
+pto_wd_cells() {
+  _m=$WORK/lane-to2w.sh; LM_SRC=$LANE_J2 lane_mut "$_m" '' '' > /dev/null
+  sfx "PL-TO2b rules: a live watchdog with no wd.fired and no Z state is alive (control)" alive "$(pto_wd "$_m" - -)"
+  sfx "PL-TO2b rules: wd.fired makes the watchdog gone" gone "$(pto_wd "$_m" fired -)"
+  sfx "PL-TO2b rules: a Z state makes the watchdog gone" gone "$(pto_wd "$_m" - zombie)"
+  TRSRC=$_m trmut pto2f -e '/# PLWDFIRED$/d'
+  [ -z "$TRM" ] || sfx "PL-TO2b mutant: without the wd.fired rule a fired watchdog still reads alive (the cell is RED)" alive "$(pto_wd "$TRM" fired -)"
+  TRSRC=$_m trmut pto2z -e '/# PLWDZ$/d'
+  [ -z "$TRM" ] || sfx "PL-TO2b mutant: without the Z rule a zombie watchdog still reads alive (the cell is RED)" alive "$(pto_wd "$TRM" - zombie)"
+}
+# PL-TO3 (C1, no arm pgid at the bound check): the stub blanks its own arm.pgid after killing its watchdog. The arm is taken to have exited: the worker is TERMed, the row reads `the worker outlived its arm past the pool bound`, and nothing says NOT contained.
+# MUTANT: an absent pgid read as a refusal puts a NOT-contained UNV on the unit.
+selftest_pool_to_nopgid() {
+  pto_perl PL-TO3 || return 0
+  _m=$WORK/lane-to3.sh
+  sfx "PL-TO3: the scaled lane copy differs" differs "$(pto_lane "$_m" 120 1 1)"
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk alpha "$(pto_alpha nopgid 12)"; mkchk beta 'exit 0'; commit_fx
+  pto_run "$_m"
+  want "PL-TO3: the row still says the worker outlived its arm" "^  FAIL  core-live *alpha .*exceeded ceiling.*the worker outlived its arm past the pool bound"
+  want "PL-TO3: but the sleeper the arm left running survived the TERM, so the tree is NOT contained" "^  FAIL  core-live *alpha .*NOT contained"
+  want "PL-TO3: and the unit is UNVERIFIED" "UNVERIFIED.*descendants of the unit survived"
+  sfx "PL-TO3: the pool signalled no group it could not prove: the sleeper is still there" yes "$(pto_live "$(sed -n 1p "$d/k.pids")")"; k_reap "$d/k.pids"
+  TRSRC=$_m trmut pto3 -e '/# PLSNAP$/s/if .*; then/if false; then/'
+  [ -z "$TRM" ] || { : > "$d/ran.alpha"; : > "$d/k.pids"; pto_run "$TRM"
+    wantnot "PL-TO3 mutant: with the old trust (a blank pgid is an exited arm) the row claims no NOT-contained tree (the cell is RED)" "NOT contained"; k_reap "$d/k.pids"; }
+}
+# PL-TO4 (C1, a refused pgid): the stub writes the pid of a process that is not a descendant of the lane into its own arm.pgid. It is never signalled; the worker is TERMed (then KILLed after the grace) and the row says the tree is NOT contained.
+# MUTANT: with the arm_descends gate gone the pool signals the victim.
+selftest_pool_to_refused() {
+  pto_perl PL-TO4 || return 0
+  _m=$WORK/lane-to4.sh
+  sfx "PL-TO4: the scaled lane copy differs" differs "$(pto_lane "$_m" 120 1 1)"
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk alpha "$(pto_alpha victim 12)"; mkchk beta 'exit 0'; commit_fx
+  sleep 60 & _vp=$!; printf '%s\n' "$_vp" > "$d/victim.pid"
+  pto_run "$_m"
+  want "PL-TO4: the row says the tree was NOT contained" "^  FAIL  core-live *alpha .*exceeded ceiling.*killed at the pool bound.*NOT contained"
+  sfx "PL-TO4: the process that is no descendant of the lane was never signalled" yes "$(pto_live "$_vp")"; k_reap "$d/k.pids"; k_stop "$_vp"
+  TRSRC=$_m trmut pto4 -e '/# PLDESC$/s/arm_descends "\$_pz_g"/true/'
+  [ -z "$TRM" ] || { sleep 60 & _vp=$!; printf '%s\n' "$_vp" > "$d/victim.pid"; : > "$d/ran.alpha"; : > "$d/k.pids"; pto_run "$TRM"
+    sfx "PL-TO4 mutant: with the descendant gate gone the pool signals the victim (the cell is RED)" no "$(pto_live "$_vp")"; k_reap "$d/k.pids"; k_stop "$_vp"; }
+  pto_deny_cells
+}
+# pto_deny <function file> <sig|surv|wk> <pid-for-wk|-> <descends-rc|-> — the kill calls a lane copy's gated functions make for the ids 1, 0, -1 and empty (and, for wk, the one pid given), `kill` itself stubbed to LOG instead of signalling. Prints the log, one call per line.
+pto_deny() {
+  _dl=$WORK/pto-deny.log; : > "$_dl"
+  # shellcheck source=/dev/null  # sources a lane copy's extracted functions (the path is built at run time)
+  ( . "$1"; kill() { printf '%s\n' "$*" >> "$_dl"; }; arm_ps() { :; }; arm_nap() { :; }; ARM_GRACE_S=0
+    arm_descends() { return "$PTO_D"; }; pool_worker_alive() { return 0; }; pv_get() { printf '%s' "$PTO_P"; }
+    PTO_D=${4:-0}
+    case $2 in
+      sig) for _b in 1 0 -1 ''; do arm_sig TERM "$_b"; arm_sigp KILL "$_b"; arm_pid_term "$_b"; done ;;
+      surv) for _b in 1 0 -1 ''; do arm_survivors "$_b" "$_b" > /dev/null; done ;;
+      wk) if [ "$3" = ids ]; then for _b in 1 0 -1 ''; do PTO_P=$_b; pool_term_worker 1; done; else PTO_P=$3; pool_term_worker 1; fi ;;
+    esac )
+  cat "$_dl"
+}
+# pto_deny_fn <lane copy> — the gated functions of a lane copy, extracted whole (a one-line function is its own line) into <lane copy>.dn.
+pto_deny_fn() {
+  LC_ALL=C awk '
+    /^(arm_id_ok|arm_sig|arm_sigp|arm_pid_term|arm_survivors|pool_term_worker|arm_killset|arm_desc)\(\) \{/ {
+      n = $0; sub(/\(.*/, "", n); multi = ($0 ~ /\{[ \t]*$/)
+      if (n in seen) { skipb = multi; next }
+      seen[n] = 1; print; inb = multi; next }
+    inb { print; if ($0 ~ /^\}/) inb = 0; next }
+    skipb { if ($0 ~ /^\}/) skipb = 0 }' "$1" > "$1.dn"
+}
+# pto_sets <function file> -> what arm_killset and arm_desc print for a table where pid 1 (and pid 0) is a child of the leader 500 in group 7, next to the real child 600.
+pto_sets() {
+  _tb=$(printf '1 500 7\n0 500 7\n600 500 7')
+  # shellcheck source=/dev/null  # sources a lane copy's extracted functions (the path is built at run time)
+  ( . "$1"; printf 'killset=[%s] desc=[%s]\n' "$(arm_killset 500 '' "$_tb" | tr '\n' ' ')" "$(printf '%s\n' "$_tb" | arm_desc 500 | tr '\n' ',')" )
+}
+# The deny cells (Architect ruling on SWAS-1491): (i) no kill ever names a pid at most 1; (ii) no group form can mean -1; (iii) the worker is signalled only if a proven descendant of the lane; and no pid at most 1 enters a kill or confirm set.
+# MUTANTS: each guard deleted alone lets the call through.
+pto_deny_cells() {
+  _dm=$WORK/lane-deny.sh; LM_SRC=$LANE_J2 lane_mut "$_dm" '' '' > /dev/null; pto_deny_fn "$_dm"
+  sfx "PL-DENY (i)(ii): arm_sig, arm_sigp and arm_pid_term make no kill call for 1, 0, -1 or an empty id" "" "$(pto_deny "$_dm.dn" sig - 0)"
+  sfx "PL-DENY (ii): the confirm (arm_survivors) tests no group or pid for 1, 0, -1 or an empty id" "" "$(pto_deny "$_dm.dn" surv - 0)"
+  sfx "PL-DENY (i): pool_term_worker signals no worker whose pid is 1, 0, -1 or empty" "" "$(pto_deny "$_dm.dn" wk ids 0)"
+  sfx "PL-DENY (iii): pool_term_worker signals no worker that is not a proven descendant of the lane" "" "$(pto_deny "$_dm.dn" wk 4242 1)"
+  sfx "PL-DENY control: a proven descendant above 1 is signalled (TERM, then KILL when it outlasts the grace)" "-s TERM 4242|-s KILL 4242" "$(pto_deny "$_dm.dn" wk 4242 0 | tr '\n' '|' | sed 's/|$//')"
+  # shellcheck disable=SC1090  # sources the deny mutant copy's extracted functions (the path is built at run time)
+  sfx "PL-DENY control: a group above 1 is signalled" "-s TERM -- -4242" "$(_dg=$(. "$_dm.dn"; kill() { printf '%s\n' "$*"; }; arm_sig TERM 4242); echo "$_dg")"
+  sfx "PL-DENY sets: pid 1 and pid 0 never enter the kill set or the descendant set, the real child does" "killset=[600 ] desc=[600 7,]" "$(pto_sets "$_dm.dn")"
+  TRSRC=$_dm trmut denya -e '/# ARMSIGGATE$/s/arm_id_ok "\$2" || return 0; //'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the arm_sig gate a group signal names -1 (the cell is RED)" yes "$(pto_deny "$TRM.dn" sig - 0 | grep -q -e '-- --1' && echo yes || echo no)"; }
+  TRSRC=$_dm trmut denyb -e '/# ARMSIGPGATE$/s/arm_id_ok "\$2" || return 0; //'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the arm_sigp gate pid 1 is signalled (the cell is RED)" yes "$(pto_deny "$TRM.dn" sig - 0 | grep -q -e 'KILL 1$' && echo yes || echo no)"; }
+  TRSRC=$_dm trmut denyc -e '/# SURVGATE$/s/arm_id_ok "\$_as_g" \&\& //'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the group gate the confirm tests group -1 (the cell is RED)" yes "$(pto_deny "$TRM.dn" surv - 0 | grep -q -e '-- --1' && echo yes || echo no)"; }
+  TRSRC=$_dm trmut denyd -e '/# POOLWKID/d'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the id gate the pool signals a worker whose pid is 1 (the cell is RED)" yes "$(pto_deny "$TRM.dn" wk ids 0 | grep -q -e 'KILL 1$' && echo yes || echo no)"; }
+  TRSRC=$_dm trmut denye -e '/# POOLWKGATE/d'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the descendant gate the pool signals a worker that is no descendant (the cell is RED)" yes "$(pto_deny "$TRM.dn" wk 4242 1 | grep -q -e 'TERM 4242' && echo yes || echo no)"; }
+  TRSRC=$_dm trmut denyf -e '/# KSETGATE/s/x + 0 > 1 \&\& //'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the set gate pid 1 enters the kill set (the cell is RED)" yes "$(pto_sets "$TRM.dn" | grep -q -e 'killset=\[[0-9 ]*1 ' && echo yes || echo no)"; }
+  TRSRC=$_dm trmut denyg -e '/# DESCGATE/s/ \&\& x + 0 > 1//'
+  [ -z "$TRM" ] || { pto_deny_fn "$TRM"; sfx "PL-DENY mutant: without the gate pid 1 enters the descendant set (the cell is RED)" yes "$(pto_sets "$TRM.dn" | grep -q -e 'desc=\[.*1 7' && echo yes || echo no)"; }
+}
+# pto_prog <function file> — pool_progress with its readers stubbed: five units running, each at 7 watchdog passes of a 100 s ceiling -> the line it prints.
+pto_prog() {
+  # shellcheck source=/dev/null  # sources a lane copy's extracted pool_progress (the path is built at run time)
+  ( . "$1"; pool_key() { printf 'unit%s' "$1"; }; pool_wd_n() { printf 7; }; pv_get() { printf 100; }; note() { printf '%s\n' "$1"; }
+    _pl_run="1 2 3 4 5"; _pl_done=0; PQ_M=5; pool_progress )
+}
+# PL-TO5 (C2, C3): the progress line names the running unit and its watchdog pass count (the unit's wd.n; a planted link there is never written through, and reads as 0), at most three units and then `+N more`; a stub clock that jumps while the loop's one-second pause runs
+# (the measured case was a brownout that put the host to sleep, as a closed lid or idle sleep would: the loop reads no power state, errata 1 E2) prints the suspend line and puts suspend_s= in the end record, which --log-report accepts. MUTANTS: the write guard gone,
+# no `+N more`, no three-name cap, no suspend line, and an end record --log-report no longer accepts.
+selftest_pool_to_obs() {
+  pto_perl PL-TO5 || return 0
+  _m=$WORK/lane-to5.sh
+  sfx "PL-TO5: the scaled lane copy differs" differs "$(pto_lane "$_m" 9 99 1)"
+  mkcin 'sh conformance/alpha.sh' 'sh conformance/beta.sh'; mkchk beta 'sleep 6'
+  mkchk alpha 'echo x >> "$PWD/ran.alpha"
+_u=$(dirname "$TMPDIR"); ln -s "$PWD/wdn.target" "$_u/../ctl/${_u##*/}/wd.n"
+sleep 6'; commit_fx
+  pto_run "$_m"
+  want "PL-TO5: the progress line names the running unit with its watchdog pass count and its ceiling" "^# pool: [0-9]* of 2 done; running: .*beta ([1-9][0-9]* s awake \[watchdog passes\] / 9)"
+  want "PL-TO5: a link planted at wd.n reads as 0 passes" "running: .*alpha (0 s awake \[watchdog passes\] / 9)"
+  sfx "PL-TO5: nothing was written through the planted link" no "$([ -e "$d/wdn.target" ] && echo yes || echo no)"
+  TRSRC=$_m trmut pto5a -e '/# PLWDNL$/d'
+  # the write is a temp file and a rename, so with the guard gone the planted link is REPLACED (never written through): alpha then reads its real pass count instead of 0
+  [ -z "$TRM" ] || { pto_run "$TRM"; want "PL-TO5 mutant: with the link guard gone the watchdog replaces the planted link and alpha reads a real pass count (the cell is RED)" "running: .*alpha ([1-9][0-9]* s awake"; }
+  sed -n '/^pool_progress() {/,/^}/p' "$LANE_J2" > "$WORK/pto-prog.fn"
+  sfx "PL-TO5: at most three names, then +N more" "pool: 0 of 5 done; running: unit1 (7 s awake [watchdog passes] / 100), unit2 (7 s awake [watchdog passes] / 100), unit3 (7 s awake [watchdog passes] / 100), +2 more" "$(pto_prog "$WORK/pto-prog.fn")"
+  TRSRC=$LANE_J2 trmut pto5p -e '/# PLMORE$/d'
+  [ -z "$TRM" ] || { sed -n '/^pool_progress() {/,/^}/p' "$TRM" > "$TRM.fn"; sfx "PL-TO5 mutant: with no +N more the fourth and fifth units go unnamed (the cell is RED)" differs "$([ "$(pto_prog "$TRM.fn")" = "$(pto_prog "$WORK/pto-prog.fn")" ] && echo same || echo differs)"; }
+  TRSRC=$LANE_J2 trmut pto5q -e '/# PLTHREE$/s/-gt 3/-gt 9/'
+  [ -z "$TRM" ] || { sed -n '/^pool_progress() {/,/^}/p' "$TRM" > "$TRM.fn"; sfx "PL-TO5 mutant: with the three-name cap gone five names print (the cell is RED)" differs "$([ "$(pto_prog "$TRM.fn")" = "$(pto_prog "$WORK/pto-prog.fn")" ] && echo same || echo differs)"; }
+  pto_clock
+}
+# pto_clock — PL-TO5's clock half: pool_t1 (the loop times only its `sleep 1` through it) is replaced in a lane copy by a stub that advances 40 s per call, so each pass reads as a suspended pause.
+pto_clock() {
+  _ov='pool_t1() { _c=$(cat "$PWD/t1.n" 2>/dev/null || echo 0); _c=$((_c + 1)); echo "$_c" > "$PWD/t1.n"; echo $(( $(date +%s) + _c * 40 )); }'
+  _mc=$WORK/lane-to5c.sh
+  sfx "PL-TO5 clock: the stub-clock lane copy differs" differs "$(pto_lane "$_mc" 9 99 1 "$_ov")"
+  mkchk alpha 'sleep 3'; mkchk beta 'sleep 3'; commit_fx
+  _h=$(rlh); rnlh "$_h" "$_mc" "$d" --warranted
+  want "PL-TO5: the loop prints the suspend line" "^# pool: the host was suspended about [0-9][0-9]* s (ceilings count awake time)$"
+  _sn=$(printf '%s\n' "$DVOUT" | sed -n 's/^# pool: the host was suspended about \([0-9]*\) s .*/\1/p' | sed -n 1p)
+  sfx "PL-TO5: and the seconds it names are over the 30 s threshold" yes "$([ "${_sn:-0}" -gt 30 ] && echo yes || echo "n=${_sn:-none}")"
+  _su=$(rlk "$(pl_end "$_h")" suspend_s)
+  sfx "PL-TO5: the end record carries suspend_s=<digits>" yes "$(printf '%s\n' "$_su" | grep -Eq '^[0-9]+$' && echo yes || echo "got [$_su]")"
+  DVOUT=$( cd "$d" && HOME=$_h sh "$LANE_J2" --log-report --base HEAD 2>&1 ) || :
+  want "PL-TO5: --log-report accepts that end record" "^# runs: 1 started, 1 ended, 0 incomplete"
+  TRSRC=$LANE_J2 trmut pto5g -e '/e += ((.suspend_s. in f) ? 1 : 0)/d'
+  [ -z "$TRM" ] || { DVOUT=$( cd "$d" && HOME=$_h sh "$TRM" --log-report --base HEAD 2>&1 ) || :
+    wantnot "PL-TO5 mutant: with suspend_s out of the grammar the end record is malformed (the cell is RED)" "^# runs: 1 started, 1 ended"; }
+  TRSRC=$_mc trmut pto5c -e '/# PLSUSP$/s/pool_suspend "\$_pl_s0" "\$(pool_t1)"/:/'
+  [ -z "$TRM" ] || { rnlh "$(rlh)" "$TRM" "$d" --warranted
+    wantnot "PL-TO5 mutant: with the pause untimed no suspend line prints (the cell is RED)" "the host was suspended"; }
 }
 # PL15, PL16 - one record per unit; the first queued UNV reason wins
 selftest_pool_records() {
@@ -10188,6 +11134,619 @@ selftest_crt_const() {
   sfx "crt/CONST: the cap is 3" 1 "$(sed '/BELOW this marker/q' "$LANE_REAL" | grep -c -e '^CRT_MAX=3   ' || :)"
   TRSRC=$LANE_REAL trmut crtknob -e "/# CRTLIST\$/s/^CRT_BUCKETS=\\('.*'\\)   # CRTLIST\$/CRT_BUCKETS=\${PREPUSH_CRT_BUCKETS-\\1}   # CRTLIST/"
   [ -z "$TRM" ] || sfx "crt/CONST mutant KNOB: with the list fed by an environment name the literal test fails (the cell is RED)" differs "$([ "$(crtc_const "$TRM")" = ok ] && echo same || echo differs)"
+}
+
+# ---- SWAS-1450 (group g7): the job-map legs. The helpers are not named selftest_*, so stg_check does not read them as legs.
+# jm_lib <lane file> <out> — the job-reader programs and functions of a lane file, extracted to a sourceable file (the wc_lib idiom), so a mutant copy is read without being run.
+jm_lib() { { sed -n "/^JOBPROG=/,/^'\$/p" "$1"; sed -n "/^PRWF=/,/^'\$/p" "$1"; sed -n '/^pr_workflows() {/,/^}/p' "$1"; } > "$2"; }
+# shellcheck disable=SC1090  # sources a lane copy's extracted job-reader library (the path is built at run time)
+jmi_jobs() { ( cd "$d" && . "$1" && LC_ALL=C awk "$JOBPROG" .github/workflows/ci.yml ); }   # <lib> -> JOBPROG over the fixture's ci.yml
+# shellcheck disable=SC1090  # sources a lane copy's extracted job-reader library (the path is built at run time)
+jmi_pr() { ( cd "$d" && . "$1" && pr_workflows ); }   # <lib> -> pr_workflows over the fixture
+jmrun() { _r=$1; _l=$2; DVOUT=$( cd "$_r" && sh "$_l" --census 2>&1 ) && DVRC=0 || DVRC=$?; }   # <repo> <lane> -> DVOUT/DVRC for a --census run
+# jmrow <workflow> <job> <local> <reason> — append a row to the CURRENT fixture's map (tabs built here, as tw does).
+jmrow() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$d/conformance/ci-local-map.tsv"; }
+# jmdoc — write the doc block the lane itself renders from the fixture's map; jmgo [lane] — jmdoc, then a census run (the lane under test, else LANE).
+jmdoc() { mkdir -p "$d/docs/operations"; jm_render "$d/conformance/ci-local-map.tsv" > "$d/docs/operations/dev-inner-loop.md"; }
+jmgo() { jmdoc; jmrun "$d" "${1:-$LANE}"; }
+jmplain() { printf '  %s:\n    steps:\n      - run: echo c\n' "$1" >> "$d/.github/workflows/ci.yml"; }   # <job> — a job with no conformance step
+jmrows12() { jmrow ci.yml j1 job -; jmrow ci.yml j2 ci-only 'forge-api: x'; }
+# jmbase — ci.yml (PR-triggered; j1 two derived steps, j2 none) and a golden-path.yml that is not PR-triggered but marks the tree as the real kit. No map, no doc yet.
+jmbase() {
+  mkci <<'YAML'
+on: pull_request
+jobs:
+  j1:
+    steps:
+      - run: sh conformance/alpha.sh
+      - run: sh conformance/beta.sh --selftest
+  j2:
+    steps:
+      - run: echo hi
+YAML
+  printf 'name: gp\non: workflow_dispatch\njobs:\n  g:\n    steps:\n      - run: echo hi\n' > "$d/.github/workflows/golden-path.yml"
+}
+# jmgate <local> <reason> — jmbase, rows for j1 and j2, and j4: a step-level if: an exclude row accounts (a CI-only step), labelled <local>.
+jmgate() {
+  jmbase; jmrows12
+  printf '  j4:\n    steps:\n      - run: sh conformance/beta.sh --j4\n      - if: always()\n        run: sh conformance/alpha.sh --gated\n' >> "$d/.github/workflows/ci.yml"
+  tw alpha exclude 'sh conformance/alpha.sh --gated' '' '' '' 'fixture: needs a forge token'
+  jmrow ci.yml j4 "$1" "$2"
+}
+# JI1-JI7: the job reader. The fixture ids are read with their ranges and needs; a comment is no id; a malformed key is named; the scope reads the three `on:` forms.
+selftest_jobmap_ids() {
+  _jl=$WORK/jm-lib.sh; jm_lib "$LANE" "$_jl"
+  mkci <<'YAML'
+on:
+  pull_request:
+jobs:
+  cf-doctor:            # cost: a note
+    needs: [j1, 'j2']
+    steps:
+      - run: echo a
+  # a comment at the job indent
+  j1:
+    needs:
+      - j2   # trailing
+      - j3
+    steps:
+      - run: echo b
+  j2:
+    steps:
+      - run: echo c
+YAML
+  _jo=$(jmi_jobs "$_jl")
+  sfx "jobmap/JI1: a key with a trailing comment and a plain key are both read as ids" "cf-doctor j1 j2 " "$(printf '%s\n' "$_jo" | grep -v '^@needs' | cut -f1 | tr '\n' ' ')"
+  sfx "jobmap/JI2: a comment line at the job indent is no id and no malformed line" 0 "$(printf '%s\n' "$_jo" | grep -c '^!' || :)"
+  sfx "jobmap/JI5: needs are read in the inline form and the block form (a trailing comment and quotes stripped)" "@needs:cf-doctor:j1 @needs:cf-doctor:j2 @needs:j1:j2 @needs:j1:j3 " "$(printf '%s\n' "$_jo" | grep '^@needs' | tr '\t\n' ': ')"
+  sfx "jobmap/JI6: each range runs to the line before the next job key, and the last to the end of the file" "5-9 10-15 16-18 " "$(printf '%s\n' "$_jo" | grep -v '^@needs' | cut -f2,3 | tr '\t\n' '- ')"
+  TRSRC=$LANE trmut jmidcom -e '/# JIDCOMMENT$/s|.*|    if (t ~ /^[A-Za-z0-9_-]+:$/) { sub(/:.*$/,"",k); id=k; first=NR }   # JIDCOMMENT|'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m1.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI1 mutant: a key reader anchored on a bare colon misses cf-doctor (the cell is RED)" differs "$([ "$(jmi_jobs "$_jlm" | grep -v '^@needs' | cut -f1 | tr '\n' ' ')" = 'cf-doctor j1 j2 ' ] && echo same || echo differs)"; }
+  mkci <<'YAML'
+jobs:
+  j.x:
+    steps:
+      - run: echo a
+YAML
+  sfx "jobmap/JI3: a key outside the id charset is named, never skipped" "!${TAB}j.x:" "$(jmi_jobs "$_jl" | grep '^!')"
+  d=$(mkrepo)
+  printf 'name: a\non: [push, pull_request]\njobs: {}\n' > "$d/.github/workflows/a.yml"
+  printf 'name: b\non: pull_request\njobs: {}\n' > "$d/.github/workflows/b.yml"
+  printf 'name: c\non:\n  pull_request_target:\n    types: [opened]\njobs: {}\n' > "$d/.github/workflows/c.yml"
+  printf 'name: e\non:\n  schedule:\n    - cron: x\njobs: {}\n' > "$d/.github/workflows/e.yml"
+  printf 'name: f\non: workflow_dispatch\njobs: {}\n' > "$d/.github/workflows/f.yml"
+  ln -s a.yml "$d/.github/workflows/lnk.yml"
+  _jp=".github/workflows/a.yml .github/workflows/b.yml .github/workflows/c.yml !.github/workflows/lnk.yml "
+  sfx "jobmap/JI4: the flow, scalar and block forms are in scope, a schedule-only and a dispatch-only file are out, a symlink is named" "$_jp" "$(jmi_pr "$_jl" | tr '\n' ' ')"
+  TRSRC=$LANE trmut jmprhit -e '/# PRHIT$/s|.*|function hit(s) { return 1 }   # PRHIT|'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m2.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI4 mutant: a scope test that always hits takes the dispatch-only file in (the cell is RED)" differs "$([ "$(jmi_pr "$_jlm" | tr '\n' ' ')" = "$_jp" ] && echo same || echo differs)"; }
+  # JI8: the scope reads a .yaml file and a quoted on key, and names a workflow whose on key it cannot read (a flow value that runs past its line, or no on key at all).
+  d=$(mkrepo)
+  printf 'name: m\non: [push,\n  pull_request]\njobs: {}\n' > "$d/.github/workflows/m.yml"
+  printf 'name: n\njobs: {}\n' > "$d/.github/workflows/n.yml"
+  printf 'name: q\n"on": pull_request\njobs: {}\n' > "$d/.github/workflows/q.yml"
+  printf "name: s\n'on':\n  pull_request:\njobs: {}\n" > "$d/.github/workflows/s.yaml"
+  _jp2="!.github/workflows/m.yml !.github/workflows/n.yml .github/workflows/q.yml .github/workflows/s.yaml "
+  sfx "jobmap/JI8: a quoted on key and a .yaml file are in scope; a flow value past its line and a file with no on key are named, never skipped" "$_jp2" "$(jmi_pr "$_jl" | tr '\n' ' ')"
+  TRSRC=$LANE trmut jmpryaml -e '/# PRYAML$/s|.*|  for _pw in .github/workflows/*.yml; do   # PRYAML|'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m3.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI8 mutant: a glob of *.yml only never reads the .yaml workflow (the cell is RED)" differs "$([ "$(jmi_pr "$_jlm" | tr '\n' ' ')" = "$_jp2" ] && echo same || echo differs)"; }
+  TRSRC=$LANE trmut jmprq -e '/# PRON$/s/ONRE/"^on:"/g'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m4.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI8 mutant: an on key read only unquoted misses the quoted key (the cell is RED)" differs "$([ "$(jmi_pr "$_jlm" | tr '\n' ' ')" = "$_jp2" ] && echo same || echo differs)"; }
+  TRSRC=$LANE trmut jmprbad -e '/# PRON$/s/bad=1/bad=0/'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m5.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI8 mutant: with the unbalanced flow value not flagged the multi-line on key reads as out of scope (the cell is RED)" differs "$([ "$(jmi_pr "$_jlm" | tr '\n' ' ')" = "$_jp2" ] && echo same || echo differs)"; }
+  TRSRC=$LANE trmut jmprseen -e '/# PREXIT$/s/ || !seen//'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m6.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI8 mutant: with a missing on key not flagged the workflow reads as out of scope (the cell is RED)" differs "$([ "$(jmi_pr "$_jlm" | tr '\n' ' ')" = "$_jp2" ] && echo same || echo differs)"; }
+  TRSRC=$LANE trmut jmprrc -e '/# PRRC$/s/\*) printf .*;; esac/*) : ;; esac/'
+  [ -z "$TRM" ] || { _jlm=$WORK/jm-lib-m7.sh; jm_lib "$TRM" "$_jlm"
+    sfx "jobmap/JI8 mutant: with the unreadable-key branch dropped the file is skipped (the cell is RED)" differs "$([ "$(jmi_pr "$_jlm" | tr '\n' ' ')" = "$_jp2" ] && echo same || echo differs)"; }
+}
+# JM1-JM17: the census job arm, one lock per cell, each with its hand mutant.
+selftest_jobmap_census() {
+  # SHARD_ARMS names the real kit's matrix jobs, which no fixture has, so every cell below (and every mutant of it, made from LANE) reads a copy of the lane whose literal is empty; JM17 and JM18 make their own copies. LANE is put back at the end.
+  _jm_l0=$LANE; LANE=$WORK/lane-jm.sh; sed '/# SHARDARMS$/s/.*/SHARD_ARMS=""   # SHARDARMS/' "$_jm_l0" > "$LANE"
+  jmbase; jmrows12; jmgo
+  sfx "jobmap/JM1: a fully mapped fixture, with its doc block rendered from the map, is clean (rc 0)" 0 "$DVRC"
+  want "jobmap/JM1: and the summary counts workflows, jobs, rows and labels" "^# census jobs: 1 workflows · 2 jobs · 2 rows · 1 job · 0 partial · 1 ci-only · 0 red$"
+  jmbase; jmrows12; jmplain j3; jmgo
+  sfx "jobmap/JM2: a ci.yml job with no row reds" 1 "$DVRC"
+  want "jobmap/JM2: and the job is named" "^# MAP MISSING: ci.yml j3 "
+  trmut jmmiss -e '/# JMMISS$/s/.*/  nop=0   # JMMISS/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; wantnot "jobmap/JM2 mutant: with the missing-row check off the unmapped job reads clean (the cell is RED)" "^# MAP MISSING"; }
+  jmbase; jmrows12; jmrow ci.yml gone ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM3: a row for a job that no longer exists reds" 1 "$DVRC"
+  want "jobmap/JM3: and the stale row is named" "^# MAP STALE: the row for ci.yml gone "
+  trmut jmstale -e '/# JMSTALE$/s/.*/  nop=0   # JMSTALE/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; wantnot "jobmap/JM3 mutant: with the stale-row check off the dead row reads clean (the cell is RED)" "^# MAP STALE"; }
+  jmgate job -; jmgo
+  sfx "jobmap/JM4: a job row on a job with a CI-only step reds" 1 "$DVRC"
+  want "jobmap/JM4: and the job is named" "^# MAP job-but-CI-only: ci.yml j4 "
+  trmut jmjobctx -e '/# JMJOBCTX$/s/.*/  nop=0   # JMJOBCTX/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM4 mutant: with the context check off the job row reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmgate partial 'forge-api: the gated step'; jmgo
+  sfx "jobmap/JM4: the same job labelled partial is clean (the red is the label, not the fixture)" 0 "$DVRC"
+  jmbase; jmrows12; jmplain j3; jmrow ci.yml j3 ci-only ''; jmgo
+  sfx "jobmap/JM5: a ci-only row with no reason reds" 1 "$DVRC"
+  want "jobmap/JM5: and the row is named" "a ci-only row needs a reason"
+  trmut jmnoreason -e '/# JMNOREASON$/s/.*/  nop=0   # JMNOREASON/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM5 mutant: with the reason check off the empty reason reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrows12; jmplain j3; jmrow ci.yml j3 ci-only 'flaky: it sometimes fails'; jmgo
+  sfx "jobmap/JM6: a reason word outside the closed list reds" 1 "$DVRC"
+  want "jobmap/JM6: and the word is named" "the reason word is outside the closed list: flaky"
+  trmut jmword -e '/# JMWORD$/s|.*|  if (l != "job" \&\& r != "" \&\& r !~ /^[a-z]/) red("row " FNR " (" w " " j "): the reason word is outside the closed list: " r)   # JMWORD|'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM6 mutant: with any lowercase word accepted the unknown word reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrow ci.yml j1 ci-only 'forge-api: x'; jmrow ci.yml j2 ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM7: a ci-only row on a job with a derivable step reds" 1 "$DVRC"
+  want "jobmap/JM7: and the job is named" "^# MAP ci-only-but-derivable: ci.yml j1 "
+  trmut jmcider -e '/# JMCIDER$/s/.*/  nop=0   # JMCIDER/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM7 mutant: with the derivable check off the ci-only row reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrows12; printf 'name: o\non: pull_request\njobs:\n  o1:\n    steps:\n      - run: echo hi\n' > "$d/.github/workflows/other.yml"; jmgo
+  sfx "jobmap/JM8: a job of a second PR-triggered workflow with no row reds" 1 "$DVRC"
+  want "jobmap/JM8: and the workflow and job are named" "^# MAP MISSING: other.yml o1 "
+  trmut jmscope -e '/# JMSCOPE$/s|.*|  echo .github/workflows/ci.yml > "$_jm.wfs"   # JMSCOPE|'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM8 mutant: with the scope fixed at ci.yml the second workflow is never read (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrun "$d" "$LANE"
+  sfx "jobmap/JM9: a kit-shaped tree (golden-path.yml present) with no map reds" 1 "$DVRC"
+  want "jobmap/JM9: and the absence is named" "^# MAP ABSENT: conformance/ci-local-map.tsv "
+  trmut jmabsent -e '/# JMABSENT$/s/return 1; fi/return 0; fi/'
+  [ -z "$TRM" ] || { jmrun "$d" "$TRM"; sfx "jobmap/JM9 mutant: with the absence read as a pass the missing map is rc 0 (the cell is RED)" 0 "$DVRC"; }
+  rm -f "$d/.github/workflows/golden-path.yml"; jmrun "$d" "$LANE"
+  sfx "jobmap/JM9: without golden-path.yml (a fixture, not the kit) the same tree is N/A, rc 0" 0 "$DVRC"
+  want "jobmap/JM9: and it says so" "^N/A: no conformance/ci-local-map.tsv"
+  jmbase; jmrows12; jmdoc
+  sed 's/forge-api: x/forge-api: y/' "$d/docs/operations/dev-inner-loop.md" > "$d/doc.tmp" && mv "$d/doc.tmp" "$d/docs/operations/dev-inner-loop.md"
+  jmrun "$d" "$LANE"
+  sfx "jobmap/JM10: a doc block that differs from the map by one cell reds" 1 "$DVRC"
+  want "jobmap/JM10: and the drift is named" "^# MAP DOC DRIFT: "
+  want "jobmap/JM10: and counted in the summary" "· 1 red$"
+  trmut jmdoc -e '/# JMDOC$/s/.*/  :   # JMDOC/'
+  [ -z "$TRM" ] || { jmrun "$d" "$TRM"; sfx "jobmap/JM10 mutant: with the doc comparison off the drifted block reads clean (the cell is RED)" 0 "$DVRC"; }
+  printf 'no block here\n' > "$d/docs/operations/dev-inner-loop.md"; jmrun "$d" "$LANE"
+  sfx "jobmap/JM10: a doc with no markers is RED on a kit-shaped tree, never N/A (errata E1)" 1 "$DVRC"
+  rm -f "$d/docs/operations/dev-inner-loop.md"; jmrun "$d" "$LANE"
+  sfx "jobmap/JM10: and so is a missing doc" 1 "$DVRC"
+  jmbase; jmrows12; printf '  cf-doctor:            # cost: a note\n    steps:\n      - run: echo c\n' >> "$d/.github/workflows/ci.yml"
+  jmrow ci.yml cf-doctor ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM11: a job key with a trailing comment is read and mapped (rc 0)" 0 "$DVRC"
+  want "jobmap/JM11: and it is counted" "^# census jobs: 1 workflows · 3 jobs · 3 rows "
+  TRSRC=$LANE trmut jmidcom2 -e '/# JIDCOMMENT$/s|.*|    if (t ~ /^[A-Za-z0-9_-]+:$/) { sub(/:.*$/,"",k); id=k; first=NR }   # JIDCOMMENT|'
+  [ -z "$TRM" ] || { jmgo "$TRM"; want "jobmap/JM11 mutant: a reader that misses the commented key reds the census on it (the cell is RED)" "^# MAP MALFORMED job line in ci.yml: cf-doctor:"; }
+  _jf=$WORK/jm-render.tsv; printf '# header\n\nci.yml\tj1\tjob\t-\n' > "$_jf"
+  _jw=$(printf '%s\n' '<!-- ci-local-map:begin -->' '| workflow | job | local | reason |' '|---|---|---|---|' '| ci.yml | `j1` | job | - |' '<!-- ci-local-map:end -->')
+  sfx "jobmap/JM12: the doc rendering is the fixed one (markers, header, a row with the job in backticks; comments and blanks dropped)" "$_jw" "$(jm_render "$_jf")"
+  trmut jmrend -e '/# JMRENDR$/s/ BT \$2 BT / $2 /'
+  [ -z "$TRM" ] || { _jm1=$WORK/jm-render-mut.sh; { sed -n '/^jm_render() {/,/^}/p' "$TRM"; } > "$_jm1"
+    # shellcheck disable=SC1090  # sources a mutant copy's extracted jm_render (the path is built at run time)
+    sfx "jobmap/JM12 mutant: a rendering without the backticks no longer equals the fixed one (the cell is RED)" differs "$([ "$( . "$_jm1"; jm_render "$_jf" )" = "$_jw" ] && echo same || echo differs)"; }
+  jmbase; jmrows12; ln -s ci.yml "$d/.github/workflows/lnk.yml"; jmgo
+  sfx "jobmap/JM13: a symlinked workflow reds, never skipped" 1 "$DVRC"
+  want "jobmap/JM13: and it is named" "^# MAP UNREADABLE WORKFLOW: .github/workflows/lnk.yml"
+  jmbase; jmrows12; printf 'name: o\non: pull_request\njobs:\n  j1:\n    steps:\n      - run: echo hi\n' > "$d/.github/workflows/other.yml"; jmrow other.yml j1 ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM14: one job id in two workflows reds (so --job stays unambiguous)" 1 "$DVRC"
+  want "jobmap/JM14: and the id is named" "^# MAP DUPLICATE ID: job j1 is in two workflows"
+  jmbase; jmrows12; jmrow ci.yml j2 ci-only 'forge-api: x'; printf 'ci.yml\tj9\tjob\n' >> "$d/conformance/ci-local-map.tsv"; jmrow ci.yml j8 maybe 'x'; jmgo
+  sfx "jobmap/JM15: a second row for one job, a three-field row and a bad label all red" 1 "$DVRC"
+  want "jobmap/JM15: the second row is named" "a second row for ci.yml j2"
+  want "jobmap/JM15: the field count is named" "has 3 tab-separated fields, not 4"
+  want "jobmap/JM15: the bad label is named" "local is not job, partial or ci-only: maybe"
+  jmbase; jmrows12; printf '  j.x:\n    steps:\n      - run: echo c\n' >> "$d/.github/workflows/ci.yml"; jmgo
+  sfx "jobmap/JM16: a job key outside the id charset reds the census, never skipped" 1 "$DVRC"
+  want "jobmap/JM16: and the line is named" "^# MAP MALFORMED job line in ci.yml: j.x:"
+  # JM17-JM18: SHARD_ARMS against the live matrix jobs (errata E2). A lane copy carries the literal under test.
+  _jm_sa=$WORK/lane-jm-sa.sh; sed "/# SHARDARMS\$/s/.*/SHARD_ARMS='jm=green-on-clone'   # SHARDARMS/" "$_jm_l0" > "$_jm_sa"
+  jmbase; jmrows12; printf '  jm:\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - run: echo hi\n' >> "$d/.github/workflows/ci.yml"; jmrow ci.yml jm partial 'cross-job-artifact: matrix shard'; jmgo "$_jm_sa"
+  sfx "jobmap/JM17: an arm whose key is a live matrix job of ci.yml is clean (rc 0)" 0 "$DVRC"
+  jmbase; jmrows12; jmgo "$_jm_sa"
+  sfx "jobmap/JM17: an arm whose key is no live matrix job reds" 1 "$DVRC"
+  want "jobmap/JM17: and the key is named" "^# MAP SHARD ARM STALE: jm is not a live matrix job of ci.yml"
+  jmbase; jmrows12; printf '  jm:\n    strategy: {matrix: {shard: [1]}}\n    steps:\n      - run: echo hi\n' >> "$d/.github/workflows/ci.yml"; jmrow ci.yml jm partial 'cross-job-artifact: matrix shard'; jmgo "$_jm_sa"
+  sfx "jobmap/JM17: a job with a strategy key is a matrix job (the key is read at the job's child indent)" 0 "$DVRC"
+  TRSRC=$_jm_sa trmut jmshard -e '/# JMSHARD$/s/.*/  nop=0   # JMSHARD/'
+  [ -z "$TRM" ] || { jmbase; jmrows12; jmgo "$TRM"; sfx "jobmap/JM17 mutant: with the live-matrix check off the dead key reads clean (the cell is RED)" 0 "$DVRC"; }
+  TRSRC=$_jm_sa trmut jmmatrix -e '/# JIMATRIX$/s/.*/  nop=0   # JIMATRIX/'
+  [ -z "$TRM" ] || { jmbase; jmrows12; printf '  jm:\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - run: echo hi\n' >> "$d/.github/workflows/ci.yml"; jmrow ci.yml jm partial 'cross-job-artifact: matrix shard'; jmgo "$TRM"
+    sfx "jobmap/JM17 mutant: with no matrix marker read the live matrix job reads as no matrix job (the cell is RED)" 1 "$DVRC"; }
+  _jm_sb=$WORK/lane-jm-sb.sh; sed "/# SHARDARMS\$/s/.*/SHARD_ARMS='jm=rm-rf'   # SHARDARMS/" "$_jm_l0" > "$_jm_sb"
+  jmbase; jmrows12; printf '  jm:\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - run: echo hi\n' >> "$d/.github/workflows/ci.yml"; jmrow ci.yml jm partial 'cross-job-artifact: matrix shard'; jmgo "$_jm_sb"
+  sfx "jobmap/JM18: an arm outside the closed list reds" 1 "$DVRC"
+  want "jobmap/JM18: and the arm is named" "^# MAP SHARD ARM BAD: the arm of jm is outside the closed list: rm-rf"
+  TRSRC=$_jm_sb trmut jmarm -e '/# JMARM$/s/.*/  nop=0 }   # JMARM/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM18 mutant: with the arm check off the unknown arm reads clean (the cell is RED)" 0 "$DVRC"; }
+  # JM19: --job derives ci.yml only, so a job of another workflow is ci-only, and its derivable step is no red.
+  _jm_ow='name: o\non: pull_request\njobs:\n  o1:\n    steps:\n      - run: sh conformance/alpha.sh\n'
+  jmbase; jmrows12; printf '%b' "$_jm_ow" > "$d/.github/workflows/other.yml"; jmrow other.yml o1 ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM19: a ci-only row on a job of another workflow that has a derivable step is clean (rc 0)" 0 "$DVRC"
+  jmbase; jmrows12; printf '%b' "$_jm_ow" > "$d/.github/workflows/other.yml"; jmrow other.yml o1 partial 'forge-api: x'; jmgo
+  sfx "jobmap/JM19: a partial row on a job of another workflow reds" 1 "$DVRC"
+  want "jobmap/JM19: and the row is named" "(other.yml o1): --job derives ci.yml only, so a job of other.yml must be ci-only, not partial"
+  TRSRC=$LANE trmut jmnotci -e '/# JMNOTCI$/s/.*/  nop=0   # JMNOTCI/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM19 mutant: with the other-workflow label check off the partial row reads clean (the cell is RED)" 0 "$DVRC"; }
+  TRSRC=$LANE trmut jmcider2 -e '/# JMCIDER$/s/ && RW\[n\]=="ci.yml"//'
+  [ -z "$TRM" ] || { jmbase; jmrows12; printf '%b' "$_jm_ow" > "$d/.github/workflows/other.yml"; jmrow other.yml o1 ci-only 'forge-api: x'; jmgo "$TRM"
+    sfx "jobmap/JM19 mutant: with the ci.yml-only skip gone the other workflow's derivable step reds its ci-only row (the cell is RED)" 1 "$DVRC"; }
+  # JM20: a partial row must have something --job runs: a derived step, a twin row, a leg of a join or a lane arm.
+  jmbase; jmrows12; jmplain j3; jmrow ci.yml j3 partial 'forge-api: x'; jmgo
+  sfx "jobmap/JM20: a partial row on a job with no derived step, no twin, no leg and no arm reds" 1 "$DVRC"
+  want "jobmap/JM20: and the job is named" "^# MAP partial-but-nothing-runs: ci.yml j3 "
+  TRSRC=$LANE trmut jmpartial -e '/# JMPARTIAL$/s/.*/  nop=0   # JMPARTIAL/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM20 mutant: with the partial check off the empty partial row reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrow ci.yml j1 partial 'forge-api: x'; jmrow ci.yml j2 ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM20: a partial row on a job with a derived step is clean" 0 "$DVRC"
+  jmbase; jmrows12; printf '  j5:\n    steps:\n      - run: %s\n' "'if sh conformance/alpha.sh; then echo ok; fi'" >> "$d/.github/workflows/ci.yml"
+  tw alpha twin 'if sh conformance/alpha.sh' 'alpha.sh --twin' 0 '' 'fixture twin'; jmrow ci.yml j5 partial 'forge-api: x'; jmgo
+  sfx "jobmap/JM20: a partial row on a job a twin row accounts is clean" 0 "$DVRC"
+  TRSRC=$LANE trmut jmtwn -e '/# JMTWN$/s/.*/    if ($4=="derived") DER[$1,JI[n]]=1; else CX[$1,JI[n]]=1   # JMTWN/'
+  [ -z "$TRM" ] || { jmbase; jmrows12; printf '  j5:\n    steps:\n      - run: %s\n' "'if sh conformance/alpha.sh; then echo ok; fi'" >> "$d/.github/workflows/ci.yml"
+    tw alpha twin 'if sh conformance/alpha.sh' 'alpha.sh --twin' 0 '' 'fixture twin'; jmrow ci.yml j5 partial 'forge-api: x'; jmgo "$TRM"
+    sfx "jobmap/JM20 mutant: with a twin mention read as CI-only the twin-accounted partial row reds (the cell is RED)" 1 "$DVRC"; }
+  jmbase; jmrows12; printf '  jj:\n    needs: [jj-1]\n    steps:\n      - run: echo join\n  jj-1:\n    steps:\n      - run: sh conformance/beta.sh --leg\n' >> "$d/.github/workflows/ci.yml"
+  jmrow ci.yml jj partial 'aggregator: the join of its leg'; jmrow ci.yml jj-1 job -; jmgo
+  sfx "jobmap/JM20: a partial join whose need is one of its legs (<id>-<n>) is clean" 0 "$DVRC"
+  TRSRC=$LANE trmut jmleg -e '/# JMLEG$/s/.*/  if ($2=="@needs") next   # JMLEG/'
+  [ -z "$TRM" ] || { jmbase; jmrows12; printf '  jj:\n    needs: [jj-1]\n    steps:\n      - run: echo join\n  jj-1:\n    steps:\n      - run: sh conformance/beta.sh --leg\n' >> "$d/.github/workflows/ci.yml"
+    jmrow ci.yml jj partial 'aggregator: the join of its leg'; jmrow ci.yml jj-1 job -; jmgo "$TRM"
+    sfx "jobmap/JM20 mutant: with the legs not read the partial join reds (the cell is RED)" 1 "$DVRC"; }
+  TRSRC=$_jm_sa trmut jmarmset -e '/# JMARMSET$/s/.*/    nop=0   # JMARMSET/'
+  [ -z "$TRM" ] || { jmbase; jmrows12; printf '  jm:\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - run: echo hi\n' >> "$d/.github/workflows/ci.yml"; jmrow ci.yml jm partial 'cross-job-artifact: matrix shard'; jmgo "$TRM"
+    sfx "jobmap/JM20 mutant: with the lane arm not recorded the partial matrix job reds (the cell is RED)" 1 "$DVRC"; }
+  # JM21: the row text and the ids. A reason with a vertical bar, a job row with a reason, a job id outside the --job charset.
+  jmbase; jmrows12; jmplain j3; jmrow ci.yml j3 ci-only 'forge-api: a|b'; jmgo
+  sfx "jobmap/JM21: a reason with a vertical bar reds" 1 "$DVRC"
+  want "jobmap/JM21: and the row is named" "the reason holds a control byte, a dollar sign, a backtick or a vertical bar"
+  TRSRC=$LANE trmut jmchars -e '/# JMCHARS$/s/.*/  nop=0   # JMCHARS/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM21 mutant: with the charset check off the barred reason reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrow ci.yml j1 job 'forge-api: x'; jmrow ci.yml j2 ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM21: a job row whose reason is not - reds" 1 "$DVRC"
+  want "jobmap/JM21: and the row is named" "a job row carries - as its reason, not forge-api: x"
+  TRSRC=$LANE trmut jmjobreason -e '/# JMJOBREASON$/s/.*/  nop=0   # JMJOBREASON/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM21 mutant: with the job-reason check off the row reads clean (the cell is RED)" 0 "$DVRC"; }
+  jmbase; jmrows12; jmplain Jx; jmrow ci.yml Jx ci-only 'forge-api: x'; jmgo
+  sfx "jobmap/JM21: a job id outside [a-z0-9-]+ reds (--job cannot name it)" 1 "$DVRC"
+  want "jobmap/JM21: and the id is named" "^# MAP ID CHARSET: job Jx in ci.yml "
+  TRSRC=$LANE trmut jmidcs -e '/# JMIDCS$/s/.*/  nop=0   # JMIDCS/'
+  [ -z "$TRM" ] || { jmgo "$TRM"; sfx "jobmap/JM21 mutant: with the id charset check off the id reads clean (the cell is RED)" 0 "$DVRC"; }
+  # JM22: a map or a doc that is a symlink is never read as one.
+  jmbase; jmrows12; jmdoc; mv "$d/conformance/ci-local-map.tsv" "$d/conformance/ci-local-map.real"; ln -s ci-local-map.real "$d/conformance/ci-local-map.tsv"; jmrun "$d" "$LANE"
+  sfx "jobmap/JM22: a symlinked map reds" 1 "$DVRC"
+  want "jobmap/JM22: and it is named" "^# MAP UNREADABLE: conformance/ci-local-map.tsv is a symlink or not a regular file"
+  jmbase; jmrows12; jmdoc; mv "$d/docs/operations/dev-inner-loop.md" "$d/docs/operations/dev-inner-loop.real"; ln -s dev-inner-loop.real "$d/docs/operations/dev-inner-loop.md"; jmrun "$d" "$LANE"
+  sfx "jobmap/JM22: a symlinked doc reds" 1 "$DVRC"
+  want "jobmap/JM22: and it is named" "^# MAP UNREADABLE: docs/operations/dev-inner-loop.md is a symlink or not a regular file"
+  TRSRC=$LANE trmut jmsym -e '/# JMSYM$/s/.*/    :   # JMSYM/'
+  [ -z "$TRM" ] || { jmrun "$d" "$TRM"; sfx "jobmap/JM22 mutant: with the symlink check off the symlinked doc reads clean (the cell is RED)" 0 "$DVRC"; }
+  LANE=$_jm_l0
+}
+
+# ---- SWAS-1450 T4 (group g7): the --job leg. jbfx — a PR-triggered ci.yml (j1: two derived steps and a uses: step; jm: a matrix job; jj: a join over jj-1, jj-2 and jx; jp: a derived step and a gated one an exclude row accounts; cfx: an id written with a trailing comment; jn: no
+# conformance step; ju: a gated step no row accounts; jt: a twin-accounted step; js: a --selftest line), the fixture checks alpha and beta (exit 0) and the two rows, committed. jbargv — the executed-argv log of the last --verbose run, one `sh …` entry each, `|`-joined.
+jbfx() {
+  mkci <<'YAML'
+on: pull_request
+jobs:
+  j1:
+    steps:
+      - uses: actions/checkout@v1
+      - run: sh conformance/alpha.sh --one
+      - run: sh conformance/beta.sh --two
+  jm:
+    strategy:
+      matrix:
+        shard: [1, 2]
+    steps:
+      - run: sh conformance/alpha.sh --shard ${{ matrix.shard }}
+  jj:
+    needs: [jj-1, jj-2, jx]
+    steps:
+      - run: echo join
+  jj-1:
+    steps:
+      - run: sh conformance/alpha.sh --leg1
+  jj-2:
+    steps:
+      - run: sh conformance/beta.sh --leg2
+  jx:
+    steps:
+      - run: echo x
+  jp:
+    steps:
+      - run: sh conformance/alpha.sh --pone
+      - if: always()
+        run: sh conformance/beta.sh --gated
+  cfx:            # a note
+    steps:
+      - run: sh conformance/alpha.sh --cfx
+  jn:
+    steps:
+      - run: echo hi
+  ju:
+    steps:
+      - if: always()
+        run: sh conformance/alpha.sh --unacc
+  jt:
+    steps:
+      - run: 'if sh conformance/alpha.sh; then echo ok; fi'
+  js:
+    steps:
+      - run: sh conformance/beta.sh --selftest
+YAML
+  tw beta exclude 'sh conformance/beta.sh --gated' '' '' '' 'needs a forge token'
+  tw alpha twin 'if sh conformance/alpha.sh' 'alpha.sh --twin' 0 '' 'fixture twin'
+  commit_fx
+}
+jbargv() { printf '%s\n' "$DVOUT" | sed -n 's/^#   \(sh .*\)$/\1/p' | tr '\n' '|' | sed 's/|$//'; }
+# JB1-JB17: --job, one behaviour per cell. A mutant either runs on the copy of the lane that cell reads (rnl) and must change what the cell asserts.
+selftest_job_mode() {
+  _jbx='sh conformance/alpha.sh --one|sh conformance/beta.sh --two'
+  jbfx; rn "$d" --job j1 --verbose
+  sfx "jobmode/JB1: a plain job exits 0" 0 "$DVRC"
+  sfx "jobmode/JB1: exactly its two derived argv ran, in file order, and nothing else" "$_jbx" "$(jbargv)"
+  sfx "jobmode/JB1: the verdict is PASS and states its ceiling (the one step that names no conformance script), on the last line" "PARITY-JOB j1: PASS (1 step(s) name no conformance script: not run here)" "$(lastline)"
+  trmut jobvceil -e '/# JOBVCEIL$/s/.*/    _jv_q=""   # JOBVCEIL/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    sfx "jobmode/JB1 mutant: with the ceiling clause gone the PASS line claims more than it ran (the cell is RED)" "PARITY-JOB j1: PASS" "$(lastline)"; }
+  want "jobmode/JB1: the header names the job and its workflow" "^# job: j1 (ci.yml)$"
+  want "jobmode/JB1: the footer counts the one step that names no conformance script (R4)" "^# not a conformance step (not run, not graded here): 1$"
+  trmut jobfilter -e '/# JOBFILTER$/s/.*/    :   # JOBFILTER/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1 --verbose
+    sfx "jobmode/JB1 mutant: with the job filter off every job's argv runs (the cell is RED)" differs "$([ "$(jbargv)" = "$_jbx" ] && echo same || echo differs)"; }
+  mkchk green-on-clone 'exit 0'
+  trmut jbarm -e "/# SHARDARMS\$/s/.*/SHARD_ARMS='jm=green-on-clone'   # SHARDARMS/"
+  sfx "jobmode/JB2: the fixture lane copy (jm -> the green-on-clone arm) was made" yes "$([ -n "$TRM" ] && echo yes || echo no)"
+  _jbl=$TRM
+  rnl "$_jbl" "$d" --job jm --verbose
+  sfx "jobmode/JB2: a matrix job runs its unsharded arm once, with no --shard operand" "sh conformance/green-on-clone.sh" "$(jbargv)"
+  sfx "jobmode/JB2: and reads PASS" "PARITY-JOB jm: PASS" "$(lastline)"
+  rn "$d" --job jm
+  want "jobmode/JB2: a matrix job no arm names is CI-ONLY, never run" "^CI-ONLY: jm — a matrix shard with no unsharded arm in SHARD_ARMS$"
+  sfx "jobmode/JB2: and reads PARTIAL (rc 1)" 1 "$DVRC"
+  trmut jbman -e "/# SHARDARMS\$/s/.*/SHARD_ARMS='jm=manual:verify.sh+--require'   # SHARDARMS/"
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jm
+    want "jobmode/JB2: a manual arm names the command to run by hand, and who may" "^CI-ONLY: jm — a matrix shard with no lane arm; run the whole check by hand, with no --shard operand: sh conformance/verify.sh --require (a person, or CI; refused for agents in a dev clone)$"; }
+  trmut jbself -e "/# SHARDARMS\$/s/.*/SHARD_ARMS='jm=selftests'   # SHARDARMS/"
+  _jbs=$TRM
+  [ -z "$_jbs" ] || { rnl "$_jbs" "$d" --job jm
+    want "jobmode/JB2: the selftests arm is the touched-selftest arm: nothing touched, nothing ran, and the untouched selftests are named CI-only" "^PARITY-JOB jm: PARTIAL (0 run green; 1 CI-only: the untouched selftests and both hermetic faces are CI-only; only the touched selftests ran)$"; }
+  [ -z "$_jbs" ] || { TRSRC=$_jbs trmut jobselfci -e '/# JOBSELFCI$/s/.*/      selftests) local_defer_scan; selftest_arm ;;   # JOBSELFCI/'
+    [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jm
+      want "jobmode/JB2 mutant: with the selftests arm's CI-only item gone the arm reads as if it ran everything (the cell is RED)" "^PARITY-JOB jm: UNVERIFIED (nothing ran: no step of the job is derived)$"; }; }
+  # JB2 (H1): a shard job's map label still applies, so a partial row reads PARTIAL even when its arm is green.
+  jbfx; mkchk green-on-clone 'exit 0'; jmrow ci.yml jm partial 'cross-job-artifact: matrix shard'; rnl "$_jbl" "$d" --job jm
+  sfx "jobmode/JB2: a matrix job whose map row is partial reads PARTIAL (rc 1) even when its arm is green" "PARITY-JOB jm: PARTIAL (1 run green; 1 CI-only: cross-job-artifact: matrix shard)|1" "$(lastline)|$DVRC"
+  TRSRC=$_jbl trmut jobshlab -e '/# JOBSHLAB$/s/.*/  :   # JOBSHLAB/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jm
+    sfx "jobmode/JB2 mutant: with the label check gone before the shard branch the green arm reads PASS (the cell is RED)" "PARITY-JOB jm: PASS" "$(lastline)"; }
+  jbfx; jmrow ci.yml jj partial 'aggregator: the join of its two legs'
+  rn "$d" --job jj --verbose
+  sfx "jobmode/JB3: a join runs each of its legs" "sh conformance/alpha.sh --leg1|sh conformance/beta.sh --leg2" "$(jbargv)"
+  want "jobmode/JB3: the join itself is CI-ONLY with its map reason" "^CI-ONLY: jj — aggregator: the join of its two legs$"
+  want "jobmode/JB3: a need that is not a leg is named CI-ONLY" "^CI-ONLY: jx — a need of the join jj that is not one of its legs"
+  want "jobmode/JB3: the verdict counts both" "^PARITY-JOB jj: PARTIAL (2 run green; 2 CI-only: "
+  sfx "jobmode/JB3: and exits 1" 1 "$DVRC"
+  trmut jobjoin -e '/# JOBJOIN$/s/.*/  :   # JOBJOIN/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jj --verbose
+    sfx "jobmode/JB3 mutant: with the leg expansion off no leg runs (the cell is RED)" "" "$(jbargv)"; }
+  jbfx; rn "$d" --job jp --verbose
+  sfx "jobmode/JB4: the derived step ran and the gated one did not" "sh conformance/alpha.sh --pone" "$(jbargv)"
+  want "jobmode/JB4: the gated step is named CI-ONLY with its row's reason" "^CI-ONLY: beta (line [0-9]*) — needs a forge token$"
+  want "jobmode/JB4: the verdict is PARTIAL, never PASS" "^PARITY-JOB jp: PARTIAL (1 run green; 1 CI-only: needs a forge token)$"
+  sfx "jobmode/JB4: and exits 1" 1 "$DVRC"
+  rn "$d" --job jp --best-effort
+  sfx "jobmode/JB4: --best-effort moves the rc to 0" 0 "$DVRC"
+  sfx "jobmode/JB4: and changes no word" "PARITY-JOB jp: PARTIAL (1 run green; 1 CI-only: needs a forge token)" "$(lastline)"
+  trmut jobcionly -e '/# JOBCIONLY$/s/.*/jb_ci() { :; }   # JOBCIONLY/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jp
+    sfx "jobmode/JB4 mutant: with the CI-only print and its counter gone the gated job reads PASS (the cell is RED)" "PARITY-JOB jp: PASS" "$(lastline)"; }
+  trmut jobvbest -e '/# JOBVBEST$/s/.*/  :   # JOBVBEST/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jp --best-effort
+    sfx "jobmode/JB4 mutant: with --best-effort ignored the rc stays 1 (the cell is RED)" 1 "$DVRC"; }
+  jbfx; rn "$d" --job nosuch
+  sfx "jobmode/JB5: an id naming no job is rc 2" 2 "$DVRC"
+  want "jobmode/JB5: the reason is named" "^prepush --job: no such job: nosuch; the jobs are:$"
+  want "jobmode/JB5: the live jobs are listed when there is no map" "^ci.yml j1 -$"
+  rn "$d" --job
+  sfx "jobmode/JB5: a bare --job is rc 2" 2 "$DVRC"
+  want "jobmode/JB5: and asks for an id" "^prepush --job: no job id given; the jobs are:$"
+  jmrow ci.yml j1 job -; rn "$d" --job nosuch
+  want "jobmode/JB5: with a map the list is its rows, workflow, job and label" "^ci.yml j1 job$"
+  trmut jobunk -e '/# JOBUNK$/s/.*/  return 0   # JOBUNK/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job nosuch
+    sfx "jobmode/JB5 mutant: with the unknown-id stop gone the run falls through and is not rc 2 (the cell is RED)" differs "$([ "$DVRC" -eq 2 ] && echo same || echo differs)"; }
+  rn "$d" --job j1 --warranted
+  sfx "jobmode/JB6: --job beside --warranted is rc 2" 2 "$DVRC"
+  want "jobmode/JB6: and says so" "^prepush-lane: --job takes no mode, no heavy arm, no --warranted and no --plan"
+  rn "$d" --slow --job j1
+  sfx "jobmode/JB6: a heavy arm before --job is rc 2 too (either order)" 2 "$DVRC"
+  rn "$d" --job j1 --plan
+  sfx "jobmode/JB6: and --plan" 2 "$DVRC"
+  trmut jobexcl -e '/# JOBEXCL$/s/.*/  :   # JOBEXCL/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1 --warranted
+    sfx "jobmode/JB6 mutant: with the exclusivity check gone --job beside --warranted runs (the cell is RED)" 0 "$DVRC"; }
+  rn "$d" --job 'j1;id'
+  sfx "jobmode/JB7: an id outside the charset is rc 2" 2 "$DVRC"
+  wantnot "jobmode/JB7: and nothing ran" "^PARITY-"
+  want "jobmode/JB7: and the charset is named" "^prepush-lane: --job takes one job id in \[a-z0-9-\]+"
+  jbfx; mkchk alpha 'echo boom; exit 1'; rn "$d" --job j1
+  sfx "jobmode/JB8: a derived step that exits 1 makes the job RED (rc 1)" 1 "$DVRC"
+  want "jobmode/JB8: the failing row is printed" "^  FAIL  core-live "
+  want "jobmode/JB8: and its output with it" "boom"
+  sfx "jobmode/JB8: the verdict is RED, on the last line" "PARITY-JOB j1: RED (1 failing unit(s))" "$(lastline)"
+  jbfx; rn "$d" --job cfx --verbose
+  sfx "jobmode/JB9: an id written with a trailing comment on its key line runs" "sh conformance/alpha.sh --cfx" "$(jbargv)"
+  sfx "jobmode/JB9: and reads PASS" "PARITY-JOB cfx: PASS" "$(lastline)"
+  rn "$d" --job jn
+  sfx "jobmode/JB10: a job that ran nothing is UNVERIFIED, never PASS (rc 1)" "PARITY-JOB jn: UNVERIFIED (nothing ran: no step of the job is derived)|1" "$(lastline)|$DVRC"
+  printf 'name: o\non: pull_request\njobs:\n  o1:\n    steps:\n      - run: echo hi\n' > "$d/.github/workflows/other.yml"; jmrow other.yml o1 ci-only 'forge-api: x'
+  rn "$d" --job o1
+  want "jobmode/JB11: a job of another workflow is CI-ONLY with its map reason" "^CI-ONLY: o1 — forge-api: x$"
+  want "jobmode/JB11: and reads PARTIAL" "^PARITY-JOB o1: PARTIAL (0 run green; 1 CI-only: forge-api: x)$"
+  mkci <<'YAML'
+on: pull_request
+jobs:
+  cf-h:
+    steps:
+      - run: sh conformance/alpha.sh --slow1
+YAML
+  mkchk alpha 'sleep 5'; tw alpha heavy '' '' '' 1 'fixture: a one-second budget'; commit_fx
+  rn "$d" --job cf-h
+  sfx "jobmode/JB12: a heavy line runs under its row's budget: over it the job is RED" "PARITY-JOB cf-h: RED (1 failing unit(s))" "$(lastline)"
+  want "jobmode/JB12: and the row names the remedy" "exceeded ceiling — add a heavy row with the measured budget or raise the ceiling"
+  trmut jobbud -e '/# JOBBUD$/s/.*/  _jb_bg=   # JOBBUD/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job cf-h
+    sfx "jobmode/JB12 mutant: with the budget lookup gone the line runs under the 3600 s default and passes (the cell is RED)" "PARITY-JOB cf-h: PASS" "$(lastline)"; }
+  jbfx; rn "$d" --job j1
+  DVOUT=$( cd "$d" && sh "$LANE" --log-report 2>&1 ) || :
+  want "jobmode/JB13: the run log reads the --job run as mode job" "^# wall_s by mode job: n=[0-9]*"
+  want "jobmode/JB13: with no malformed line" "; 0 malformed line(s) skipped"
+  trmut jobgram -e '/# JOBGRAM$/s/|plan|job)/|plan)/'
+  [ -z "$TRM" ] || { DVOUT=$( cd "$d" && sh "$TRM" --log-report 2>&1 ) || :
+    wantnot "jobmode/JB13 mutant: with job out of the mode enum the start record is malformed and no mode-job group is read (the cell is RED)" "^# wall_s by mode job:"; }
+  trmut jobmode -e '/# JOBMODE$/d'
+  [ -z "$TRM" ] || { rm -rf "$HOME/.cache/sparkwright"; jbfx; rnl "$TRM" "$d" --job j1
+    DVOUT=$( cd "$d" && sh "$LANE" --log-report 2>&1 ) || :
+    wantnot "jobmode/JB13 mutant: with the mode word gone the run is logged as default (the cell is RED)" "^# wall_s by mode job:"; }
+  jbfx; rn "$d" --job js --verbose
+  sfx "jobmode/JB14: a --selftest line of the job runs, touched or not" "sh conformance/beta.sh --selftest" "$(jbargv)"
+  rn "$d" --job ju
+  want "jobmode/JB15: a gated step no row accounts is CI-ONLY with the grammar's reason" "^CI-ONLY: alpha (line [0-9]*) — step key if:$"
+  rn "$d" --job jt --verbose
+  sfx "jobmode/JB16: a twin row that accounts a step of the job runs, with the row's own argv" "sh conformance/alpha.sh --twin" "$(jbargv)"
+  want "jobmode/JB16: and its reason is printed" "twin reason: fixture twin"
+  sfx "jobmode/JB16: and reads PASS" "PARITY-JOB jt: PASS" "$(lastline)"
+  trmut jobtwin -e '/# JOBTWIN$/s/.*/    :   # JOBTWIN/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jt --verbose
+    sfx "jobmode/JB16 mutant: with the twin match off the twin row never runs (the cell is RED)" "" "$(jbargv)"; }
+  jbfx; printf '  jaa:\n    steps:\n      - run: sh conformance/agent-autonomy.sh --x\n' >> "$d/.github/workflows/ci.yml"
+  mkchk agent-autonomy 'exit 0'; tw agent-autonomy heavy '' '' '' 600 'fixture: the heavy row'; commit_fx
+  trmut jbaa -e "/# SHARDARMS\$/s/.*/SHARD_ARMS='jm=agent-autonomy'   # SHARDARMS/"
+  [ -z "$TRM" ] || { _jbl=$TRM; rnl "$_jbl" "$d" --job jm --verbose
+    sfx "jobmode/JB17: the agent-autonomy arm runs the derived heavy invocation" "sh conformance/agent-autonomy.sh --x" "$(jbargv)"
+    jbfx; rnl "$_jbl" "$d" --job jm
+    want "jobmode/JB17: with none derived the arm names that, never a silent pass" "^CI-ONLY: jm — no derived agent-autonomy invocation"; }
+  # JB18: the map row is held to the tree. On a kit tree (golden-path.yml present) a missing map, no row for the job or a label outside the three is UNVERIFIED; off a kit tree nothing changes; a symlinked map is never read.
+  _jbgp='name: gp\non: workflow_dispatch\njobs:\n  g:\n    steps:\n      - run: echo hi\n'
+  jbfx; printf '%b' "$_jbgp" > "$d/.github/workflows/golden-path.yml"; rn "$d" --job j1
+  want "jobmode/JB18: on a kit tree a missing map is UNVERIFIED, never a silent no-label" "^PARITY-JOB j1: UNVERIFIED (the job map conformance/ci-local-map.tsv is missing or unreadable on a kit tree)$"
+  trmut jobmapgone -e '/# JOBMAPGONE$/s/.*/  :   # JOBMAPGONE/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    wantnot "jobmode/JB18 mutant: with the missing-map check gone the message is not the missing-map one (the cell is RED)" "is missing or unreadable on a kit tree"; }
+  trmut jobmapchk -e '/# JOBMAPCHK$/d'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    wantnot "jobmode/JB18 mutant: with the map check never called the kit tree with no map is not UNVERIFIED on it (the cell is RED)" "^PARITY-JOB j1: UNVERIFIED (the job map"; }
+  jmrow ci.yml j2 ci-only 'forge-api: x'; rn "$d" --job j1
+  want "jobmode/JB18: on a kit tree a map with no row for the job is UNVERIFIED" "^PARITY-JOB j1: UNVERIFIED (the job map has no usable row for j1 "
+  trmut jobmaplab -e '/# JOBMAPLAB$/s/.*/  :   # JOBMAPLAB/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    want "jobmode/JB18 mutant: with the row check gone the job reads PASS with no label (the cell is RED)" "^PARITY-JOB j1: PASS"; }
+  jbfx; printf '%b' "$_jbgp" > "$d/.github/workflows/golden-path.yml"; jmrow ci.yml j1 maybe 'x'; rn "$d" --job j1
+  want "jobmode/JB18: a label outside job, partial and ci-only is UNVERIFIED too" "^PARITY-JOB j1: UNVERIFIED (the job map has no usable row for j1 "
+  jbfx; printf '%b' "$_jbgp" > "$d/.github/workflows/golden-path.yml"; jmrow ci.yml j1 job -; rn "$d" --job j1
+  want "jobmode/JB18: with a row for the job a kit tree runs it (PASS)" "^PARITY-JOB j1: PASS"
+  jbfx; trmut jobkit -e '/# JOBKIT$/s/.*/  :   # JOBKIT/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    want "jobmode/JB18 mutant: with the kit-tree test gone a tree with no map is UNVERIFIED (the cell is RED)" "^PARITY-JOB j1: UNVERIFIED (the job map conformance/ci-local-map.tsv is missing"; }
+  jbfx; jmrow ci.yml j1 job -; mv "$d/conformance/ci-local-map.tsv" "$d/conformance/ci-local-map.real"; ln -s ci-local-map.real "$d/conformance/ci-local-map.tsv"; rn "$d" --job j1
+  want "jobmode/JB18: a symlinked map is UNVERIFIED, never read" "^PARITY-JOB j1: UNVERIFIED (the job map conformance/ci-local-map.tsv is a symlink or not a regular file)$"
+  trmut jobmapsym -e '/# JOBMAPSYM$/s/.*/  :   # JOBMAPSYM/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    want "jobmode/JB18 mutant: with the symlink check gone the linked map is read and the job reads PASS (the cell is RED)" "^PARITY-JOB j1: PASS"; }
+  # JB19 (M3): core-live and selftest lines take the heavy-arm lock first. A lane copy that cannot take it must run neither.
+  jbfx; trmut jbhl -e '/^HL_BUDGET=5400;/s|.*|HL_BUDGET=5400; HL_POLL=15; HL_NOTE_S=300; HL_PERL=/nonexistent; HL_FLOCKS=""|'
+  _jbh=$TRM
+  [ -z "$_jbh" ] || { rnl "$_jbh" "$d" --job j1 --verbose
+    sfx "jobmode/JB19: with the heavy-arm lock refused no derived core-live line runs" "" "$(jbargv)"
+    want "jobmode/JB19: and the verdict says why" "^PARITY-JOB j1: UNVERIFIED (heavy-arm lock: neither flock(1) nor /nonexistent is available)$"
+    TRSRC=$_jbh trmut jobneed -e '/# JOBLIVE$/s/.*/  else exec_check core-live "$2" "$3" 0 "$CEIL"; fi   # JOBLIVE/'
+    [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1 --verbose
+      sfx "jobmode/JB19 mutant: with the lock call gone from the core-live line the lines run unlocked (the cell is RED)" "$_jbx" "$(jbargv)"; }
+    rnl "$_jbh" "$d" --job js --verbose
+    sfx "jobmode/JB19: a --selftest line takes the lock too" "" "$(jbargv)"
+    TRSRC=$_jbh trmut jobneeds -e '/# JOBSELFC$/s/.*/  elif [ "$1" = selftest ]; then exec_check core-live "$2" "$3" 0 "$SELFCEIL"   # JOBSELFC/'
+    [ -z "$TRM" ] || { rnl "$TRM" "$d" --job js --verbose
+      sfx "jobmode/JB19 mutant: with the lock call gone from the selftest line it runs unlocked (the cell is RED)" "sh conformance/beta.sh --selftest" "$(jbargv)"; }; }
+  # JB20 (M1): a twin that reads NOT ENFORCED and a touched selftest that reads NOT ENFORCED are CI-only items, never a PASS. The lane copies stand in for the hosted-tracker tree and the deferred selftest.
+  jbfx; trmut jbtn -e '/^twin_na() {$/s/.*/twin_na() { TWIN_BE=jira; return 0; }; twin_na_unused() {/'
+  _jbt=$TRM
+  [ -z "$_jbt" ] || { rnl "$_jbt" "$d" --job jt --verbose
+    want "jobmode/JB20: a twin that reads NOT ENFORCED is named CI-ONLY" "^CI-ONLY: twin — 1 board-bound twin(s) NOT ENFORCED locally — CI binds them$"
+    sfx "jobmode/JB20: and the verdict is PARTIAL, with no green run counted for it" "PARITY-JOB jt: PARTIAL (0 run green; 1 CI-only: 1 board-bound twin(s) NOT ENFORCED locally — CI binds them)|1" "$(lastline)|$DVRC"
+    TRSRC=$_jbt trmut jobvtn -e '/# JOBVTN$/d'
+    [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jt
+      sfx "jobmode/JB20 mutant: with the twin count not read the NOT ENFORCED twin reads PASS (the cell is RED)" "PARITY-JOB jt: PASS" "$(lastline)"; }; }
+  jbfx; trmut jbsne -e '/^SELF_NE=0; SELF_NE_LIST=""$/s|.*|SELF_NE=1; SELF_NE_LIST="conformance/verify.sh"|'
+  _jbn=$TRM
+  [ -z "$_jbn" ] || { rnl "$_jbn" "$d" --job j1
+    sfx "jobmode/JB20: a touched selftest that reads NOT ENFORCED makes the job PARTIAL" "PARITY-JOB j1: PARTIAL (2 run green; 1 CI-only: 1 touched selftest(s) NOT ENFORCED locally — CI binds them: conformance/verify.sh)" "$(lastline)"
+    TRSRC=$_jbn trmut jobvsne -e '/# JOBVSNE$/d'
+    [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+      want "jobmode/JB20 mutant: with the selftest count not read the job reads PASS (the cell is RED)" "^PARITY-JOB j1: PASS"; }; }
+  # JB21 (L1): a heavy-bucket line with no heavy row has no measured budget; it is named CI-ONLY and not run.
+  mkci <<'YAML'
+on: pull_request
+jobs:
+  cf-n:
+    steps:
+      - run: sh conformance/alpha.sh --slow2
+YAML
+  mkchk alpha 'exit 0'; commit_fx; rn "$d" --job cf-n --verbose
+  want "jobmode/JB21: a heavy line with no heavy row is named CI-ONLY" "^CI-ONLY: alpha — a heavy invocation with no heavy row and no measured budget: --slow names it and never runs it$"
+  sfx "jobmode/JB21: and it is not run" "" "$(jbargv)"
+  sfx "jobmode/JB21: so the job reads PARTIAL" "PARITY-JOB cf-n: PARTIAL (0 run green; 1 CI-only: a heavy invocation with no heavy row and no measured budget: --slow names it and never runs it)" "$(lastline)"
+  trmut jobnobud -e '/# JOBNOBUD$/s/.*/    else jb_heavy "$2" "$3" "$HCEIL"; fi   # JOBNOBUD/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job cf-n --verbose
+    sfx "jobmode/JB21 mutant: with the no-budget branch gone the unbudgeted heavy line runs (the cell is RED)" "sh conformance/alpha.sh --slow2" "$(jbargv)"; }
+  trmut jobhasbud -e '/# JOBHASBUD$/s/.*/jb_hasbud() { return 0; }   # JOBHASBUD/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job cf-n --verbose
+    sfx "jobmode/JB21 mutant: with every heavy line read as budgeted the unbudgeted line runs (the cell is RED)" "sh conformance/alpha.sh --slow2" "$(jbargv)"; }
+  # JB22 (L5): an UNVERIFIED reason and a crashed unit are both named. The kit tree has no map, so the run is UNVERIFIED, and alpha crashes.
+  jbfx; printf '%b' "$_jbgp" > "$d/.github/workflows/golden-path.yml"; mkchk alpha 'exit 139'; rn "$d" --job j1
+  want "jobmode/JB22: the UNVERIFIED line names the reason and the crashed unit" "^PARITY-JOB j1: UNVERIFIED (the job map conformance/ci-local-map.tsv is missing or unreadable on a kit tree; plus 1 unit(s) crashed: "
+  trmut jobvcrash -e '/# JOBVCRASH$/s/.*/    _jv_r=$UNV   # JOBVCRASH/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+    wantnot "jobmode/JB22 mutant: with the crash list dropped the UNVERIFIED line names no crashed unit (the cell is RED)" "unit(s) crashed"; }
+  # JB23 (L6): an unreadable step count is UNVERIFIED, never an aborted run. The lane copy's counter prints nothing.
+  jbfx; trmut jbkc -e '/^END { print n - hit }$/s/.*/END { }/'
+  _jbk=$TRM
+  [ -z "$_jbk" ] || { rnl "$_jbk" "$d" --job j1
+    want "jobmode/JB23: a step count that prints nothing is UNVERIFIED with the reason" "^PARITY-JOB j1: UNVERIFIED (step count unreadable)$"
+    TRSRC=$_jbk trmut jobfootnum -e '/# JOBFOOTNUM$/d'
+    [ -z "$TRM" ] || { rnl "$TRM" "$d" --job j1
+      wantnot "jobmode/JB23 mutant: with the count guard gone the unreadable count is not named (the cell is RED)" "step count unreadable"; }; }
+  # JB24 (L7): two twin rows whose shape is on one line: only the first runs, as the census accounts it.
+  jbfx; tw alpha twin 'sh conformance/alpha.sh' 'alpha.sh --twin2' 0 '' 'fixture twin 2'; commit_fx
+  rn "$d" --job jt --verbose
+  sfx "jobmode/JB24: of two twin rows that match one line only the first runs" "sh conformance/alpha.sh --twin" "$(jbargv)"
+  trmut jobtwin1 -e '/# JOBTWIN$/s/; return 0 ;;/ ;;/'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jt --verbose
+    sfx "jobmode/JB24 mutant: with the first-row stop gone both twin rows run (the cell is RED)" "sh conformance/alpha.sh --twin|sh conformance/alpha.sh --twin2" "$(jbargv)"; }
+  # JB25 (L3): a need whose name is outside the id charset is named without its text and never recursed into.
+  jbfx; printf '  jq:\n    needs: [jq-1, bad.name]\n    steps:\n      - run: echo q\n  jq-1:\n    steps:\n      - run: sh conformance/alpha.sh --q1\n' >> "$d/.github/workflows/ci.yml"; jmrow ci.yml jq partial 'aggregator: the join of its leg'
+  rn "$d" --job jq
+  want "jobmode/JB25: a need outside [A-Za-z0-9_-]+ is named by a fixed label, not by its text" "^CI-ONLY: (a need with an unreadable name) — a need of the join jq is outside "
+  wantnot "jobmode/JB25: and its text is never printed" "bad\.name"
+  trmut jobneedcs -e '/# JOBNEEDCS$/d'
+  [ -z "$TRM" ] || { rnl "$TRM" "$d" --job jq
+    want "jobmode/JB25 mutant: with the charset check gone the need's own text is printed (the cell is RED)" "^CI-ONLY: bad\.name — "; }
+  # JB26-JB27: the crash re-run notes. A crashed unit that passed its one serial re-run is named on the PASS line; a re-run named on a RED line.
+  _jbp=$WORK/lane-jb-crt.sh; crtc_pos "$LANE" "$_jbp"
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT'
+  printf 'name: fx\non: pull_request\njobs:\n  j1:\n    steps:\n      - run: sh conformance/alpha.sh\n      - run: sh conformance/beta.sh\n' > "$d/.github/workflows/ci.yml"; commit_fx
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_jbp" "$d" --job j1
+  want "jobmode/JB26: a crashed unit that passed its one serial re-run is named on the PASS line" "^PARITY-JOB j1: PASS (1 unit(s) crashed and passed on one serial re-run: alpha"
+  TRSRC=$_jbp trmut jobvcrr -e '/# JOBVCRR$/d'
+  [ -z "$TRM" ] || { _h=$(rlh); crtc_rst; rnlh "$_h" "$TRM" "$d" --job j1
+    wantnot "jobmode/JB26 mutant: with the re-run clause gone the PASS line does not name the re-run (the cell is RED)" "one serial re-run"; }
+  crtc_cl 'echo FIRSTRUN-OUT; exit 139' 'echo SECONDRUN-OUT; exit 1'
+  printf 'name: fx\non: pull_request\njobs:\n  j1:\n    steps:\n      - run: sh conformance/alpha.sh\n      - run: sh conformance/beta.sh\n' > "$d/.github/workflows/ci.yml"; commit_fx
+  _h=$(rlh); crtc_rst; rnlh "$_h" "$_jbp" "$d" --job j1
+  want "jobmode/JB27: a crash re-run is named on the RED line" "^PARITY-JOB j1: RED (1 failing unit(s); 1 crash re-run(s): alpha ("
+  TRSRC=$_jbp trmut jobvcrt -e '/# JOBVCRT$/s/.*/  elif :; then :; fi   # JOBVCRT/'
+  [ -z "$TRM" ] || { _h=$(rlh); crtc_rst; rnlh "$_h" "$TRM" "$d" --job j1
+    wantnot "jobmode/JB27 mutant: with the re-run clause gone the RED line does not name the re-run (the cell is RED)" "crash re-run(s)"; }
 }
 
 main "$@"

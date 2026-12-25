@@ -31,7 +31,12 @@
 # and for the cost of keeping it.
 #
 # Usage:
-#   sh conformance/uat-obligation.sh                 (derive change-set: merge-base HEAD origin/main)
+#   sh conformance/uat-obligation.sh                 (derive change-set: merge-base HEAD origin/main, else main)
+#   sh conformance/uat-obligation.sh --trunk NAME    (derive it against the branch NAME instead — origin/NAME,
+#                                                      else the local NAME, full refs, NO fallback to main; an
+#                                                      unresolved or malformed NAME fails CLOSED, so the record
+#                                                      is required. A CI caller may pass the repo's trunk here (the typescript-node profile does, from SWAS-1258's second PR); an empty
+#                                                      NAME means no flag. Never read from the environment)
 #   sh conformance/uat-obligation.sh --changed FILE  (fixture path list; honored ONLY under
 #                                                      --selftest / the KIT_OBL_TEST env flag — ignored in production)
 #   sh conformance/uat-obligation.sh --selftest
@@ -123,7 +128,7 @@ UAT_SURFACE_GLOBS='components/*|*/components/*|views/*|*/views/*|pages/*|*/pages
 # the same command with `--stub-pattern '\[zzz'` PASSed). LEG 6 below is the proof; delete the `--` and it
 # reds. The fixture flags in "$@" (--changed/--root/--force-uncertain) still parse — the sentinel fences
 # only the six.
-run_uat_obligation() {   # args: forwarded (--changed FILE | none)
+run_uat_obligation() {   # args: forwarded (--changed FILE | --trunk NAME | none); --trunk is plumbed by obligation_gate, not here
   obligation_gate \
     --name "uat" \
     --surface-globs "$UAT_SURFACE_GLOBS" \
@@ -396,6 +401,29 @@ selftest() {
   [ "$_fxn" = "$UAT_HELM_FIXTURE_COUNT" ] || {
     printf 'SELFTEST FAIL: %s canonical Helm fixtures probed, expected exactly %s — the fixture list was edited without updating UAT_HELM_FIXTURE_COUNT, or the loop went vacuous\n' \
       "$_fxn" "$UAT_HELM_FIXTURE_COUNT"; rc=1; }
+  # LEG E5 (SWAS-1258, --trunk through THIS entry point). A real git fixture whose trunk is `trunk` (no main
+  # anywhere), whose own change is README.md (ordinary, non-empty, no taste surface), and NO --changed — so the
+  # real derivation runs, which no leg above exercises. TWO runs, because the pair is what makes the answer
+  # attributable to the flag: (i) liveness — without --trunk there is no base, the derive failure requires the
+  # record, rc 1; (ii) with `--trunk trunk` the change-set is [README.md] and reads N/A, rc 0. A wrapper or an
+  # engine that stopped carrying --trunk down to obl_changeset reds (ii) — that is mutant M9's killer.
+  _e5="$_tmp/e5"; mkdir -p "$_e5"
+  git -C "$_e5" init -q >/dev/null 2>&1
+  git -C "$_e5" config user.email obl@test.local
+  git -C "$_e5" config user.name obl-test
+  : > "$_e5/seed.txt"; git -C "$_e5" add seed.txt; git -C "$_e5" commit -qm seed >/dev/null 2>&1
+  git -C "$_e5" branch -M trunk >/dev/null 2>&1
+  git -C "$_e5" checkout -q -b feat >/dev/null 2>&1
+  printf 'x\n' > "$_e5/README.md"; git -C "$_e5" add README.md; git -C "$_e5" commit -qm change >/dev/null 2>&1
+  _e5a="$(cd "$_e5" && run_uat_obligation --root "$_e5" 2>&1)" && _e5arc=0 || _e5arc=$?
+  _e5b="$(cd "$_e5" && run_uat_obligation --trunk trunk --root "$_e5" 2>&1)" && _e5brc=0 || _e5brc=$?
+  if [ "$_e5arc" != 1 ]; then
+    echo "SELFTEST FAIL: E5 liveness — with no --trunk the fixture (trunk is not main) did not require the record (exit $_e5arc: $_e5a), so the --trunk run below proves nothing"; rc=1
+  fi
+  case "$_e5b" in
+    "N/A:"*) [ "$_e5brc" = 0 ] || { echo "SELFTEST FAIL: E5 — --trunk trunk read N/A but exited $_e5brc"; rc=1; } ;;
+    *) echo "SELFTEST FAIL: E5 — --trunk trunk on an untriggered change did not read N/A (exit $_e5brc: $_e5b); --trunk is not reaching the derivation"; rc=1 ;;
+  esac
   unset KIT_OBL_TEST   # defence in depth: if this file is ever SOURCED rather than run, the fixture-flag
                        # escape hatch must not survive into the caller's environment.
   # EVERY figure IS INTERPOLATED FROM WHAT THE RUN ACTUALLY DID, never spelled out and never taken from a
@@ -405,7 +433,7 @@ selftest() {
   # (what was enumerated), NOT UAT_HELM_MANIFEST_COUNT (what a kit tree is required to enumerate): on a
   # pruned adopter tree those differ, and printing the constant would restate exactly that defect. The tree
   # mode is named for the same reason — a reader must be able to see whether the count lock was in force.
-  [ "$rc" = 0 ] && printf 'OK (uat-obligation: 9 legs; all %s surface globs derived+probed and count-locked, both the repo-root and nested forms of every UI directory live, and all %s live Helm manifest(s) on this %s tree + %s canonical Helm fixture(s) held N/A against a live view-template extension set%s)\n' \
+  [ "$rc" = 0 ] && printf 'OK (uat-obligation: 9 legs + E5 (--trunk reaches the derivation); all %s surface globs derived+probed and count-locked, both the repo-root and nested forms of every UI directory live, and all %s live Helm manifest(s) on this %s tree + %s canonical Helm fixture(s) held N/A against a live view-template extension set%s)\n' \
     "$UAT_SURFACE_GLOB_COUNT" "$_helm" "$_uat_tree" "$UAT_HELM_FIXTURE_COUNT" \
     "$([ "$_uat_tree" = kit ] && printf ', exact count lock %s in force' "$UAT_HELM_MANIFEST_COUNT" || printf '; the exact count lock is a kit-tree property and does not apply here')"
   return $rc

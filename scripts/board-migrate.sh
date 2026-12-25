@@ -709,7 +709,9 @@ bm_pf_states() {
   sh "$BM_CONF_SH" get-prefix state. "$bm_conf_file" 2>/dev/null > "$bm_work/state.map" || true
   while IFS="$BM_TAB" read -r _ps_key _ps_val; do
     [ -n "$_ps_key" ] || continue
-    _ps_id=$(awk -F'\t' -v n="$_ps_val" '$2 == n { print $1; exit }' "$bm_work/statuses")
+    # SWAS-1229 S-1: a forced string compare — awk would otherwise treat status "1" and conf value "1.0" as the equal NUMBER 1.
+    # SWAS-1238: the name goes in through ENVIRON, never `awk -v`, which processes backslash escapes (a name such as QA\Dev).
+    _ps_id=$(_ps_n="$_ps_val" awk -F'\t' '($2 "") == (ENVIRON["_ps_n"] "") { print $1; exit }' "$bm_work/statuses")
     if [ -z "$_ps_id" ]; then bm_reason "$_ps_key='$(bm_disp "$_ps_val")' is not a status of project $bm_project (the census reads every mapped state)"; continue; fi
     bm_in "$bm_work/census.ids" "$_ps_id" || printf '%s\n' "$_ps_id" >> "$bm_work/census.ids"
   done < "$bm_work/state.map"
@@ -831,11 +833,11 @@ bm_write_card() {
       # a 2xx served anonymously to the transition POST may have applied (the adapter's suffix); otherwise it did not complete
       _wc_did="did not complete"
       if grep -qF '(the write may have applied anonymously)' "$bm_work/tr.err"; then _wc_did="may have applied (served anonymously; check the card)"; fi
-      echo "board migrate: STOPPED at $_wc_id: the tracker rejected the credential (above); the card exists as $bm_key and the transition to '$(bm_disp "$_wc_name")' $_wc_did. Fix the credential and re-run to retry only the transition." >&2
+      printf '%s\n' "board migrate: STOPPED at $_wc_id: the tracker rejected the credential (above); the card exists as $bm_key and the transition to '$(bm_disp "$_wc_name")' $_wc_did. Fix the credential and re-run to retry only the transition." >&2
       return 1
     fi
     if [ "$_wc_trc" -ne 0 ]; then
-      echo "board migrate: STOPPED at $_wc_id: the card exists as $bm_key but the transition to '$(bm_disp "$_wc_name")' was refused (above). Re-run to retry only the transition." >&2
+      printf '%s\n' "board migrate: STOPPED at $_wc_id: the card exists as $bm_key but the transition to '$(bm_disp "$_wc_name")' was refused (above). Re-run to retry only the transition." >&2
       return 1
     fi
   fi
@@ -1229,6 +1231,30 @@ $bm_err"
   if [ "$bm_rc" -eq 2 ] && [ "$(bm_nwrites)" = 0 ] && bm_has "requires 'Success metric'"; then
     bm_pass "leg 2m metric-required: a required metric field with a card that carries no metric refuses in the preflight (rc 2) with zero writes"
   else bm_fail_ "leg 2m metric-required: rc=$bm_rc writes=$(bm_nwrites) out=[$bm_all]"; fi
+  # SWAS-1229 S-1 numeric-status: a status named "1" (id 10009) and a conf state value "1.0" that is NOT a status. A bare awk
+  # `$2 == n` compares two numeric-looking strings as numbers (1 == 1.0) and would resolve "1.0" to 10009; the forced string
+  # compare reports it as not a status of the project (reverting the compare in bm_pf_states turns this red: rc 0, no reason).
+  bm_reset
+  sed 's/^state\.done=.*/state.done=1.0/' "$bm_repo/.kit/tracker.conf" > "$bm_t/numeric.conf" && cp "$bm_t/numeric.conf" "$bm_repo/.kit/tracker.conf"
+  printf '10009\t1\n' >> "$bm_stub/status-ids.txt"
+  bm_run --from board.md --plan plan.tsv $D $DT
+  if [ "$bm_rc" -eq 2 ] && [ "$(bm_nwrites)" = 0 ] && bm_has "state.done='1.0' is not a status of project ZB"; then
+    bm_pass "leg 2m numeric-status: a conf state value 1.0 does not resolve to a status named 1 (string compare), it refuses in the preflight (rc 2) with zero writes"
+  else bm_fail_ "leg 2m numeric-status: rc=$bm_rc writes=$(bm_nwrites) out=[$bm_all]"; fi
+  # SWAS-1238 U6: a conf state value holding a backslash resolves to the status of that exact name. `awk -v` would process the
+  # escape (QA\tDev would become QA, a tab, Dev), so the name goes in through ENVIRON; reverting that turns this red (a false
+  # "is not a status of project" reason, rc 2). QA\Dev is the card's name; QA\tDev is the one an escape-processing awk cannot miss.
+  for bm_bs in 'QA\Dev' 'QA\tDev'; do
+    bm_reset
+    grep -v '^state\.done=' "$bm_repo/.kit/tracker.conf" > "$bm_t/bs.conf"
+    printf 'state.done=%s\n' "$bm_bs" >> "$bm_t/bs.conf"
+    cp "$bm_t/bs.conf" "$bm_repo/.kit/tracker.conf"
+    printf '10009\t%s\n' "$bm_bs" >> "$bm_stub/status-ids.txt"
+    bm_run --from board.md --plan plan.tsv $D $DT
+    if [ "$bm_rc" -eq 0 ] && bm_has 'census OK' && ! bm_has 'is not a status of project'; then
+      bm_pass "leg 2m backslash-status: a conf state value holding a backslash resolves to the status of that exact name in the census (no escape processing)"
+    else bm_fail_ "leg 2m backslash-status: name=[$bm_bs] rc=$bm_rc out=[$bm_all]"; fi
+  done
 
   # ── leg 4: resume — done skipped, created gets only its transition, the rest is created ──────────────────────────
   bm_reset; echo 6 > "$bm_stub/counter"

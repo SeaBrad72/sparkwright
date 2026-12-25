@@ -212,6 +212,17 @@ case "$cmd" in
     # GUARD-DENY-LOG: the REASON IS REPORTED FIRST, then logged (C1b, review round 1 — same ordering
     # as guard.sh's emit_deny). A logging pathology (a planted FIFO at the log path used to block the
     # `>>` forever) must never be able to preempt the verdict reaching the caller.
+    # SWAS-1295 (T9 parity): .claude/hooks/guard.sh sets PROTECTED_ROOT (the tree holding the hook pair, physical) before it calls the core; this CLI is the same guard off the adapter and must read the same mode. guard.sh sets it
+    # unconditionally, and so does this CLI, from this script's own location (<root>/scripts/kit-guard), the same recipe: a caller-exported PROTECTED_ROOT is overwritten, never trusted (security finding 3: an agent-set
+    # root would choose the root the core judges against, and with it the mode). Empty if unresolvable (fail-safe).
+    # T5 parity with guard.sh (the Architect's ruling (a)): the same clean PATH, built by the same core function, BEFORE the core reads anything. Under install-shims this process is started by a git shim with the inherited PATH,
+    # so without it the core's own git reads (_gm6_git runs ${_T5_GIT:-git}) would resolve `git` to the shim again, or to a planted binary; the core's own git reads must never resolve to a shim or a planted binary.
+    # One line on purpose: the mutant removes it whole, so the shim-coverage leg sees the original recursion (no separate _T5_GIT check left to fail closed and hide it).
+    { guard_t5_clean_path "$SELF_DIR/.." && [ -n "${_T5_GIT-}" ]; } || { echo "kit-guard: the clean PATH could not be built, or holds no git - failing closed (SWAS-1295 T5)" >&2; exit 1; }   # MUT-KGT5
+    PROTECTED_ROOT=$(CDPATH='' cd "$SELF_DIR/.." 2>/dev/null && pwd -P || printf '')   # KG-PR1
+    # SWAS-1295 P3b-E31 (ruling (b), append): the same mode-decided PATH as guard.sh. Adopted/full appends the inherited PATH after the clean one; contributor keeps the clean PATH. The clean git exists here
+    # (the line above fails closed without one), so the shim-recursion fix holds: _T5_GIT stays the clean copy. Case (a) does not arise here: a host with no clean git still fails closed in this CLI (disclosed).
+    guard_t5_mode_path "${CLAUDE_PROJECT_DIR:-$PWD}" || :   # KG-MODEPATH
     if reason=$(guard_check_command "$2"); then exit 0; else echo "$reason" >&2; guard_log_deny kit-guard "$reason" Bash || :; exit 1; fi ;;
   path)
     [ $# -ge 2 ] || { echo "usage: kit-guard path \"<file>\" [protected-root]" >&2; exit 2; }
@@ -250,6 +261,11 @@ esac
 # This also makes the battery's verdicts independent of whether the log is writable, which is the
 # fail-safe the K-LOG-* cells assert directly.
 export KIT_GUARD_LOG=0
+# SWAS-1295 errata P3b-E4: CI sets no CLAUDE_PROJECT_DIR, so `kit-guard cmd` placed the mode at the fixture cwd
+# and read contributor (the log went elsewhere: "deny writes 0 lines"; R1/R2 allows denied). Claude Code always
+# sets it to the launch directory, which for the kit under test is its root; the selftest sets it the same way.
+CLAUDE_PROJECT_DIR=$(CDPATH='' cd "$(dirname "$0")/.." 2>/dev/null && pwd -P) || CLAUDE_PROJECT_DIR=''
+export CLAUDE_PROJECT_DIR
 fail=0
 deny()  { if sh "$0" cmd "$2" >/dev/null 2>&1; then echo "FAIL (wanted deny):  $1"; fail=1; else echo "PASS deny:  $1"; fi; }
 allow() { if sh "$0" cmd "$2" >/dev/null 2>&1; then echo "PASS allow: $1"; else echo "FAIL (wanted allow): $1"; fail=1; fi; }
@@ -627,6 +643,96 @@ if KIT_CLAIM_FRONT_DOOR=1 sh "$0" cmd 'git push origin abc1234:refs/claims/ROW-X
 else
   echo "FAIL (wanted allow): the front-door sentinel must permit board-claim.sh's own claim push"; fail=1
 fi
+# SWAS-1291 E9: kit-mode-lib's hook-neutralised reads (`git -c core.hooksPath=/dev/null ...`). Admitted only with KIT_MODE_FRONT_DOOR=1 in the guard's ENVIRONMENT
+# and only for the allowlisted subcommands; the sentinel in the command TEXT, or no sentinel, keeps the 13 refusal.
+_km_hp='git -C /x/r -c core.hooksPath=/dev/null'
+deny  "E9 no sentinel: config --list"          "$_km_hp config -z --show-scope --list --includes"
+deny  "E9 no sentinel: ls-remote"              "$_km_hp ls-remote --symref origin HEAD"
+deny  "E9 sentinel in cmd TEXT: ls-remote"     "KIT_MODE_FRONT_DOOR=1 $_km_hp ls-remote --symref origin HEAD"
+deny  "E9 sentinel in cmd TEXT: push"          "KIT_MODE_FRONT_DOOR=1 $_km_hp push origin HEAD"
+_km_e9() {   # _km_e9 allow|deny <label> <command> — the command is judged with the sentinel in the guard's environment
+  if KIT_MODE_FRONT_DOOR=1 TMPDIR=/tmp sh "$0" cmd "$3" >/dev/null 2>&1; then _km_r=allow; else _km_r=deny; fi
+  if [ "$_km_r" = "$1" ]; then echo "PASS $1 (sentinel in env): $2"; else echo "FAIL (wanted $1, sentinel in env): $2"; fail=1; fi
+}
+_km_e9 allow "E9 config --list"                "$_km_hp -c core.fsmonitor=false config -z --show-scope --list --includes"
+_km_e9 deny  "E9 config --get (the lib uses only the one --list shape)"  "$_km_hp config --get remote.origin.url"
+_km_e9 deny  "E9 config --get-regexp (not a lib shape)"                  "$_km_hp config --get-regexp ^remote\\."
+_km_e9 allow "E9 ls-remote"                    "$_km_hp -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=8 ls-remote --symref origin HEAD"
+_km_e9 allow "E9 rev-parse"                    "$_km_hp rev-parse --absolute-git-dir"
+_km_e9 allow "E9 show-ref"                     "$_km_hp show-ref --heads"
+_km_e9 allow "E9 for-each-ref"                 "$_km_hp for-each-ref refs/heads"
+# E12 L1: the probe's fetch and ls-tree run only in the probe's scratch repo ($TMPDIR/kit.<x>/r; _km_e9 pins TMPDIR=/tmp) with all five of the probe's -c keys
+_km_sc='git -C /tmp/kit.x/r -c core.hooksPath=/dev/null'
+_km_pr="$_km_sc -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=8 -c remote.origin.promisor=true -c remote.origin.partialclonefilter=blob:none"   # the probe's _kmp shape (kit-mode-lib.sh :581)
+_km_ns="$_km_hp -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=8 -c remote.origin.promisor=true -c remote.origin.partialclonefilter=blob:none"   # the same keys on a non-scratch -C
+_km_e9 allow "E9 probe fetch, colon-free"      "$_km_pr fetch --depth=1 --filter=blob:none --no-tags origin refs/heads/main"
+_km_e9 allow "E9 ls-tree FETCH_HEAD, probe shape (names a control-plane path)" "$_km_pr ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh REQUIRED-CHECKS.md"
+_km_e9 allow "E9 ls-tree FETCH_HEAD, with -c core.fsmonitor=false too" "$_km_pr -c core.fsmonitor=false ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh REQUIRED-CHECKS.md"
+# E12 round 2: macOS TMPDIR ends in a slash; the scratch -C is still /tmp/kit.x/r (the lib strips the trailing slash), and the guard must admit it
+if KIT_MODE_FRONT_DOOR=1 TMPDIR=/tmp/ sh "$0" cmd "$_km_pr fetch --depth=1 --filter=blob:none --no-tags origin refs/heads/main" >/dev/null 2>&1; then
+  echo "PASS allow (sentinel in env, TMPDIR=/tmp/): E12 probe fetch, TMPDIR with a trailing slash"
+else
+  echo "FAIL (wanted allow, sentinel in env, TMPDIR=/tmp/): E12 probe fetch, TMPDIR with a trailing slash"; fail=1
+fi
+_km_e9 deny  "E12 fetch, non-scratch -C /x/r"            "$_km_ns fetch --depth=1 --filter=blob:none --no-tags origin refs/heads/main"
+_km_e9 deny  "E12 ls-tree FETCH_HEAD, non-scratch -C"    "$_km_ns ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh REQUIRED-CHECKS.md"
+_km_e9 deny  "E12 fetch, scratch -C but the -c keys missing" "$_km_sc fetch --depth=1 --filter=blob:none --no-tags origin refs/heads/main"
+_km_e9 deny  "E12 ls-tree FETCH_HEAD, scratch -C but the -c keys missing" "$_km_sc ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh REQUIRED-CHECKS.md"
+_km_e9 deny  "E12 fetch, scratch -C with a nested path" "git -C /tmp/kit.x/y/r -c core.hooksPath=/dev/null -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=8 -c remote.origin.promisor=true -c remote.origin.partialclonefilter=blob:none fetch --depth=1 --filter=blob:none --no-tags origin refs/heads/main"
+# E12 L2: each of the seven bytes refused anywhere in the command (placed in the -C operand, which no shape check reads); the http.lowSpeed* values are digits only
+_km_cfg='-c core.hooksPath=/dev/null config -z --show-scope --list --includes'
+_km_e9 deny  "E12 byte dollar"      "git -C /x/r\$ $_km_cfg"
+_km_e9 deny  "E12 byte backslash"   "git -C /x/r\\ $_km_cfg"
+_km_e9 deny  "E12 byte star"        "git -C /x/r* $_km_cfg"
+_km_e9 deny  "E12 byte question"    "git -C /x/r? $_km_cfg"
+_km_e9 deny  "E12 byte bracket"     "git -C /x/r[ $_km_cfg"
+_km_e9 deny  "E12 byte brace"       "git -C /x/r{ $_km_cfg"
+_km_e9 deny  "E12 byte tilde"       "git -C /x/r~ $_km_cfg"
+_km_e9 deny  "E12 http.lowSpeedTime=8x"  "$_km_hp -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=8x ls-remote --symref origin HEAD"
+_km_e9 deny  "E12 http.lowSpeedLimit empty" "$_km_hp -c http.lowSpeedLimit= -c http.lowSpeedTime=8 ls-remote --symref origin HEAD"
+# the control-plane path-hit stays closed for everything but the admitted read (E9-READ):
+_km_e9 deny  "E9 ls-tree, foreign -c, names a cp path"   "$_km_hp -c core.sshCommand=x ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh"
+_km_e9 deny  "E9 ls-tree HEAD, names a cp path"         "$_km_pr ls-tree HEAD -- .claude/hooks/guard-core.sh REQUIRED-CHECKS.md"
+_km_e9 deny  "E9 checkout names a cp path"              "git -C d -c core.hooksPath=/dev/null checkout FETCH_HEAD -- .claude/hooks/guard-core.sh"
+_km_e9 deny  "E9 restore names a cp path"               "git -C d -c core.hooksPath=/dev/null restore --source=FETCH_HEAD -- .claude/hooks/guard-core.sh"
+deny  "E9 no sentinel: ls-tree FETCH_HEAD names a cp path" "$_km_pr ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh REQUIRED-CHECKS.md"
+deny  "E9 sentinel in cmd TEXT: ls-tree names a cp path"   "KIT_MODE_FRONT_DOOR=1 $_km_pr ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh"
+_km_e9 deny  "E9 push"                         "$_km_hp push origin HEAD"
+_km_e9 deny  "E9 send-pack"                    "$_km_hp send-pack origin HEAD"
+_km_e9 deny  "E9 commit"                       "$_km_hp commit -m x"
+_km_e9 deny  "E9 merge"                        "$_km_hp merge x"
+_km_e9 deny  "E9 checkout"                     "$_km_hp checkout x"
+_km_e9 deny  "E9 update-ref"                   "$_km_hp update-ref refs/heads/x HEAD"
+_km_e9 deny  "E9 fetch with a colon refspec"   "$_km_hp fetch --depth=1 origin refs/heads/a:refs/heads/b"
+_km_e9 deny  "E9 fetch with a URL remote"      "$_km_hp fetch --depth=1 https://h/r refs/heads/a"
+_km_e9 deny  "E9 fetch --recurse-submodules"   "$_km_hp fetch --recurse-submodules origin refs/heads/main"
+_km_e9 deny  "E9 fetch --upload-pack"          "$_km_hp fetch --upload-pack=x origin refs/heads/main"
+_km_e9 deny  "E9 fetch with no refspec"        "$_km_hp fetch --depth=1 origin"
+_km_e9 deny  "E9 fetch --prune"                "$_km_hp fetch --prune origin refs/heads/main"
+_km_e9 deny  "E9 ls-tree of HEAD"              "$_km_hp ls-tree HEAD"
+_km_e9 deny  "E9 ls-tree --full-tree"          "$_km_hp ls-tree FETCH_HEAD --full-tree"
+_km_e9 deny  "E9 config --add"                 "$_km_hp config --list --add a.b c"
+_km_e9 deny  "E9 config plain set"             "$_km_hp config a.b c"
+_km_e9 deny  "E9 config --unset"               "$_km_hp config --unset a.b"
+_km_e9 deny  "E9 ls-remote --upload-pack"      "$_km_hp ls-remote --upload-pack=x origin"
+_km_e9 deny  "E9 ls-remote ext:: helper"       "$_km_hp ls-remote ext::sh"
+_km_e9 deny  "E9 read chained with push"       "$_km_hp rev-parse HEAD; git push origin HEAD"
+_km_e9 deny  "E9 read chained with &&"         "$_km_hp rev-parse HEAD && git push origin HEAD"
+_km_e9 deny  "E9 read piped"                   "$_km_hp rev-parse HEAD | sh"
+_km_e9 deny  "E9 read with command subst"      "$_km_hp rev-parse \$(git push origin HEAD)"
+_km_e9 deny  "E9 foreign -c key"               "$_km_hp -c core.sshCommand=x ls-remote origin"
+_km_e9 deny  "E9 hooksPath other than null"    "git -c core.hooksPath=/x ls-remote origin"
+_km_e9 deny  "E9 extra git option"             "$_km_hp --exec-path=/x ls-remote origin"
+# exact-shape hardening: option abbreviations, path remotes, config writes by another route, redirects
+_km_e9 deny  "E9 ls-remote --upl= abbreviation"       "$_km_hp ls-remote --upl=touch x origin HEAD"
+_km_e9 deny  "E9 ls-remote --ex= abbreviation"        "$_km_hp ls-remote --ex=x origin"
+_km_e9 deny  "E9 ls-remote path remote"               "$_km_hp ls-remote --symref /tmp/x HEAD"
+_km_e9 deny  "E9 config --file"                       "$_km_hp config --file /tmp/c --list"
+_km_e9 deny  "E9 config --list --add"                 "$_km_hp config --list --add a.b c"
+_km_e9 deny  "E9 config -- write"                     "$_km_hp config -- a.b c"
+_km_e9 deny  "E9 config read with a redirect"         "$_km_hp config -z --show-scope --list --includes > .claude/hooks/x"
+_km_e9 deny  "E9 ls-tree with a redirect"             "$_km_pr ls-tree FETCH_HEAD -- .claude/hooks/guard-core.sh > out"
+_km_e9 deny  "E9 fetch --upl= abbreviation"           "$_km_hp fetch --upl=x origin refs/heads/main"
 # The deny message must be TRUE about what it covers AND about what it does not (L2 discipline):
 # it DOES claim destruction here, and it must still disclose the routes it leaves open.
 _claims_msg=$(sh "$0" cmd 'git push origin :refs/claims/ROW-X' 2>&1 >/dev/null || true)
@@ -792,36 +898,39 @@ else
   echo "SKIP: CL16 the Claude adapter route (no jq, or no .claude/hooks/guard.sh beside this script)"
 fi
 # THE MUTANTS: each is a sed-mutated COPY of the core, sourced in a subshell; it must RUN to a verdict (a control command is still denied)
-# and the verdict the cell asserts must flip. <label> <marker> <sed-body> <command> <want allow|deny> <sentinel 0|1>
+# and the verdict the cell asserts must flip. <label> <marker> <sed-body> <command> <want allow|deny> <sentinel 0|1> [second sed program: a COMPOUND mutant, run on the mutated copy after the first applied]
 _cl16_mut() {
   _cm_d=$(mktemp -d)
   sed "/# 192-$2\$/$3" "$CORE" > "$_cm_d/core.sh"
   if cmp -s "$CORE" "$_cm_d/core.sh"; then echo "FAIL: CL16 mutant $1: did not apply (no line ends with # 192-$2, or the sed matched nothing)"; fail=1; rm -rf "$_cm_d"; return 0; fi
-  _cm_ctl=0; ( unset KIT_GUARD_SELFEDIT KIT_LEASE_FRONT_DOOR; . "$_cm_d/core.sh"; guard_check_command 'rm -rf /tmp/x' >/dev/null 2>&1 ) || _cm_ctl=$?
+  if [ -n "${7-}" ]; then sed "$7" "$_cm_d/core.sh" > "$_cm_d/core2.sh" && mv "$_cm_d/core2.sh" "$_cm_d/core.sh"; fi
+  _cm_ctl=0; ( unset KIT_GUARD_SELFEDIT KIT_LEASE_FRONT_DOOR; PROTECTED_ROOT=$CP8C_ROOT; . "$_cm_d/core.sh"; guard_check_command 'rm -rf /tmp/x' >/dev/null 2>&1 ) || _cm_ctl=$?
   _cm_rc=0
+  # the mutant run's output (reason and stderr) is kept for the SURVIVED line only (print-only; the verdict is the status)
   if [ "$6" = 1 ]; then
-    ( unset KIT_GUARD_SELFEDIT; KIT_LEASE_FRONT_DOOR=1; export KIT_LEASE_FRONT_DOOR; . "$_cm_d/core.sh"; guard_check_command "$4" >/dev/null 2>&1 ) || _cm_rc=$?
+    _cm_out=$( unset KIT_GUARD_SELFEDIT; KIT_LEASE_FRONT_DOOR=1; export KIT_LEASE_FRONT_DOOR; PROTECTED_ROOT=$CP8C_ROOT; . "$_cm_d/core.sh"; guard_check_command "$4" 2>&1 ) || _cm_rc=$?
   else
-    ( unset KIT_GUARD_SELFEDIT KIT_LEASE_FRONT_DOOR; . "$_cm_d/core.sh"; guard_check_command "$4" >/dev/null 2>&1 ) || _cm_rc=$?
+    _cm_out=$( unset KIT_GUARD_SELFEDIT KIT_LEASE_FRONT_DOOR; PROTECTED_ROOT=$CP8C_ROOT; . "$_cm_d/core.sh"; guard_check_command "$4" 2>&1 ) || _cm_rc=$?
   fi
   rm -rf "$_cm_d"
   if [ "$_cm_ctl" != 1 ]; then echo "FAIL: CL16 mutant $1: the mutated core did not run to a verdict (control rc=$_cm_ctl), so a crash is not a kill"; fail=1; return 0; fi
   case "$5:$_cm_rc" in
     allow:0) echo "PASS deny: CL16 mutant $1 is killed (the mutant allows what the cell denies)" ;;
     deny:1)  echo "PASS deny: CL16 mutant $1 is killed (the mutant denies what the cell allows)" ;;
-    *) echo "FAIL: CL16 mutant $1 SURVIVED (wanted $5, mutant rc=$_cm_rc)"; fail=1 ;;
+    *) echo "FAIL: CL16 mutant $1 SURVIVED (wanted $5, mutant rc=$_cm_rc) reason=[$(printf '%s' "$_cm_out" | tr '\n' ' ' | cut -c1-200)]"; fail=1 ;;
   esac
 }
 _cl16_mut "the whole arm dropped"            CALL    's|if _cl192_denied "\$cmd" "\$_b2_claims_cmd"; then|if false; then|' 'git update-ref refs/local-lease/checkout abc1234' allow 0
 _cl16_mut "the ref-name leg dropped"         NS      's|if _gmq cl-ns .*|if false; then return 0; fi   # 192-NS|' 'git update-ref refs/local-lease/checkout abc1234' allow 0
-_cl16_mut "the refspec destination dropped"  DEST    's|if _gmq cl-dest .*|if false; then return 0; fi   # 192-DEST|' 'git push . abc1234:refs/leases/land' allow 0
+_cl16_t7off='/# T7-CALL$/s|.*|  if false; then   # T7-CALL|'   # T7 refuses a path destination (push to .) in every mode by design and would mask a push-to-. mutant, so these mutants also neutralise T7-CALL
+_cl16_mut "the refspec destination dropped (COMPOUND: T7 masks it by design, so T7-CALL is dropped too)"  DEST    's|if _gmq cl-dest .*|if false; then return 0; fi   # 192-DEST|' 'git push . abc1234:refs/leases/land' allow 0 "$_cl16_t7off"
 _cl16_mut "the bare-ref push dropped"        BARE    's|if _gmq cl-bare .*|if false; then return 0; fi   # 192-BARE|' 'git push origin refs/leases-log/land' allow 0
 _cl16_mut "the remote.*.fetch config dropped" CFG    's|if _gmq cl-cfg .*|if false; then return 0; fi   # 192-CFG|' 'git config remote.o.fetch refs/local-lease/checkout' allow 0
 _cl16_mut "the key leg dropped"              KEYNAME 's|if _gmq cl-key .*|if false; then   # 192-KEYNAME|' 'git config kit.checkoutLease false' allow 0
 _cl16_mut "the key read matched on the stripped view" KEYWRITE 's|_gmq cl-read "\$_cl_raw"|_gmq cl-read "$_cl_v"|' 'git config kit.checkoutLease ""' allow 0
-_cl16_mut "the optional refs/ dropped from the destination" DEST 's|(refs/)?|refs/|' 'git push . abc1234:local-lease/checkout' allow 0
+_cl16_mut "the optional refs/ dropped from the destination (COMPOUND: T7 masks it by design, so T7-CALL is dropped too)" DEST 's|(refs/)?|refs/|' 'git push . abc1234:local-lease/checkout' allow 0 "$_cl16_t7off"
 _cl16_mut "the optional refs/ dropped from the update-ref leg" NS 's|(refs/)?|refs/|' 'git update-ref -d local-lease-log/used' allow 0
-_cl16_mut "the optional refs/ dropped from the bare push" BARE 's|(refs/)?|refs/|' 'git push . --delete local-lease/checkout' allow 0
+_cl16_mut "the optional refs/ dropped from the bare push (COMPOUND: T7 masks it by design, so T7-CALL is dropped too)" BARE 's|(refs/)?|refs/|' 'git push . --delete local-lease/checkout' allow 0 "$_cl16_t7off"
 _cl16_mut "the key write verdict dropped"    KEYWRITE 's|_cl192_kind=key; return 0; fi   #|:; fi   #|' 'git config --unset kit.checkoutLease' allow 0
 _cl16_mut "the remove-section leg dropped"   RMSEC   's|if _gmq cl-rmsec .*|if false; then _cl192_kind=key; return 0; fi   # 192-RMSEC|' 'git config --remove-section kit' allow 0
 _cl16_mut "the sentinel check dropped"       SENT    's|\[ "\${KIT_LEASE_FRONT_DOOR:-}" != "1" \] \|\| return 1|:|' 'git update-ref --no-deref refs/local-lease/checkout abc1234 0000000000000000000000000000000000000000' deny 1
@@ -1040,22 +1149,28 @@ klog_ok()   { echo "PASS log:   $1"; }
 klog_bad()  { echo "FAIL (log): $1"; fail=1; }
 klog_check(){ if [ "$2" = "$3" ]; then klog_ok "$1"; else klog_bad "$1 (wanted [$3], got [$2])"; fi; }
 # A throwaway repo: `git rev-parse --show-toplevel` from inside it is the log's root, so the cells
-# exercise the SAME root-resolution the live surface uses (PROTECTED_ROOT is empty off the hook).
+# exercise the SAME root-resolution the live surface uses. SWAS-1295 (KG-PR1): `kit-guard cmd` forces
+# PROTECTED_ROOT to the root holding ITS OWN copy (<root>/scripts/kit-guard), so the log lands in that
+# root's .kit-run, not the cwd's. The cells therefore run a COPY of kit-guard + the core inside the
+# fixture (the same trick the pretooluse cells use below), making the fixture the copy's root.
 KLOG_REPO="$KLOG_TMP/repo"
 mkdir -p "$KLOG_REPO" && ( cd "$KLOG_REPO" && git init -q . 2>/dev/null ) || { echo "FAIL: git init"; exit 1; }
+mkdir -p "$KLOG_REPO/scripts" "$KLOG_REPO/.claude/hooks"
+cp "$SELF_DIR/$(basename -- "$0")" "$KLOG_REPO/scripts/" && cp "$CORE" "$KLOG_REPO/.claude/hooks/guard-core.sh" || { echo "FAIL: copy kit-guard into the log fixture"; exit 1; }
 KLOG_FILE="$KLOG_REPO/.kit-run/guard-denials.ndjson"
 # `|| :` INSIDE the function: a deny exits 1 and this file runs under `set -e`, so a bare call would
 # abort the selftest at the first cell (measured — it did). The cells that care about the verdict
 # assert it explicitly with `klog_verdict`.
-klog_run() { ( cd "$KLOG_REPO" && KIT_GUARD_LOG="${KLOG_LOG:-1}" KIT_SESSION_ID="${KLOG_SESS:-s-test}" sh "$KG_SELF" cmd "$1" ) >/dev/null 2>&1 || :; }
-klog_verdict() { ( cd "$KLOG_REPO" && KIT_GUARD_LOG="${KLOG_LOG:-1}" KIT_SESSION_ID="${KLOG_SESS:-s-test}" sh "$KG_SELF" cmd "$1" ) >/dev/null 2>&1; }
+# SWAS-1295: CLAUDE_PROJECT_DIR is the fixture for each spawn below (set for that spawn only): the copy's PROTECTED_ROOT is $KLOG_REPO, a repo with no remote, so the launch directory that IS the root reads adopted (self, SWAS-1384), not contributor.
+klog_run() { ( cd "$KLOG_REPO" && CLAUDE_PROJECT_DIR="$KLOG_REPO" KIT_GUARD_LOG="${KLOG_LOG:-1}" KIT_SESSION_ID="${KLOG_SESS:-s-test}" sh "$KG_SELF" cmd "$1" ) >/dev/null 2>&1 || :; }
+klog_verdict() { ( cd "$KLOG_REPO" && CLAUDE_PROJECT_DIR="$KLOG_REPO" KIT_GUARD_LOG="${KLOG_LOG:-1}" KIT_SESSION_ID="${KLOG_SESS:-s-test}" sh "$KG_SELF" cmd "$1" ) >/dev/null 2>&1; }
 # klog_stderr: the same invocation, but stderr CAPTURED (stdout dropped) — for the "no shell
 # diagnostic leaks out of the logger" cell. The guard's own reason goes to stderr too, so the cell
 # that uses this filters for the shell's `cannot create`/`Permission denied` shapes specifically.
 # shellcheck disable=SC2069  # ORDER IS DELIBERATE: `2>&1 >/dev/null` duplicates stderr onto the
 # original stdout (the capture) and THEN sends stdout to /dev/null — i.e. capture stderr ONLY, which
 # is exactly what this cell asserts on. The order SC2069 recommends would capture stdout instead.
-klog_stderr() { ( cd "$KLOG_REPO" && KIT_GUARD_LOG=1 KIT_SESSION_ID=s-test sh "$KG_SELF" cmd "$1" ) 2>&1 >/dev/null || :; }
+klog_stderr() { ( cd "$KLOG_REPO" && CLAUDE_PROJECT_DIR="$KLOG_REPO" KIT_GUARD_LOG=1 KIT_SESSION_ID=s-test sh "$KG_SELF" cmd "$1" ) 2>&1 >/dev/null || :; }
 # klog_timeout <secs> <cmd...> — a portable timeout. ⚠️ `timeout(1)` IS NOT ON macOS (measured:
 # "command not found"), and the FIFO cell below is worthless without one: before the C1 fix that
 # invocation blocks FOREVER, so an unwrapped cell would hang the whole selftest instead of failing
@@ -1073,7 +1188,7 @@ klog_timeout() {
   wait "$_kt_p" 2>/dev/null || _kt_r=$?
   return "$_kt_r"   # the COMMAND's status, so a cell can still assert deny-vs-allow
 }
-KG_SELF="$SELF_DIR/$(basename -- "$0")"
+KG_SELF="$KLOG_REPO/scripts/$(basename -- "$0")"   # the fixture's COPY (see the KLOG_REPO note): its root is $KLOG_REPO
 # SWAS-966: klog_sweep copies the log as it stands into one sweep file BEFORE a cell truncates it, so the
 # K-LOG-TRG-NONEMPTY cell can read every refusal the live cells drove (a truncation would otherwise lose them).
 klog_sweep() { cat "$KLOG_FILE" >> "$KLOG_TMP/sweep.ndjson" 2>/dev/null || :; }
@@ -1386,7 +1501,7 @@ klog_lines() { (wc -l < "$KLOG_FILE" 2>/dev/null || echo 0) | tr -d ' '; }
 # shellcheck disable=SC2034  # PROTECTED_ROOT and KIT_SESSION_ID are read by the sourced guard_log_deny in this subshell
 klog_direct() { ( cd "$KLOG_REPO" && PROTECTED_ROOT="$KLOG_REPO" && KIT_GUARD_LOG=1 && KIT_SESSION_ID=s-test && guard_log_deny kit-guard "$1" "${2:-Bash}" ) >/dev/null 2>&1 || :; }
 # klog_path_run <file>: `kit-guard path` in the fixture repo (the folded 966-PATH log line).
-klog_path_run() { ( cd "$KLOG_REPO" && KIT_GUARD_LOG=1 KIT_SESSION_ID=s-test sh "$KG_SELF" path "$1" ) >/dev/null 2>&1 || :; }
+klog_path_run() { ( cd "$KLOG_REPO" && CLAUDE_PROJECT_DIR="$KLOG_REPO" KIT_GUARD_LOG=1 KIT_SESSION_ID=s-test sh "$KG_SELF" path "$1" ) >/dev/null 2>&1 || :; }
 # klog_trg_live <label> <wanted> <command>: truncate, refuse a LIVE command, read the trigger back, sweep.
 klog_trg_live() {
   : > "$KLOG_FILE"

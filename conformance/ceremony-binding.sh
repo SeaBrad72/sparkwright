@@ -59,6 +59,7 @@
 #        OR the gate could not evaluate at all (change-class UNDERIVABLE, no --scope supplied, a
 #        universal CB_DESIGN_GLOB or CB_GOV_GLOB). Renders RED, because something is broken and a
 #        human must fix it.
+#        SWAS-1375: a typed design record, or a typed inherited parent, under origin's DESIGN_GO_ACT=comment; an unreadable dial file (rc 2).
 #
 # ⚠️ EXIT CONTRACT — CHANGED AGAIN (B7 rider, 2026-08-08; the B2-A1 disclosure class). The match
 # loop is now COLLECT-AND-ADJUDICATE-ALL in BOTH modes (--scope and --pre-push): every `gate:
@@ -135,15 +136,21 @@
 #     plus ratification remain the semantic control, exactly as for a design basis.
 #   * ⚠️ GOVERNANCE ARM — THE BASE-LADDER ASYMMETRY, disclosed because it bounds the arm in three
 #     directions at once. The diff-shape guard's change-set comes from promotion-readiness.sh, whose
-#     base ladder is `origin/main` then `main` ONLY; containment leg 2, by contrast, honours a
-#     caller-supplied `--base-ref`. So the two legs of this gate can measure against DIFFERENT bases:
-#       (a) WRONG SET — a governance PR targeting a non-`main` base is graded against `main`, so the
+#     base ladder is `origin/main` then `main` when this script is given no `--trunk`, and is the named
+#     trunk's own full refs (`origin/<NAME>`, then `<NAME>`, never a fallback to `main`) when it is
+#     given `--trunk NAME` (SWAS-1258; CI passes the repo's default branch or its KIT_TRUNK variable).
+#     Containment leg 2, by contrast, honours a caller-supplied `--base-ref`. So the two legs of this
+#     gate can measure against DIFFERENT bases:
+#       (a) WRONG SET — a governance PR targeting a non-trunk base is graded against the trunk
+#           (`--trunk`, else `main`), so the
 #           subset judgment is made over a change-set that is not this PR's;
-#       (b) LANE UNAVAILABLE TO SOME ADOPTERS — where the default branch is `master`/`trunk`/`develop`
-#           and no `origin/main` exists, the derivation NEVER resolves, so the guard fails CLOSED
-#           permanently and the governance lane cannot be used at all. The refusal names `fetch-depth:
-#           0`, and THAT CURE DOES NOT HELP HERE: the problem is the ladder, not the clone depth. Read
-#           the refusal as "no base resolved", not as "fetch more history";
+#       (b) LANE UNAVAILABLE TO SOME ADOPTERS — CURED WHEN THE CALLER PASSES `--trunk NAME`
+#           (SWAS-1258). Without it, where the default branch is `master`/`trunk`/`develop` and no
+#           `origin/main` exists, the derivation NEVER resolves, so the guard fails CLOSED permanently
+#           and the governance lane cannot be used at all; there the refusal's `fetch-depth: 0` cure
+#           does not help, because the problem is the ladder, not the clone depth. With `--trunk NAME`
+#           the set is derived against that trunk; a name that does not resolve still fails closed,
+#           and the refusal says so;
 #       (c) A FAIL-OPEN FACE THAT ANOTHER LEG CATCHES — if the graded head is already contained in the
 #           resolved base (e.g. a reused branch merged into main), the derived set is EMPTY, an empty
 #           set is trivially a subset, and this guard PASSES. What stops that being a bypass is
@@ -152,8 +159,9 @@
 #           evaluable. Where leg 2 is itself skipped (no base resolves) the guard has already failed
 #           closed by (b), which is why the two degradations do not compose into a hole — but the
 #           dependency is real and is stated here rather than discovered later.
-#     Cure boarded as GOVERNANCE-GUARD-BASE-REF-PLUMB (LOW/XS: plumb `--base-ref` through
-#     `--changed-files` so both legs measure against the same named base).
+#     Boarded as GOVERNANCE-GUARD-BASE-REF-PLUMB, NARROWED NOT CLOSED by SWAS-1258: asymmetry (b) is
+#     cured by `--trunk`; (a) and (c) remain, because the class and the file list are never derived
+#     against the PR's own base (the trunk is an admin-set value, never the PR author's choice).
 #   * THE INHERITED FORM (SWAS-392; owner ruling Q1, D-241025-2) — what its green does and does NOT prove.
 #     A design record whose `basis:` is `<P>:<path>` (anchored 7-40 hex, git's own notation) is judged
 #     by check_inherited_parent INSTEAD of the touch-the-basis check. GREEN proves: at P there is a
@@ -224,6 +232,27 @@
 #                                                       detached HEAD, rc 2 charset-out branch,
 #                                                       rc 3 bad usage. hooks/pre-push's only
 #                                                       sanctioned way to learn the branch key.)
+#   sh conformance/ceremony-binding.sh --target /abs/toplevel --scope PR-42 [...]
+#                                                      (SWAS-1292, P4a-1: grade THAT clone — its git, its
+#                                                       working tree, its local refs/notes/promotions — instead
+#                                                       of the checkout this script lives in. The path must be an
+#                                                       absolute repository toplevel; given at most once. The mode
+#                                                       (adopted | contributor | union) comes from scripts/kit-mode-lib.sh,
+#                                                       once per run, never from the environment; an ADOPTED foreign
+#                                                       target is refused rc 2 (run its own gates). Prints the verdict
+#                                                       identity lines on stdout. Without --target nothing changes
+#                                                       and the lib is never loaded.)
+#   sh conformance/ceremony-binding.sh --target /abs/toplevel [--render]   (SWAS-1297, P4b-1: in CONTRIBUTOR mode the design GO
+#                                                       binds by sha256 to design/<name>.md in the person's records dir, outside
+#                                                       the clone: the GO sits on an EMPTY ANCHOR commit, the scope key is the
+#                                                       checked-out branch (--scope, --head-branch and --base-ref are refused rc 2), leg 2 is
+#                                                       never skipped, the head's Kit-Row must equal the record's, and every pass
+#                                                       is labelled (attested, local). `union` on a sensitive or control-plane
+#                                                       head is rc 2 CONTRIB-MODE-UNVERIFIED. Adopted mode and no --target: unchanged.)
+#   sh conformance/ceremony-binding.sh --target /abs/toplevel --print-bound-design
+#                                                      (read-only, contributor mode only, else rc 2: runs the whole adjudication
+#                                                       and, on a survivor, prints ONE stdout line `sha256:<hex> design/<name>.md`
+#                                                       (never a temp path); any refusal prints NOTHING on stdout and exits nonzero)
 #   sh conformance/ceremony-binding.sh --selftest
 #
 # What it changes: nothing — read-only. Reads the working tree, git history, and refs/notes/promotions.
@@ -238,6 +267,30 @@ set -eu
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 NOTES_REF="${PROMOTION_NOTES_REF:-promotions}"
+
+# ---- SWAS-1292 (P4a-1) — `--target <abs toplevel>`: grade a TARGET clone, not the kit's own checkout.
+# TWO ROOTS. $DIR is the KIT ROOT (this script's parent): the gate's own code, the class authority and the
+# lib are read from it. $TGT is the GRADED repository, set ONLY under --target (empty otherwise), and every
+# git call that reads the graded repository goes through _cbg, which is `git -C "$TGT"` under --target and a
+# plain `git` without it (so no --target is byte-identical). Under --target the ledger is the TARGET's local
+# refs/notes/$NOTES_REF; the kit's own notes are never read. These three are PLAIN script variables, set only by
+# run_ceremony_binding's --target entry (never from the environment): $G_REMOTE is the write remote
+# kit_gate_remote names, $G_MODE is adopted | contributor | union (kit_gate_mode; an unverified or odd answer
+# is union, which never downgrades a path).
+TGT=""; G_MODE=""; G_REMOTE=""
+# SWAS-1297 (P4b-1) — THE CONTRIBUTOR ARM. Plain script variables, set ONLY by run_ceremony_binding / _cb_target_entry (never from the
+# environment): _cb_contrib is 1 only under --target with the mode `contributor`; _cb_printbound is the --print-bound-design flag;
+# CB_BOUND_HEX / CB_BOUND_NAME are the survivor's bound design (the records-dir file name and its sha256), set by the hash arm.
+_cb_contrib=0; _cb_printbound=0; CB_BOUND_HEX=""; CB_BOUND_NAME=""
+# SWAS-1297 (S6): the contributor arm's scratch dirs. _cb_scratch_root is EMPTY in production (the dirs go under TMPDIR and an INT/TERM trap removes
+# the live one); only selftest() sets it (to its own run dir, whose EXIT/INT/TERM trap then cleans them). Plain script variables, never the environment.
+_cb_scratch_root=""; _cb_scratch_live=""
+_cbg() { if [ -n "$TGT" ]; then git -C "$TGT" "$@"; else git "$@"; fi; }
+# SWAS-1270 (P6a, erratum E3): the in-process seam for the declaring-commit resolver (_cbc_declaring_sha: one `loop-state.sh --declaring` child).
+# A plain unconditional assignment that only selftest() reassigns, never the environment (review-lane's RL_DECL_FN precedent): the child runs its
+# own mode detection, which a selftest cannot stub across a process; the real arm is graded by loop-state's own selftest (cells R1a and RB).
+# Called ONLY from _cbc_kitrow, which runs only in the contributor arm (--target, mode contributor).
+CB_DECL_FN=_cbc_declaring_sha
 
 # The shape a `basis:` artifact must have. Default is the kit's own convention, used by design §8, by
 # plan T1, and by every design document in this repo. Overridable for adopters who file designs
@@ -426,12 +479,21 @@ OBL_LIB_SOURCED=yes
 # directory, `--class` answers `ordinary` for a `GEMINI.md`-only change-set, so an ambient variable
 # would decide whether this gate's ordinary-class short-circuit applies. `KIT_UNION_LIB` is scrubbed
 # in the same breath: it selects the matcher. Arguments, not env.
+# ★ THE TRUNK IS AN ARGUMENT TOO (SWAS-1258). CB_TRUNK is a plain script variable set ONLY by this
+# script's `--trunk NAME` parser (run_ceremony_binding); the live rung passes it on, so a repo whose
+# trunk is not `main` derives its class against its own trunk. The scrub lists carry `-u KIT_TRUNK`
+# so a stray environment variable can never reach the child. With `--changed` a trunk is ignored.
+# SWAS-1375 item 4: `--trunk` is also the default branch whose committed dial is read (cb_dial_read): the
+# default branch, for containment and the DESIGN_GO_ACT dial.
+CB_TRUNK=""
 derive_class() {   # args: [--changed FILE]
   _dc_out=""
   if [ "${1:-}" = "--changed" ] && [ -n "${2:-}" ]; then
-    _dc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" --changed "$2" --class 2>/dev/null | tail -1)" || _dc_out=""
+    # SWAS-1292: under --target the child grades the TARGET with the mode this gate already derived (one
+    # kit_mode call per run); --remote only when a write remote was named (E5: the child rejects an empty one).
+    _dc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB -u KIT_TRUNK sh "$DIR/conformance/promotion-readiness.sh" ${TGT:+--target "$TGT" --mode "$G_MODE"} ${G_REMOTE:+--remote "$G_REMOTE"} --changed "$2" --class 2>/dev/null | tail -1)" || _dc_out=""
   else
-    _dc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" --class 2>/dev/null | tail -1)" || _dc_out=""
+    _dc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB -u KIT_TRUNK sh "$DIR/conformance/promotion-readiness.sh" ${TGT:+--target "$TGT" --mode "$G_MODE"} ${G_REMOTE:+--remote "$G_REMOTE"} ${CB_TRUNK:+--trunk "$CB_TRUNK"} --class 2>/dev/null | tail -1)" || _dc_out=""
   fi
   case "$_dc_out" in
     ordinary|sensitive|control-plane) printf '%s\n' "$_dc_out"; return 0 ;;
@@ -465,7 +527,7 @@ _scope_charset_bad() {   # <candidate> -> 0 (true) when it is empty or holds a d
 # outside the scope charset, so no record could ever carry this key. Both are ANOMALIES for the
 # caller (rc 2), never the waiting yellow: the gate evaluated nothing.
 prepush_scope_key() {
-  _ppk_branch="$(git symbolic-ref -q --short HEAD 2>/dev/null)" || _ppk_branch=""
+  _ppk_branch="$(_cbg symbolic-ref -q --short HEAD 2>/dev/null)" || _ppk_branch=""
   [ -n "$_ppk_branch" ] || return 1
   _scope_charset_bad "$_ppk_branch" && return 2
   printf 'branch/%s\n' "$_ppk_branch"
@@ -525,6 +587,14 @@ containment_base() {   # $1 = graded head sha
   # (_cb_scope/_cb_prepush/_cb_head_branch/_cb_base_ref/_cb_render), and a helper that reused it
   # would be one careless name away from overwriting the caller's mode.
   _cbb_cands=""
+  _cbb_sup=0
+  # SWAS-1292: the remote-tracking namespace. `origin` without --target (byte-identical); under --target the
+  # write remote kit_gate_remote named ($G_REMOTE), and an EMPTY one means no base at all (the disclosed skip).
+  _cbb_rm=origin
+  if [ -n "$TGT" ]; then
+    _cbb_rm="$G_REMOTE"
+    [ -n "$_cbb_rm" ] || return 1
+  fi
   if [ -n "$_cb_base_ref" ]; then
     # AUTHOR-INFLUENCED VALUE (CI passes `github.base_ref`). Treated exactly like --head-branch: a
     # value the record charset cannot express, or one that could be read by git as an OPTION, is not
@@ -532,21 +602,65 @@ containment_base() {   # $1 = graded head sha
     # branch paint this gate red, which is a denial of service through an input we cannot use anyway.
     case "$_cb_base_ref" in -*) return 1 ;; esac
     _scope_charset_bad "$_cb_base_ref" && return 1
-    # A CI checkout has the base as a REMOTE ref, not a local branch, so all three spellings are
-    # tried — in caller-first order, so an explicit sha or local ref always wins.
-    _cbb_cands="$_cb_base_ref origin/$_cb_base_ref refs/remotes/origin/$_cb_base_ref"
+    # A CI checkout has the base as a REMOTE ref, not a local branch. An explicit sha, a full ref, or a
+    # local branch wins. Every candidate is an EXACT ref, checked with `git show-ref --verify` in the loop
+    # below (SWAS-1264), so no name falls through to a tag: git applies its lookup rules even to a name that
+    # starts with refs/, and a tag literally named refs/heads/<b> would otherwise still move the base. The
+    # ladder, in order:
+    #   a full 40-hex sha (lowercase)          -> itself, then refs/remotes/origin/<sha>
+    #   refs/heads/* or refs/remotes/*         -> itself, then refs/remotes/origin/<value>
+    #   origin/<rest>                          -> refs/remotes/origin/<rest>, then refs/remotes/origin/origin/<rest>
+    #   anything else <b>                      -> refs/heads/<b>, then refs/remotes/origin/<b> (local first)
+    # An unresolvable base takes the DISCLOSED skip (containment leg 2), never a refusal.
+    # NARROWED SPELLINGS (they resolve to nothing here, so the caller takes the disclosed skip below): an
+    # abbreviated sha, a tag, a 64-hex id, a bare FETCH_HEAD/origin, and <other-remote>/<b>. A bare HEAD
+    # resolves only as refs/remotes/origin/HEAD, and only where that symref exists (show-ref follows it). An
+    # origin/... branch name, a 40-hex branch name and a refs/... branch name still resolve, through the
+    # trailing candidate.
+    _cbb_sup=1
+    _cbb_hex=0
+    case "$_cb_base_ref" in
+      *[!0-9a-f]*) : ;;
+      *) if [ "${#_cb_base_ref}" -eq 40 ]; then _cbb_hex=1; fi ;;
+    esac
+    if [ "$_cbb_hex" -eq 1 ]; then
+      _cbb_cands="$_cb_base_ref refs/remotes/$_cbb_rm/$_cb_base_ref"
+    else
+      case "$_cb_base_ref" in
+        refs/heads/*|refs/remotes/*) _cbb_cands="$_cb_base_ref refs/remotes/$_cbb_rm/$_cb_base_ref" ;;
+        "$_cbb_rm"/*) _cbb_cands="refs/remotes/$_cb_base_ref refs/remotes/$_cbb_rm/$_cb_base_ref" ;;
+        *) _cbb_cands="refs/heads/$_cb_base_ref refs/remotes/$_cbb_rm/$_cb_base_ref" ;;
+      esac
+    fi
+  elif [ -n "$TGT" ]; then
+    # NO BASE SUPPLIED, under --target: FULL refs of the write remote only, each checked as an EXACT ref
+    # (_cbb_sup=1), so no short name, tag or local branch can stand in (errata E2). The remote's own HEAD
+    # symref first, then its main and master.
+    _cbb_sup=1
+    _cbb_dh=$(_cbg symbolic-ref --quiet "refs/remotes/$_cbb_rm/HEAD" 2>/dev/null || true)
+    _cbb_cands="$_cbb_dh refs/remotes/$_cbb_rm/main refs/remotes/$_cbb_rm/master"
   else
     # NO BASE SUPPLIED (the --pre-push route, and any adopter CI that has not wired --base-ref):
     # derive the default branch locally. Nothing here is environment-overridable.
-    _cbb_dh=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+    _cbb_dh=$(_cbg symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
     _cbb_cands="$_cbb_dh origin/main origin/master main master"
   fi
   # shellcheck disable=SC2086 # deliberate word-split of the candidate list; every element is either a
   # fixed literal or charset-checked above, so it cannot contain whitespace.
   for _cbb_c in $_cbb_cands; do
     [ -n "$_cbb_c" ] || continue
-    git rev-parse -q --verify "$_cbb_c^{commit}" >/dev/null 2>&1 || continue
-    if _cbb_mb=$(git merge-base "$_cbb_c" "$1" 2>/dev/null) && [ -n "$_cbb_mb" ]; then
+    _cbb_ish=0
+    case "$_cbb_c" in
+      *[!0-9a-f]*) : ;;
+      *) if [ "${#_cbb_c}" -eq 40 ]; then _cbb_ish=1; fi ;;
+    esac
+    # A supplied base's non-sha candidate counts only when that EXACT ref exists (no tag fallthrough).
+    if [ "$_cbb_sup" -eq 1 ] && [ "$_cbb_ish" -eq 0 ]; then
+      _cbg show-ref --verify --quiet -- "$_cbb_c" >/dev/null 2>&1 || continue
+    fi
+    _cbb_id=$(_cbg rev-parse -q --verify "$_cbb_c^{commit}" 2>/dev/null) || continue
+    [ -n "$_cbb_id" ] || continue
+    if _cbb_mb=$(_cbg merge-base "$_cbb_id" "$1" 2>/dev/null) && [ -n "$_cbb_mb" ]; then
       printf '%s\n' "$_cbb_mb"
       return 0
     fi
@@ -575,7 +689,11 @@ _assemble_scope_keys() {
       0) _scope_keys="$_ppk_key"; _record_key="$_ppk_key" ;;
       1) echo "FAIL: ceremony-binding --pre-push — HEAD is not on a branch (detached HEAD), so there is no" >&2
          echo "      'branch/<name>' key to match a GO record against. The gate evaluated NOTHING, which is" >&2
-         echo "      an anomaly and not a wait (fail closed). Check out the branch you are pushing." >&2
+         if [ "$_cb_contrib" -eq 1 ]; then
+           echo "      an anomaly and not a wait (fail closed). Contributor mode keys the GO on the work branch: check out the work branch." >&2
+         else
+           echo "      an anomaly and not a wait (fail closed). Check out the branch you are pushing." >&2
+         fi
          return 2 ;;
       *) echo "FAIL: ceremony-binding --pre-push — the current branch name may contain only [A-Za-z0-9_.:/-]," >&2
          echo "      and this one does not, so NO GO record could ever carry its 'branch/<name>' key. The" >&2
@@ -628,7 +746,11 @@ _assemble_scope_keys() {
 # that runs this kit's own CI, which already fetches full history for the gate's job.
 _gov_diff_shape_guard() {
   _gds_rc=0
-  _gds_list="$( sh "$DIR/conformance/promotion-readiness.sh" --changed-files 2>/dev/null )" || _gds_rc=$?
+  # SWAS-1258: the same scrub derive_class applies (arguments, not env), and the same --trunk. Without
+  # the scrub a stray KIT_ADAPTERS_DIR / KIT_UNION_LIB / KIT_TRUNK would reach this child too.
+  # SWAS-1292: under --target the child lists the TARGET's change-set with this gate's mode (and the write
+  # remote only when one was named, E5).
+  _gds_list="$( env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB -u KIT_TRUNK sh "$DIR/conformance/promotion-readiness.sh" ${TGT:+--target "$TGT" --mode "$G_MODE"} ${G_REMOTE:+--remote "$G_REMOTE"} ${CB_TRUNK:+--trunk "$CB_TRUNK"} --changed-files 2>/dev/null )" || _gds_rc=$?
   if [ "$_gds_rc" -ne 0 ]; then
     echo "FAIL: ceremony-binding — GOVERNANCE DIFF-SHAPE: the change-set could not be DERIVED" >&2
     echo "      (conformance/promotion-readiness.sh --changed-files exited $_gds_rc), so the governance" >&2
@@ -636,6 +758,8 @@ _gov_diff_shape_guard() {
     echo "      exactly the property this arm exists to prove." >&2
     echo "      CURE: give the checkout a base history — 'fetch-depth: 0' on actions/checkout (the" >&2
     echo "      kit's own gate job already does this), or run where origin/main or main resolves." >&2
+    echo "      If your trunk is not 'main', pass --trunk <your trunk branch>: the ladder names only" >&2
+    echo "      origin/main and main, so a deeper clone alone cannot help there." >&2
     return 2
   fi
   _gds_bad=""; _gds_n=0
@@ -699,7 +823,7 @@ kit_note_records() {
 # (that ONE record's lines), so the matcher, the classifier and every downstream leg see one record and never a union (SWAS-323).
 _cb_unit_load() {
   _obj="${1%%:*}"; _ri="${1##*:}"
-  _un="$(git notes --ref="$NOTES_REF" show "$_obj" 2>/dev/null || true)"
+  _un="$(_cbg notes --ref="$NOTES_REF" show "$_obj" 2>/dev/null || true)"
   _rn="$(printf '%s\n' "$_un" | kit_note_records n)"
   _body="$(printf '%s\n' "$_un" | kit_note_records body "$_ri")"
 }
@@ -798,10 +922,10 @@ _rr_cut120() {   # control characters stripped FIRST (F-6), then cut at 120 byte
 render_records() {
   _rr_nl=$(printf '\nX'); _rr_nl=${_rr_nl%X}   # a literal newline
   _rr_body=''; _rr_matched=0; _rr_ok=''; _rr_bad=''
-  if git rev-parse -q --verify "refs/notes/$NOTES_REF" >/dev/null 2>&1; then
-    for _rr_obj in $(git notes --ref="$NOTES_REF" list 2>/dev/null | awk '{print $2}'); do
+  if _cbg rev-parse -q --verify "refs/notes/$NOTES_REF" >/dev/null 2>&1; then
+    for _rr_obj in $(_cbg notes --ref="$NOTES_REF" list 2>/dev/null | awk '{print $2}'); do
       # SWAS-323: a note is a LIST of records; each GO record is matched and rendered alone, labelled with its place in the note.
-      _rr_note="$(git notes --ref="$NOTES_REF" show "$_rr_obj" 2>/dev/null || true)"
+      _rr_note="$(_cbg notes --ref="$NOTES_REF" show "$_rr_obj" 2>/dev/null || true)"
       _rr_n="$(printf '%s\n' "$_rr_note" | kit_note_records n)"; _rr_k=0
       while [ "$_rr_k" -lt "$_rr_n" ]; do
       _rr_k=$((_rr_k + 1))
@@ -821,10 +945,10 @@ render_records() {
       _rr_bs="$(printf '%s\n' "$_rr_b" | sed -n 's/^basis: //p' | head -1)"
       if [ "$_rr_type" = design ] && printf '%s\n' "$_rr_bs" | grep -Eq '^[0-9a-fA-F]{7,40}:'; then
         _rr_pw="${_rr_bs%%:*}"
-        _rr_p40="$(git rev-parse -q --verify "${_rr_pw}^{commit}" 2>/dev/null)" || _rr_p40=''
+        _rr_p40="$(_cbg rev-parse -q --verify "${_rr_pw}^{commit}" 2>/dev/null)" || _rr_p40=''
         _rr_pn=''
         if [ -n "$_rr_p40" ]; then
-          _rr_pn="$(git notes --ref="$NOTES_REF" show "$_rr_p40" 2>/dev/null)" || _rr_pn=''
+          _rr_pn="$(_cbg notes --ref="$NOTES_REF" show "$_rr_p40" 2>/dev/null)" || _rr_pn=''
           # the picker reads the child through the judging globals; save them and put them back, so the render never leaks into a judgment (S6)
           _rr_sv_body="${_body-}"; _rr_sv_path="${_ip_path-}"; _rr_sv_w="${_ip_w-}"
           _body="$_rr_b"; _ip_path="${_rr_bs#*:}"; _ip_w="$_rr_pw"; _rr_pn="$(_ip_pick_parent "$_rr_pn")"
@@ -836,7 +960,12 @@ render_records() {
           _rr_f2="$(_rr_cut120 "$(printf '%s\n' "$_rr_pn" | sed -n 's/^kit-row: //p' | head -1)")"
           _rr_f3="$(_rr_cut120 "$(printf '%s\n' "$_rr_pn" | sed -n 's/^approved-by: //p' | head -1)")"
           _rr_f4="$(_rr_cut120 "$(printf '%s\n' "$_rr_pn" | sed -n 's/^go-by: //p' | head -1)")"
-          _rr_ok="${_rr_ok:+$_rr_ok$_rr_nl}record $_rr_obj inherits $_rr_pw: scope $_rr_f1 kit-row $_rr_f2 approved-by $_rr_f3 go-by $_rr_f4"
+          # SWAS-1297: a contributor-mode parent is named by hash and file name, never by a path (the part after `<P>:` is `sha256:<hex> design/<name>.md`).
+          _rr_hf=""
+          if [ "$_cb_contrib" -eq 1 ] && kit_basis_parse "${_rr_bs#*:}"; then
+            _rr_hf=" hash $(printf '%.12s' "$KB_HEX") file design/${KB_NAME#design/}"
+          fi
+          _rr_ok="${_rr_ok:+$_rr_ok$_rr_nl}record $_rr_obj inherits $_rr_pw: scope $_rr_f1 kit-row $_rr_f2 approved-by $_rr_f3 go-by $_rr_f4$_rr_hf"
           _rr_inh_rec="--- inherited parent $_rr_p40 of record $_rr_obj ---${_rr_nl}${_rr_pn}"
         else
           _rr_why='unresolved commit'; if [ -n "$_rr_p40" ]; then _rr_why='no note'; fi
@@ -904,6 +1033,66 @@ render_records() {
   return 0
 }
 
+# _cb_target_entry <path as given> — the --target entry (SWAS-1292, P4a-1; design §2A-§2C, errata E1/E2/E5).
+# Validates the path, names the write remote, derives the gate's mode ONCE (kit_gate_mode, one forge read), and
+# refuses an adopted foreign target. Sets TGT, G_REMOTE, G_MODE and _cb_gsha (the graded head's full sha), then
+# prints the verdict identity (I7). rc 0, or rc 2 with one stderr line; NEITHER message names a path in the target.
+# The lib is sourced HERE and only here, so a run without --target never loads it and never calls kit_mode.
+_cb_target_entry() {
+  _cte_lib="$DIR/scripts/kit-mode-lib.sh"
+  if ! command -v kit_gate_mode >/dev/null 2>&1; then
+    if [ ! -r "$_cte_lib" ]; then
+      echo "ceremony-binding: --target needs scripts/kit-mode-lib.sh, which cannot be read; refusing (fail closed)." >&2
+      return 2
+    fi
+    # shellcheck disable=SC2034 # read by the lib's probe, which re-runs the lib by this path
+    KM_LIB="$_cte_lib"
+    # shellcheck disable=SC1090 # a computed path
+    if ! . "$_cte_lib"; then
+      echo "ceremony-binding: scripts/kit-mode-lib.sh failed to load; refusing --target (fail closed)." >&2
+      return 2
+    fi
+  fi
+  _cte_top="$(kit_target_ok "$1")" || return 2
+  TGT="$_cte_top"
+  # The write remote. A failure means UNION (never a narrower set): kit_gate_remote prints its own recovery line.
+  # The lib validates the name itself (kit_remote_name_ok) and returns 1 on a bad one: no second charset here.
+  G_REMOTE="$(kit_gate_remote "$TGT")" || G_REMOTE=""
+  G_MODE="$(kit_gate_mode "$TGT" "$G_REMOTE")" || G_MODE=union
+  case "$G_MODE" in adopted|contributor|union) ;; *) G_MODE=union ;; esac
+  _cte_kit="$(CDPATH='' cd -P -- "$DIR" && pwd -P)" || _cte_kit="$DIR"
+  if [ "$G_MODE" = adopted ] && [ "$TGT" != "$_cte_kit" ]; then
+    if kit_target_has_kit "$TGT"; then
+      echo "ceremony-binding: adopted target: run the target's own gates." >&2
+    else
+      echo "ceremony-binding: detection says adopted, but this clone carries no kit: check the write remote (T6)." >&2
+    fi
+    return 2
+  fi
+  # SWAS-1297 (P4b-1): the contributor arm runs ONLY here, on the mode this entry derived once. In it the ledger is pinned to
+  # refs/notes/promotions whatever the environment says (PROMOTION_NOTES_REF is not read), and CB_DESIGN_GLOB is never consulted
+  # (the hash form names its own file). Assigned in THIS shell (the entry is never called inside a command substitution).
+  _cb_contrib=0
+  if [ "$G_MODE" = contributor ]; then _cb_contrib=1; NOTES_REF=promotions; fi
+  # O13: the class child diffs the target's HEAD, so the identity's graded sha must BE that HEAD.
+  _cb_gsha="$(_cbg rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" || _cb_gsha=""
+  _cte_h="$(_cbg rev-parse HEAD 2>/dev/null)" || _cte_h=""
+  if [ -z "$_cb_gsha" ] || [ "$_cte_h" != "$_cb_gsha" ]; then
+    echo "ceremony-binding: the target's HEAD is not the graded head (or does not resolve); refusing (fail closed)." >&2
+    return 2
+  fi
+  # Set the sensitive globs in THIS shell (never inside a command substitution) so kit_identity_lines reads them.
+  kit_sensitive_globs "$TGT" "$G_REMOTE" >/dev/null
+  # I7: the verdict identity. The render's stdout IS the step-summary block, so there it goes to stderr; so does it under
+  # --print-bound-design, whose stdout is ONE line (SWAS-1297).
+  if [ "$_cb_render" -eq 1 ] || [ "$_cb_printbound" -eq 1 ]; then
+    kit_identity_lines "$TGT" "$_cb_gsha" "$G_MODE" "$G_REMOTE" >&2 || return 2
+  else
+    kit_identity_lines "$TGT" "$_cb_gsha" "$G_MODE" "$G_REMOTE" || return 2
+  fi
+  return 0
+}
+
 run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient tree); rest: --scope ID | none
   # $1 is reachable ONLY as a function parameter: selftest() passes a listing in-process, and the
   # dispatcher at the bottom always passes '' — no command-line flag accepts one. Same shape as
@@ -924,12 +1113,17 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
   _cb_head_branch=""
   _cb_base_ref=""
   _cb_render=0
+  _cb_trunk=""
+  _cb_target=""; _cb_target_set=0
+  # SWAS-1297: per-run state, reset here so a value from an earlier in-process call never leaks into this one.
+  _cb_contrib=0; _cb_printbound=0; CB_BOUND_HEX=""; CB_BOUND_NAME=""
   # Initialised HERE, not at first use: check_design_record reads both under `set -u`, and a path that
   # reached it with either unset would die with no diagnostic (this file has paid that price twice).
   _mb_base=""; _contain_state="reachable-only (leg 2 not evaluated)"
   # Same reason, C8: the verdict reads it under `set -u`, and an unset value would kill the run with
   # no diagnostic on the one path that is supposed to be a PASS.
   CB_RECORD_TYPE="design"; CB_GOV_SUBSET_JUDGED=0; CB_INH_DESC=""
+  CB_DIAL='unset'   # SWAS-1375: the dial, read once per run by cb_dial_read (comment | unset | unreadable)
   while [ $# -gt 0 ]; do
     case "$1" in
       # --pre-push — B2 Δ1′ (docs/architecture/2026-08-07-b2-go-records-prepush-design.md §3a): the
@@ -992,15 +1186,43 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
         [ $# -ge 2 ] || { echo "ceremony-binding: --base-ref needs a value" >&2; return 2; }
         _cb_base_ref="$2"
         shift 2 ;;
+      # `--trunk NAME` (SWAS-1258) — the trunk branch the change CLASS and the governance file list are
+      # derived against, for a repo whose trunk is not `main`. An ARGUMENT, never read from the
+      # environment (the banked "arguments, not env" rule): CI passes the repo's default branch or its
+      # KIT_TRUNK variable as this value. An EMPTY value reads as absent (today's `origin/main`, then
+      # `main`). A malformed or unresolvable name is refused by promotion-readiness.sh as a derive
+      # failure, which this gate fails closed on. Unlike --base-ref it NEVER selects a record or the
+      # containment basis, and the PR's own base is never a trunk (the author chooses it).
+      # It is also the default branch for the DESIGN_GO_ACT dial (SWAS-1375): the default branch, for
+      # containment and the DESIGN_GO_ACT dial.
+      --trunk)
+        [ $# -ge 2 ] || { echo "ceremony-binding: --trunk needs a branch name" >&2; return 2; }
+        _cb_trunk="$2"
+        shift 2 ;;
       # `--render` (Δ3) — NOT a gate run: it emits the matched-records visibility block on stdout for
       # $GITHUB_STEP_SUMMARY and makes NO verdict. It exists so the D-240805-4 render has ONE
       # implementation instead of the three copies the B7 design §1.8 measured (this matcher + two
       # inline workflow copies) — teaching the gate a second key without single-sourcing would have
       # made the render silently blind on exactly the PRs the second key enables.
       --render) _cb_render=1; shift ;;
+      # `--print-bound-design` (SWAS-1297, P4b-1, PE3) — READ-ONLY, valid only with --target in contributor mode (checked below). It runs
+      # the whole adjudication and, only on a survivor, prints ONE line, the bound design's records-relative name and sha256; it never
+      # prints a temp path and never a pass line, and any refusal exits nonzero with NOTHING on stdout. review-lane's rule 9 consumes it.
+      --print-bound-design) _cb_printbound=1; shift ;;
+      # `--target <abs toplevel>` (SWAS-1292, P4a-1) — grade that clone instead of the checkout this script
+      # lives in. At most once; validated at the entry below, before anything else runs. An argument, never
+      # read from the environment.
+      --target)
+        [ $# -ge 2 ] || { echo "ceremony-binding: --target needs an absolute path" >&2; return 2; }
+        if [ "$_cb_target_set" -eq 1 ]; then echo "ceremony-binding: --target may be given at most once" >&2; return 2; fi
+        _cb_target="$2"; _cb_target_set=1
+        shift 2 ;;
       *) echo "ceremony-binding: unknown arg '$1'" >&2; return 2 ;;
     esac
   done
+  # Assigned UNCONDITIONALLY, so a value from an earlier in-process call never leaks into this one.
+  CB_TRUNK="$_cb_trunk"
+  TGT=""; G_MODE=""; G_REMOTE=""; _cb_gsha=""
   # --scope and --pre-push are mutually exclusive, REFUSED rather than reconciled: the pre-push key
   # is DERIVED (D11's single-derivation rule), so honouring a supplied scope would silently run a
   # DIFFERENT predicate than the caller asked --pre-push for, and ignoring it would misrepresent
@@ -1024,6 +1246,37 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
   if [ "$_cb_prepush" -eq 1 ] && [ "$_cb_render" -eq 1 ]; then
     echo "ceremony-binding: --render cannot be combined with --pre-push — the render is the CI" >&2
     echo "  judgment-surface block (D-240805-4) and makes no verdict; --pre-push is a predicate." >&2
+    return 2
+  fi
+  if [ "$_cb_printbound" -eq 1 ] && { [ "$_cb_render" -eq 1 ] || [ "$_cb_target_set" -eq 0 ]; }; then
+    echo "ceremony-binding: --print-bound-design needs --target (contributor mode) and cannot be combined with --render." >&2
+    return 2
+  fi
+  # ---- SWAS-1292: the --target entry, before any git read of the graded repository.
+  if [ "$_cb_target_set" -eq 1 ]; then
+    _cbt_rc=0; _cb_target_entry "$_cb_target" || _cbt_rc=$?
+    if [ "$_cbt_rc" -ne 0 ]; then return 2; fi
+  fi
+  # ---- SWAS-1297 (P4b-1): the contributor arm's run-level rules. The scope key is DERIVED from the checked-out branch (OQ4, the pre-push
+  # key), never supplied: --scope and --head-branch are refused, and a detached HEAD is refused with "check out the work branch" by
+  # the key assembler. --print-bound-design exists only here.
+  if [ "$_cb_contrib" -eq 1 ]; then
+    if [ -n "$_cb_scope" ] || [ -n "$_cb_head_branch" ]; then
+      echo "ceremony-binding: --scope and --head-branch are not accepted in contributor mode: the GO is keyed on the checked-out" >&2
+      echo "  branch (branch/<name>), which this gate derives from the clone. Drop the flag." >&2
+      return 2
+    fi
+    # R1: leg 2's base is never caller-chosen here (a 40-hex sha, refs/heads/* or a local branch would move it); it comes only from
+    # refs/remotes/<write remote>/<trunk>, read as an exact ref by containment_base.
+    if [ -n "$_cb_base_ref" ]; then
+      echo "ceremony-binding: --base-ref is not accepted in contributor mode: containment leg 2 measures against the write remote's own" >&2
+      echo "  trunk (refs/remotes/<remote>/<trunk>), which this gate reads from the clone. Drop the flag." >&2
+      return 2
+    fi
+    _cb_prepush=1
+  fi
+  if [ "$_cb_printbound" -eq 1 ] && [ "$_cb_contrib" -ne 1 ]; then
+    echo "ceremony-binding: --print-bound-design is valid only for a contributor-mode target (refused; nothing printed)." >&2
     return 2
   fi
 
@@ -1058,8 +1311,19 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
     return 2
   fi
   if [ "$_cls" = "ordinary" ]; then
+    if [ "$_cb_printbound" -eq 1 ]; then
+      echo "ceremony-binding: --print-bound-design: change-class 'ordinary' owes no design GO, so no design is bound (refused, never a pass)." >&2
+      return 2
+    fi
     echo "N-A: ceremony-binding — change-class 'ordinary'; no design artifact required."
     return 0
+  fi
+  # SWAS-1297 (P4b-1, PE1): a sensitive or control-plane head in `union` mode (the mode could not be verified) fails CLOSED. A union repo may
+  # be adopted, where committed records are owed; accepting the hash form there would let a sensitive change skip them. An ordinary union
+  # head is N-A above, as before.
+  if [ -n "$TGT" ] && [ "$G_MODE" = union ]; then
+    echo "CONTRIB-MODE-UNVERIFIED: the mode is not known; rerun when the remote answers" >&2
+    return 2
   fi
 
   # ---- The DESIGN GATE record: a `--gate design` GO must exist in refs/notes/promotions.
@@ -1103,11 +1367,12 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
   # NOT FIXED HERE, on purpose: the record→poster race and any new scope key are slice (b)'s job
   # (BRANCH-SCOPE-END-TO-END, owner-ruled split 2026-08-08) — this rider changes ADJUDICATION only.
   _design_note=""; _gate_seen=0; _seen_gov=0; _seen_design=0; _match_count=0; _matches=""; _def_notes=""
-  if git rev-parse -q --verify "refs/notes/$NOTES_REF" >/dev/null 2>&1; then
-    for _obj in $(git notes --ref="$NOTES_REF" list 2>/dev/null | awk '{print $2}'); do
+  cb_dial_read   # SWAS-1375: once per run, local reads only, before any record is judged
+  if _cbg rev-parse -q --verify "refs/notes/$NOTES_REF" >/dev/null 2>&1; then
+    for _obj in $(_cbg notes --ref="$NOTES_REF" list 2>/dev/null | awk '{print $2}'); do
       # SWAS-323: the unit is ONE RECORD of the note (a note is a list). Every GO record is read alone, so a `scope:` line of one
       # record and a `gate:` line of another can never combine into a match; a record of another type (a land record) is skipped.
-      _note="$(git notes --ref="$NOTES_REF" show "$_obj" 2>/dev/null || true)"
+      _note="$(_cbg notes --ref="$NOTES_REF" show "$_obj" 2>/dev/null || true)"
       _rn="$(printf '%s\n' "$_note" | kit_note_records n)"; _ri=0
       # A DEFECTIVE note binds nothing, but one whose raw text carries a `scope:` line for THIS change is not silence: it is an
       # anomaly, reported after the loop as rc 2 (a broken record is red, never the waiting yellow).
@@ -1166,15 +1431,29 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
       echo "      (A PURE governance-record change — a meta-control sitting and its bookkeeping — records" >&2
       echo "      '--gate governance' with a '$CB_GOV_GLOB' basis instead; see docs/enterprise/meta-control.md.)" >&2
     fi
-    echo "      Record one: scripts/promotion-verify.sh record --gate $_nm_gate --scope $_record_key \\" >&2
-    echo "        --approved-sha <approved-commit> --approved-by <the design commit's committer name or email> --basis $_nm_basis ..." >&2
+    if [ "$_cb_contrib" -eq 1 ]; then
+      # SWAS-1297: contributor mode binds a file in the records dir by hash; the anchor is the empty commit the GO sits on.
+      echo "      Record one: scripts/promotion-verify.sh record --no-push --gate design --scope $_record_key \\" >&2
+      echo "        --approved-sha <the empty anchor commit 'chore: design approved for <Kit-Row>'> --approved-by <your git identity> --basis-file <a file name in your records/design dir> ..." >&2
+    else
+      echo "      Record one: scripts/promotion-verify.sh record --gate $_nm_gate --scope $_record_key \\" >&2
+      echo "        --approved-sha <approved-commit> --approved-by <the design commit's committer name or email> --basis $_nm_basis ..." >&2
+    fi
+    if [ -n "$TGT" ] && [ "$G_MODE" != adopted ]; then
+      # SWAS-1292 O12: under --target the record stays local (`record` runs --no-push in contributor mode), so this text names
+      # no push and no remote. Without --target the push line below is unchanged. (Union on a sensitive or control-plane head is
+      # rc 2 CONTRIB-MODE-UNVERIFIED above, so only a contributor-mode run reaches here; the `!= adopted` test stays fail-safe.)
+      echo "      The record stays local: under --target, write it with 'record --no-push' and publish nothing to the team's forge." >&2
+      echo "      This reader never fetches (offline discipline); the ledger it reads is this clone's own local notes." >&2
+      return 1
+    fi
     echo "      THEN PUBLISH IT: git push origin refs/notes/promotions" >&2
     echo "      THAT ONE RECORD IS ENOUGH: CI matches the SAME branch key (BRANCH-SCOPE-END-TO-END)," >&2
     echo "      so there is NO re-record at PR creation any more — the [S4]#7 interim protocol is" >&2
     echo "      RETIRED (2026-08-11), and with it the record->poster race it caused." >&2
     # <top> for the remedy lines: a local read only (no fetch, no ls-remote run). Any byte outside the plain set
     # prints the literal '<repo>' (single quotes included, so a pasted line cannot redirect); the path is a printf ARGUMENT.
-    _cb_top=$(git rev-parse --show-toplevel 2>/dev/null)
+    _cb_top=$(_cbg rev-parse --show-toplevel 2>/dev/null)
     case "$_cb_top" in
       ''|*[!A-Za-z0-9._/@:+=,-]*) _cb_top="'<repo>'" ;;
     esac
@@ -1202,8 +1481,19 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
       echo "      (A PURE governance-record change — a meta-control sitting and its bookkeeping — records" >&2
       echo "      '--gate governance' with a '$CB_GOV_GLOB' basis instead; see docs/enterprise/meta-control.md.)" >&2
     fi
-    echo "      Record one: scripts/promotion-verify.sh record --gate $_nm_gate --scope $_record_key \\" >&2
-    echo "        --approved-sha <approved-commit> --approved-by <the design commit's committer name or email> --basis $_nm_basis ..." >&2
+    if [ "$_cb_contrib" -eq 1 ]; then
+      echo "      Record one: scripts/promotion-verify.sh record --no-push --gate design --scope $_record_key \\" >&2
+      echo "        --approved-sha <the empty anchor commit 'chore: design approved for <Kit-Row>'> --approved-by <your git identity> --basis-file <a file name in your records/design dir> ..." >&2
+    else
+      echo "      Record one: scripts/promotion-verify.sh record --gate $_nm_gate --scope $_record_key \\" >&2
+      echo "        --approved-sha <approved-commit> --approved-by <the design commit's committer name or email> --basis $_nm_basis ..." >&2
+    fi
+    if [ -n "$TGT" ] && [ "$G_MODE" != adopted ]; then
+      # SWAS-1292 O12: under --target the record stays local; no push, no remote named. (Only a contributor-mode run reaches
+      # here: a union run on a sensitive or control-plane head is rc 2 above, an ordinary one is N-A.)
+      echo "      The record stays local: under --target, write it with 'record --no-push' and publish nothing to the team's forge." >&2
+      return 1
+    fi
     echo "      THEN PUBLISH IT: git push origin refs/notes/promotions" >&2
     echo "      Do BOTH BEFORE opening the PR — this gate reads the ledger the moment the PR exists." >&2
     echo "      A BRANCH-scoped record is the one to write: it binds before the PR exists AND is what" >&2
@@ -1224,10 +1514,15 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
   # rc-2 for a head that could not resolve — the containment leg only ever judges records that exist.
   # CI mode grades the PR head (the deciding job checks it out); --pre-push grades the pushed tip.
   # Both are HEAD in the tree the check runs in, which is why there is one resolution and not two.
-  _graded_head="$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" || _graded_head=""
+  _graded_head="$(_cbg rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" || _graded_head=""
   if [ -z "$_graded_head" ]; then
     echo "FAIL: ceremony-binding — HEAD does not resolve to a commit, so REACHABILITY CONTAINMENT" >&2
     echo "      cannot be evaluated against the graded head. The gate evaluated NOTHING (fail closed)." >&2
+    return 2
+  fi
+  # SWAS-1292 O13: under --target the sha the identity printed must be the head graded here.
+  if [ -n "$TGT" ] && [ "$_graded_head" != "$_cb_gsha" ]; then
+    echo "FAIL: ceremony-binding — the target's HEAD moved since the entry read it; the identity would name another sha (fail closed)." >&2
     return 2
   fi
   # ---- Δ2 LEG 2's BASIS, resolved ONCE for every record, with a DISCLOSED disposition ladder.
@@ -1244,6 +1539,12 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
   # read as more containment than was measured (never a red on a healthy clone shape, never a silent
   # skip — the B2-Δ2 clone-shape class and loop-state's scope-basis ladder, same disposition).
   if _mb_try="$(containment_base "$_graded_head")" && [ -n "$_mb_try" ]; then
+    if [ "$_mb_try" = "$_graded_head" ] && [ "$_cb_contrib" -eq 1 ]; then
+      # SWAS-1297: leg 2 is never skipped in contributor mode; a base that already holds the head cannot show the anchor is new work.
+      echo "FAIL: ceremony-binding — CONTAINMENT leg 2 (not-already-integrated) cannot be skipped in contributor mode, and the resolved" >&2
+      echo "      base already contains the graded head, so it cannot tell historic work from new. The gate evaluated NOTHING (fail closed)." >&2
+      return 2
+    fi
     if [ "$_mb_try" = "$_graded_head" ]; then
       _contain_state="reachable-only (leg 2 SKIPPED: the resolved base already contains this head)"
       echo "ceremony-binding: CONTAINMENT leg 2 (not-already-integrated) SKIPPED — the resolved base already contains the graded head, so it cannot tell historic work from new; containment is REACHABLE-ONLY for this run, rc unchanged." >&2
@@ -1252,14 +1553,27 @@ run_ceremony_binding() {   # $1 = fixture listing ('' = derive from the ambient 
       _contain_state="reachable AND not already integrated (base merge-base $_mb_base)"
     fi
   else
+    if [ "$_cb_contrib" -eq 1 ]; then
+      echo "FAIL: ceremony-binding — CONTAINMENT leg 2 (not-already-integrated) cannot be skipped in contributor mode, and no base history resolved" >&2
+      echo "      (no remote-tracking HEAD, main or master for the write remote). The gate evaluated NOTHING (fail closed)." >&2
+      return 2
+    fi
     _contain_state="reachable-only (leg 2 SKIPPED: no base history resolved)"
     echo "ceremony-binding: CONTAINMENT leg 2 (not-already-integrated) SKIPPED — no base history resolved (no usable --base-ref, and no local default-branch ref: shallow clone or absent ref); containment is REACHABLE-ONLY for this run, rc unchanged." >&2
   fi
-  _survivor=""; _defects=""; _examined=0; _defect_n=0
+  _survivor=""; _defects=""; _examined=0; _defect_n=0; _errata_n=0; _errata_lines=""
   for _unit in $_matches; do
     _examined=$((_examined + 1))
     _cb_unit_load "$_unit"
     _design_note="$_obj"
+    # SWAS-1473 errata E1: an errata GO is judged as one, never as a defective design record. It is neither a survivor nor a defect.
+    if _cb_errata_basis; then # MUT-CB-ERRATA
+      _errata_n=$((_errata_n + 1))
+      _errata_lines="${_errata_lines}    record $_obj is an ERRATA GO, not verified here (basis $CB_ERRATA_BASIS, for $CB_ERRATA_SIB): the design arm does not adjudicate an errata GO, and it never counts toward this gate.
+      (record $_ri of $_rn on this commit)
+"
+      continue
+    fi
     _cdr_rc=0
     _cdr_out="$( check_design_record 2>&1 )" || _cdr_rc=$?
     if [ "$_cdr_rc" -eq 0 ]; then
@@ -1278,8 +1592,18 @@ $_cdr_out"
     fi
   done
   if [ -z "$_survivor" ]; then
+    if [ "$_defect_n" -eq 0 ] && [ "$_errata_n" -gt 0 ]; then
+      printf '%s' "$_errata_lines" >&2
+      echo "FAIL: ceremony-binding — the $_errata_n matching record(s) for 'scope: $_keys_display' are all errata GOs; no design GO is recorded for this scope. Record the design GO (or its inherited form) on this change." >&2
+      return 2
+    fi
     printf '%s\n' "$_defects" >&2
-    echo "FAIL: ceremony-binding — ALL $_examined matching record(s) for 'scope: $_keys_display' are DEFECTIVE" >&2
+    if [ "$_errata_n" -gt 0 ]; then
+      printf '%s' "$_errata_lines" >&2
+      echo "FAIL: ceremony-binding — $_defect_n of $_examined matching record(s) for 'scope: $_keys_display' are DEFECTIVE and $_errata_n are errata GOs" >&2
+    else
+      echo "FAIL: ceremony-binding — ALL $_examined matching record(s) for 'scope: $_keys_display' are DEFECTIVE" >&2
+    fi
     echo "      (each named above); no surviving GO record. A defect in EVERY record bound to this" >&2
     echo "      change is broken, not patient (WAITING-GATES-RENDER-AS-RED)." >&2
     return 2
@@ -1293,6 +1617,9 @@ $_cdr_out"
     return 2
   fi
 
+  # SWAS-1473: the errata suffix and lines exist only when an errata GO was seen, so a run without one prints byte-identical output.
+  _errata_sfx=""
+  if [ "$_errata_n" -gt 0 ]; then _errata_sfx=", $_errata_n errata GO(s)"; fi
   _survivor_key="$(_matched_key "$_body")" || _survivor_key="$_keys_display"
   # C8 — the verdict NAMES THE ARM. "It passed" and "it passed as a governance-record change, judged
   # by the diff-shape guard" are different facts, and the second is the one an owner reading a green
@@ -1300,10 +1627,38 @@ $_cdr_out"
   # STATE rather than just saying PASS).
   _gate_word="DESIGN GATE"
   if [ "$CB_RECORD_TYPE" = "governance" ]; then _gate_word="GOVERNANCE GATE"; fi
+  # SWAS-1297 (PE3): --print-bound-design prints ONE line and nothing else, only on a survivor of the whole adjudication above (every
+  # refusal returned before this point with nothing on stdout). The name is records-relative, never a temp path.
+  if [ "$_cb_printbound" -eq 1 ]; then
+    if [ "$CB_RECORD_TYPE" = "design" ] && [ -n "$CB_BOUND_HEX" ] && [ -n "$CB_BOUND_NAME" ]; then
+      printf 'sha256:%s design/%s\n' "$CB_BOUND_HEX" "$CB_BOUND_NAME"
+      return 0
+    fi
+    echo "ceremony-binding: --print-bound-design: the surviving record binds no records-dir design (refused; nothing printed)." >&2
+    return 2
+  fi
+  if [ "$_cb_contrib" -eq 1 ]; then
+    echo "OK: ceremony-binding --pre-push — change-class '$_cls'; $_gate_word recorded (scope $_keys_display) (attested, local)."
+    echo "    Survivor: record $_survivor $_survivor_pos — examined $_examined matching record(s), $_defect_n defective$_errata_sfx"
+    echo "    (a defective sibling cannot shadow a valid record — the #509 wedge)."
+    printf '%s' "$_errata_lines"
+    echo "    Matched on key: $_survivor_key."
+    if [ -n "$CB_BOUND_HEX" ]; then
+      echo "    Artifact: design/$CB_BOUND_NAME in the records dir, sha256 $CB_BOUND_HEX, matched on a fresh copy (attested, local)."
+    else
+      echo "    Artifact: $CB_DESIGN_DOC — tracked, not a symlink, above the substance floor."
+    fi
+    echo "    Approved by: $_appr, in a GO on an empty anchor commit scoped to this branch, CONTAINED in this head's history — containment: $_contain_state."
+    if [ -n "$CB_INH_DESC" ]; then echo "    $CB_INH_DESC"; fi
+    echo "    The ledger is this clone's local notes: a note binds, it does not authenticate (attested, local)."
+    echo "    NO ORDERING CLAIM: this gate does not check whether the design preceded the work."
+    return 0
+  fi
   if [ "$_cb_prepush" -eq 1 ]; then
     echo "OK: ceremony-binding --pre-push — change-class '$_cls'; $_gate_word recorded (scope $_keys_display)."
-    echo "    Survivor: record $_survivor $_survivor_pos — examined $_examined matching record(s), $_defect_n defective"
+    echo "    Survivor: record $_survivor $_survivor_pos — examined $_examined matching record(s), $_defect_n defective$_errata_sfx"
     echo "    (a defective sibling cannot shadow a valid record — the #509 wedge; defects render at CI)."
+    printf '%s' "$_errata_lines"
     echo "    Matched on key: $_survivor_key."
     echo "    Artifact: $CB_DESIGN_DOC — tracked, not a symlink, above the substance floor."
     if [ -n "$CB_INH_DESC" ]; then
@@ -1323,8 +1678,9 @@ $_cdr_out"
     return 0
   fi
   echo "OK: ceremony-binding — change-class '$_cls'; $_gate_word recorded (scope $_keys_display)."
-  echo "    Survivor: record $_survivor $_survivor_pos — examined $_examined matching record(s), $_defect_n defective"
+  echo "    Survivor: record $_survivor $_survivor_pos — examined $_examined matching record(s), $_defect_n defective$_errata_sfx"
   echo "    (a defective sibling cannot shadow a valid record — the #509 wedge; ALL matches render at CI)."
+  printf '%s' "$_errata_lines"
   echo "    Matched on key: $_survivor_key."
   echo "    Artifact: $CB_DESIGN_DOC — tracked, not a symlink, above the substance floor."
   if [ -n "$CB_INH_DESC" ]; then
@@ -1372,6 +1728,147 @@ _hex_is_prefix() {
   case "$2" in "$_hx_w"*) return 0 ;; esac
   return 1
 }
+# _cb_goby_check <record body> — SWAS-1355 (CB-GOBY-LABEL): a labelled `go-by:` line carries exactly [self-asserted] or
+# [authenticated: github-comment], and the latter only in the comment note shape (`go-act: comment` AND an `approval-token` of
+# forge-comment:<digits>). Any other label is refused. A go-by with no label (e.g. `(none recorded)`) is left to the callers' existing
+# checks. Returns 0 = fine, 2 = refused with the sentence in $_gc_msg (the caller prints it with its own prefix).
+_cb_goby_check() {
+  _gc_msg=""
+  _gc_gb="$(printf '%s\n' "$1" | sed -n 's/^go-by: //p' | head -1)"
+  case "$_gc_gb" in ?*\ \[*\]) : ;; *) return 0 ;; esac
+  _gc_l="${_gc_gb##*\[}"; _gc_l="${_gc_l%]}"
+  case "$_gc_l" in
+    self-asserted) return 0 ;;
+    "authenticated: github-comment")
+      _gc_act="$(printf '%s\n' "$1" | sed -n 's/^go-act: //p' | head -1)"
+      _gc_tk="$(_cb_unquote "$(printf '%s\n' "$1" | sed -n 's/^approval-token: //p' | head -1)")"
+      case "$_gc_tk" in
+        forge-comment:?*)
+          case "${_gc_tk#forge-comment:}" in
+            *[!0-9]*) : ;;
+            *) if [ "$_gc_act" = comment ]; then return 0; fi ;;
+          esac ;;
+      esac ;;
+  esac
+  _gc_msg="the go-by label [$(_cb_clean "$_gc_l")] is not accepted: a go-by label is exactly [self-asserted], or [authenticated: github-comment] on a record that carries 'go-act: comment' and an approval-token of forge-comment:<digits>."
+  return 2
+}
+
+# ---- SWAS-1375 item 4: the DESIGN_GO_ACT dial. Under `comment`, a bare-path design record (and the parent of an inherited child) must be
+# comment-shaped: this is the merge-time backstop for `record`'s local dial read (PE9/PE10). The dial is read from origin's DEFAULT BRANCH as
+# the forge last served it (refs/remotes/origin/<b>), never from the environment and never from the PR's own tree. LOCAL READS ONLY: no
+# fetch, no ls-remote, full refs only. CI is the binding layer (the ref is fresh from checkout); under --pre-push the ref is rewritable, so
+# there it is an early warning only.
+# BEGIN dial-reader
+# KEEP IN STEP with scripts/promotion-verify.sh pv_rel_blob + pv_dial_rest (the scripts cannot source each other; cell CB-DIAL-PARITY).
+# cb_dial_blob <tip> <path> -> prints the blob of <path> at <tip> (regular files only); rc 0 = printed | 1 = absent | 2 = present but NOT a regular file.
+cb_dial_blob() {
+  _db_tab="$(printf '\t')"
+  _db_ent="$(_cbg ls-tree --full-tree "$1" -- "$2" 2>/dev/null | head -1 || true)"
+  if [ -z "$_db_ent" ]; then
+    # A symlinked `.kit` makes the path-through lookup return NOTHING: ask for the directory entry itself.
+    case "$2" in
+      */*)
+        _db_dent="$(_cbg ls-tree --full-tree "$1" -- "${2%%/*}" 2>/dev/null | head -1 || true)"
+        if [ -n "$_db_dent" ] && [ "${_db_dent%% *}" != 040000 ]; then return 2; fi ;;
+    esac
+    return 1
+  fi
+  case "${_db_ent%% *}" in
+    100644|100755) ;;
+    *) return 2 ;;
+  esac
+  _db_obj="${_db_ent#* }"; _db_obj="${_db_obj#* }"; _db_obj="${_db_obj%%"$_db_tab"*}"
+  _cbg cat-file blob "$_db_obj" 2>/dev/null
+}
+# cb_dial_rest <dial text> <KEY> -> the text after `KEY =` on the LAST such line (comment and quotes removed, trimmed).
+cb_dial_rest() {
+  printf '%s\n' "$1" | grep -E "^[[:space:]]*$2[[:space:]]*=" | tail -n1 \
+    | sed -E "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//; s/#.*$//; s/[\"']//g; s/[[:space:]]*$//" || true
+}
+# END dial-reader
+
+# _cb_dial_value <dial text> -> `comment` when the dial's first word is exactly comment; anything else prints `unset`.
+_cb_dial_value() {
+  _dv_w="$(cb_dial_rest "$1" DESIGN_GO_ACT | sed 's/[[:space:]].*$//')"
+  if [ "$_dv_w" = comment ]; then printf '%s\n' comment; else printf '%s\n' unset; fi
+}
+
+# cb_dial_read — once per run, before the collect loop. Sets CB_DIAL to comment | unset | unreadable. The branch is --trunk, else the
+# refs/remotes/origin/HEAD symref, else main (the record charset check, as record does). The contributor arm is untouched: not read.
+cb_dial_read() {
+  if [ "$_cb_contrib" -eq 1 ]; then return 0; fi
+  _cd_b="$CB_TRUNK"
+  if [ -z "$_cd_b" ]; then
+    _cd_b="$(_cbg symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+    case "$_cd_b" in
+      refs/remotes/origin/?*) _cd_b="${_cd_b#refs/remotes/origin/}" ;;
+      *) _cd_b=main ;;
+    esac
+  fi
+  # A malformed symref value (no --trunk) falls back to main. A malformed --trunk is NEVER swapped for main: no ref is read, the NOTE says so,
+  # and HEAD's committed dial is the only source (it can only add a refusal).
+  case "$_cd_b" in
+    *[!A-Za-z0-9._/-]*|-*|*..*) if [ -n "$CB_TRUNK" ]; then _cd_b=""; else _cd_b=main; fi ;;
+  esac
+  # An EXACT ref (SWAS-1264): a tag spelled like the ref cannot stand in for it.
+  _cd_tip=""
+  if [ -n "$_cd_b" ] && _cbg show-ref --verify --quiet -- "refs/remotes/origin/$_cd_b" >/dev/null 2>&1; then
+    _cd_tip="$(_cbg rev-parse --verify --quiet "refs/remotes/origin/$_cd_b^{commit}" 2>/dev/null || true)"
+  fi
+  _cd_rc=0; _cd_txt=""
+  if [ -n "$_cd_tip" ]; then
+    _cd_txt="$(cb_dial_blob "$_cd_tip" .kit/dials.conf)" || _cd_rc=$?
+    case "$_cd_rc" in
+      0) CB_DIAL="$(_cb_dial_value "$_cd_txt")" ;;
+      1) CB_DIAL='unset' ;;
+      *) CB_DIAL=unreadable ;;
+    esac
+    return 0
+  fi
+  # No tip to read: say so, then read HEAD's COMMITTED dial (a regular file). HEAD's tree can only ADD a refusal (`comment`), never remove one.
+  if [ -n "$_cd_b" ]; then _cd_nm="no refs/remotes/origin/$_cd_b"; else _cd_nm="an invalid --trunk"; fi
+  echo "NOTE: ceremony-binding: the DESIGN_GO_ACT dial was not read ($_cd_nm); reading HEAD's committed dial" >&2
+  _cd_txt="$(cb_dial_blob HEAD .kit/dials.conf)" || _cd_rc=$?
+  if [ "$_cd_rc" -eq 0 ]; then CB_DIAL="$(_cb_dial_value "$_cd_txt")"; fi
+}
+
+# cb_design_typed <record body> -> 0 when the record is TYPED, i.e. it lacks any of: `go-act: comment`, an approval-token of
+# forge-comment:<digits>, and a go-by labelled [authenticated: github-comment]; 1 when it carries all three (the comment shape).
+cb_design_typed() {
+  printf '%s\n' "$1" | grep -qx 'go-act: comment' || return 0
+  _dt_tk="$(_cb_unquote "$(printf '%s\n' "$1" | sed -n 's/^approval-token: //p' | head -1)")"
+  case "$_dt_tk" in
+    forge-comment:?*) ;;
+    *) return 0 ;;
+  esac
+  case "${_dt_tk#forge-comment:}" in
+    *[!0-9]*) return 0 ;;
+  esac
+  _dt_gb="$(printf '%s\n' "$1" | sed -n 's/^go-by: //p' | head -1)"
+  case "$_dt_gb" in
+    ?*" [authenticated: github-comment]") return 1 ;;
+  esac
+  return 0
+}
+
+# _cb_dial_check <record body> <what> -> 0 = fine; 2 = refused, with the sentence in $_dr_msg (the caller prints it with its own prefix),
+# as _cb_goby_check does. Two refusals: DESIGN-GO-DIAL-UNREADABLE (origin's dial file is not a regular file; any record), and
+# DESIGN-GO-DIAL-TYPED (the dial reads comment and the record is typed). <what> names the record in the sentence.
+_cb_dial_check() {
+  _dr_msg=""
+  case "$CB_DIAL" in
+    unreadable)
+      _dr_msg="DESIGN-GO-DIAL-UNREADABLE: origin's .kit/dials.conf is not a regular file (a symlink or a submodule), so the DESIGN_GO_ACT dial cannot be read: restore a regular file on the default branch."
+      return 2 ;;
+    comment)
+      if cb_design_typed "$1"; then
+        _dr_msg="DESIGN-GO-DIAL-TYPED: origin sets DESIGN_GO_ACT=comment and $2 is typed: the owner posts \`GO design <sha>\` on the PR, then record by comment."
+        return 2
+      fi ;;
+  esac
+  return 0
+}
 _ip_pick_parent() {   # <P's whole note> -> prints the parent record (see the comment at its call); empty when the note holds no GO record
   _pp_n="$(printf '%s\n' "$1" | kit_note_records n)"; _pp_i=0; _pp_first=""; _pp_hits=0; _pp_hit=""
   _pp_cgb="$(printf '%s\n' "$_body" | sed -n 's/^go-by: //p' | head -1)"
@@ -1395,7 +1892,7 @@ _ip_pick_parent() {   # <P's whole note> -> prints the parent record (see the co
 }
 _ip_parent_record() {
   # ---- step 2: the parent commit resolves (it is reachable only while a branch holds it, 2.4 (b)).
-  _ip_p40="$(git rev-parse -q --verify "${_ip_w}^{commit}" 2>/dev/null)" || _ip_p40=""
+  _ip_p40="$(_cbg rev-parse -q --verify "${_ip_w}^{commit}" 2>/dev/null)" || _ip_p40=""
   if [ -z "$_ip_p40" ]; then
     _inh_fail "the GO'd commit $_ip_w is not in this clone: the branch that carries it must stay on origin (D-240819-4);" \
       "restore it, or write a confirming design (skills/design)."
@@ -1406,12 +1903,17 @@ _ip_parent_record() {
       "spelled like hex cannot stand in for a commit id."
     return 2
   fi
+  # SWAS-1297: a contributor child quotes ANOTHER branch's anchor; its own anchor is not a parent (a record cannot inherit itself).
+  if [ "$_cbc" -eq 1 ] && [ "$_ip_p40" = "$_asha" ]; then
+    _inh_fail "the parent commit $_ip_p40 is the child's own anchor: a GO cannot inherit itself."
+    return 2
+  fi
   # ---- step 3: a design GO exists AT P, gate `design` only, approved-sha == P.
   # SWAS-323: P's note is a LIST of records. The parent is the GO record at P with `gate: design` exactly whose basis path and
   # go-by satisfy the child's quote (the first one in note order; newest-wins is not used, and a record of another type, such
   # as a land record, never qualifies). With none that qualifies, the FIRST GO record is judged, so a one-record note gets
   # every refusal below exactly as before.
-  _ip_pn="$(git notes --ref="$NOTES_REF" show "$_ip_p40" 2>/dev/null)" || _ip_pn=""
+  _ip_pn="$(_cbg notes --ref="$NOTES_REF" show "$_ip_p40" 2>/dev/null)" || _ip_pn=""
   _ip_pb="$(_ip_pick_parent "$_ip_pn")"
   if [ "$_ip_pb" = AMBIGUOUS ]; then
     _inh_fail "more than one design record at $_ip_p40 satisfies the child's basis, go-by and token: the quote does not say which GO it inherits."
@@ -1437,7 +1939,7 @@ _ip_parent_record() {
     _inh_fail "the parent approved-sha must be 7-40 hex characters. Got: $_ip_pa"
     return 2
   fi
-  _ip_pa40="$(git rev-parse -q --verify "${_ip_pa}^{commit}" 2>/dev/null)" || _ip_pa40=""
+  _ip_pa40="$(_cbg rev-parse -q --verify "${_ip_pa}^{commit}" 2>/dev/null)" || _ip_pa40=""
   if [ "$_ip_pa40" != "$_ip_p40" ]; then
     _inh_fail "the parent approved-sha $_ip_pa is not the GO'd commit $_ip_p40: a note re-keyed onto P is not a GO at P."
     return 2
@@ -1484,7 +1986,7 @@ _ip_parent_identity() {
     return 2
   fi
   case "$_ip_lab" in
-    "signed: gpg"|committer|"authenticated: "*-review) : ;;
+    "signed: gpg"|committer|"authenticated: "*-review|"authenticated: github-comment") : ;;
     *) _inh_fail "the parent assurance label [$_ip_lab] is too weak: a design that stands in for other slices' GOs" \
          "needs [committer] or stronger on EVERY change class (not only control-plane)."
        return 2 ;;
@@ -1494,8 +1996,8 @@ _ip_parent_identity() {
   # squash commit on main must not serve as a parent. TWO UNCONDITIONAL refusals, same trimmed,
   # case-insensitive compare: (a) P's committer name OR email is on the forge list, whatever the
   # approver; (b) the parent's approver id is on the forge list, whatever P's committer.
-  _ip_cn="$(git log -1 --no-show-signature --format=%cn "$_ip_p40" 2>/dev/null)" || _ip_cn=""
-  _ip_ce="$(git log -1 --no-show-signature --format=%ce "$_ip_p40" 2>/dev/null)" || _ip_ce=""
+  _ip_cn="$(_cbg log -1 --no-show-signature --format=%cn "$_ip_p40" 2>/dev/null)" || _ip_cn=""
+  _ip_ce="$(_cbg log -1 --no-show-signature --format=%ce "$_ip_p40" 2>/dev/null)" || _ip_ce=""
   for _ip_c in "$_ip_cn" "$_ip_ce"; do
     _ip_fr=0; _forge_has "$_ip_c" || _ip_fr=$?
     if [ "$_ip_fr" -ne 1 ]; then
@@ -1511,7 +2013,16 @@ _ip_parent_identity() {
     return 2
   fi
   _ip_gb="$(printf '%s\n' "$_ip_pb" | sed -n 's/^go-by: //p' | head -1)"
-  _ip_gn="${_ip_gb% \[self-asserted\]}"
+  # SWAS-1355: the go-by label is judged first (an allow-list), then stripped (one trailing label) so the forge test sees the login.
+  if ! _cb_goby_check "$_ip_pb"; then _inh_fail "$_gc_msg"; return 2; fi
+  # SWAS-1375 item 4 (errata E1 Q1): the picked parent gets the same dial test as a bare-path record; the child's own `go-act: inherited` stays exempt.
+  if [ "$_cbc" -eq 0 ]; then
+    if ! _cb_dial_check "$_ip_pb" "the inherited parent record"; then _inh_fail "$_dr_msg"; return 2; fi
+  fi
+  case "$_ip_gb" in
+    *" [authenticated: github-comment]") _ip_gn="${_ip_gb% \[authenticated: github-comment\]}" ;;
+    *) _ip_gn="${_ip_gb% \[self-asserted\]}" ;;
+  esac
   _ip_nogo=0
   if [ "$_ip_gb" = "(none recorded)" ] || [ -z "$(_forge_norm "$_ip_gn")" ]; then
     _ip_nogo=1
@@ -1524,8 +2035,16 @@ _ip_parent_identity() {
       "quotes a GO a named person gave; a forge identity or (none recorded) is not one."
     return 2
   fi
+  # SWAS-1297: a contributor parent is an EMPTY ANCHOR, so there is no path for it to touch; the anchor shape stands in for F-4.
+  if [ "$_cbc" -eq 1 ]; then
+    if ! _cbc_empty_anchor "$_ip_p40"; then
+      _inh_fail "the parent commit $_ip_p40 is not an empty anchor (exactly one parent and the parent's tree)."
+      return 2
+    fi
+    return 0
+  fi
   # F-4: the path is a LITERAL pathspec, so a `*` in a basis cannot match through glob magic.
-  if [ "$(git rev-list -1 "$_ip_p40" -- ":(literal)$_ip_path" 2>/dev/null)" != "$_ip_p40" ]; then
+  if [ "$(_cbg rev-list -1 "$_ip_p40" -- ":(literal)$_ip_path" 2>/dev/null)" != "$_ip_p40" ]; then
     _inh_fail "the parent commit does not touch $_ip_path: the GO'd commit must be the one that wrote the design."
     return 2
   fi
@@ -1536,11 +2055,13 @@ _ip_parent_identity() {
 # literal path (F-4).
 _ip_tree_entry() {
   _te_tab="$(printf '\t')"
-  git -c core.quotePath=false ls-tree "$1" -- "$2" 2>/dev/null | while IFS= read -r _te_l; do
+  _cbg -c core.quotePath=false ls-tree "$1" -- "$2" 2>/dev/null | while IFS= read -r _te_l; do
     if [ "${_te_l#*"$_te_tab"}" = "$2" ]; then printf '%s\n' "${_te_l%%"$_te_tab"*}"; fi
   done
 }
 _ip_blob_identity() {
+  # SWAS-1297: a contributor design is a file in the records dir, named by hash; the identity is the fresh copy hashing to it.
+  if [ "$_cbc" -eq 1 ]; then _ip_hash_identity; return $?; fi
   # ---- step 4: blob AND mode identity between the GO'd commit and the graded head.
   _ip_lp="$(_ip_tree_entry "$_ip_p40" "$_ip_path")"
   _ip_lh="$(_ip_tree_entry "$_graded_head" "$_ip_path")"
@@ -1587,6 +2108,10 @@ _ip_quote() {
   _ip_ps="$(_cb_clean "$(printf '%s\n' "$_ip_pb" | sed -n 's/^scope: //p' | head -1)")"
   _ip_pr="$(_cb_clean "$(printf '%s\n' "$_ip_pb" | sed -n 's/^kit-row: //p' | head -1)")"
   _ip_gc="$(_cb_clean "$_ip_gn")"
+  if [ "$_cbc" -eq 1 ]; then
+    CB_INH_DESC="INHERITED: hash $(printf '%.12s' "$_cbc_hex") file design/$_cbc_name, GO'd at $_ip_w by $_ip_gc (parent scope $_ip_ps, kit-row $_ip_pr); a fresh copy of the file hashes to it."
+    return 0
+  fi
   CB_INH_DESC="INHERITED: $_ip_path at blob $(printf '%.12s' "$_ip_po") mode $_ip_pm, GO'd at $_ip_w by $_ip_gc (parent scope $_ip_ps, kit-row $_ip_pr); this branch's copy is identical."
   return 0
 }
@@ -1596,6 +2121,220 @@ check_inherited_parent() {
   _ip_parent_identity || return 2
   _ip_blob_identity || return 2
   _ip_quote || return 2
+  return 0
+}
+
+# ---- SWAS-1297 (P4b-1): the CONTRIBUTOR ARM's helpers. In contributor mode the design is not a committed path: the GO's `basis:` is
+# `sha256:<hex> design/<name>.md` (or `<P>:sha256:<hex> design/<name>.md` for a child), and the file lives in the records dir OUTSIDE the
+# clone. Every read of that file goes through the lib's fresh-copy lookup (kit_record_named: the name is checked, the file must be a
+# regular non-symlink, and the COPY is what is hashed), so the bytes judged are the bytes hashed. Each failure is rc 2 (never a wait).
+_cbc_fail() {   # <headline> [detail...] — prints the refusal on stderr, returns 2
+  echo "FAIL: ceremony-binding — CONTRIBUTOR DESIGN: $(_cb_clean "$1")" >&2
+  shift
+  for _cf_l in "$@"; do echo "      $(_cb_clean "$_cf_l")" >&2; done
+  return 2
+}
+# _cbc_empty_anchor <commit> — 0 only for an EMPTY ANCHOR: exactly one parent and the SAME tree as that parent.
+_cbc_empty_anchor() {
+  _ea_w="$(_cbg rev-list --parents -n 1 "$1" 2>/dev/null)" || return 1
+  # shellcheck disable=SC2086 # deliberate word-split of "<sha> <parent>..."
+  set -- $_ea_w
+  [ "$#" -eq 2 ] || return 1
+  _ea_t="$(_cbg rev-parse -q --verify "$1^{tree}" 2>/dev/null)" || return 1
+  _ea_pt="$(_cbg rev-parse -q --verify "$2^{tree}" 2>/dev/null)" || return 1
+  [ -n "$_ea_t" ] && [ "$_ea_t" = "$_ea_pt" ]
+}
+# _cbc_records <scratch> — the records dir for this target and write remote (sets _cbc_rec); the lib's own reason is relayed.
+_cbc_records() {
+  _cbc_rec="$(kit_records_dir "$TGT" "$G_REMOTE" 2>"$1/err")" || _cbc_rec=""
+  if [ -z "$_cbc_rec" ]; then
+    _cr_m="$(head -n 1 "$1/err" 2>/dev/null | LC_ALL=C tr -d '[:cntrl:]' | LC_ALL=C cut -c1-160)"
+    _cbc_fail "the records dir is unusable: ${_cr_m:-no reason given}" \
+      "The design a contributor GO names lives in the records dir outside the clone, and it could not be read (fail closed)." || return 2
+  fi
+  return 0
+}
+# _cbc_named <scratch> <name> <hex> <what> — a fresh copy of design/<name> that hashes to <hex> (sets _cbc_cp), else rc 2.
+_cbc_named() {
+  _cbc_cp="$(kit_record_named "$_cbc_rec/design" "$2" "$3" 1048576 "$1" 2>/dev/null)" || _cbc_cp=""
+  if [ -z "$_cbc_cp" ]; then
+    _cbc_fail "the $4 the GO names cannot be bound: design/$2 against the recorded sha256 $3" \
+      "It is absent, not a regular file, over the size cap, or its bytes no longer hash to the recorded value." \
+      "An edited file needs its own GO (or a recorded erratum)." || return 2
+  fi
+  return 0
+}
+# _cbc_errata <scratch> — PE2: ONE line `basis-errata: <entry>[,<entry>]...`, each entry exactly `sha256:<hex> design/<name>.md`, comma
+# separated with no spaces, at most 16, no duplicate. Any bad entry makes the record DEFECTIVE; each entry is bound like the design.
+_cbc_errata() {
+  printf '%s\n' "$_body" | grep -q '^basis-errata:' || return 0
+  _ce_v="$(printf '%s\n' "$_body" | sed -n 's/^basis-errata: //p' | head -1)"
+  # R5/S2: the lib's kit_errata_parse is the ONE parser (one entry per output line; any bad entry prints nothing and returns 1). It does not
+  # say which rule failed, so the refusal names them all.
+  _ce_l="$(kit_errata_parse "$_ce_v" 2>/dev/null)" || _ce_l=""
+  if [ -z "$_ce_l" ]; then
+    _cbc_fail "the basis-errata line is DEFECTIVE: $(_rr_cut120 "$_ce_v")" \
+      "Each entry must be exactly 'sha256:<64 hex> design/<name>.md', comma-separated: an entry that is empty or padded with a space," \
+      "listed twice, or not 'sha256:<64 hex> design/<name>.md', or more than 16 entries, makes the record DEFECTIVE." || return 2
+  fi
+  while IFS= read -r _ce_e; do
+    [ -n "$_ce_e" ] || continue
+    if ! kit_basis_parse "$_ce_e" || [ -n "$KB_P" ]; then
+      _cbc_fail "a basis-errata entry is not 'sha256:<64 hex> design/<name>.md': $(_rr_cut120 "$_ce_e")" || return 2
+    fi
+    _cbc_named "$1" "${KB_NAME#design/}" "$KB_HEX" erratum || return 2
+  done <<CBC_ERRATA_EOF
+$_ce_l
+CBC_ERRATA_EOF
+  return 0
+}
+# _cbc_mkscratch / _cbc_rmscratch (S6) — a scratch dir for the copies. In production an INT/TERM trap removes the live one; under selftest the dir
+# nests in the run's own scratch (_cb_scratch_root), whose trap cleans it. _cbc_mkscratch sets _cbc_sd ("" and rc 1 on failure).
+_cbc_mkscratch() {
+  _cms_root="${_cb_scratch_root:-${TMPDIR:-/tmp}}"
+  _cbc_sd="$(mktemp -d "$_cms_root/cbc.XXXXXX" 2>/dev/null)" || _cbc_sd=""
+  [ -n "$_cbc_sd" ] || return 1
+  if [ -z "$_cb_scratch_root" ]; then
+    _cb_scratch_live="$_cbc_sd"
+    # Nit 6: one cleanup, two traps, so each signal keeps its conventional status (INT 130, TERM 143).
+    trap 'rm -rf "$_cb_scratch_live"; exit 130' INT
+    trap 'rm -rf "$_cb_scratch_live"; exit 143' TERM
+  fi
+  return 0
+}
+_cbc_rmscratch() {   # <dir>
+  rm -rf "$1"
+  if [ -z "$_cb_scratch_root" ]; then _cb_scratch_live=""; trap - INT TERM; fi
+}
+# _cbc_basis_in <scratch> — judges the record's basis in contributor mode. Reads $_basis and $_body. On success the design is bound by hash
+# (CB_BOUND_HEX/CB_BOUND_NAME), and $_inh/$_inh_p/$_basis are set for the inherited arm exactly as the committed-path form sets them.
+_cbc_basis_in() {
+  if ! kit_basis_parse "$_basis"; then
+    _cbc_fail "the basis '$(_rr_cut120 "$_basis")' is not a hash-form value ('sha256:<64 hex> design/<name>.md')." \
+      "A tree path names a committed artifact; contributor mode binds by sha256 to a file in the records dir, so a tree-path basis is defective."
+    return 2
+  fi
+  _cbc_p="$KB_P"; _cbc_hex="$KB_HEX"; _cbc_name="${KB_NAME#design/}"
+  _cbc_records "$1" || return 2
+  _cbc_named "$1" "$_cbc_name" "$_cbc_hex" design || return 2
+  if obl_is_placeholder "$_cbc_cp"; then
+    _cbc_fail "the design the GO names is a PLACEHOLDER (${OBL_PLACEHOLDER_REASON:-template}): design/$_cbc_name"
+    return 2
+  fi
+  _cbc_errata "$1" || return 2
+  CB_BOUND_HEX="$_cbc_hex"; CB_BOUND_NAME="$_cbc_name"
+  if [ -n "$_cbc_p" ]; then _inh=1; _inh_p="$_cbc_p"; _basis="${_basis#*:}"; else _inh=0; _inh_p=""; fi
+  return 0
+}
+_cbc_basis() {   # the scratch dir is made and removed here, so no path survives the call
+  _cbc_mkscratch || _cbc_sd=""
+  _cbw_d="$_cbc_sd"
+  if [ -z "$_cbw_d" ]; then _cbc_fail "no scratch directory could be made (fail closed)." || return 2; fi
+  _cbw_rc=0; _cbc_basis_in "$_cbw_d" || _cbw_rc=$?
+  _cbc_rmscratch "$_cbw_d"
+  return "$_cbw_rc"
+}
+# _cbc_declaring_sha <head> — SWAS-1270 (P6a, erratum E3): the sha the head's Kit-Row is read at. ONE derivation, loop-state's (the one review-lane's
+# rl_declaring_sha asks): `loop-state.sh --declaring <head> --target <TGT>`, plus `--trunk <CB_TRUNK>` when this run was given --trunk. A forge "Update branch"
+# merge carries no trailers; loop-state moves to the declared first parent only in contributor mode and only when its five legs hold.
+# FAILS CLOSED TO THE HEAD: a child that fails, or prints anything but one 40-hex name of a commit in the target, makes the answer the head.
+# SWAS-1270 (P6a review): the answer must also BE the head or an ANCESTOR of it, and the child runs with KIT_ADAPTERS_DIR / KIT_UNION_LIB scrubbed (the
+# rl_bound_design way: they move the class set the child's own run could consult).
+_cbc_declaring_sha() {   # $1 = head
+  # The trunk is CB_TRUNK, the bare branch name this run's --trunk gave: the contributor arm refuses --base-ref, and containment leg 2 reads
+  # refs/remotes/<write remote>/<CB_TRUNK> (default when empty), so the child tests ancestry against the same trunk. Empty: no --trunk, the child's default.
+  _cds_t="${CB_TRUNK:-}"
+  if [ -n "$_cds_t" ]; then
+    _cds_o=$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/loop-state.sh" --declaring "$1" --trunk "$_cds_t" --target "$TGT" 2>/dev/null) || { printf '%s\n' "$1"; return 0; }
+  else
+    _cds_o=$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/loop-state.sh" --declaring "$1" --target "$TGT" 2>/dev/null) || { printf '%s\n' "$1"; return 0; }
+  fi
+  case "$_cds_o" in
+    *[!0-9a-f]*|'') printf '%s\n' "$1"; return 0 ;;
+  esac
+  if [ "${#_cds_o}" -ne 40 ] || ! _cbg cat-file -e "$_cds_o^{commit}" 2>/dev/null; then printf '%s\n' "$1"; return 0; fi
+  if [ "$_cds_o" != "$1" ] && ! _cbg merge-base --is-ancestor "$_cds_o" "$1" 2>/dev/null; then printf '%s\n' "$1"; return 0; fi
+  printf '%s\n' "$_cds_o"
+}
+# _cbc_kitrow — the graded head carries EXACTLY ONE Kit-Row trailer and it equals the record's kit-row. SWAS-1270 (E3): the head's trailer is read at
+# the declaring commit (_cbc_declaring_sha via CB_DECL_FN), so a forge sync merge over a declared P1 is judged by P1's row. Containment and the
+# anchor's row below are unchanged.
+_cbc_kitrow() {
+  _kr_rec="$(printf '%s\n' "$_body" | sed -n 's/^kit-row: //p' | head -1)"
+  _kr_at=$("$CB_DECL_FN" "$_graded_head") || _kr_at=""
+  [ -n "$_kr_at" ] || _kr_at="$_graded_head"
+  _kr_who="the graded head's"
+  if [ "$_kr_at" != "$_graded_head" ]; then _kr_who="the declaring commit $(printf '%.12s' "$_kr_at")'s (clean trunk sync merge)"; fi
+  _kr_head="$(_cbg log -1 --no-show-signature --format='%(trailers:key=Kit-Row,valueonly)' "$_kr_at" 2>/dev/null)" || _kr_head=""
+  _kr_n="$(printf '%s\n' "$_kr_head" | awk 'NF { n++ } END { print n + 0 }')"
+  _kr_v="$(printf '%s\n' "$_kr_head" | awk 'NF { print; exit }')"
+  if [ "$_kr_n" -ne 1 ] || [ -z "$_kr_rec" ] || [ "$_kr_v" != "$_kr_rec" ]; then
+    _cbc_fail "$_kr_who Kit-Row trailer ('$(_rr_cut120 "$_kr_v")', $_kr_n trailer(s)) differs from the GO record's kit-row ('$(_rr_cut120 "$_kr_rec")')." \
+      "A GO binds the row it approved: the head must carry exactly one Kit-Row trailer, equal to the record's." || return 2
+  fi
+  # S3: the approved ANCHOR commit carries the row too, exactly once, and it is the record's.
+  _kr_an="$(_cbg log -1 --no-show-signature --format='%(trailers:key=Kit-Row,valueonly)' "$_asha" 2>/dev/null)" || _kr_an=""
+  _kr_ann="$(printf '%s\n' "$_kr_an" | awk 'NF { n++ } END { print n + 0 }')"
+  _kr_anv="$(printf '%s\n' "$_kr_an" | awk 'NF { print; exit }')"
+  if [ "$_kr_ann" -ne 1 ] || [ "$_kr_anv" != "$_kr_rec" ]; then
+    _cbc_fail "the approved anchor's Kit-Row trailer ('$(_rr_cut120 "$_kr_anv")', $_kr_ann trailer(s)) differs from the GO record's kit-row ('$(_rr_cut120 "$_kr_rec")')." \
+      "The empty anchor 'chore: design approved for <Kit-Row>' must carry exactly one Kit-Row trailer, equal to the record's." || return 2
+  fi
+  return 0
+}
+# _ip_hash_identity — the inherited arm's step 4 in contributor mode: the parent and the child name ONE hash, and a fresh copy hashes to it.
+_ip_hash_identity() {
+  _cbc_mkscratch || _cbc_sd=""
+  _ih_d="$_cbc_sd"
+  if [ -z "$_ih_d" ]; then _inh_fail "no scratch directory could be made (fail closed)."; return 2; fi
+  _ih_rc=0
+  if _cbc_records "$_ih_d" 2>/dev/null && _cbc_named "$_ih_d" "$_cbc_name" "$_cbc_hex" "inherited design" 2>/dev/null; then
+    _ip_po="$_cbc_hex"; _ip_pm="hash"
+  else
+    _inh_fail "the inherited design design/$_cbc_name no longer hashes to $_cbc_hex in the records dir: an edited design needs its own GO."
+    _ih_rc=2
+  fi
+  _cbc_rmscratch "$_ih_d"
+  return "$_ih_rc"
+}
+
+# _cb_errata_basis — SWAS-1473 errata E1: is the record in $_body an ERRATA GO? Returns 0 only for a 'gate: design' record whose basis is a
+# bare docs/architecture/*-errata.md or *-errata-<digits>.md, whose sibling *-design.md matches CB_DESIGN_GLOB and is tracked in the graded
+# tree. Mirrors `record`'s E2 globs; cell CE4 pins the accepted set here and cross-checks that promotion-verify's _pv_basis_role, extracted
+# from the kit's script, classifies each row the same way. Any other shape (inherited form,
+# contributor hash form, untracked sibling, '..' or absolute path) returns 1 and goes to the design arm as before. Sets CB_ERRATA_BASIS and
+# CB_ERRATA_SIB on 0.
+_cb_errata_basis() {
+  [ "$(_record_gate_type "$_body")" = design ] || return 1
+  [ "${_cb_contrib:-0}" -eq 0 ] || return 1
+  _eb="$(printf '%s\n' "$_body" | sed -n 's/^basis: //p' | head -1)"
+  case "$_eb" in
+    ''|/*|*..*) return 1 ;;
+  esac
+  case "$_eb" in
+    *\**|*\?*|*\[*) return 1 ;;
+  esac
+  if printf '%s\n' "$_eb" | grep -Eq '^[0-9a-fA-F]{7,40}:'; then return 1; fi
+  # a basis the design glob matches is a design basis (E2's precedence)
+  # shellcheck disable=SC2254 # UNQUOTED ON PURPOSE: CB_DESIGN_GLOB is a glob pattern.
+  case "$_eb" in $CB_DESIGN_GLOB) return 1 ;; esac
+  case "$_eb" in
+    docs/architecture/*-errata.md) _eb_sib="${_eb%-errata.md}-design.md" ;;
+    docs/architecture/*-errata-*.md)
+      _eb_n="${_eb%.md}"; _eb_n="${_eb_n##*-errata-}"
+      case "$_eb_n" in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      _eb_sib="${_eb%-errata-"$_eb_n".md}-design.md" ;;
+    *) return 1 ;;
+  esac
+  # shellcheck disable=SC2254 # UNQUOTED ON PURPOSE: CB_DESIGN_GLOB is a glob pattern (the design arm matches it the same way).
+  case "$_eb_sib" in
+    $CB_DESIGN_GLOB) : ;;
+    *) return 1 ;;
+  esac
+  ( GIT_LITERAL_PATHSPECS=1; export GIT_LITERAL_PATHSPECS; _cbg ls-files --error-unmatch -- "$_eb_sib" ) >/dev/null 2>&1 || return 1
+  CB_ERRATA_BASIS="$_eb"; CB_ERRATA_SIB="$_eb_sib"
   return 0
 }
 
@@ -1615,6 +2354,7 @@ check_design_record() {
   # earlier record would let one record's judgment vouch for another's verdict line.
   CB_GOV_SUBSET_JUDGED=0
   CB_INH_DESC=""
+  CB_BOUND_HEX=""; CB_BOUND_NAME=""
   _rt="$(_record_gate_type "$_body")" || _rt=""
   if [ "$_rt" = "design+governance" ]; then
     echo "FAIL: ceremony-binding — the GO record carries BOTH 'gate: design' and 'gate: governance'." >&2
@@ -1687,8 +2427,9 @@ check_design_record() {
   fi
   case "$_label" in
     # `authenticated:` is NOT a wildcard — promotion-verify.sh only ever derives `authenticated:
-    # <forge>-review`, so `[authenticated: nonsense]` must not pass. Found by self-attack.
-    "signed: gpg"|committer|"authenticated: "*-review) : ;;
+    # <forge>-review`, or (SWAS-1355, `record --go-act comment`) the exact literal `authenticated: github-comment`,
+    # so `[authenticated: nonsense]` must not pass. Found by self-attack.
+    "signed: gpg"|committer|"authenticated: "*-review|"authenticated: github-comment") : ;;
     "self-asserted")
       # Solo-compatible by design: for a design commit ON THIS BRANCH the owner IS its committer, so
       # [committer] is reached at no cost. `approver != author` is deliberately NOT imposed — unusable
@@ -1741,9 +2482,38 @@ check_design_record() {
   # exactly as before), and design arm only (the governance arm's glob refuses the form). From here on
   # `_basis` is the PATH; every path check below applies to it unchanged, and only the touch check is
   # replaced (by check_inherited_parent).
+  # SWAS-1297: in contributor mode a DESIGN record's basis is a hash into the records dir (the committed-path checks below do not apply:
+  # there is no tracked file); _cbc_basis binds it and sets _inh/_inh_p/_basis. The governance arm keeps the committed-path form.
+  _cbc=0
+  # S1: a governance record names a committed meta-control artifact, and the committed-path arm would skip the empty-anchor, Kit-Row and hash
+  # binding yet still print the (attested, local) pass. Contributor mode binds designs only, so a surviving governance record is refused.
+  if [ "$_cb_contrib" -eq 1 ] && [ "$_rt" = "governance" ]; then
+    _cbc_fail "a 'gate: governance' record is not bound in contributor mode: governance records are not bound here (contributor mode binds a design by sha256 only)." \
+      "Record the GO as 'gate: design' on an empty anchor: a design-gate record in the records dir, bound by sha256." || return 2
+  fi
+  if [ "$_cb_contrib" -eq 1 ] && [ "$_rt" = "design" ]; then _cbc=1; fi
+  if [ "$_cbc" -eq 1 ]; then
+    _cbc_basis || return 2
+  else
   _inh=0; _inh_p=""
   if [ "$_rt" = "design" ] && printf '%s\n' "$_basis" | grep -Eq '^[0-9a-fA-F]{7,40}:'; then
     _inh=1; _inh_p="${_basis%%:*}"; _basis="${_basis#*:}"
+  fi
+  # SWAS-1355 (committed-path arm only): a bare-path record is never the inherited child, so `go-act: inherited` on it is DEFECTIVE
+  # (CB-INH-BAREPATH), and its go-by label is judged as the inherited parent's is (CB-GOBY-LABEL). The child's own go-by is judged
+  # through its parent, whose record must carry the comment shape. The block also runs on a contributor hash-form bare basis,
+  # where it has no effect, because contributor records carry [self-asserted] and the CBP4B cells pin those verdicts.
+  if [ "$_inh" = 0 ]; then
+    if printf '%s\n' "$_body" | grep -qx 'go-act: inherited'; then
+      echo "FAIL: ceremony-binding — the GO record carries 'go-act: inherited' but its basis is a bare path, not '<P>:<path>': that marker belongs to an inherited child only." >&2
+      return 2
+    fi
+    if ! _cb_goby_check "$_body"; then echo "FAIL: ceremony-binding — $_gc_msg" >&2; return 2; fi
+    # SWAS-1375 item 4: under origin's DESIGN_GO_ACT=comment a bare-path DESIGN record must be comment-shaped (typed = DEFECTIVE, rc 2, so
+    # the B7 rule lets a comment sibling survive); an unreadable dial refuses too. The governance arm and the contributor arm are untouched.
+    if [ "$_rt" = design ] && [ "$_cbc" -eq 0 ]; then
+      if ! _cb_dial_check "$_body" "this design record"; then echo "FAIL: ceremony-binding — $_dr_msg" >&2; return 2; fi
+    fi
   fi
 
   # PATH SAFETY. `basis:` is free text written by a human at GO time, so it is untrusted input to this
@@ -1797,7 +2567,7 @@ check_design_record() {
       return 2 ;;
   esac
   fi
-  if ! git ls-files --error-unmatch -- "$_basis" >/dev/null 2>&1; then
+  if ! _cbg ls-files --error-unmatch -- "$_basis" >/dev/null 2>&1; then
     echo "FAIL: ceremony-binding — the design artifact named by the GO record is not a tracked file:" >&2
     echo "      $_basis" >&2
     return 2
@@ -1807,7 +2577,7 @@ check_design_record() {
   # the repository that appears in no diff. Reproduced by security review (MED-5) with a tracked
   # `docs/architecture/x-design.md -> ../../../outside/notes.md`. The header previously CLAIMED this was
   # closed by ls-files, which was false; now it is closed here and the claim is true.
-  if [ "$(git ls-files -s -- "$_basis" 2>/dev/null | awk '{print $1}')" = "120000" ]; then
+  if [ "$(_cbg ls-files -s -- "$_basis" 2>/dev/null | awk '{print $1}')" = "120000" ]; then
     echo "FAIL: ceremony-binding — the design artifact is a SYMLINK; its content is not in this tree:" >&2
     echo "      $_basis" >&2
     return 2
@@ -1816,12 +2586,24 @@ check_design_record() {
   # ---- Is the artifact REAL, or a stub? Reuse the engine's placeholder detector rather than
   # re-implementing stub vocabulary: it already defeats "eight lines of prose under a heading", already
   # fails closed on an unreadable record, and already refuses a malformed pattern.
-  if obl_is_placeholder "$_basis"; then
+  # SWAS-1292: the artifact is read from the GRADED working tree, so under --target the cwd is the target for
+  # exactly this call (the path is repo-relative) and is restored after, in this shell, so the reason survives.
+  _cb_ph=0
+  if [ -n "$TGT" ]; then
+    _cb_ph_cwd="$(pwd)"
+    cd "$TGT" || return 2
+    if obl_is_placeholder "$_basis"; then _cb_ph=1; fi
+    cd "$_cb_ph_cwd" || return 2
+  elif obl_is_placeholder "$_basis"; then
+    _cb_ph=1
+  fi
+  if [ "$_cb_ph" -eq 1 ]; then
     echo "FAIL: ceremony-binding — the design artifact is a PLACEHOLDER (${OBL_PLACEHOLDER_REASON:-template}):" >&2
     echo "      $_basis" >&2
     return 2
   fi
 
+  fi   # end of the committed-path form (SWAS-1297: the contributor arm skips it)
   # shellcheck disable=SC2034 # consumed by T3's ancestry predicate, which resolves the commit that
   # introduced this artifact and asserts it precedes every implementation commit on the branch.
   # ---- Bind the GO to the ARTIFACT, and use it as the ordering anchor (round 3, owner-ratified).
@@ -1867,7 +2649,7 @@ check_design_record() {
     echo "FAIL: ceremony-binding — approved-sha must be 7-40 hex characters. Got: $_asha_raw" >&2
     return 2
   fi
-  _asha="$(git rev-parse -q --verify "${_asha}^{commit}" 2>/dev/null)" || _asha=""
+  _asha="$(_cbg rev-parse -q --verify "${_asha}^{commit}" 2>/dev/null)" || _asha=""
   if [ -z "$_asha" ]; then
     echo "FAIL: ceremony-binding — approved-sha '$_asha_raw' does not resolve to a commit in this repo." >&2
     return 2
@@ -1876,12 +2658,21 @@ check_design_record() {
   # GO could name design doc A while approving commit B, and neither would constrain the other.
   # $_basis, not $CB_DESIGN_DOC: this validation now runs BEFORE that assignment, and under `set -u`
   # naming it here aborts the run with no diagnostic — which is precisely how it failed.
-  if [ "$_inh" = 1 ]; then
+  if [ "$_cbc" -eq 1 ]; then
+    # SWAS-1297: the GO sits on an EMPTY ANCHOR (one parent, the parent's tree), so there is no artifact for it to touch; the design is
+    # bound by hash above. An inherited child quotes the parent's anchor; the row the head carries must be the row the GO approved.
+    if ! _cbc_empty_anchor "$_asha"; then
+      _cbc_fail "the approved commit $_asha is not an empty anchor (exactly one parent and the parent's tree)." \
+        "A contributor GO sits on an empty commit 'chore: design approved for <Kit-Row>', so it cannot carry work." || return 2
+    fi
+    if [ "$_inh" = 1 ]; then check_inherited_parent "$_inh_p" "$_basis" || return 2; fi
+    _cbc_kitrow || return 2
+  elif [ "$_inh" = 1 ]; then
     # SWAS-392: the child's approved commit need not touch the design (it is a plan commit on the
     # branch); what binds is the OWNER's GO at P and the byte-identical blob. Containment (below) is
     # unchanged and still runs on the child's approved sha.
     check_inherited_parent "$_inh_p" "$_basis" || return 2
-  elif [ "$(git rev-list -1 "$_asha" -- "$_basis" 2>/dev/null)" != "$_asha" ]; then
+  elif [ "$(_cbg rev-list -1 "$_asha" -- "$_basis" 2>/dev/null)" != "$_asha" ]; then
     echo "FAIL: ceremony-binding — the approved commit does not touch the artifact it approves." >&2
     echo "      approved-sha: $_asha" >&2
     echo "      basis:        $_basis" >&2
@@ -1930,7 +2721,7 @@ check_design_record() {
   # ancestor), so the rc is captured with `|| _mb_rc=$?` — a bare call would abort the whole run
   # under `set -e` and turn a legitimate refusal into a silent death mid-adjudication.
   _mb_rc=0
-  git merge-base --is-ancestor "$_asha" "$_graded_head" >/dev/null 2>&1 || _mb_rc=$?
+  _cbg merge-base --is-ancestor "$_asha" "$_graded_head" >/dev/null 2>&1 || _mb_rc=$?
   if [ "$_mb_rc" -ne 0 ]; then
     if [ "$_mb_rc" -eq 1 ]; then
       echo "FAIL: ceremony-binding — CONTAINMENT: the approved commit is NOT an ancestor of the graded head," >&2
@@ -1962,7 +2753,7 @@ check_design_record() {
   # checkout and every fresh local repo, which is the green-on-clone failure class in reverse.
   if [ -n "$_mb_base" ]; then
     _mb2_rc=0
-    git merge-base --is-ancestor "$_asha" "$_mb_base" >/dev/null 2>&1 || _mb2_rc=$?
+    _cbg merge-base --is-ancestor "$_asha" "$_mb_base" >/dev/null 2>&1 || _mb2_rc=$?
     if [ "$_mb2_rc" -eq 0 ]; then
       echo "FAIL: ceremony-binding — CONTAINMENT: ALREADY-INTEGRATED: the approved commit is in the base" >&2
       echo "      history — a historic record cannot approve new work; record a fresh GO." >&2
@@ -2020,6 +2811,7 @@ check_design_record() {
 selftest() {
   _tmp="$(mktemp -d "${TMPDIR:-/tmp}/ceremony-st.XXXXXX")"
   trap 'rm -rf "$_tmp"' EXIT INT TERM
+  _cb_scratch_root="$_tmp"   # S6: the contributor arm's scratch dirs nest here, so the trap above cleans them on a signal
   # (The `export KIT_CB_TEST=1` that lived here died with the `--changed` flag it enabled — fixtures
   # now arrive as run_ceremony_binding's first function parameter, which has no external surface.)
   # PIN THE NOTES REF. Every fixture helper writes `git notes --ref=promotions`, but NOTES_REF is
@@ -2158,6 +2950,102 @@ selftest() {
     echo "FAIL leg3d: an adapter-declared-only change-set derived '$_l3d', want control-plane — this gate and the required ratification gate classify the same diff differently again"
     _fails=$((_fails+1))
   fi
+
+  # ---- SWAS-1258 legs E2 / E4 / env-scrub: THE TRUNK IS AN ARGUMENT, NEVER THE ENVIRONMENT.
+  # A real git fixture whose trunk is `trunk` (no `main`, no `master`: the ladder without --trunk has
+  # nothing to resolve) and a `feature` branch whose one change is README.md (ordinary, non-empty, and
+  # OUTSIDE the governance set). The live derivations run with the fixture as cwd.
+  # THE FIXTURE IS ITS OWN KIT ROOT: promotion-readiness.sh does `cd "$(dirname "$0")/.."` and so always
+  # classifies the repo that CONTAINS it, never the caller's cwd. The fixture carries copies of the
+  # producer and the guard core (committed in the base, so the change stays README.md) and the cells
+  # point DIR at it.
+  mkdir -p "$_tmp/ftrunk/conformance" "$_tmp/ftrunk/.claude/hooks"
+  cp "$DIR/conformance/promotion-readiness.sh" "$_tmp/ftrunk/conformance/promotion-readiness.sh"
+  cp "$DIR/.claude/hooks/guard-core.sh" "$_tmp/ftrunk/.claude/hooks/guard-core.sh"
+  (
+    cd "$_tmp/ftrunk" || exit 1
+    git init -q
+    git symbolic-ref HEAD refs/heads/trunk
+    git config user.email fixture@example.invalid; git config user.name Fixture
+    printf 'base\n' > README.md
+    git add -A; git commit -q -m base
+    git checkout -q -b feature
+    printf 'change\n' > README.md
+    git add -A; git commit -q -m change
+  ) >/dev/null 2>&1
+
+  # LEG E2 — END TO END through the CLASS path: `--trunk trunk` makes the live class `ordinary` (N-A, rc 0);
+  # the same fixture without it has no base, so the class fails closed to control-plane and, with no GO
+  # record, WAITS (rc 1). The second half is the non-vacuity anchor: a derive_class that forgets to pass
+  # --trunk (M6) reads control-plane in the first half and fails it.
+  _legs=$((_legs+1))   # legE2
+  _outE2="$( DIR="$_tmp/ftrunk"; cd "$_tmp/ftrunk" && run_ceremony_binding "" --scope PR-1 --trunk trunk 2>&1 )" \
+    && _rcE2=0 || _rcE2=$?
+  # KIT_TRUNK is EXPORTED on the no-flag run: a parser that read the environment (`_cb_trunk="${KIT_TRUNK:-}"`)
+  # would pass the trunk on and read ordinary here, so this leg also kills that mutant.
+  _outE2n="$( DIR="$_tmp/ftrunk"; KIT_TRUNK=trunk; export KIT_TRUNK; cd "$_tmp/ftrunk" && run_ceremony_binding "" --scope PR-1 2>&1 )" \
+    && _rcE2n=0 || _rcE2n=$?
+  case "$_rcE2:$_outE2:$_rcE2n:$_outE2n" in
+    0:*"change-class 'ordinary'"*:1:*"change-class 'control-plane' requires"*)
+      echo "PASS legE2: --trunk reaches the live class derivation (ordinary with it, control-plane without)" ;;
+    *) echo "FAIL legE2: want rc 0 ordinary with --trunk and rc 1 control-plane without, got rc=$_rcE2 <$_outE2> and rc=$_rcE2n <$_outE2n>"
+       _fails=$((_fails+1)) ;;
+  esac
+
+  # LEG E4 — END TO END through the GOVERNANCE path (_gov_diff_shape_guard, `--changed-files`): with the
+  # trunk the derived list IS the fixture's change-set, so the guard names README.md as outside the
+  # governance set; without it no base resolves and the guard fails closed on the derivation. A guard
+  # that forgets to pass --trunk (M8) reads "could not be DERIVED" in the first half.
+  _legs=$((_legs+1))   # legE4
+  _outE4="$( DIR="$_tmp/ftrunk"; cd "$_tmp/ftrunk" && CB_TRUNK=trunk && _gov_diff_shape_guard 2>&1 )" \
+    && _rcE4=0 || _rcE4=$?
+  _outE4n="$( DIR="$_tmp/ftrunk"; cd "$_tmp/ftrunk" && CB_TRUNK='' && _gov_diff_shape_guard 2>&1 )" \
+    && _rcE4n=0 || _rcE4n=$?
+  case "$_rcE4:$_outE4:$_rcE4n:$_outE4n" in
+    2:*"1 path(s) in this change are OUTSIDE the"*"README.md"*:2:*"the change-set could not be DERIVED"*)
+      echo "PASS legE4: --trunk reaches the governance --changed-files derivation (README.md named; without it, not derivable)" ;;
+    *) echo "FAIL legE4: want the derived set naming README.md with --trunk and 'could not be DERIVED' without, got rc=$_rcE4 <$_outE4> and rc=$_rcE4n <$_outE4n>"
+       _fails=$((_fails+1)) ;;
+  esac
+
+  # LEG E3c — THE SCRUB HOLDS ON BOTH CHILDREN: KIT_TRUNK in the environment and no --trunk must read as
+  # no flag, through derive_class AND the governance guard. The stub stands in for promotion-readiness.sh
+  # and answers as if a trunk were given (`ordinary`, a list outside the governance set) if it sees EITHER
+  # a --trunk argument or KIT_TRUNK in its environment, so a dropped `-u KIT_TRUNK` (M7) or a read of the
+  # variable by this script reads the leaked answer. The last two legs prove the stub is sensitive.
+  _legs=$((_legs+1))   # legE3c
+  mkdir -p "$_tmp/trunk-stub/conformance"
+  cat > "$_tmp/trunk-stub/conformance/promotion-readiness.sh" <<'STUB'
+#!/bin/sh
+leak=0
+case " $* " in *" --trunk "*) leak=1 ;; esac
+if [ -n "${KIT_TRUNK:-}" ]; then leak=1; fi
+case " $* " in
+  *" --changed-files "*) if [ "$leak" = 1 ]; then echo leaked.md; else echo docs/governance/DECISIONS.md; fi ;;
+  *) if [ "$leak" = 1 ]; then echo ordinary; else echo control-plane; fi ;;
+esac
+STUB
+  _e3_dcl="$( DIR="$_tmp/trunk-stub"; KIT_TRUNK=trunk; export KIT_TRUNK; CB_TRUNK=''; derive_class )" || _e3_dcl="<derive failure>"
+  _e3_gdl=0
+  ( DIR="$_tmp/trunk-stub"; KIT_TRUNK=trunk; export KIT_TRUNK; CB_TRUNK=''; _gov_diff_shape_guard ) >/dev/null 2>&1 || _e3_gdl=$?
+  _e3_dcp="$( DIR="$_tmp/trunk-stub"; CB_TRUNK=trunk; derive_class )" || _e3_dcp="<derive failure>"
+  _e3_gdp=0
+  ( DIR="$_tmp/trunk-stub"; CB_TRUNK=trunk; _gov_diff_shape_guard ) >/dev/null 2>&1 || _e3_gdp=$?
+  if [ "$_e3_dcl" = control-plane ] && [ "$_e3_gdl" -eq 0 ] && [ "$_e3_dcp" = ordinary ] && [ "$_e3_gdp" -eq 2 ]; then
+    echo "PASS legE3c: KIT_TRUNK in the environment decides nothing on either child (scrubbed, never read); the argument does"
+  else
+    echo "FAIL legE3c: env-only class '$_e3_dcl' (want control-plane), env-only guard rc $_e3_gdl (want 0), argument class '$_e3_dcp' (want ordinary), argument guard rc $_e3_gdp (want 2)"
+    _fails=$((_fails+1))
+  fi
+
+  # LEG E2p — `--trunk` needs a value: a bare trailing flag is a usage anomaly, rc 2.
+  _legs=$((_legs+1))   # legE2p
+  _outE2p="$( run_ceremony_binding "" --scope PR-1 --trunk 2>&1 )" && _rcE2p=0 || _rcE2p=$?
+  case "$_rcE2p:$_outE2p" in
+    2:*"--trunk needs a branch name"*) echo "PASS legE2p: a valueless --trunk -> rc 2 naming the refusal" ;;
+    *) echo "FAIL legE2p: want rc 2 naming '--trunk needs a branch name', got rc=$_rcE2p: $_outE2p"
+       _fails=$((_fails+1)) ;;
+  esac
 
   # ---- T2 legs: the GO record must NAME a real, tracked, non-placeholder artifact.
   # Fixture repos are real git repos with real notes — a mocked note would prove nothing about the
@@ -3648,6 +4536,84 @@ selftest() {
   ( cd "$_tmp/mpP2m" && git update-ref -d refs/notes/promotions 2>/dev/null || true )
   _mut323 legP2m "$_tmp/mpP2m" 's#fetch origin refs/notes/%s:refs/notes/%s#fetch origin +refs/notes/*:refs/notes/*#' 1 'fetch origin refs/notes/promotions:refs/notes/promotions' \
     "SWAS-1026: the WAITING text names the single-ref fetch, not the forced glob (the mutant restores the old remedy)" --pre-push
+  # ── SWAS-1473 errata E1/E2 cells CE1-CE4: an errata GO is judged as an errata GO, never as a DEFECTIVE design record.
+  # Each fixture's design commit tracks docs/architecture/d-design.md, d-errata.md and z-errata.md (z has NO sibling z-design.md).
+  # The note holds the errata record FIRST (so the design record is record 2 and the cells do not depend on a lucky order).
+  _mkce() {   # <dir> <errata basis> <1 = also a design record | 0 = errata only>
+    mkdir -p "$1"
+    ( cd "$1" || exit 1
+      git init -q 2>/dev/null; git symbolic-ref HEAD refs/heads/main 2>/dev/null || true
+      git config user.email fixture@example.invalid; git config user.name Fixture; git config commit.gpgsign false
+      printf 'fixture repo\n' > README.md; git add -A 2>/dev/null; git commit -q -m base >/dev/null 2>&1
+      git checkout -q -b feat
+      _ih_doc docs/architecture/d-design.md; _ih_doc docs/architecture/d-errata.md; _ih_doc docs/architecture/z-errata.md
+      git add -A 2>/dev/null; git commit -q -m design >/dev/null 2>&1
+      _pa="$(git rev-parse HEAD)"
+      mkdir -p conformance; printf '#!/bin/sh\necho x\n' > conformance/x.sh; git add -A 2>/dev/null; git commit -q -m head >/dev/null 2>&1
+      _rec323 "$_pa" design PR-1 | sed "s#^basis: .*#basis: $2#" > .note323
+      if [ "$3" = 1 ]; then { printf '\n'; _rec323 "$_pa" design PR-1; } >> .note323; fi
+      git notes --ref=promotions add -f -F .note323 "$_pa" )
+  }
+  _cece() {   # <leg> <fixture> <want rc> <needle> <must-not-contain | -> <desc>
+    _legs=$((_legs+1)); _cel="$1"; _ced="$2"; _cerc="$3"; _cen="$4"; _cea="$5"; _cede="$6"
+    if ! _inh_authority "$_ced"; then echo "FAIL $_cel: the authority copy into the fixture failed"; _fails=$((_fails+1)); return 0; fi
+    _ceo="$( cd "$_ced" && sh "$_ced/conformance/ceremony-binding.sh" --scope PR-1 --head-branch feat 2>&1 )" && _cer=0 || _cer=$?
+    case "$_cer:$_ceo" in
+      "$_cerc":*"$_cen"*) ;;
+      *) echo "FAIL $_cel: $_cede — want rc $_cerc naming '$_cen', got rc=$_cer: $_ceo"; _fails=$((_fails+1)); return 0 ;;
+    esac
+    if [ "$_cea" != - ]; then
+      case "$_ceo" in
+        *"$_cea"*) echo "FAIL $_cel: $_cede — the output must not contain '$_cea': $_ceo"; _fails=$((_fails+1)); return 0 ;;
+      esac
+    fi
+    echo "PASS $_cel: $_cede"
+  }
+  _mkce "$_tmp/ce1" docs/architecture/d-errata.md 1
+  _mkce "$_tmp/ce2" docs/architecture/d-errata.md 0
+  _mkce "$_tmp/ce3" docs/architecture/z-errata.md 0
+  _cece CE1 "$_tmp/ce1" 0 "0 defective, 1 errata GO(s)" DEFECTIVE "a design GO beside an errata GO passes and the survivor line counts the errata GO, with no defect named"
+  _cece CE1b "$_tmp/ce1" 0 "is an ERRATA GO" DEFECTIVE "the errata GO is named as an errata GO in the verdict"
+  _cece CE2 "$_tmp/ce2" 2 "are all errata GOs" DEFECTIVE "an errata GO alone cannot pass the design gate: rc 2, 'all errata GOs', no DEFECTIVE"
+  _cece CE3 "$_tmp/ce3" 2 "is DEFECTIVE (gate: design)" - "an errata-looking basis whose sibling design is not tracked stays a DEFECTIVE design record"
+  _mut323 CE1m "$_tmp/ce1" 's/if _cb_errata_basis/if false \&\& _cb_errata_basis/' 0 "is an ERRATA GO" \
+    "MUT-CB-ERRATA: the errata GO is named as one (the mutant removes the classifier call)" --scope PR-1 --head-branch feat
+  # CE4: the classifier's accepted set, called in-process on a tiny tracked tree (only x-design.md is tracked; the sibling must be tracked).
+  mkdir -p "$_tmp/ce4/docs/architecture"
+  ( cd "$_tmp/ce4" || exit 1
+    git init -q 2>/dev/null; git config user.email fixture@example.invalid; git config user.name Fixture; git config commit.gpgsign false
+    printf 'x\n' > docs/architecture/x-design.md; git add -A 2>/dev/null; git commit -q -m base >/dev/null 2>&1 )
+  # Each row also runs promotion-verify.sh's own _pv_basis_role (its text extracted from the kit's script, never a copy) and demands it print
+  # errata:<basis> exactly when _cb_errata_basis returns 0, and design otherwise. A missing file, a missing function or an empty extract is a FAIL.
+  _ce4() {   # <basis> <want: 0 errata | 1 not> [<CB_DESIGN_GLOB for this row only>]
+    _legs=$((_legs+1))
+    _body="record: promotion GO (approve->execute->log)
+gate: design
+basis: $1"
+    _ce4pv="$DIR/scripts/promotion-verify.sh"
+    _ce4fn=""
+    if [ -f "$_ce4pv" ]; then _ce4fn="$(sed -n '/^_pv_basis_role() {$/,/^}$/p' "$_ce4pv" 2>/dev/null)" || _ce4fn=""; fi
+    if [ -z "$_ce4fn" ]; then
+      echo "FAIL CE4: basis '$1' — _pv_basis_role could not be extracted from $_ce4pv (no skip)"; _fails=$((_fails+1)); return 0
+    fi
+    if ( cd "$_tmp/ce4" && TGT='' && _cb_contrib=0 && CB_DESIGN_GLOB="${3:-$CB_DESIGN_GLOB}" && _cb_errata_basis ); then _ce4r=0; else _ce4r=1; fi
+    _ce4role="$( cd "$_tmp/ce4" && CB_DESIGN_GLOB="${3:-$CB_DESIGN_GLOB}" && eval "$_ce4fn" && _pv_basis_role design "$1" )" || _ce4role="(failed)"
+    if [ "$_ce4r" = 0 ]; then _ce4wr="errata:$1"; else _ce4wr=design; fi
+    if [ "$_ce4r" = "$2" ] && [ "$_ce4role" = "$_ce4wr" ]; then echo "PASS CE4: basis '$1' classifies as want=$2 (0 = errata GO, 1 = not), and _pv_basis_role agrees ($_ce4role)"
+    else echo "FAIL CE4: basis '$1' classified $_ce4r, want $2 (0 = errata GO, 1 = not); _pv_basis_role said '$_ce4role', want '$_ce4wr'"; _fails=$((_fails+1)); fi
+  }
+  _ce4 docs/architecture/x-errata.md 0
+  _ce4 docs/architecture/x-errata-2.md 0
+  _ce4 docs/architecture/x-errata-a.md 1
+  _ce4 docs/architecture/x-errata-.md 1
+  _ce4 docs/architecture/x-design.md 1
+  _ce4 0123abc:docs/architecture/x-errata.md 1
+  _ce4 ../docs/architecture/x-errata.md 1
+  _ce4 /docs/architecture/x-errata.md 1
+  _ce4 'docs/architecture/*-errata.md' 1
+  _ce4 'docs/architecture/x-errata-?.md' 1
+  _ce4 'docs/architecture/[x]-errata.md' 1
+  _ce4 docs/architecture/x-errata.md 1 'docs/architecture/*.md'
   # S4: two design records at P that both satisfy the child's basis, go-by and token are ambiguous and bind nothing; two that differ in token
   # bind by the token the child quotes.
   _mkinh "$_tmp/i324"
@@ -3685,6 +4651,955 @@ selftest() {
   CB_LEGACY_PARENTS="$(cat "$_tmp/i21/.P")  kit-row SWAS-PARENT  scope branch/another"
   _inh_neg IN22c "$_tmp/i21" "$_cp" "not a legacy record" "the right sha with another scope is not a legacy parent"
   CB_LEGACY_PARENTS=''
+
+  # ── SWAS-1355 (T4) cells: the gate learns the comment-mode design GO (committed-path arm ONLY; the contributor arm is untouched, PE1).
+  # Design I7 + PE2: the approver label list (here and in the inherited parent's identity check) gains the EXACT literal
+  # "authenticated: github-comment"; a go-by label is exactly [self-asserted] or [authenticated: github-comment], the latter only with the
+  # comment note shape (`go-act: comment` AND an `approval-token` of forge-comment:<id>); `go-act: inherited` on a bare-path basis is DEFECTIVE.
+  # Each cell differs from a passing one in ONE respect, and every negative asserts its specific refusal text. The contributor arm's verdict is
+  # pinned unchanged by the CBP4B cells below (they run the same hash-form fixtures as before this block).
+  # CB-LABEL-COMMENT — a bare-path design GO carrying the comment shape and the comment label passes, and the verdict names the approver.
+  _cb1355_fix "$_tmp/cbc1" "authenticated: github-comment" "authenticated: github-comment" "forge-comment:123" "go-act: comment" "go-pr: 7"
+  _inh_pos CB-LABEL-COMMENT "$_tmp/cbc1" "$_cp" "DESIGN GATE recorded" "a comment-mode record ([authenticated: github-comment], go-act: comment, forge-comment:<id>) passes the design gate"
+  _inh_has CB-LABEL-COMMENT-verdict "$_tmp/cbc1" "$_cp" "Approved by: fixture-owner [authenticated: github-comment]" "the verdict names the approver and the comment label"
+  # CB-LABEL-NONSENSE — the literal is EXACT: near misses stay refused ("authenticated:" is not a wildcard). These pass on today's code and
+  # must keep passing; CBM-WILDCARD below is the mutant they (with the in-cell run) must kill.
+  _cb1355_fix "$_tmp/cbn" committer - "GO the design"
+  for _cbn_l in "authenticated: gitlab-comment" "authenticated: github-commentary" "authenticated: github-comment " "Authenticated: github-comment" "github-comment"; do
+    _cb1355_note "$_tmp/cbn" "$_cbn_l" - "GO the design"
+    _inh_neg CB-LABEL-NONSENSE "$_tmp/cbn" "$_cp" "unrecognised assurance label" "the near-miss approver label [$_cbn_l] is refused"
+  done
+  _ih_plabel="authenticated: gitlab-comment"; _mkinh "$_tmp/cbn2"
+  _inh_neg CB-LABEL-NONSENSE-IP "$_tmp/cbn2" "$_cp" "parent assurance label" "an inherited parent labelled [authenticated: gitlab-comment] is refused (the parent's own label list is exact too)"
+  # CB-IP-GN — a comment-mode parent is judged BY LOGIN. (a) the full comment shape binds: the parent's approver and go-by carry the comment label,
+  # its token is forge-comment:<id>, its note carries go-act: comment and go-pr; the child quotes go-by and token and carries go-act: inherited.
+  _ih_pby=fixture-owner; _ih_plabel="authenticated: github-comment"; _ih_pgoby="fixture-owner [authenticated: github-comment]"; _ih_ptok="forge-comment:123"
+  _mkinh "$_tmp/cbg1"
+  _cb1355_append "$_tmp/cbg1" "$(cat "$_tmp/cbg1/.P")" "go-act: comment" "go-pr: 7"
+  _cb1355_append "$_tmp/cbg1" HEAD~1 "go-act: inherited"
+  _inh_pos CB-IP-GN "$_tmp/cbg1" "$_cp" "INHERITED" "a comment-mode parent (login fixture-owner, label stripped) binds the inherited child"
+  # (b) the label is stripped BEFORE the forge test: a comment-mode go-by naming a forge login is no human GO-giver (the approver is a person, so
+  # only the go-by compare can refuse it).
+  _ih_pby=fixture-owner; _ih_plabel="authenticated: github-comment"; _ih_pgoby="GitHub [authenticated: github-comment]"; _ih_ptok="forge-comment:123"
+  _mkinh "$_tmp/cbg2"
+  _cb1355_append "$_tmp/cbg2" "$(cat "$_tmp/cbg2/.P")" "go-act: comment" "go-pr: 7"
+  _cb1355_append "$_tmp/cbg2" HEAD~1 "go-act: inherited"
+  _inh_neg CB-IP-GN "$_tmp/cbg2" "$_cp" "no human GO-giver" "a comment-mode parent whose go-by login is GitHub is judged by the login, not the labelled string"
+  # CB-GOBY-LABEL — the go-by label allow-list: exactly [self-asserted] and [authenticated: github-comment] (the latter only in the comment shape).
+  # The parent's approver stays a valid [committer] so only the go-by differs from the passing IN1 shape.
+  _ih_pgoby="fixture-owner [signed: gpg]"; _mkinh "$_tmp/cbl1"
+  _inh_neg CB-GOBY-LABEL "$_tmp/cbl1" "$_cp" "go-by label" "a parent go-by labelled [signed: gpg] is DEFECTIVE"
+  _ih_pgoby="fixture-owner [authenticated: github-review]"; _mkinh "$_tmp/cbl2"
+  _inh_neg CB-GOBY-LABEL "$_tmp/cbl2" "$_cp" "go-by label" "a parent go-by labelled [authenticated: github-review] is DEFECTIVE"
+  _ih_pgoby="fixture-owner [authenticated: github-comment]"; _mkinh "$_tmp/cbl3"
+  _inh_neg CB-GOBY-LABEL "$_tmp/cbl3" "$_cp" "go-by label" "the comment label on a typed record (no go-act: comment, a typed token) is DEFECTIVE"
+  _ih_pgoby="fixture-owner [authenticated: github-comment]"; _mkinh "$_tmp/cbl4"
+  _cb1355_append "$_tmp/cbl4" "$(cat "$_tmp/cbl4/.P")" "go-act: comment" "go-pr: 7"
+  _inh_neg CB-GOBY-LABEL "$_tmp/cbl4" "$_cp" "go-by label" "the comment label with go-act: comment but a typed token (not forge-comment:<id>) is DEFECTIVE"
+  _ih_pgoby="fixture-owner [authenticated: github-comment]"; _ih_ptok="forge-comment:123"; _mkinh "$_tmp/cbl5"
+  _inh_neg CB-GOBY-LABEL "$_tmp/cbl5" "$_cp" "go-by label" "the comment label with a forge-comment:<id> token but no go-act: comment line is DEFECTIVE"
+  # CB-INH-BAREPATH — `go-act: inherited` is the child's marker and only means something on a <P>:<path> basis: on a bare path it is DEFECTIVE.
+  # The control rewrites the SAME fixture without the line and must pass, so the refusal is the line's and nothing else's.
+  _cb1355_fix "$_tmp/cbi1" committer - "GO the design" "go-act: inherited"
+  _expect_fail CB-INH-BAREPATH "$_tmp/cbi1" "go-act" "a bare-path design GO carrying go-act: inherited is DEFECTIVE"
+  _cb1355_note "$_tmp/cbi1" committer - "GO the design"
+  _inh_pos CB-INH-BAREPATH-ctl "$_tmp/cbi1" "$_cp" "DESIGN GATE recorded" "the same record without the go-act line passes (the fixture is otherwise valid)"
+  # CBM-WILDCARD — the mutant that widens the exact literal to `"authenticated: "*`. Two in-cell mutants, one per label list, each applied to a
+  # fixture copy of this script (never the host's, HERM2) and killed by the near-miss label [authenticated: gitlab-comment] passing instead of
+  # refusing. They need the literal to exist in both lists (they report "the mutant changed nothing" until it does).
+  _mk323p "$_tmp/cbm1" design PR-1 design PR-9
+  ( cd "$_tmp/cbm1" || exit 1
+    git notes --ref=promotions show "$(git rev-parse HEAD~1)" | sed 's/\[committer\]/[authenticated: gitlab-comment]/' > .note1355
+    git notes --ref=promotions add -f -F .note1355 "$(git rev-parse HEAD~1)" )
+  _mut323 CBM-WILDCARD "$_tmp/cbm1" '/^check_design_record() {/,/^}/ s/"authenticated: github-comment")/"authenticated: "*)/;/^check_design_record() {/,/^}/ s/"authenticated: github-comment"|/"authenticated: "*|/' \
+    2 "unrecognised assurance label" "the design gate's label list names the comment label exactly (the mutant widens it to every authenticated: label)" --scope PR-1
+  _ih_plabel="authenticated: gitlab-comment"; _mkinh "$_tmp/cbm2"
+  _mut323 CBM-WILDCARD-IP "$_tmp/cbm2" '/^_ip_parent_identity() {/,/^}/ s/"authenticated: github-comment")/"authenticated: "*)/;/^_ip_parent_identity() {/,/^}/ s/"authenticated: github-comment"|/"authenticated: "*|/' \
+    2 "assurance label" "the inherited parent's label list names the comment label exactly (the mutant widens it to every authenticated: label)" --scope PR-1
+
+  # ── SWAS-1375 item 4 (T3) cells: the DESIGN_GO_ACT dial at merge time. Under origin's `comment`, a bare-path design GO (and the parent of an
+  # inherited child) must be comment-shaped. The dial is read from refs/remotes/origin/<default branch> only: never the environment, never the
+  # head's own tree when that ref exists. _mkdial puts the dial on that ref (a child of main), and the feat head carries none unless a cell adds
+  # one. Each cell differs from a passing one in ONE respect and asserts rc AND text (a refusal token, the NOTE, or the absence of either).
+  _dx_dir=''; _dx_env=''
+  # CB-DIAL-TYPED — a typed record under `comment` is DEFECTIVE: rc 2, the token, the fix, and no NOTE (the dial WAS read from origin's tip).
+  _mkdial "$_tmp/dx1" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx1" PR-1 typed
+  _inh_neg CB-DIAL-TYPED "$_tmp/dx1" "$_cp" "DESIGN-GO-DIAL-TYPED" "a typed bare-path design GO under origin's DESIGN_GO_ACT=comment is refused"
+  _inh_has CB-DIAL-TYPED-fix "$_tmp/dx1" "$_cp" "GO design <sha>" "the refusal names the fix: the owner posts the GO on the PR"
+  _inh_hasnot CB-DIAL-TYPED-read "$_tmp/dx1" "$_cp" "the DESIGN_GO_ACT dial was not read" "the dial was read from origin's tip, so no NOTE"
+  # CB-DIAL-COMMENT — the comment shape passes under `comment`, with no dial token in the verdict.
+  _mkdial "$_tmp/dx2" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx2" PR-1 comment
+  _inh_pos CB-DIAL-COMMENT "$_tmp/dx2" "$_cp" "DESIGN GATE recorded" "a comment-shaped record under DESIGN_GO_ACT=comment passes"
+  _inh_hasnot CB-DIAL-COMMENT-clean "$_tmp/dx2" "$_cp" "DESIGN-GO-DIAL" "a passing comment record carries no dial refusal"
+  # CB-DIAL-NONE — no dial line, `typed`, or an unrecognised value all read typed: a typed record passes (the ref exists, so no NOTE).
+  _mkdial "$_tmp/dx3" -; _dial_note "$_tmp/dx3" PR-1 typed
+  _inh_pos CB-DIAL-NONE "$_tmp/dx3" "$_cp" "DESIGN GATE recorded" "origin's tip with no .kit/dials.conf reads typed: a typed record passes"
+  _inh_hasnot CB-DIAL-NONE-read "$_tmp/dx3" "$_cp" "the DESIGN_GO_ACT dial was not read" "an absent dial FILE on a present ref is not the no-ref NOTE"
+  _mkdial "$_tmp/dx3t" 'DESIGN_GO_ACT=typed'; _dial_note "$_tmp/dx3t" PR-1 typed
+  _inh_pos CB-DIAL-NONE-typed "$_tmp/dx3t" "$_cp" "DESIGN GATE recorded" "DESIGN_GO_ACT=typed on origin: a typed record passes"
+  _mkdial "$_tmp/dx3u" 'DESIGN_GO_ACT=banana'; _dial_note "$_tmp/dx3u" PR-1 typed
+  _inh_pos CB-DIAL-NONE-unknown "$_tmp/dx3u" "$_cp" "DESIGN GATE recorded" "an unrecognised DESIGN_GO_ACT value reads typed: a typed record passes"
+  # CB-DIAL-B7 — a typed record beside a comment record under `comment`: the typed one is DEFECTIVE, the comment one survives (adjudicate-all).
+  _mkdial "$_tmp/dx4" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx4" PR-1 typed comment
+  _inh_pos CB-DIAL-B7 "$_tmp/dx4" "$_cp" "2 matching record(s), 1 defective" "a typed sibling cannot shadow a valid comment record (B7): rc 0, one defective of two"
+  # CB-DIAL-IH-PARENT — the picked parent gets the same test (E1 Q1): a typed parent under `comment` refuses the inherited child.
+  _mkinh "$_tmp/dx5"; ( cd "$_tmp/dx5" && _dial_attach 'DESIGN_GO_ACT=comment' main )
+  _inh_neg CB-DIAL-IH-PARENT "$_tmp/dx5" "$_cp" "DESIGN-GO-DIAL-TYPED" "an inherited child whose parent is typed is refused under DESIGN_GO_ACT=comment"
+  _inh_has CB-DIAL-IH-PARENT-named "$_tmp/dx5" "$_cp" "the inherited parent record" "the refusal names the parent, not the child"
+  # CB-DIAL-IH-OK — a comment-shaped parent under `comment` binds the child (the child's own go-act: inherited stays exempt). The setup is CB-IP-GN's.
+  _ih_pby=fixture-owner; _ih_plabel="authenticated: github-comment"; _ih_pgoby="fixture-owner [authenticated: github-comment]"; _ih_ptok="forge-comment:123"
+  _mkinh "$_tmp/dx6"
+  _cb1355_append "$_tmp/dx6" "$(cat "$_tmp/dx6/.P")" "go-act: comment" "go-pr: 7"
+  _cb1355_append "$_tmp/dx6" HEAD~1 "go-act: inherited"
+  ( cd "$_tmp/dx6" && _dial_attach 'DESIGN_GO_ACT=comment' main )
+  _inh_pos CB-DIAL-IH-OK "$_tmp/dx6" "$_cp" "INHERITED" "a comment-shaped parent under DESIGN_GO_ACT=comment binds the inherited child"
+  _inh_hasnot CB-DIAL-IH-OK-read "$_tmp/dx6" "$_cp" "the DESIGN_GO_ACT dial was not read" "the dial was read from origin's tip (the attach worked), so the pass is not the unset path"
+  # CB-DIAL-SYMLINK — origin's dial file is a symlink: the dial cannot be read, so ANY design record is refused (UNREADABLE, never fail-open).
+  _mkdial "$_tmp/dx7" x main symlink; _dial_note "$_tmp/dx7" PR-1 typed
+  _inh_neg CB-DIAL-SYMLINK "$_tmp/dx7" "$_cp" "DESIGN-GO-DIAL-UNREADABLE" "a symlinked .kit/dials.conf on origin refuses a typed record"
+  _mkdial "$_tmp/dx7c" x main symlink; _dial_note "$_tmp/dx7c" PR-1 comment
+  _inh_neg CB-DIAL-SYMLINK-comment "$_tmp/dx7c" "$_cp" "DESIGN-GO-DIAL-UNREADABLE" "a symlinked dial refuses a comment record too (any record)"
+  # CB-DIAL-SYMLINK-dir — origin's .kit ITSELF is a symlink (a 120000 entry at .kit): the path-through lookup finds nothing, and that must not read as absent.
+  _mkdial "$_tmp/dx7d" x main kitdir; _dial_note "$_tmp/dx7d" PR-1 typed
+  _inh_neg CB-DIAL-SYMLINK-dir "$_tmp/dx7d" "$_cp" "DESIGN-GO-DIAL-UNREADABLE" "a symlinked .kit directory on origin refuses a typed record (never read as an absent dial)"
+  # CB-DIAL-HEADONLY — a `comment` dial that exists ONLY in the head's tree does not count when origin's ref is present (a PR cannot arm or disarm it).
+  _mkdial "$_tmp/dx8" -; _dial_head "$_tmp/dx8" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx8" PR-1 typed
+  _inh_pos CB-DIAL-HEADONLY "$_tmp/dx8" "$_cp" "DESIGN GATE recorded" "the head's own dial is not read while origin's ref exists: a typed record passes"
+  _inh_hasnot CB-DIAL-HEADONLY-clean "$_tmp/dx8" "$_cp" "DESIGN-GO-DIAL" "and no dial refusal appears"
+  # CB-DIAL-ENV — the environment's DESIGN_GO_ACT is never read.
+  _mkdial "$_tmp/dx9" -; _dial_note "$_tmp/dx9" PR-1 typed
+  _dx_env=comment; _dial_run "$_tmp/dx9" "$_cp" --scope PR-1; _dx_env=''
+  _dial_chk CB-DIAL-ENV 0 "DESIGN GATE recorded" "DESIGN_GO_ACT=comment in the environment, no dial file: a typed record passes"
+  _dial_not CB-DIAL-ENV-clean "DESIGN-GO-DIAL" "the environment value produced no dial refusal"
+  # CB-DIAL-NOREF — no refs/remotes/origin/<b> and no dial in HEAD: say so (the NOTE) and read typed.
+  _mkdial "$_tmp/dx10" - NOREF; _dial_note "$_tmp/dx10" PR-1 typed
+  _inh_pos CB-DIAL-NOREF "$_tmp/dx10" "$_cp" "the DESIGN_GO_ACT dial was not read" "no origin ref: the verdict carries the NOTE and rc stays 0"
+  _inh_pos CB-DIAL-NOREF-ok "$_tmp/dx10" "$_cp" "DESIGN GATE recorded" "a typed record passes when nothing says comment"
+  # CB-DIAL-NOREF-HEAD — no origin ref, but HEAD's committed dial says `comment`: the fallback can only ADD a refusal.
+  _mkdial "$_tmp/dx11" - NOREF; _dial_head "$_tmp/dx11" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx11" PR-1 typed
+  _inh_neg CB-DIAL-NOREF-HEAD "$_tmp/dx11" "$_cp" "DESIGN-GO-DIAL-TYPED" "no origin ref and a committed comment dial in HEAD: a typed record is refused"
+  _inh_has CB-DIAL-NOREF-HEAD-note "$_tmp/dx11" "$_cp" "the DESIGN_GO_ACT dial was not read" "and the NOTE is printed"
+  # CB-DIAL-TRUNK — --trunk names the default branch for the dial: a comment dial on origin/trunk binds only when --trunk trunk is given.
+  _mkdial "$_tmp/dx12" 'DESIGN_GO_ACT=comment' trunk; _dial_note "$_tmp/dx12" PR-1 typed
+  _dial_run "$_tmp/dx12" "$_cp" --scope PR-1 --trunk trunk
+  _dial_chk CB-DIAL-TRUNK 2 "DESIGN-GO-DIAL-TYPED" "--trunk trunk reads origin/trunk's dial: a typed record is refused"
+  _dial_run "$_tmp/dx12" "$_cp" --scope PR-1
+  _dial_chk CB-DIAL-TRUNK-ctl 0 "(no refs/remotes/origin/main)" "without --trunk the ladder reads origin/main (absent here): the NOTE names it and the record passes"
+  # CB-DIAL-SYMREF — no --trunk: the refs/remotes/origin/HEAD symref names the branch (here `trunk`, which carries the comment dial; origin/main does not exist).
+  _mkdial "$_tmp/dx16" 'DESIGN_GO_ACT=comment' trunk; _dial_note "$_tmp/dx16" PR-1 typed
+  ( cd "$_tmp/dx16" && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk ) >/dev/null 2>&1
+  _dial_run "$_tmp/dx16" "$_cp" --scope PR-1
+  _dial_chk CB-DIAL-SYMREF 2 "DESIGN-GO-DIAL-TYPED" "the origin/HEAD symref names the default branch: a typed record is refused with no --trunk"
+  # CB-DIAL-TRUNK-bad — a --trunk outside the charset is NOT swapped for main: origin/main carries a comment dial, yet the run says it read no dial.
+  _mkdial "$_tmp/dx17" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx17" PR-1 typed
+  _dial_run "$_tmp/dx17" "$_cp" --scope PR-1 --trunk 'a+b'
+  _dial_chk CB-DIAL-TRUNK-bad 0 "the DESIGN_GO_ACT dial was not read (an invalid --trunk)" "a malformed --trunk reads no origin ref (it never falls back to main) and says so"
+  _dial_not CB-DIAL-TRUNK-bad-main "DESIGN-GO-DIAL" "origin/main's comment dial was not read for a malformed --trunk"
+  # CB-DIAL-TRUNK-bad-head — the same malformed --trunk, but HEAD's committed dial says comment: the no-ref route can only ADD a refusal.
+  _mkdial "$_tmp/dx18" -; _dial_head "$_tmp/dx18" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx18" PR-1 typed
+  _dial_run "$_tmp/dx18" "$_cp" --scope PR-1 --trunk 'a+b'
+  _dial_chk CB-DIAL-TRUNK-bad-head 2 "DESIGN-GO-DIAL-TYPED" "a malformed --trunk reads HEAD's committed dial: a comment dial there refuses a typed record"
+  # CB-DIAL-GOV — the governance arm is untouched: a typed governance record passes under `comment`.
+  _mkgov "$_tmp/dx13" conforming; ( cd "$_tmp/dx13" && _dial_attach 'DESIGN_GO_ACT=comment' main )
+  _dx_dir="$_tmp/dx13"; _dial_run "$_tmp/dx13" "$_tmp/changed-cp" --scope PR-1; _dx_dir=''
+  _dial_chk CB-DIAL-GOV 0 "GOVERNANCE GATE recorded" "a gate: governance record is not subject to the design dial"
+  _dial_not CB-DIAL-GOV-read "the DESIGN_GO_ACT dial was not read" "the dial was read from origin's tip (the attach worked), so the pass is not the unset path"
+  # CB-DIAL-PREPUSH — --pre-push shares every leg (the ref is rewritable locally there, so it is an early warning only): the twin of TYPED, and of COMMENT.
+  _mkdial "$_tmp/dx14" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx14" branch/feat typed
+  _dial_run "$_tmp/dx14" "$_cp" --pre-push
+  _dial_chk CB-DIAL-PREPUSH 2 "DESIGN-GO-DIAL-TYPED" "--pre-push refuses a typed record under DESIGN_GO_ACT=comment"
+  _mkdial "$_tmp/dx15" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dx15" branch/feat comment
+  _dial_run "$_tmp/dx15" "$_cp" --pre-push
+  _dial_chk CB-DIAL-PREPUSH-ok 0 "DESIGN GATE recorded" "--pre-push passes the comment shape under DESIGN_GO_ACT=comment"
+  # CB-DIAL-PARITY — the reader restated here (the BEGIN/END dial-reader block) and promotion-verify's pv_rel_blob + pv_dial_rest answer alike on seven trees (the seventh, kitlink, makes .kit itself a symlink).
+  # Both are cut out by sed and run in a subshell over the same repo (pv's $ROOT is pointed at the tree; cb's _cbg is too).
+  _pqx_cb="$_tmp/pqx-cb.sh"; _pqx_pv="$_tmp/pqx-pv.sh"
+  sed -n '/^# BEGIN dial-reader$/,/^# END dial-reader$/p' "$DIR/conformance/ceremony-binding.sh" > "$_pqx_cb"
+  sed -n '/^pv_rel_blob() {$/,/^}$/p;/^pv_dial_rest() {$/,/^}$/p' "$DIR/scripts/promotion-verify.sh" | sed 's/\$ROOT/$_pqx_root/g' > "$_pqx_pv"
+  _legs=$((_legs+1))
+  if [ -s "$_pqx_cb" ] && [ -s "$_pqx_pv" ] && grep -q '^cb_dial_blob()' "$_pqx_cb" && grep -q '^cb_dial_rest()' "$_pqx_cb" \
+     && grep -q '^pv_rel_blob()' "$_pqx_pv" && grep -q '^pv_dial_rest()' "$_pqx_pv"; then
+    echo "PASS CB-DIAL-PARITY-blocks: both readers were cut out (two functions each), so the parity legs read real code"
+  else
+    echo "FAIL CB-DIAL-PARITY-blocks: a reader block is missing or empty (the parity legs would be vacuous)"; _fails=$((_fails+1))
+  fi
+  for _pqx_e in 'absent=1:' 'comment=0:comment' 'typed=0:typed' 'quoted=0:comment' 'lastwins=0:typed' 'symlink=2:' 'kitlink=2:'; do
+    _pqx_k="${_pqx_e%%=*}"; _pqx_want="${_pqx_e#*=}"
+    _pqx_tree "$_tmp/pqx-$_pqx_k" "$_pqx_k"
+    _legs=$((_legs+1))
+    _pqx_a="$(_pqx_read "$_tmp/pqx-$_pqx_k" cb)"; _pqx_b="$(_pqx_read "$_tmp/pqx-$_pqx_k" pv)"
+    if [ "$_pqx_a" = "$_pqx_b" ] && [ "$_pqx_a" = "$_pqx_want" ]; then
+      echo "PASS CB-DIAL-PARITY-$_pqx_k: both readers answer rc:value '$_pqx_a'"
+    else
+      echo "FAIL CB-DIAL-PARITY-$_pqx_k: cb='$_pqx_a' pv='$_pqx_b' want='$_pqx_want'"; _fails=$((_fails+1))
+    fi
+  done
+  # CB-DIAL-SHAPE — cb_design_typed called in-process on bodies the cells above cannot isolate: both callers run _cb_goby_check first, which already
+  # refuses a labelled record that lacks go-act: comment or a forge-comment:<digits> token, so only these legs hold the go-act test, the prefix test and
+  # the digits test inside cb_design_typed. rc 1 = comment shape (not typed); rc 0 = typed.
+  _dts() {   # <leg> <want rc> <desc> <body>
+    _dts_rc=0; cb_design_typed "$4" || _dts_rc=$?
+    _legs=$((_legs+1))
+    if [ "$_dts_rc" -eq "$2" ]; then echo "PASS $1: $3 -> rc $2"; else echo "FAIL $1: $3 — want rc $2, got rc $_dts_rc"; _fails=$((_fails+1)); fi
+  }
+  _dts_gb='go-by: fixture-owner [authenticated: github-comment]'
+  _dts CB-DIAL-SHAPE-full 1 "go-act: comment, forge-comment:123 and the comment label is the comment shape" \
+    "$(printf '%s\n' 'go-act: comment' 'approval-token: "forge-comment:123"' "$_dts_gb")"
+  _dts CB-DIAL-SHAPE-noact 0 "the label and the token without go-act: comment is typed" \
+    "$(printf '%s\n' 'approval-token: "forge-comment:123"' "$_dts_gb")"
+  _dts CB-DIAL-SHAPE-nodigits 0 "go-act and the label with forge-comment:12a (not all digits) is typed" \
+    "$(printf '%s\n' 'go-act: comment' 'approval-token: "forge-comment:12a"' "$_dts_gb")"
+  _dts CB-DIAL-SHAPE-noprefix 0 "go-act and the label with an all-digit token that lacks the forge-comment: prefix is typed" \
+    "$(printf '%s\n' 'go-act: comment' 'approval-token: "123"' "$_dts_gb")"
+  _dts CB-DIAL-SHAPE-nolabel 0 "go-act and the token without the comment go-by label is typed" \
+    "$(printf '%s\n' 'go-act: comment' 'approval-token: "forge-comment:123"' 'go-by: fixture-owner [self-asserted]')"
+  # The four hand mutants (each on a fixture copy of this script, never the host's: HERM2). Each is killed by the named cell's fixture: the real copy
+  # holds the cell's verdict, the mutant copy loses it.
+  # CBM-DIAL-TYPED — drop the TYPED refusal (the typed-record test never fires): CB-DIAL-TYPED's fixture passes instead of refusing.
+  _mkdial "$_tmp/dxm1" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dxm1" PR-1 typed
+  _mut323 CBM-DIAL-TYPED "$_tmp/dxm1" '/^_cb_dial_check() {/,/^}/ s/if cb_design_typed "\$1"; then/if false; then/' \
+    2 "DESIGN-GO-DIAL-TYPED" "the dial refuses a typed record under comment (the mutant drops the typed test)" --scope PR-1
+  # CBM-DIAL-PARENT — drop the parent's dial test: CB-DIAL-IH-PARENT's fixture binds instead of refusing.
+  _mkinh "$_tmp/dxm2"; ( cd "$_tmp/dxm2" && _dial_attach 'DESIGN_GO_ACT=comment' main )
+  _mut323 CBM-DIAL-PARENT "$_tmp/dxm2" '/^_ip_parent_identity() {/,/^}/ s/if ! _cb_dial_check "\$_ip_pb" "the inherited parent record"; then/if false; then/' \
+    2 "DESIGN-GO-DIAL-TYPED" "the inherited parent gets the dial test (the mutant drops it)" --scope PR-1
+  # CBM-DIAL-HEADFIRST — read HEAD's tree where origin's tip belongs: CB-DIAL-HEADONLY's fixture (a comment dial in HEAD only) is refused instead of passing.
+  _mkdial "$_tmp/dxm3" -; _dial_head "$_tmp/dxm3" 'DESIGN_GO_ACT=comment'; _dial_note "$_tmp/dxm3" PR-1 typed
+  _mut323 CBM-DIAL-HEADFIRST "$_tmp/dxm3" '/^cb_dial_read() {/,/^}/ s#cb_dial_blob "\$_cd_tip" #cb_dial_blob HEAD #' \
+    0 "DESIGN GATE recorded" "the dial comes from origin's tip, not HEAD's tree (the mutant reads HEAD first)" --scope PR-1
+  # CBM-DIAL-ENV — read the environment's DESIGN_GO_ACT: CB-DIAL-ENV's fixture is refused instead of passing. The variable is exported around the call.
+  _mkdial "$_tmp/dxm4" -; _dial_note "$_tmp/dxm4" PR-1 typed
+  DESIGN_GO_ACT=comment; export DESIGN_GO_ACT
+  _mut323 CBM-DIAL-ENV "$_tmp/dxm4" '/^cb_dial_read() {/,/^}/ s/1) CB_DIAL=.unset. ;;/1) CB_DIAL="${DESIGN_GO_ACT:-unset}" ;;/' \
+    0 "DESIGN GATE recorded" "the environment's DESIGN_GO_ACT is never read (the mutant reads it)" --scope PR-1
+  unset DESIGN_GO_ACT
+
+  # ── SWAS-1264 cells: containment_base reads FULL refs, never a short name a tag could shadow. They call
+  # the function in-process (no subprocess, so HERM2 is untouched) on a plain fixture: main at A, a remote-
+  # tracking ref origin/main at A, a feat head F; the "ahead" shape moves local main to M (child of A) and
+  # branches feat from M, so local and remote-tracking bases differ and the ladder ORDER is observable.
+  _mk1264() {   # <dir> <flat|ahead> -> the repo, left on branch feat
+    mkdir -p "$1"
+    ( cd "$1" || exit 1
+      git init -q; git symbolic-ref HEAD refs/heads/main
+      git config user.email fixture@example.invalid; git config user.name Fixture
+      git config commit.gpgsign false; git config tag.gpgsign false
+      printf 'a\n' > f; git add -A; git commit -q -m a
+      git update-ref refs/remotes/origin/main HEAD
+      if [ "$2" = ahead ]; then printf 'm\n' > f; git add -A; git commit -q -m m; fi
+      git checkout -q -b feat; printf 'f\n' > f; git add -A; git commit -q -m f ) >/dev/null 2>&1
+  }
+  _cbq1264() {   # <dir> <head sha> <base ref> -> the base containment_base prints, or <none> on its disclosed skip
+    ( cd "$1" && _cb_base_ref="$3" && containment_base "$2" ) 2>/dev/null || printf '<none>'
+  }
+  # CB1264-TAG — a tag named like the base branch, pointing at another commit, must not move the base.
+  # Kills: removing the show-ref check (M10). The bare-candidate and origin/* pass-through mutants are
+  # neutralized by show-ref (a bare name is never refs/-prefixed, so it fails the exact-ref check); CB1264-SPELL
+  # and CB1264-LOCAL kill their replacing forms, not this leg.
+  # The second half: a name that exists ONLY as a tag resolves to nothing (the disclosed skip, never a base).
+  _legs=$((_legs+1))   # CB1264-TAG
+  _mk1264 "$_tmp/cbt" flat
+  _cbt_a="$(git -C "$_tmp/cbt" rev-parse refs/heads/main)"; _cbt_f="$(git -C "$_tmp/cbt" rev-parse HEAD)"
+  # The decoys are planted with update-ref (a plain ref write, never `git tag ... || true`), so a failed plant
+  # cannot pass silently: each is read back below.
+  git -C "$_tmp/cbt" update-ref refs/tags/main "$_cbt_f"
+  git -C "$_tmp/cbt" update-ref refs/tags/only-tag "$_cbt_f"
+  _cbt_tagbad=""
+  [ "$(git -C "$_tmp/cbt" rev-parse refs/tags/main 2>/dev/null)" = "$_cbt_f" ] || _cbt_tagbad="$_cbt_tagbad main"
+  [ "$(git -C "$_tmp/cbt" rev-parse refs/tags/only-tag 2>/dev/null)" = "$_cbt_f" ] || _cbt_tagbad="$_cbt_tagbad only-tag"
+  _cbt_o="$(_cbq1264 "$_tmp/cbt" "$_cbt_f" main)"; _cbt_n="$(_cbq1264 "$_tmp/cbt" "$_cbt_f" only-tag)"
+  # CI shape: no local main (the checkout is detached or on the PR head), feat stays checked out, and tags
+  # named main, origin/main and refs/heads/main all sit at F. refs/heads/main is absent, so the old bare
+  # lookup would fall through to refs/tags/refs/heads/main; the exact-ref check must not.
+  git -C "$_tmp/cbt" update-ref -d refs/heads/main
+  for _cbt_t in main origin/main refs/heads/main; do
+    git -C "$_tmp/cbt" update-ref "refs/tags/$_cbt_t" "$_cbt_f"
+    [ "$(git -C "$_tmp/cbt" rev-parse "refs/tags/$_cbt_t" 2>/dev/null)" = "$_cbt_f" ] || _cbt_tagbad="$_cbt_tagbad $_cbt_t"
+  done
+  _cbt_c1="$(_cbq1264 "$_tmp/cbt" "$_cbt_f" main)"; _cbt_c2="$(_cbq1264 "$_tmp/cbt" "$_cbt_f" origin/main)"
+  if [ "$_cbt_a" != "$_cbt_f" ] && [ "$_cbt_o" = "$_cbt_a" ] && [ "$_cbt_n" = '<none>' ] \
+     && [ -z "$_cbt_tagbad" ] && [ "$_cbt_c1" = "$_cbt_a" ] && [ "$_cbt_c2" = "$_cbt_a" ]; then
+    echo "PASS CB1264-TAG: a tag named like the base branch does not move the base (also with no local main and tags main, origin/main, refs/heads/main); a tag-only name resolves to nothing"
+  else
+    echo "FAIL CB1264-TAG: want base $_cbt_a for 'main' (tag at $_cbt_f), <none> for a tag-only name, and $_cbt_a for 'main' and 'origin/main' with no local main; got '$_cbt_o', '$_cbt_n', '$_cbt_c1', '$_cbt_c2' (tags not planted:$_cbt_tagbad)"
+    _fails=$((_fails+1))
+  fi
+  # CB1264-FALLBACK — E2: a forge branch literally named origin/rel exists only as refs/remotes/origin/origin/rel
+  # (no refs/remotes/origin/rel). The base `origin/rel` must still resolve, through the trailing candidate.
+  _legs=$((_legs+1))   # CB1264-FALLBACK
+  _mk1264 "$_tmp/cbf" flat
+  _cbf_a="$(git -C "$_tmp/cbf" rev-parse refs/heads/main)"; _cbf_f="$(git -C "$_tmp/cbf" rev-parse HEAD)"
+  git -C "$_tmp/cbf" update-ref refs/remotes/origin/origin/rel "$_cbf_a"
+  _cbf_o="$(_cbq1264 "$_tmp/cbf" "$_cbf_f" origin/rel)"
+  # (a) a branch literally named refs/heads/rel exists only as refs/remotes/origin/refs/heads/rel (no local
+  # refs/heads/rel); (b) a branch named by 40 lowercase hex that is no object exists only as
+  # refs/remotes/origin/<hex>. Each value must still resolve, through its trailing candidate.
+  _cbf_hex=1264126412641264126412641264126412641264
+  git -C "$_tmp/cbf" update-ref refs/remotes/origin/refs/heads/rel "$_cbf_a"
+  git -C "$_tmp/cbf" update-ref "refs/remotes/origin/$_cbf_hex" "$_cbf_a"
+  _cbf_r="$(_cbq1264 "$_tmp/cbf" "$_cbf_f" refs/heads/rel)"
+  _cbf_x="$(_cbq1264 "$_tmp/cbf" "$_cbf_f" "$_cbf_hex")"
+  if [ "$_cbf_a" != "$_cbf_f" ] && [ "$_cbf_o" = "$_cbf_a" ] && [ "$_cbf_r" = "$_cbf_a" ] && [ "$_cbf_x" = "$_cbf_a" ]; then
+    echo "PASS CB1264-FALLBACK: a branch named origin/rel, refs/heads/rel or a 40-hex name (only the refs/remotes/origin/... form exists) resolves through the trailing candidate"
+  else
+    echo "FAIL CB1264-FALLBACK: want base $_cbf_a for 'origin/rel' (only refs/remotes/origin/origin/rel), 'refs/heads/rel' (only refs/remotes/origin/refs/heads/rel) and the 40-hex name (only refs/remotes/origin/<hex>), got '$_cbf_o', '$_cbf_r', '$_cbf_x'"
+    _fails=$((_fails+1))
+  fi
+  # CB1264-SPELL — the spellings the ladder keeps all give the same base; the narrowed ones give none.
+  _legs=$((_legs+1))   # CB1264-SPELL
+  _mk1264 "$_tmp/cbs" flat
+  _cbs_a="$(git -C "$_tmp/cbs" rev-parse refs/heads/main)"; _cbs_f="$(git -C "$_tmp/cbs" rev-parse HEAD)"
+  _cbs_bad=""
+  for _cbs_s in main refs/heads/main refs/remotes/origin/main origin/main "$_cbs_a"; do
+    _cbs_o="$(_cbq1264 "$_tmp/cbs" "$_cbs_f" "$_cbs_s")"
+    [ "$_cbs_o" = "$_cbs_a" ] || _cbs_bad="$_cbs_bad [$_cbs_s -> $_cbs_o]"
+  done
+  _cbs_ab="$(printf '%s' "$_cbs_a" | cut -c1-12)"
+  for _cbs_s in "$_cbs_ab" HEAD; do
+    _cbs_o="$(_cbq1264 "$_tmp/cbs" "$_cbs_f" "$_cbs_s")"
+    [ "$_cbs_o" = '<none>' ] || _cbs_bad="$_cbs_bad [narrowed $_cbs_s -> $_cbs_o]"
+  done
+  if [ -z "$_cbs_bad" ]; then
+    echo "PASS CB1264-SPELL: main, refs/heads/main, refs/remotes/origin/main, origin/main and the 40-hex sha give one base; an abbreviated sha and HEAD give none"
+  else
+    echo "FAIL CB1264-SPELL: want base $_cbs_a for every kept spelling and <none> for every narrowed one, got:$_cbs_bad"
+    _fails=$((_fails+1))
+  fi
+  # CB1264-LOCAL — local main AHEAD of origin/main: a bare `main` takes the LOCAL base (M), while origin/main
+  # takes the remote-tracking one (A). Swapping the candidate order, or dropping the origin/ mapping, reds it.
+  _legs=$((_legs+1))   # CB1264-LOCAL
+  _mk1264 "$_tmp/cbl" ahead
+  _cbl_a="$(git -C "$_tmp/cbl" rev-parse refs/remotes/origin/main)"; _cbl_m="$(git -C "$_tmp/cbl" rev-parse refs/heads/main)"
+  _cbl_f="$(git -C "$_tmp/cbl" rev-parse HEAD)"
+  _cbl_l="$(_cbq1264 "$_tmp/cbl" "$_cbl_f" main)"; _cbl_r="$(_cbq1264 "$_tmp/cbl" "$_cbl_f" origin/main)"
+  if [ "$_cbl_a" != "$_cbl_m" ] && [ "$_cbl_l" = "$_cbl_m" ] && [ "$_cbl_r" = "$_cbl_a" ]; then
+    echo "PASS CB1264-LOCAL: a bare 'main' takes the local branch (ahead of origin/main); 'origin/main' takes the remote-tracking ref"
+  else
+    echo "FAIL CB1264-LOCAL: want local $_cbl_m for 'main' and remote $_cbl_a for 'origin/main', got '$_cbl_l' and '$_cbl_r'"
+    _fails=$((_fails+1))
+  fi
+
+  # ── SWAS-1292 (P4a-1) cells: `--target`. In-process, with the mode and the write remote STUBBED through the
+  # lib's two plain script-variable seams (KIT_MODE_FN, KIT_REMOTE_FN; never the environment). The kit side is
+  # this checkout ($DIR, the real class authority); the graded side is a fixture repo, and the cell runs from a
+  # DIFFERENT cwd, so a git call left bare would read the wrong repository. Fixtures live under $_tmp (mktemp).
+  if ! command -v kit_gate_mode >/dev/null 2>&1; then
+    # shellcheck disable=SC1091 # resolved at runtime from $DIR
+    . "$DIR/scripts/kit-mode-lib.sh"
+  fi
+  _cbt_stub_mode() {   # <tgt> <remote> -> the stubbed kit_mode answer; every call is logged
+    printf '%s|%s\n' "$1" "$2" >> "$_tmp/cbt-mode-calls"
+    printf '%s\n' "$_cbt_ans"
+    _cbt_sr=0; kit_mode_status "$_cbt_ans" || _cbt_sr=$?
+    return "$_cbt_sr"
+  }
+  _cbt_stub_remote() {   # <tgt> -> the stubbed write remote, or a recovery line and rc 3
+    if [ "${_cbt_rrc:-0}" -ne 0 ]; then echo "stub-recovery: name the write remote origin" >&2; return "$_cbt_rrc"; fi
+    printf '%s\n' "$_cbt_rem"
+  }
+  # SWAS-1297 (P4b-1): the push URL and the home are stubbed through the lib's other two seams, so the records dir of a fixture is
+  # <fixture>-home/.sparkwright/repos/<key>/records and no run reads the real home. The URL follows the remote's name (origin: team/r,
+  # upstream: upstream/r), so the key follows the remote the run was told to use.
+  _cbt_stub_url() {   # <tgt> <remote>
+    case "$2" in
+      upstream) printf '%s\n' https://example.invalid/upstream/r.git ;;
+      *) printf '%s\n' https://example.invalid/team/r.git ;;
+    esac
+  }
+  _cbt_stub_home() { printf '%s\n' "${TGT}-home"; }
+  KIT_MODE_FN=_cbt_stub_mode; KIT_REMOTE_FN=_cbt_stub_remote
+  KIT_REMOTE_URL_FN=_cbt_stub_url; KIT_HOME_FN=_cbt_stub_home
+  _cbt_ans="contributor definite"; _cbt_rem=origin; _cbt_rrc=0
+  # SWAS-1270 (E3): the resolver seam. By default it answers the head (today's reading), so every other cell runs exactly as before; the R1C cells
+  # set the P1 stub (the answer loop-state gives on a forge sync merge whose five legs hold) and put the default back.
+  _cbt_decl_head() { printf '%s\n' "$1"; }
+  _cbt_decl_p1() { _cbg rev-parse -q --verify "$1^1" 2>/dev/null || printf '%s\n' "$1"; }
+  CB_DECL_FN=_cbt_decl_head
+  _mkcbt() {   # <dir> <remote> <changed path> <record 1|0> -> main at the remote's tip, feat one commit ahead (design doc + the path)
+    mkdir -p "$1"
+    ( cd "$1" || exit 1
+      git init -q; git symbolic-ref HEAD refs/heads/main
+      git config user.email fixture@example.invalid; git config user.name Fixture
+      git config commit.gpgsign false; git config diff.renames true
+      printf 'base\n' > README.md; git add -A; git commit -q -m base
+      git remote add origin https://example.invalid/team/r.git
+      if [ "$2" != origin ]; then git remote add "$2" https://example.invalid/upstream/r.git; fi
+      git update-ref "refs/remotes/$2/main" HEAD
+      git symbolic-ref "refs/remotes/$2/HEAD" "refs/remotes/$2/main"
+      git checkout -q -b feat
+      _ih_doc docs/architecture/d-design.md
+      mkdir -p "$(dirname "$3")"; printf 'change\n' > "$3"
+      git add -A; git commit -q -m change
+      if [ "$4" = 1 ]; then
+        printf '%s\n' "record: promotion GO (approve->execute->log)" "gate: design" "scope: PR-1" \
+          "approved-by: Fixture Human [committer]" "approved-sha: $(git rev-parse HEAD)" \
+          "change-class: control-plane" "basis: docs/architecture/d-design.md" \
+          | git notes --ref=promotions add -f -F - HEAD
+      fi ) >/dev/null 2>&1
+  }
+  _cbt_run() {   # <cwd> <args...> -> _cbt_out, _cbt_rc (the production entry, in-process)
+    _cbt_cwd="$1"; shift
+    _cbt_out="$( cd "$_cbt_cwd" && run_ceremony_binding '' "$@" 2>&1 )" && _cbt_rc=0 || _cbt_rc=$?
+  }
+  _cbt_chk() {   # <leg> <rc> <needle> <desc>
+    _legs=$((_legs+1))
+    case "$_cbt_rc:$_cbt_out" in
+      "$2":*"$3"*) echo "PASS $1: $4" ;;
+      *) echo "FAIL $1: $4 — want rc $2 naming '$3', got rc=$_cbt_rc: $_cbt_out"; _fails=$((_fails+1)) ;;
+    esac
+  }
+  _cbt_not() {   # <leg> <needle> <desc> — the last run's output must NOT carry the needle
+    _legs=$((_legs+1))
+    case "$_cbt_out" in
+      *"$2"*) echo "FAIL $1: $3 — '$2' must not appear in: $_cbt_out"; _fails=$((_fails+1)) ;;
+      *) echo "PASS $1: $3" ;;
+    esac
+  }
+  # ── SWAS-1297 (P4b-1) fixtures: the contributor arm. A GO sits on an EMPTY ANCHOR commit ('chore: design approved for <Kit-Row>', one parent,
+  # the parent's tree) and its basis is `sha256:<hex> design/<name>.md`; the design lives in <fixture>-home/.sparkwright/repos/<key>/records/design,
+  # OUTSIDE the clone. Knobs are globals `_pb_*`, read with ${var-default} and cleared by _pb_reset after every fixture, so each cell changes ONE
+  # respect: remote, trunk, path, scope, nonempty (a non-empty anchor), rowhead / rowrec (the Kit-Row of the head / of the record), edit and
+  # edit_err (the design / erratum edited AFTER its hash was taken), errata, norec (no records dir), basis (a literal basis), nobase (no
+  # remote-tracking refs), basehead (the base already holds the head), symlink (the design is a symlink), old=merge|squash (a historic anchor),
+  # child (an inherited GO) with phash / pown / pforge (the parent names another hash / is the child's own anchor / was committed by the forge),
+  # nogo (no record) and detach (a detached HEAD). The design bytes are fixed, so every fixture's design hash is the same value.
+  _pb_reset() {
+    unset _pb_remote _pb_trunk _pb_path _pb_scope _pb_nonempty _pb_rowhead _pb_rowrec _pb_edit _pb_edit_err _pb_errata _pb_norec _pb_basis \
+          _pb_nobase _pb_basehead _pb_symlink _pb_old _pb_child _pb_phash _pb_pown _pb_pforge _pb_nogo _pb_detach _pb_errline _pb_errmany \
+          _pb_stub _pb_pnonempty _pb_mainahead _pb_gov _pb_atrail _pb_gatev
+  }
+  _pb_note() {   # <anchor> <scope> <kit-row> <basis> <token> [<extra line>] -> the GO record on the anchor, in the I3 shape
+    { printf '%s\n' "record: promotion GO (approve->execute->log)" "approved-sha: $1" \
+        "approved-by: Fixture Human [committer]" "go-by: owner (Fixture) [self-asserted]" \
+        "gate: ${_pb_gatev-design}" "rung: integration" "change-class: control-plane" "kit-row: $3" "scope: $2" \
+        "approval-token: \"$5\"" "basis: $4" "recorded-at: 2026-12-06T10:00:00Z"
+      if [ -n "${6-}" ]; then printf '%s\n' "$6"; fi
+    } | git notes --ref=promotions add -f -F - "$1"
+  }
+  _pb_anchor() {   # <kit-row> [nonempty 1|0] -> one anchor commit with the Kit-Row trailer as the LAST paragraph (a non-empty one only for the N10 cell)
+    if [ "${2-0}" = 1 ]; then printf 'x\n' > anchor.txt; git add -A; fi
+    git commit -q --allow-empty -m "chore: design approved for $1" -m "Kit-Row: ${_pb_atrail-$1}"
+  }
+  _mkp4b() {   # <dir> -> the contributor fixture (knobs above); the design hash is left in _pb_lasthex, the erratum's in _pb_lastehex
+    _pbd="$1"; _pbh="$1-home"; mkdir -p "$_pbd" "$_pbh/.src"
+    _pbr="${_pb_remote-origin}"; _pbt="${_pb_trunk-main}"
+    case "$_pbr" in upstream) _pbk=example.invalid/upstream/r ;; *) _pbk=example.invalid/team/r ;; esac
+    _pbrec="$_pbh/.sparkwright/repos/$_pbk/records"
+    _ih_doc "$_pbh/.src/d-design.md"
+    if [ "${_pb_stub-0}" = 1 ]; then printf '%s\n' '# Design' '' 'TODO' > "$_pbh/.src/d-design.md"; fi   # a template stub: too few lines under the heading
+    _pb_lasthex="$(kit_sha256 "$_pbh/.src/d-design.md")"
+    _ih_doc "$_pbh/.src/e-erratum.md"; printf 'Erratum: the sizing changed.\n' >> "$_pbh/.src/e-erratum.md"
+    _pb_lastehex="$(kit_sha256 "$_pbh/.src/e-erratum.md")"
+    _pbem=""   # errmany=N: N distinct erratum files e1.md .. eN.md (same bytes) and the N-entry comma list that names them
+    if [ -n "${_pb_errmany-}" ]; then
+      _pbi=0
+      while [ "$_pbi" -lt "$_pb_errmany" ]; do
+        _pbi=$((_pbi + 1)); _pbem="${_pbem:+$_pbem,}sha256:$_pb_lastehex design/e$_pbi.md"
+      done
+    fi
+    if [ "${_pb_norec-0}" != 1 ]; then
+      if [ -n "${_pb_errmany-}" ]; then
+        mkdir -p "$_pbrec/design"; _pbi=0
+        while [ "$_pbi" -lt "$_pb_errmany" ]; do _pbi=$((_pbi + 1)); cp "$_pbh/.src/e-erratum.md" "$_pbrec/design/e$_pbi.md"; done
+      fi
+      mkdir -p "$_pbrec/design" "$_pbrec/plans" "$_pbrec/reviews"
+      chmod 700 "$_pbh/.sparkwright/repos/$_pbk"
+      cp "$_pbh/.src/d-design.md" "$_pbrec/design/d-design.md"; cp "$_pbh/.src/e-erratum.md" "$_pbrec/design/e-erratum.md"
+      if [ "${_pb_edit-0}" = 1 ]; then printf 'A later edit.\n' >> "$_pbrec/design/d-design.md"; fi
+      if [ "${_pb_edit_err-0}" = 1 ]; then printf 'A later edit.\n' >> "$_pbrec/design/e-erratum.md"; fi
+      if [ "${_pb_symlink-0}" = 1 ]; then rm -f "$_pbrec/design/d-design.md"; ln -s "$_pbh/.src/d-design.md" "$_pbrec/design/d-design.md"; fi
+    fi
+    ( cd "$_pbd" || exit 1
+      # S7: the fixture's git never reads the real ~/.gitconfig or the system config (scoped to this subshell)
+      GIT_CONFIG_GLOBAL=/dev/null; GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+      git init -q; git symbolic-ref HEAD refs/heads/main
+      git config user.email fixture@example.invalid; git config user.name Fixture
+      git config commit.gpgsign false; git config diff.renames true
+      printf 'base\n' > README.md; git add -A; git commit -q -m base
+      git remote add origin https://example.invalid/team/r.git
+      if [ "$_pbr" != origin ]; then git remote add "$_pbr" https://example.invalid/upstream/r.git; fi
+      _pbA=""
+      case "${_pb_old-}" in
+        merge)   # the historic anchor is on the MAINLINE (merged or rebased into the base)
+          _pb_anchor SWAS-ROW; _pbA="$(git rev-parse HEAD)" ;;
+        squash)  # the historic anchor is on a branch the base never contained (a squash-merge)
+          git checkout -q -b old; _pb_anchor SWAS-ROW; _pbA="$(git rev-parse HEAD)"
+          git checkout -q main; printf 'squashed\n' > squashed.txt; git add -A; git commit -q -m squash ;;
+      esac
+      if [ "${_pb_nobase-0}" != 1 ]; then
+        git update-ref "refs/remotes/$_pbr/$_pbt" HEAD
+        git symbolic-ref "refs/remotes/$_pbr/HEAD" "refs/remotes/$_pbr/$_pbt"
+      fi
+      # R6: local main one commit AHEAD of the remote's base, so a fallback to local main would pick another base than the remote's
+      if [ "${_pb_mainahead-0}" = 1 ]; then git commit -q --allow-empty -m "local main ahead of the remote"; fi
+      _pbP=""
+      if [ "${_pb_child-0}" = 1 ]; then   # the parent's anchor, on a branch the head does not contain
+        git checkout -q -b parent
+        if [ "${_pb_pforge-0}" = 1 ]; then
+          GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com git commit -q --allow-empty \
+            -m "chore: design approved for SWAS-PARENT" -m "Kit-Row: SWAS-PARENT"
+        else
+          _pb_anchor SWAS-PARENT "${_pb_pnonempty-0}"
+        fi
+        _pbP="$(git rev-parse HEAD)"; git checkout -q main
+      fi
+      git checkout -q -b feat
+      if [ -z "$_pbA" ]; then _pb_anchor SWAS-ROW "${_pb_nonempty-0}"; _pbA="$(git rev-parse HEAD)"; fi
+      # R6 (cell CBP4B-C04): local main is ALSO moved to the anchor. This one line tells the bases apart: measured against local main the anchor would be
+      # inside the base (ALREADY-INTEGRATED, rc 2); measured against the remote's develop it is not, so C04 passes only if the remote's trunk is the base.
+      if [ "${_pb_mainahead-0}" = 1 ]; then git update-ref refs/heads/main "$_pbA"; fi
+      _pbp="${_pb_path-.github/x}"; mkdir -p "$(dirname "$_pbp")"; printf 'change\n' > "$_pbp"
+      if [ "${_pb_gov-0}" = 1 ]; then   # S1: a governance sitting: the artifact (substantive) and a governance-set skill file
+        _ih_doc "$_pbp"; mkdir -p skills/design; printf '%s\n' '# Skill' 'Amended at the sitting.' > skills/design/SKILL.md
+      fi
+      git add -A
+      git commit -q -m change -m "Kit-Row: ${_pb_rowhead-SWAS-ROW}"
+      if [ "${_pb_basehead-0}" = 1 ]; then git update-ref "refs/remotes/$_pbr/$_pbt" HEAD; fi
+      _pbb="sha256:$_pb_lasthex design/d-design.md"; _pbtok="GO the design"; _pbpb="$_pbb"
+      if [ "${_pb_phash-0}" = 1 ]; then _pbpb="sha256:$(awk 'BEGIN { for (i = 0; i < 64; i++) printf "a" }') design/d-design.md"; fi
+      if [ "${_pb_child-0}" = 1 ]; then
+        _pbw="$(git rev-parse --short=12 "$_pbP")"
+        if [ "${_pb_pown-0}" = 1 ]; then _pbw="$(git rev-parse --short=12 "$_pbA")"; fi
+        _pb_note "$_pbP" branch/parent-x SWAS-PARENT "$_pbpb" "$_pbtok"
+        _pbb="$_pbw:$_pbb"; _pbtok="inherits $_pbw: $_pbtok"
+      fi
+      if [ -n "${_pb_basis+x}" ]; then _pbb="$_pb_basis"; fi
+      _pbe=""
+      if [ "${_pb_errata-0}" = 1 ]; then _pbe="basis-errata: sha256:$_pb_lastehex design/e-erratum.md"; fi
+      if [ -n "$_pbem" ]; then _pbe="basis-errata: $_pbem"; fi
+      if [ -n "${_pb_errline+x}" ]; then _pbe="$_pb_errline"; fi
+      if [ "${_pb_gov-0}" = 1 ]; then   # S1: a gate: governance GO on the change commit itself, its basis the committed artifact
+        _pb_gatev=governance; _pb_note "$(git rev-parse HEAD)" "${_pb_scope-branch/feat}" "${_pb_rowrec-SWAS-ROW}" "$_pbp" "GO the sitting"; unset _pb_gatev
+      elif [ "${_pb_nogo-0}" != 1 ]; then _pb_note "$_pbA" "${_pb_scope-branch/feat}" "${_pb_rowrec-SWAS-ROW}" "$_pbb" "$_pbtok" "$_pbe"; fi
+      if [ "${_pb_detach-0}" = 1 ]; then git checkout -q --detach; fi ) >/dev/null 2>&1
+    _pb_reset
+  }
+  _pb_runl() {   # <listing or ''> <cwd> <args...> -> _cbt_out, _cbt_rc (the production entry, in-process, with a class listing)
+    _pbl="$1"; _cbt_cwd="$2"; shift 2
+    _cbt_out="$( cd "$_cbt_cwd" && run_ceremony_binding "$_pbl" "$@" 2>&1 )" && _cbt_rc=0 || _cbt_rc=$?
+  }
+  _pb_runo() {   # <listing or ''> <cwd> <args...> -> _pb_out (STDOUT ONLY), _pb_rc: what a consumer such as review-lane reads
+    _pbl="$1"; _cbt_cwd="$2"; shift 2
+    _pb_out="$( cd "$_cbt_cwd" && run_ceremony_binding "$_pbl" "$@" 2>/dev/null )" && _pb_rc=0 || _pb_rc=$?
+  }
+  printf '.github/x\n' > "$_tmp/changed-gh"
+  _pb_reset
+  _mkp4b "$_tmp/p4b-a"                                          # the green shape (C01)
+  _pb_errata=1; _mkp4b "$_tmp/p4b-err"                          # a bound erratum (C02)
+  _pb_child=1; _mkp4b "$_tmp/p4b-child"                         # an inherited GO (C03)
+  _pb_remote=upstream; _pb_trunk=develop; _pb_mainahead=1; _mkp4b "$_tmp/p4b-dev"   # a fork clone whose trunk is develop, local main one commit ahead of it (C04)
+  _pb_remote=upstream; _mkp4b "$_tmp/p4b-up"                    # a fork clone (the old FORK-BASE shape)
+  _pb_nogo=1; _mkp4b "$_tmp/p4b-nogo"                           # no GO recorded (N03, K04)
+  _pb_path=docs/x.md; _mkp4b "$_tmp/p4b-ord"                    # an ordinary head (K03)
+  _mkp4b "$_tmp/p4b-sync"                                       # the green shape again; CBT-R1C then moves the trunk and lets the FORGE merge it in (SWAS-1270)
+  _pb_rowhead=SWAS-OTHER; _mkp4b "$_tmp/p4b-syncrow"            # the same, but P1 declares another row than the GO's (CBT-R1C-ROW)
+  _mkcbt "$_tmp/cbt-a" origin .github/x 1       # control-plane, with a GO in the TARGET's own notes
+  _mkcbt "$_tmp/cbt-b" origin .github/x 0       # control-plane, no record
+  _mkcbt "$_tmp/cbt-c" origin docs/x.md 0       # ordinary
+  _mkcbt "$_tmp/cbt-up" upstream .github/x 1    # a fork-shaped clone: the base lives under refs/remotes/upstream
+  _cbt_sha_a="$(git -C "$_tmp/p4b-a" rev-parse HEAD)"
+
+  # CBT-R1C (SWAS-1270, P6a, design §5 R1c + erratum E3) — a forge "Update branch" merge over the declared P1 passes ceremony-binding in contributor
+  # mode. Containment is unchanged: the GO record sits on the anchor (an ancestor of the merge head), and the anchor is not an ancestor of
+  # merge-base(head, base) once the trunk has moved. The head's Kit-Row is read at the declaring commit (E3): the resolver seam answers P1, as
+  # loop-state --declaring does when its five legs hold. The fixture is the green shape (C01) with the trunk advanced by one commit and merged into
+  # the checked-out branch by the forge identity (a merge head with no trailers).
+  # Mutants: (1) _cbc_kitrow reads Kit-Row at $_graded_head again (E3 undone): CBT-R1C reds. (2) containment leg 2 measures from P1 instead of
+  # merge-base(head, base): the anchor is an ancestor of P1, so it reds.
+  for _r1c_d in p4b-sync p4b-syncrow; do
+    ( cd "$_tmp/$_r1c_d" || exit 1
+      GIT_CONFIG_GLOBAL=/dev/null; GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+      _r1c_t="$(git commit-tree 'main^{tree}' -p main -m trunk-moved)"
+      git update-ref refs/remotes/origin/main "$_r1c_t"
+      GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com git merge -q --no-ff -m "Merge branch main" "$_r1c_t" ) >/dev/null 2>&1
+  done
+  CB_DECL_FN=_cbt_decl_p1
+  _cbt_run "$_tmp" --target "$_tmp/p4b-sync"
+  _cbt_chk CBT-R1C 0 "DESIGN GATE recorded" "a forge sync merge over the declared P1 passes: the row is read at P1, the GO anchor is still contained (SWAS-1270 R1c, E3)"
+  # CBT-R1C-ROW — the resolver moves to a P1 that declares ANOTHER row than the GO's: refused, and the message names the declaring commit.
+  _cbt_run "$_tmp" --target "$_tmp/p4b-syncrow"
+  _cbt_chk CBT-R1C-ROW 2 "(clean trunk sync merge) Kit-Row trailer ('SWAS-OTHER'" "a resolved P1 carrying another row than the GO's is refused (E3)"
+  # CBT-R1C-CONTROL — the seam answers the head (the resolver did not move, or E3 is absent): the trailer-less merge head reds, as first measured.
+  CB_DECL_FN=_cbt_decl_head
+  _cbt_run "$_tmp" --target "$_tmp/p4b-sync"
+  _cbt_chk CBT-R1C-CONTROL 2 "the graded head's Kit-Row trailer ('', 0 trailer(s))" "read at the head, the trailer-less forge merge reds (the E3 control)"
+  # CBT-DIAL-CONTRIB (SWAS-1375) — the contributor arm does not read the DESIGN_GO_ACT dial: a contributor clone with NO refs/remotes/origin/* at all
+  # (nobase) would print the "dial was not read" NOTE if cb_dial_read ran there, so its absence proves the early return. The run's rc is not asserted.
+  _pb_nobase=1; _mkp4b "$_tmp/p4b-dialnb"
+  _cbt_run "$_tmp" --target "$_tmp/p4b-dialnb"
+  _cbt_not CBT-DIAL-CONTRIB "the DESIGN_GO_ACT dial was not read" "the contributor arm skips the dial read (no NOTE even with no origin ref)"
+  # CBT-R1C-FAILCLOSED — the real _cbc_declaring_sha with a kit that has no loop-state: the child fails, so the answer is the head.
+  _r1c_h="$(git -C "$_tmp/p4b-sync" rev-parse HEAD)"
+  _r1c_o="$( TGT="$_tmp/p4b-sync"; G_REMOTE=origin; _cb_base_ref=""; DIR="$_tmp/r1c-nokit"; _cbc_declaring_sha "$_r1c_h" 2>/dev/null )" || _r1c_o="<rc>"
+  _legs=$((_legs+1))
+  if [ "$_r1c_o" = "$_r1c_h" ]; then echo "PASS CBT-R1C-FAILCLOSED: a resolver child that fails leaves the read at the head"
+  else echo "FAIL CBT-R1C-FAILCLOSED: want the head $_r1c_h, got '$_r1c_o'"; _fails=$((_fails+1)); fi
+  # CBT-R1C-FAKE (SWAS-1270, P6a review) — the REAL _cbc_declaring_sha against a FAKE kit dir whose conformance/loop-state.sh is written below, run in a subshell
+  # with TGT, G_REMOTE (origin), CB_TRUNK (this run's --trunk, assigned from the parse at the dispatch above) and DIR pointed there, as CBT-R1C-FAILCLOSED does.
+  # (a) 40 hex that is no commit in the target -> the head. (b) a real commit that is NOT an ancestor of the head (an orphan) -> the head; the control (the
+  # head's first parent, an ancestor) is answered as given, so (b) is not vacuous. (c) the child's arguments: `--trunk <name>` for --trunk main and
+  # --trunk develop (the trunk containment leg 2 measures against; the contributor arm refuses --base-ref), none for an empty value.
+  # Mutants: (a) drop the cat-file check; (b) drop the ancestor check; (c) read the trunk from _cb_base_ref, or always pass --trunk.
+  _r1c_fk="$_tmp/r1c-fakekit"; mkdir -p "$_r1c_fk/conformance"; _r1c_af="$_tmp/r1c-args"
+  _r1c_real() {   # $1 = head, $2 = the CB_TRUNK value
+    ( TGT="$_tmp/p4b-sync"; G_REMOTE=origin; CB_TRUNK="$2"; _cb_base_ref=""; DIR="$_r1c_fk"; _cbc_declaring_sha "$1" 2>/dev/null ) || printf '<rc>'
+  }
+  _r1c_has() { case " $(cat "$_r1c_af" 2>/dev/null) " in *" $1 "*) printf 1 ;; *) printf 0 ;; esac; }
+  _r1c_eq() {   # $1 = label, $2 = want, $3 = got
+    _legs=$((_legs+1))
+    if [ "$2" = "$3" ]; then echo "PASS $1"
+    else echo "FAIL $1: want '$2', got '$3'"; _fails=$((_fails+1)); fi
+  }
+  printf 'echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$_r1c_fk/conformance/loop-state.sh"
+  _r1c_eq CBT-R1C-FAKE-a "$_r1c_h" "$(_r1c_real "$_r1c_h" "")"
+  _r1c_orph="$(env GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid \
+    git -C "$_tmp/p4b-sync" commit-tree "$(git -C "$_tmp/p4b-sync" rev-parse "$_r1c_h^{tree}")" -m orphan 2>/dev/null)" || _r1c_orph=""
+  _r1c_eq CBT-R1C-FAKE-b-precondition 1 "$([ -n "$_r1c_orph" ] && printf 1 || printf 0)"
+  printf 'echo %s\n' "$_r1c_orph" > "$_r1c_fk/conformance/loop-state.sh"
+  _r1c_eq CBT-R1C-FAKE-b "$_r1c_h" "$(_r1c_real "$_r1c_h" "")"
+  _r1c_p1="$(git -C "$_tmp/p4b-sync" rev-parse "$_r1c_h^1")"
+  printf 'echo %s\n' "$_r1c_p1" > "$_r1c_fk/conformance/loop-state.sh"
+  _r1c_eq CBT-R1C-FAKE-b-control "$_r1c_p1" "$(_r1c_real "$_r1c_h" "")"
+  printf 'echo "$*" > "%s"\necho %s\n' "$_r1c_af" "$_r1c_h" > "$_r1c_fk/conformance/loop-state.sh"
+  for _r1c_b in main develop; do
+    rm -f "$_r1c_af"; _r1c_real "$_r1c_h" "$_r1c_b" >/dev/null
+    _r1c_eq "CBT-R1C-FAKE-c-trunk ($_r1c_b)" 1 "$(_r1c_has "--trunk $_r1c_b")"
+    _r1c_eq "CBT-R1C-FAKE-c-target ($_r1c_b)" 1 "$(_r1c_has "--target $_tmp/p4b-sync")"
+    _r1c_eq "CBT-R1C-FAKE-c-declaring ($_r1c_b)" 1 "$(_r1c_has "--declaring $_r1c_h")"
+  done
+  rm -f "$_r1c_af"; _r1c_real "$_r1c_h" "" >/dev/null
+  _r1c_eq CBT-R1C-FAKE-c-empty-ran 1 "$(_r1c_has "--declaring $_r1c_h")"
+  _r1c_eq CBT-R1C-FAKE-c-empty-notrunk 0 "$(_r1c_has '--trunk')"
+
+  # CBT-WRONG-REPO — the ledger is the TARGET's local refs/notes; the kit's (and the cwd's) are never read.
+  # (a) the target carries the GO: the run PASSES from a cwd that is no repository at all. (b) the target has no
+  # GO while the cwd repository has a valid one for the same scope: the run must WAIT (rc 1), not pass on the
+  # cwd's record. A bare git call reads the cwd (or the kit) and flips (a) or (b).
+  # SWAS-1297: the contributor arm keys the GO on the checked-out branch (no --scope), and the design is a file in the records dir
+  # outside the clone, so (a) runs on the P4b-1 fixture and (b)'s decoy is that fixture's valid branch-scoped GO.
+  : > "$_tmp/cbt-mode-calls"
+  _cbt_run "$_tmp" --target "$_tmp/p4b-a"
+  _cbt_chk CBT-LEDGER-TARGET 0 "DESIGN GATE recorded" "the target's own GO passes from a cwd that is no repository (the design is read from the records dir by hash)"
+  _cbt_calls="$(wc -l < "$_tmp/cbt-mode-calls" | tr -d ' ')"
+  _legs=$((_legs+1))
+  if [ "$_cbt_calls" = 1 ]; then echo "PASS CBT-ONE-MODE-CALL: kit_mode is asked exactly once per --target run"
+  else echo "FAIL CBT-ONE-MODE-CALL: want 1 kit_mode call, got $_cbt_calls"; _fails=$((_fails+1)); fi
+  _cbt_chk CBT-IDENTITY 0 "graded sha: $_cbt_sha_a" "the verdict carries the identity: the graded sha"
+  _cbt_phys_a="$(CDPATH='' cd -P -- "$_tmp/p4b-a" && pwd -P)"
+  _cbt_chk CBT-IDENTITY-TARGET 0 "target: $_cbt_phys_a" "the verdict carries the identity: the target toplevel (physical path)"
+  _cbt_chk CBT-IDENTITY-MODE 0 "mode: contributor" "the verdict carries the identity: the mode"
+  _cbt_run "$_tmp/p4b-a" --target "$_tmp/p4b-nogo"
+  _cbt_chk CBT-LEDGER-DECOY 1 "change-class 'control-plane' requires" "a valid GO in the cwd's repository does not satisfy the target (the target's ledger is read)"
+
+  # CBT-CLASS — the class follows the TARGET (docs-only is ordinary in contributor mode; .github/ is control-plane).
+  _cbt_run "$_tmp/p4b-a" --target "$_tmp/cbt-c"
+  _cbt_chk CBT-CLASS-ORDINARY 0 "change-class 'ordinary'" "a docs-only target is ordinary, whatever the cwd repository holds"
+
+  # CBT-ADOPTED — an adopted FOREIGN target is refused rc 2 before any grading, by one of two messages, and
+  # neither names a path in the target.
+  _cbt_ans=adopted
+  _cbt_run "$_tmp" --scope PR-1 --target "$_tmp/cbt-c"
+  _cbt_chk CBT-ADOPTED-NOKIT 2 "this clone carries no kit: check the write remote (T6)" "adopted, no kit markers tracked: the T6 message"
+  _cbt_not CBT-ADOPTED-NOKIT-PATH "$_tmp/cbt-c" "the T6 refusal names no path in the target"
+  ( cd "$_tmp/cbt-c" && mkdir -p .claude/hooks && printf 'x\n' > .claude/hooks/guard-core.sh && printf 'x\n' > REQUIRED-CHECKS.md \
+      && git add -A && git commit -q -m markers ) >/dev/null 2>&1
+  _cbt_run "$_tmp" --scope PR-1 --target "$_tmp/cbt-c"
+  _cbt_chk CBT-ADOPTED-KIT 2 "adopted target: run the target's own gates." "adopted, both markers tracked: run the target's own gates"
+  _cbt_not CBT-ADOPTED-KIT-PATH "$_tmp/cbt-c" "the adopted-target refusal names no path in the target"
+
+  # CBT-REMEDY — contributor mode: no push line, the record stays local, no remote named. Union: unchanged text.
+  _cbt_ans="contributor definite"
+  _cbt_run "$_tmp" --target "$_tmp/cbt-b"
+  _cbt_chk CBT-REMEDY-LOCAL 1 "The record stays local: under --target, write it with 'record --no-push' and publish nothing to the team's forge." "contributor mode: the remedy says the record stays local"
+  _cbt_not CBT-REMEDY-NOPUSH "git push" "contributor mode: the remedy has no push line"
+  _cbt_not CBT-REMEDY-NOPUBLISH "PUBLISH" "contributor mode: nothing is to be published"
+  _cbt_ans=local
+  # SWAS-1297 (PE1): a sensitive or control-plane head in union mode fails CLOSED (rc 2), so it never reaches a remedy.
+  _cbt_run "$_tmp" --scope PR-1 --target "$_tmp/cbt-b"
+  _cbt_chk CBT-REMEDY-UNION 2 "CONTRIB-MODE-UNVERIFIED" "union mode under --target on a control-plane head: rc 2, the mode is unverified (PE1)"
+  _cbt_not CBT-REMEDY-UNION-NOPUSH "git push origin" "union mode under --target: no line names origin"
+  # CBT-REMEDY-NOTARGET — WITHOUT --target the push line is unchanged (the byte-identical contract).
+  _cbt_out="$( cd "$_tmp/f2" && run_ceremony_binding "$_tmp/changed-cp" --scope PR-1 2>&1 )" && _cbt_rc=0 || _cbt_rc=$?
+  _cbt_chk CBT-REMEDY-NOTARGET 1 "THEN PUBLISH IT: git push origin refs/notes/promotions" "no --target: the remedy still prints the push line"
+  _cbt_ans="contributor definite"
+
+  # CBT-O13 — the identity's sha must BE the target's HEAD: a lying `rev-parse HEAD` is refused rc 2.
+  # The lying stub is a plain top-level function (no quoting layer around its body), so $TGT is read when the
+  # stub RUNS, never when it is defined; every other git call falls through to the production _cbg's own rule.
+  # The subshell then points _cbg at it, so the production _cbg is untouched after the cell.
+  _cbt_lying_cbg() {
+    case "$*" in
+      'rev-parse HEAD') echo 0000000000000000000000000000000000000000 ;;
+      *) if [ -n "${TGT:-}" ]; then git -C "${TGT:-}" "$@"; else git "$@"; fi ;;
+    esac
+  }
+  _cbt_out="$( cd "$_tmp" && _cbg() { _cbt_lying_cbg "$@"; }; run_ceremony_binding '' --scope PR-1 --target "$_tmp/cbt-a" 2>&1 )" \
+    && _cbt_rc=0 || _cbt_rc=$?
+  _cbt_chk CBT-O13-HEAD 2 "HEAD is not the graded head" "the target's HEAD differing from the graded sha is refused rc 2"
+
+  # CBT-CLASS-LISTING — the `--changed` rung of derive_class forwards --target and --mode to the classifier. A
+  # head changing only scripts/deploy.sh is ORDINARY in contributor mode and control-plane in the kit's own set,
+  # so grading the listing under --target (mode: contributor) must answer ordinary; a rung that drops its
+  # forwards grades the kit's set, answers control-plane, and waits for a GO (rc 1) instead of the N-A line.
+  printf 'scripts/deploy.sh\n' > "$_tmp/changed-deploy"
+  _cbt_out="$( cd "$_tmp" && run_ceremony_binding "$_tmp/changed-deploy" --target "$_tmp/cbt-b" 2>&1 )" \
+    && _cbt_rc=0 || _cbt_rc=$?
+  _cbt_chk CBT-CLASS-LISTING 0 "change-class 'ordinary'" "a --changed listing under --target is graded in the target's mode (scripts/deploy.sh: ordinary for a contributor)"
+
+  # CBT-REMOTE — a failed write-remote read is UNION (never narrower): the recovery line is printed and kit_mode
+  # is NOT called (an empty remote gets no mode call; E1/GM15). A fork-shaped clone (base only under refs/remotes/upstream) grades against
+  # the named remote's base, and against no base (the disclosed skip) when the remote is wrong.
+  : > "$_tmp/cbt-mode-calls"; _cbt_rrc=3; _cbt_ans=local
+  _cbt_run "$_tmp" --scope PR-1 --target "$_tmp/cbt-a"
+  # SWAS-1297 (PE1): the control-plane head of cbt-a under UNION is rc 2 (CONTRIB-MODE-UNVERIFIED), still after the recovery line and the identity.
+  _cbt_chk CBT-REMOTE-FAIL 2 "stub-recovery: name the write remote origin" "a failed write-remote read prints its recovery line"
+  _cbt_chk CBT-REMOTE-UNION 2 "mode: union" "a failed write-remote read grades union (and a control-plane head is refused, PE1)"
+  _legs=$((_legs+1))
+  if [ ! -s "$_tmp/cbt-mode-calls" ]; then echo "PASS CBT-REMOTE-EMPTY: kit_mode is not called after the write-remote read failed"
+  else echo "FAIL CBT-REMOTE-EMPTY: want no kit_mode call, got: $(cat "$_tmp/cbt-mode-calls")"; _fails=$((_fails+1)); fi
+  _cbt_rrc=0; _cbt_ans="contributor definite"; _cbt_rem=upstream
+  _cbt_run "$_tmp" --target "$_tmp/p4b-up"
+  _cbt_chk CBT-FORK-BASE 0 "reachable AND not already integrated" "a fork-shaped clone: containment leg 2 measures against refs/remotes/upstream"
+  _cbt_rem=origin
+  # SWAS-1297: leg 2 is never skipped in contributor mode, so a clone judged against a remote that holds no base is rc 2, no longer a disclosed skip.
+  _cbt_run "$_tmp" --target "$_tmp/p4b-up"
+  _cbt_chk CBT-FORK-NOBASE 2 "no base history resolved" "the same clone judged against a remote that holds no base: rc 2, leg 2 cannot be skipped"
+  _cbt_rem=origin
+
+  # CBT-ARGS — the parser: at most once, a value required, an absolute toplevel; and a lib that cannot load is
+  # fail-closed (the lib is unset and the kit root has none).
+  _cbt_run "$_tmp" --scope PR-1 --target "$_tmp/cbt-a" --target "$_tmp/cbt-a"
+  _cbt_chk CBT-TARGET-TWICE 2 "at most once" "--target given twice is refused"
+  _cbt_run "$_tmp" --scope PR-1 --target
+  _cbt_chk CBT-TARGET-VALUE 2 "needs an absolute path" "--target without a value is refused"
+  _cbt_run "$_tmp" --scope PR-1 --target relative/dir
+  _cbt_chk CBT-TARGET-RELATIVE 2 "" "a relative --target is refused rc 2"
+  mkdir -p "$_tmp/cbt-nolib"
+  _cbt_out="$( cd "$_tmp" && unset -f kit_gate_mode && DIR="$_tmp/cbt-nolib" run_ceremony_binding '' --scope PR-1 --target "$_tmp/cbt-a" 2>&1 )" \
+    && _cbt_rc=0 || _cbt_rc=$?
+  _cbt_chk CBT-LIB-FAIL-CLOSED 2 "kit-mode-lib.sh" "a lib that cannot be read refuses --target (fail closed)"
+
+  # CBT-NOTARGET — no --target: byte-identical (the one N-A line), no kit_mode call, and no identity lines.
+  : > "$_tmp/cbt-mode-calls"
+  _cbt_out="$( cd "$_tmp/cbt-a" && run_ceremony_binding "$_tmp/changed-ordinary" --scope PR-1 2>&1 )" && _cbt_rc=0 || _cbt_rc=$?
+  _legs=$((_legs+1))
+  if [ "$_cbt_rc" = 0 ] && [ "$_cbt_out" = "N-A: ceremony-binding — change-class 'ordinary'; no design artifact required." ] \
+     && [ ! -s "$_tmp/cbt-mode-calls" ]; then
+    echo "PASS CBT-NOTARGET: without --target the output is the plain N-A line and kit_mode is never called"
+  else
+    echo "FAIL CBT-NOTARGET: want the plain N-A line, rc 0 and no kit_mode call, got rc=$_cbt_rc: $_cbt_out"; _fails=$((_fails+1))
+  fi
+
+  # ══ SWAS-1297 (P4b-1) cells: the contributor arm of the design gate. In-process (HERM2 untouched), through the stubbed mode, remote, URL and
+  # home seams, on the `_mkp4b` fixtures above. C = the passing shapes, N = one refusal each (every N differs from C01 in exactly ONE respect),
+  # K = a knob or a surface (the notes ref, the glob, the remedy, the render, --print-bound-design). Mutants these cells are meant to kill: the
+  # hash taken from the original instead of a copy; the anchor-shape check dropped; the Kit-Row compare dropped; leg 2 skipped again; the
+  # --scope refusal dropped; the notes ref read from the environment; the glob read in the hash arm; --print-bound-design printing on a refusal.
+  _cbt_ans="contributor definite"; _cbt_rem=origin; _cbt_rrc=0
+  _pb_refused() {   # <leg> <desc> — the last _pb_runo: a nonzero rc AND an EMPTY stdout (what a consumer such as review-lane relies on)
+    _legs=$((_legs+1))
+    if [ "$_pb_rc" -ne 0 ] && [ -z "$_pb_out" ]; then echo "PASS $1: $2"
+    else echo "FAIL $1: $2 — want a nonzero rc and an EMPTY stdout, got rc=$_pb_rc stdout: $_pb_out"; _fails=$((_fails+1)); fi
+  }
+  # C01 — the green shape. The pass is labelled attested, local (Q1) and names the hash a FRESH COPY matched.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-a"
+  _cbt_chk CBP4B-C01-green 0 "(attested, local)" "a control-plane head, an empty anchor, a matching branch-scoped GO and a design in the records dir pass, labelled attested, local"
+  _cbt_chk CBP4B-C01-hash 0 "sha256 $_pb_lasthex" "the verdict names the hash the fresh copy matched"
+  _cbt_chk CBP4B-C01-anchor 0 "empty anchor commit" "the verdict says the GO sits on an empty anchor"
+  _cbt_chk CBP4B-C01-key 0 "Matched on key: branch/feat" "the GO is matched on the checked-out branch's key"
+  # C02 — a bound erratum (PE2): its fresh copy hashes to the recorded value.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-err"
+  _cbt_chk CBP4B-C02-erratum 0 "(attested, local)" "a bound erratum passes"
+  # C03 — an inherited child: the parent's anchor, quoted by hash and file name, never by a path.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-child"
+  _cbt_chk CBP4B-C03-child 0 "INHERITED: hash $(printf '%.12s' "$_pb_lasthex") file design/d-design.md" "a child GO inherits the parent's empty anchor: the quote names the hash and file"
+  # C04 — a fork clone whose trunk is develop: leg 2 measures against the remote's own HEAD symref (refs/remotes/upstream/develop).
+  _cbt_rem=upstream
+  _pb_runl "$_tmp/changed-gh" "$_tmp" --target "$_tmp/p4b-dev"
+  _cbt_chk CBP4B-C04-develop 0 "base merge-base $(git -C "$_tmp/p4b-dev" rev-parse refs/remotes/upstream/develop))" "the base is the write remote's develop (its symref), and leg 2 ran"
+  _cbt_rem=origin
+  # PE2 — the errata line: one line, entries comma-separated with no spaces, at most 16, no duplicate; any bad entry is DEFECTIVE.
+  _pb_xe="sha256:$_pb_lastehex design/e-erratum.md"
+  _pb_errline="basis-errata: $_pb_xe,$_pb_xe"; _mkp4b "$_tmp/p4b-e1"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e1"
+  _cbt_chk CBP4B-E1-duplicate 2 "listed twice" "an erratum entry named twice makes the record DEFECTIVE"
+  _pb_errline="basis-errata: $_pb_xe, $_pb_xe"; _mkp4b "$_tmp/p4b-e2"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e2"
+  _cbt_chk CBP4B-E2-spaced 2 "empty or padded with a space" "a space after the comma makes the record DEFECTIVE"
+  _pb_errline="basis-errata: sha256:$(printf '%s' "$_pb_lastehex" | tr 'a-f' 'A-F') design/e-erratum.md"; _mkp4b "$_tmp/p4b-e3"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e3"
+  _cbt_chk CBP4B-E3-upper 2 "not 'sha256:<64 hex> design/<name>.md'" "an upper-case hash in an entry makes the record DEFECTIVE"
+  _pb_errline="basis-errata: $_pb_xe,"; _mkp4b "$_tmp/p4b-e4"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e4"
+  _cbt_chk CBP4B-E4-trailing 2 "empty or padded with a space" "a trailing comma (an empty entry) makes the record DEFECTIVE"
+  _pb_errmany=17; _mkp4b "$_tmp/p4b-e5"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e5"
+  _cbt_chk CBP4B-E5-seventeen 2 "more than 16 entries" "17 entries make the record DEFECTIVE"
+  _pb_errmany=16; _mkp4b "$_tmp/p4b-e6"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e6"
+  _cbt_chk CBP4B-E6-sixteen 0 "(attested, local)" "16 distinct bound entries pass (the boundary control)"
+  _pb_errline="basis-errata: sha256:$_pb_lastehex design/missing.md"; _mkp4b "$_tmp/p4b-e7"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-e7"
+  _cbt_chk CBP4B-E7-missing 2 "the erratum the GO names cannot be bound" "an entry naming no file in the records dir makes the record DEFECTIVE"
+  # N01 / N02 — an edited design / erratum no longer hashes to the recorded value (the copy is what is hashed).
+  _pb_edit=1; _mkp4b "$_tmp/p4b-n01"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n01"
+  _cbt_chk CBP4B-N01-design-edited 2 "recorded sha256 $_pb_lasthex" "a design edited after its GO is refused, naming the recorded hash"
+  _pb_errata=1; _pb_edit_err=1; _mkp4b "$_tmp/p4b-n02"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n02"
+  _cbt_chk CBP4B-N02-erratum-edited 2 "the erratum the GO names cannot be bound" "an erratum edited after its GO is refused"
+  # N03 / N04 — no GO is a wait (rc 1), and a GO scoped to another branch binds nothing here.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-nogo"
+  _cbt_chk CBP4B-N03-no-go 1 "no '--gate design' record was found" "no GO recorded: WAITING (rc 1)"
+  _pb_scope=branch/other; _mkp4b "$_tmp/p4b-n04"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n04"
+  _cbt_chk CBP4B-N04-other-scope 1 "NONE is scoped to this branch" "a GO scoped to another branch is a near miss, never a pass"
+  # N05 — the mode could not be verified (union): a control-plane head fails CLOSED, and the verdict is never a pass (PE1).
+  _cbt_ans=local
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-a"
+  _cbt_chk CBP4B-N05-union 2 "CONTRIB-MODE-UNVERIFIED" "union on a control-plane head: rc 2, CONTRIB-MODE-UNVERIFIED"
+  _cbt_not CBP4B-N05-union-nopass "(attested, local)" "union never prints an attested pass"
+  _cbt_ans="contributor definite"
+  # N06 — a detached HEAD has no branch key: rc 2, check out the work branch.
+  _pb_detach=1; _mkp4b "$_tmp/p4b-n06"
+  _pb_runl "$_tmp/changed-gh" "$_tmp" --target "$_tmp/p4b-n06"
+  _cbt_chk CBP4B-N06-detached 2 "check out the work branch" "a detached HEAD is refused with the contributor wording"
+  # N07 — a reused branch name: the historic anchor was merged into the base (leg 2) or squashed away (leg 1).
+  _pb_old=merge; _mkp4b "$_tmp/p4b-n07a"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n07a"
+  _cbt_chk CBP4B-N07a-reused-merge 2 "ALREADY-INTEGRATED" "a GO whose anchor is already in the base is refused"
+  _pb_old=squash; _mkp4b "$_tmp/p4b-n07b"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n07b"
+  _cbt_chk CBP4B-N07b-reused-squash 2 "NOT an ancestor" "a GO whose anchor is not in this history is refused"
+  # N08 — the head's Kit-Row trailer is not the row the GO approved.
+  _pb_rowhead=SWAS-OTHER; _mkp4b "$_tmp/p4b-n08"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n08"
+  _cbt_chk CBP4B-N08-row 2 "differs from the GO record's kit-row" "a head carrying another row than the GO's is refused"
+  # N09 — leg 2 is never skipped: no base at all, and a base that already holds the head.
+  _pb_nobase=1; _mkp4b "$_tmp/p4b-n09a"
+  _pb_runl "$_tmp/changed-gh" "$_tmp" --target "$_tmp/p4b-n09a"
+  _cbt_chk CBP4B-N09a-nobase 2 "no base history resolved" "no base resolves: rc 2, never a disclosed skip"
+  _cbt_chk CBP4B-N09a-nobase-word 2 "cannot be skipped in contributor mode" "the refusal says leg 2 cannot be skipped"
+  _pb_basehead=1; _mkp4b "$_tmp/p4b-n09b"
+  _pb_runl "$_tmp/changed-gh" "$_tmp" --target "$_tmp/p4b-n09b"
+  _cbt_chk CBP4B-N09b-base-has-head 2 "already contains the graded head" "a base that already holds the head: rc 2, never a disclosed skip"
+  _cbt_chk CBP4B-N09b-word 2 "cannot be skipped in contributor mode" "the refusal says leg 2 cannot be skipped"
+  # N10 — the approved commit carries a change: not an empty anchor.
+  _pb_nonempty=1; _mkp4b "$_tmp/p4b-n10"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n10"
+  _cbt_chk CBP4B-N10-nonempty-anchor 2 "is not an empty anchor" "a GO on a commit that changes the tree is refused"
+  # N11 — the design in the records dir is a symlink to a file with the right bytes: only its being a link differs.
+  _pb_symlink=1; _mkp4b "$_tmp/p4b-n11"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n11"
+  _cbt_chk CBP4B-N11-symlink-design 2 "cannot be bound" "a symlinked design is refused"
+  # N12 — no records dir at all.
+  _pb_norec=1; _mkp4b "$_tmp/p4b-n12"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n12"
+  _cbt_chk CBP4B-N12-no-records 2 "records dir is unusable" "no records dir: rc 2"
+  # N13 — the inherited arm: the parent names another hash / is the child's own anchor / was committed by the forge.
+  _pb_child=1; _pb_phash=1; _mkp4b "$_tmp/p4b-n13a"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n13a"
+  _cbt_chk CBP4B-N13a-parent-hash 2 "names another path" "a parent whose basis names another hash is refused"
+  _pb_child=1; _pb_pown=1; _mkp4b "$_tmp/p4b-n13b"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n13b"
+  _cbt_chk CBP4B-N13b-own-anchor 2 "own anchor" "a child whose P is its own anchor is refused"
+  _pb_child=1; _pb_pforge=1; _mkp4b "$_tmp/p4b-n13c"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n13c"
+  _cbt_chk CBP4B-N13c-parent-forge 2 "forge identity" "a parent anchor committed by the forge is refused"
+  # N14 — a tree-path basis is defective in contributor mode (PE4 / OQ5).
+  _pb_basis=docs/architecture/d-design.md; _mkp4b "$_tmp/p4b-n14"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n14"
+  _cbt_chk CBP4B-N14-tree-basis 2 "tree path" "a committed-path basis is refused as defective"
+  # N15 — the scope comes from the checked-out branch only (PE4 / OQ4).
+  _pb_runl '' "$_tmp" --scope PR-7 --target "$_tmp/p4b-a"
+  _cbt_chk CBP4B-N15-scope-flag 2 "not accepted in contributor mode" "--scope is refused in contributor mode"
+  _pb_runl '' "$_tmp" --head-branch feat --target "$_tmp/p4b-a"
+  _cbt_chk CBP4B-N15b-head-branch 2 "not accepted in contributor mode" "--head-branch is refused in contributor mode"
+  # N16 — the design the GO names is a template stub (too few lines): the placeholder check on the COPY refuses it (R2).
+  _pb_stub=1; _mkp4b "$_tmp/p4b-n16"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n16"
+  _cbt_chk CBP4B-N16-placeholder 2 "PLACEHOLDER" "a stub design whose hash matches is still refused as a placeholder"
+  # N17 — the PARENT's anchor carries a file (the child's own anchor is empty): the inherited arm refuses it (R3).
+  _pb_child=1; _pb_pnonempty=1; _mkp4b "$_tmp/p4b-n17"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n17"
+  _cbt_chk CBP4B-N17-parent-nonempty 2 "the parent commit" "a parent anchor that carries a file is refused"
+  _cbt_chk CBP4B-N17-parent-nonempty-word 2 "is not an empty anchor" "the refusal says the parent is not an empty anchor"
+  # N18 — --base-ref is refused in contributor mode (R1): the same reused-branch fixture as N07a, with a base that predates the anchor.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n07a" --base-ref "$(git -C "$_tmp/p4b-n07a" rev-parse refs/remotes/origin/main^)"
+  _cbt_chk CBP4B-N18-base-ref 2 "--base-ref is not accepted in contributor mode" "--base-ref (a pre-anchor sha) cannot turn the ALREADY-INTEGRATED refusal into a pass"
+  # N19 — a surviving gate: governance record is refused in contributor mode (S1): the committed-path arm would pass it, skipping the anchor and hash binding.
+  _pb_gov=1; _pb_path=docs/architecture/2026-08-15-meta-control-41.md; _mkp4b "$_tmp/p4b-n19"
+  _pb_runl "$_tmp/changed-gh" "$_tmp" --target "$_tmp/p4b-n19"
+  _cbt_chk CBP4B-N19-governance 2 "governance records are not bound here" "a gate: governance GO is refused in contributor mode"
+  _cbt_not CBP4B-N19-governance-nopass "(attested, local)" "a governance record never prints an attested pass"
+  # N20 — the approved ANCHOR carries another Kit-Row trailer than the record's (the head's trailer is the record's): refused (S3).
+  _pb_atrail=SWAS-OTHER; _mkp4b "$_tmp/p4b-n20"
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-n20"
+  _cbt_chk CBP4B-N20-anchor-row 2 "approved anchor's Kit-Row trailer" "an anchor naming another row than the GO's is refused"
+  # K01 — the notes ref is pinned: a NOTES_REF naming another ref (the environment's PROMOTION_NOTES_REF) is not read.
+  _cbt_out="$( NOTES_REF=other; cd "$_tmp" && run_ceremony_binding '' --target "$_tmp/p4b-a" 2>&1 )" && _cbt_rc=0 || _cbt_rc=$?
+  _cbt_chk CBP4B-K01-notes-ref 0 "(attested, local)" "the GO is read from refs/notes/promotions whatever NOTES_REF says"
+  # K02 — the design glob is never consulted: a narrow CB_DESIGN_GLOB cannot refuse a hash-form basis.
+  _cbt_out="$( CB_DESIGN_GLOB='nomatch/*.md'; cd "$_tmp" && run_ceremony_binding '' --target "$_tmp/p4b-a" 2>&1 )" && _cbt_rc=0 || _cbt_rc=$?
+  _cbt_chk CBP4B-K02-glob-env 0 "(attested, local)" "CB_DESIGN_GLOB has no effect in contributor mode"
+  # K03 — an ordinary head owes no GO.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-ord"
+  _cbt_chk CBP4B-K03-ordinary 0 "change-class 'ordinary'" "an ordinary head is N-A in contributor mode"
+  # K04 — the remedy: names the local `record --no-push` and a records-dir file; no push, fetch or sync.
+  _pb_runl '' "$_tmp" --target "$_tmp/p4b-nogo"
+  _cbt_chk CBP4B-K04-remedy 1 "--basis-file" "the waiting remedy names a basis file in the records dir"
+  _cbt_chk CBP4B-K04-anchor 1 "empty anchor commit" "the waiting remedy names the empty anchor"
+  _cbt_not CBP4B-K04-push "git push" "the contributor remedy has no push line"
+  _cbt_not CBP4B-K04-fetch "fetch origin" "the contributor remedy has no fetch line"
+  _cbt_not CBP4B-K04-sync "sync" "the contributor remedy has no sync line"
+  # K05 — the render of an inherited child names the parent's design by hash and file name, never by a path (stdout only: it is the summary block).
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-child" --render
+  _legs=$((_legs+1))
+  case "$_pb_out" in
+    *"hash $(printf '%.12s' "$_pb_lasthex") file design/d-design.md"*)
+      case "$_pb_out" in
+        *.sparkwright*) echo "FAIL CBP4B-K05-render: the render names a records-dir path: $_pb_out"; _fails=$((_fails+1)) ;;
+        *) echo "PASS CBP4B-K05-render: the inherited-parents block names the design by hash and file name, no path" ;;
+      esac ;;
+    *) echo "FAIL CBP4B-K05-render: want 'hash <12 hex> file design/d-design.md' in: $_pb_out"; _fails=$((_fails+1)) ;;
+  esac
+  # K06 — --print-bound-design prints exactly ONE line, the records-relative name and the sha256, and rc 0.
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-a" --print-bound-design
+  _legs=$((_legs+1))
+  if [ "$_pb_rc" -eq 0 ] && [ "$_pb_out" = "sha256:$_pb_lasthex design/d-design.md" ]; then
+    echo "PASS CBP4B-K06-bound: --print-bound-design prints exactly 'sha256:<hex> design/<name>.md' and rc 0"
+  else
+    echo "FAIL CBP4B-K06-bound: want rc 0 and exactly 'sha256:$_pb_lasthex design/d-design.md', got rc=$_pb_rc: $_pb_out"; _fails=$((_fails+1))
+  fi
+  # K07 — the one cell for the mutant that prints a design DESPITE a refusal (PE3): on every refusal the stdout is EMPTY and the rc is nonzero.
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-n01" --print-bound-design
+  _pb_refused CBP4B-K07-edited "an edited design: refused, nothing printed"
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-n02" --print-bound-design
+  _pb_refused CBP4B-K07-erratum "an edited erratum: refused, nothing printed"
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-nogo" --print-bound-design
+  _pb_refused CBP4B-K07-no-go "no GO: waiting, nothing printed"
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-ord" --print-bound-design
+  _pb_refused CBP4B-K07-ordinary "an ordinary head owes no GO: refused, nothing printed"
+  _pb_runo '' "$_tmp" --print-bound-design
+  _pb_refused CBP4B-K07-no-target "no --target: refused, nothing printed"
+  _cbt_ans=local
+  _pb_runo '' "$_tmp" --target "$_tmp/p4b-a" --print-bound-design
+  _pb_refused CBP4B-K07-union "union: refused, nothing printed"
+  _cbt_ans="contributor definite"
+  _pb_runo "$_tmp/changed-gh" "$_tmp" --target "$_tmp/p4b-n09a" --print-bound-design
+  _pb_refused CBP4B-K07-nobase "leg 2 cannot run: refused, nothing printed"
+  # K08 — adopted mode on the kit's OWN checkout (the one adopted target the entry lets through) never takes the contributor arm: rc 0, _cb_contrib 0, NOTES_REF untouched.
+  #       Kills the mutant `[ "$G_MODE" = contributor ] || [ "$G_MODE" = adopted ]` at the arm. In-process, mode stubbed (_cbt_ans through KIT_MODE_FN), a subshell;
+  #       _cb_contrib starts at 9 and NOTES_REF at 'other', so an early return or a pin to 'promotions' also fails the cell. Nothing is asserted about the kit's HEAD.
+  _cb_k08="$( _cbt_ans=adopted; _cbt_rem=origin; _cbt_rrc=0; _cb_render=0; _cb_printbound=0; _cb_contrib=9; NOTES_REF=other
+    _cb_k08_rc=0; _cb_target_entry "$(CDPATH='' cd -P -- "$DIR" && pwd -P)" >/dev/null 2>&1 || _cb_k08_rc=$?
+    printf '%s:%s:%s' "$_cb_k08_rc" "$_cb_contrib" "$NOTES_REF" )"
+  _legs=$((_legs+1))
+  if [ "$_cb_k08" = "0:0:other" ]; then
+    echo "PASS CBP4B-K08-adopted-self: adopted mode on the kit's own checkout: rc 0, _cb_contrib 0, NOTES_REF unchanged"
+  else
+    echo "FAIL CBP4B-K08-adopted-self: want rc:_cb_contrib:NOTES_REF = 0:0:other, got '$_cb_k08'"; _fails=$((_fails+1))
+  fi
 
   if [ "$_fails" -eq 0 ]; then
     # COUNT IS COMPUTED, NEVER HARDCODED. It drifted twice — 17->18 unnoticed, then 25 while 20 ran
@@ -4462,6 +6377,186 @@ _inh_hasnot() {   # <leg> <dir> <listing> <needle> <desc>
     *"$4"*) echo "FAIL $1: $5 — '$4' must NOT appear in: $_ir_out"; _fails=$((_fails+1)) ;;
     *) echo "PASS $1: $5" ;;
   esac
+}
+# ---- SWAS-1355 (T4) fixtures: the comment-mode GO note on a plain _mkfix fixture, and extra note lines on an inherited fixture.
+# _cb1355_note <dir> <approver label> <go-by label | -> <token> [<extra line>...] — (re)writes the GO note on the fixture's HEAD in the
+# comment-mode shape (design I4): approver and go-by name ONE login, the token is quoted, the extra lines follow `recorded-at:`.
+# A go-by label of `-` writes no go-by line (a typed, bare-path record).
+_cb1355_note() {
+  _cn_d="$1"; _cn_al="$2"; _cn_gl="$3"; _cn_tk="$4"; shift 4
+  (
+    cd "$_cn_d" || exit 1
+    _cn_h="$(git rev-parse HEAD)"
+    {
+      printf '%s\n' "record: promotion GO (approve->execute->log)" "approved-sha: $_cn_h" "approved-by: fixture-owner [$_cn_al]"
+      if [ "$_cn_gl" != - ]; then printf '%s\n' "go-by: fixture-owner [$_cn_gl]"; fi
+      printf '%s\n' "gate: design" "rung: integration" "change-class: control-plane" "kit-row: SWAS-1355" "scope: PR-1" \
+        "approval-token: \"$_cn_tk\"" "basis: docs/architecture/d-design.md" "recorded-at: 2026-12-09T10:00:00Z"
+      for _cn_l in "$@"; do printf '%s\n' "$_cn_l"; done
+    } | git notes --ref=promotions add -f -F - HEAD 2>/dev/null
+  )
+}
+# _cb1355_fix <dir> <approver label> <go-by label | -> <token> [<extra line>...] — a _mkfix design fixture whose GO note is _cb1355_note's.
+_cb1355_fix() {
+  _cf_d="$1"
+  _scope=PR-1 _label=committer _asha_override='' _mkfix "$_cf_d" design "docs/architecture/d-design.md" real
+  _cb1355_note "$@"
+}
+# _cb1355_append <dir> <commit-spec> <line>... — appends lines to the note on <commit-spec> (resolved inside <dir>) of an inherited fixture:
+# the parent is "$(cat <dir>/.P)", the child (keyed on the plan commit, the one before the head) is HEAD~1.
+_cb1355_append() {
+  _ca_d="$1"; _ca_c="$2"; shift 2
+  (
+    cd "$_ca_d" || exit 1
+    _ca_o="$(git rev-parse "$_ca_c")"
+    git notes --ref=promotions show "$_ca_o" > .cb1355-note
+    for _ca_l in "$@"; do printf '%s\n' "$_ca_l" >> .cb1355-note; done
+    git notes --ref=promotions add -f -F .cb1355-note "$_ca_o" 2>/dev/null
+    rm -f .cb1355-note
+  )
+}
+# ---- SWAS-1375 item 4 (T3) fixtures: the DESIGN_GO_ACT dial on origin's default branch. Local plumbing only; no network, no remote is configured.
+# _dial_attach <dial text | -> <branch> [symlink] — run INSIDE a repo that has a local `main`: sets refs/remotes/origin/<branch> to a child of `main`
+# whose tree carries .kit/dials.conf with the given text (`-`: no dial file; `symlink`: a symlink entry instead of a regular file). Nothing is
+# checked out: a temporary index builds the tree, so the working tree and the current branch are untouched.
+_dial_attach() {
+  _dx_idx="$PWD/.git/dial-idx"; rm -f "$_dx_idx"
+  GIT_INDEX_FILE="$_dx_idx" git read-tree main
+  if [ "$1" != - ]; then
+    _dx_path=.kit/dials.conf
+    case "${3-}" in
+      symlink) _dx_blob="$(printf '%s' elsewhere | git hash-object -w --stdin)"; _dx_mode=120000 ;;
+      kitdir) _dx_blob="$(printf '%s' elsewhere | git hash-object -w --stdin)"; _dx_mode=120000; _dx_path=.kit ;;
+      *) _dx_blob="$(printf '%s\n' "$1" | git hash-object -w --stdin)"; _dx_mode=100644 ;;
+    esac
+    GIT_INDEX_FILE="$_dx_idx" git update-index --add --cacheinfo "$_dx_mode,$_dx_blob,$_dx_path"
+  fi
+  _dx_tree="$(GIT_INDEX_FILE="$_dx_idx" git write-tree)"
+  _dx_commit="$(git -c user.email=fixture@example.invalid -c user.name=Fixture commit-tree "$_dx_tree" -p main -m dial)"
+  git update-ref "refs/remotes/origin/$2" "$_dx_commit"
+  rm -f "$_dx_idx"
+}
+# _mkdial <dir> <dial text | -> [<branch> | NOREF] [symlink] — main = base; origin/<branch> (default main) = base + the dial (see _dial_attach; NOREF: no
+# origin ref at all); feat = base, then D (the design doc, the approved commit, also named by refs/dialfx/D), then H (conformance/x.sh, so the
+# production entry derives control-plane from the fixture's own diff). The feat head carries NO dial file. Records go on D via _dial_note.
+_mkdial() {
+  _dx_br="${3:-main}"
+  mkdir -p "$1"
+  (
+    cd "$1" || exit 1
+    git init -q 2>/dev/null
+    git symbolic-ref HEAD refs/heads/main 2>/dev/null || true
+    git config user.email fixture@example.invalid; git config user.name Fixture; git config commit.gpgsign false
+    printf 'fixture repo\n' > README.md
+    git add -A 2>/dev/null; git commit -q -m base >/dev/null 2>&1
+    if [ "$_dx_br" != NOREF ]; then _dial_attach "$2" "$_dx_br" "${4-}"; fi
+    git checkout -q -b feat
+    _ih_doc docs/architecture/d-design.md
+    git add -A 2>/dev/null; git commit -q -m design >/dev/null 2>&1
+    git update-ref refs/dialfx/D HEAD
+    mkdir -p conformance; printf '#!/bin/sh\necho x\n' > conformance/x.sh
+    git add -A 2>/dev/null; git commit -q -m head >/dev/null 2>&1
+  )
+}
+# _dial_head <dir> <dial text> — commits .kit/dials.conf onto the fixture's current branch (the head's OWN tree), after H.
+_dial_head() {
+  (
+    cd "$1" || exit 1
+    mkdir -p .kit; printf '%s\n' "$2" > .kit/dials.conf
+    git add .kit/dials.conf; git commit -q -m 'a dial in the head tree' >/dev/null 2>&1
+  )
+}
+# _dial_note <dir> <scope> <typed|comment>... — ONE note on D with one GO record per kind (a blank line between records). The typed shape has no
+# go-act line, no go-by and a typed token; the comment shape is CB-LABEL-COMMENT's (the comment labels, forge-comment:<id>, go-act: comment).
+_dial_note() {
+  _dx_sc="$2"
+  (
+    cd "$1" || exit 1
+    shift 2
+    _dx_h="$(git rev-parse refs/dialfx/D)"; _dx_n=0
+    {
+      for _dx_k in "$@"; do
+        if [ "$_dx_n" -gt 0 ]; then printf '\n'; fi
+        _dx_n=$((_dx_n + 1))
+        printf '%s\n' "record: promotion GO (approve->execute->log)" "approved-sha: $_dx_h"
+        if [ "$_dx_k" = comment ]; then
+          printf '%s\n' "approved-by: fixture-owner [authenticated: github-comment]" "go-by: fixture-owner [authenticated: github-comment]"
+        else
+          printf '%s\n' "approved-by: fixture-owner [committer]"
+        fi
+        printf '%s\n' "gate: design" "rung: integration" "change-class: control-plane" "kit-row: SWAS-1375" "scope: $_dx_sc"
+        if [ "$_dx_k" = comment ]; then printf '%s\n' 'approval-token: "forge-comment:123"'; else printf '%s\n' 'approval-token: "GO the design"'; fi
+        printf '%s\n' "basis: docs/architecture/d-design.md" "recorded-at: 2026-12-12T10:00:00Z"
+        if [ "$_dx_k" = comment ]; then printf '%s\n' "go-act: comment" "go-pr: 7"; fi
+      done
+    } | git notes --ref=promotions add -f -F - "$_dx_h" 2>/dev/null
+  )
+}
+# _dial_run <dir> <listing> [args...] -> _dx_out, _dx_rc — the production entry in-process, for the cells that need what _inh_run cannot carry:
+# _dx_dir (a DIR override, as _expect_fail_gov's) and _dx_env (a DESIGN_GO_ACT in the run's environment), both applied inside the subshell only.
+_dial_run() {
+  _dx_wd="$1"; _dx_ls="$2"; shift 2
+  _dx_out="$(
+    cd "$_dx_wd" || exit 1
+    DIR="${_dx_dir:-$DIR}"
+    if [ -n "${_dx_env-}" ]; then DESIGN_GO_ACT="$_dx_env"; export DESIGN_GO_ACT; fi
+    run_ceremony_binding "$_dx_ls" "$@" 2>&1
+  )" && _dx_rc=0 || _dx_rc=$?
+}
+_dial_chk() {   # <leg> <rc> <needle> <desc> — the last _dial_run's rc AND text
+  _legs=$((_legs+1))
+  case "$_dx_rc:$_dx_out" in
+    "$2":*"$3"*) echo "PASS $1: $4 -> rc $2 naming '$3'" ;;
+    *) echo "FAIL $1: $4 — want rc $2 naming '$3', got rc=$_dx_rc: $_dx_out"; _fails=$((_fails+1)) ;;
+  esac
+}
+_dial_not() {   # <leg> <needle> <desc> — the last _dial_run's text must NOT carry the needle
+  _legs=$((_legs+1))
+  case "$_dx_out" in
+    *"$2"*) echo "FAIL $1: $3 — '$2' must not appear in: $_dx_out"; _fails=$((_fails+1)) ;;
+    *) echo "PASS $1: $3" ;;
+  esac
+}
+# ---- CB-DIAL-PARITY helpers. _pqx_tree <dir> <kind> — a one-commit repo whose HEAD tree carries the dial in the named shape (or none).
+_pqx_tree() {
+  mkdir -p "$1"
+  (
+    cd "$1" || exit 1
+    git init -q 2>/dev/null
+    git config user.email fixture@example.invalid; git config user.name Fixture; git config commit.gpgsign false
+    mkdir -p .kit
+    case "$2" in
+      comment) printf '%s\n' '# dials' 'DESIGN_GO_ACT=comment' > .kit/dials.conf ;;
+      typed) printf '%s\n' 'DESIGN_GO_ACT=typed' > .kit/dials.conf ;;
+      quoted) printf '%s\n' 'OTHER=1' 'DESIGN_GO_ACT="comment"   # the owner flips this' > .kit/dials.conf ;;
+      lastwins) printf '%s\n' 'DESIGN_GO_ACT=comment' 'DESIGN_GO_ACT=typed' > .kit/dials.conf ;;
+      symlink) ln -s elsewhere .kit/dials.conf ;;
+      kitlink) rmdir .kit && ln -s elsewhere .kit ;;
+    esac
+    printf 'x\n' > README.md
+    git add -A 2>/dev/null; git commit -q -m t >/dev/null 2>&1
+  )
+}
+# _pqx_read <dir> <cb|pv> -> "<rc>:<first word of the DESIGN_GO_ACT value>" from the cut-out reader (cb: cb_dial_blob + cb_dial_rest, with _cbg aimed at the
+# tree; pv: pv_rel_blob + pv_dial_rest, with $ROOT already rewritten to _pqx_root). Runs in a subshell, so nothing leaks into the selftest.
+_pqx_read() {
+  (
+    _pqx_root="$1"
+    _cbg() { git -C "$_pqx_root" "$@"; }
+    _pqx_rc=0
+    if [ "$2" = cb ]; then
+      # shellcheck disable=SC1090,SC1091 # the sed-cut dial-reader block of this very file
+      . "$_pqx_cb"
+      _pqx_t="$(cb_dial_blob HEAD .kit/dials.conf)" || _pqx_rc=$?
+      _pqx_v="$(cb_dial_rest "$_pqx_t" DESIGN_GO_ACT | sed 's/[[:space:]].*$//')"
+    else
+      # shellcheck disable=SC1090,SC1091 # the sed-cut pv_rel_blob + pv_dial_rest of scripts/promotion-verify.sh
+      . "$_pqx_pv"
+      _pqx_t="$(pv_rel_blob HEAD .kit/dials.conf)" || _pqx_rc=$?
+      _pqx_v="$(pv_dial_rest "$_pqx_t" DESIGN_GO_ACT | sed 's/[[:space:]].*$//')"
+    fi
+    printf '%s:%s\n' "$_pqx_rc" "$_pqx_v"
+  )
 }
 # _inh_authority <dir> — SWAS-741: copy the authority into a fixture at the same relative paths, so a
 # subprocess run INSIDE the fixture classifies the fixture, never the enclosing repository (the entry

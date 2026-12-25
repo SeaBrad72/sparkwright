@@ -112,6 +112,8 @@
 #     pre-existing (since this verb shipped) and it is not a hole this slice opened, but say it
 #     plainly: `git remote set-url` is guard-denied and an `export` is not, so an agent can point
 #     these verbs at another remote or another board. Nothing downstream re-derives them.
+#     SWAS-1292 (Q4): `BOARD_CLAIM_REMOTE` is DEPRECATED. It still names the claim remote in this release, and a verb run with
+#     it set (an empty value counts as set) prints one line on stderr saying so; a later release reads `origin` only.
 #   * THE PROOF SET IS **P2 AND P3 ONLY**, and "branch absent on origin" (the old P1) IS NOT ONE.
 #     Withdrawn at fix round 1 on live acceptance: under `ONE-PUSH-PER-PR` every in-build slice's
 #     branch is absent from origin until its final push, so that test is true of the HEALTHY case —
@@ -191,6 +193,19 @@
 set -eu
 
 BC_REMOTE="${BOARD_CLAIM_REMOTE:-origin}"
+# SWAS-1291 (P3a, S6a): contributor mode. The detection library is sourced from this script's own directory and its
+# path is made absolute (KM_LIB) BEFORE any cd; kit_mode_kit_root is called once, here, before any cd. A missing library
+# is a refusal (rc 2), never a silent pass: every verb judges its writes through it.
+BC_KMLIB=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)/kit-mode-lib.sh
+if [ -f "$BC_KMLIB" ]; then
+  export KM_LIB=$BC_KMLIB
+  # shellcheck source=scripts/kit-mode-lib.sh
+  . "$BC_KMLIB"
+  kit_mode_kit_root "$0" || true
+else
+  echo "board-claim: scripts/kit-mode-lib.sh is missing beside this script; nothing was changed." >&2
+  exit 2
+fi
 # SWAS-905: the board is the REPOSITORY's, not the working directory's. It defaults to <toplevel>/BACKLOG.md (the
 # backend and the session file already resolve from the toplevel), falling back to $(pwd)/BACKLOG.md outside a
 # repository, as board.sh's bd_root does. A relative BOARD_CLAIM_BOARD resolves against the toplevel too; an absolute
@@ -252,14 +267,25 @@ bc_remote_url() {
 # EXIT trap would see it empty, and every throwaway dir would leak. Every verb performs at least one
 # isolated read, so eager creation is never wasted; if mktemp fails the root is empty and bc_iso_dir
 # degrades (rc 1), which every caller already handles as "unreadable".
-BC_ISO_ROOT=$(mktemp -d 2>/dev/null || echo '')
+# SWAS-1291 (S6a): the root is created AFTER step 0, still in the parent shell, by bc_km_step0 (below) with the explicit
+# template, so a TMPDIR inside a repository (which step 0 refuses) is never written to. Empty here, until then.
+BC_ISO_ROOT=""
+# SWAS-1291 (P3a, S6b): what bc_km_enter recorded when the clone was judged ADOPTED. BC_KM_URL is the tested push URL (the one
+# the probe read); a throwaway dir made while it is set is prepped with the probe's own scratch config (kit_mode_prep), and
+# every deciding read and every form-2 push goes through kit_mode_git to that URL. Empty = a verb that is not judged (status,
+# check), or an `own` / `local` answer: those behave as they did.
+BC_KM_ANS=""; BC_KM_TOP=""; BC_KM_URL=""; BC_KM_VERB=""; BC_KM_WRITES=""; BC_KM_INSTEAD=""
 # bc_iso_dir -> echoes a fresh throwaway git dir carrying the caller's identity (so a child-commit
-# path can `commit-tree` in it), or empty + rc 1 on failure.
+# path can `commit-tree` in it), or empty + rc 1 on failure. rc 12: the probe's config could not be copied into it.
 bc_iso_dir() {
   [ -n "$BC_ISO_ROOT" ] || return 1
   _iso=$(mktemp -d "$BC_ISO_ROOT/gd.XXXXXX") || return 1
-  if ! git init -q "$_iso" >/dev/null 2>&1; then rm -rf "$_iso"; return 1; fi
-  git -C "$_iso" config user.name  "$(git config user.name  2>/dev/null || echo kit)" >/dev/null 2>&1 || true
+  if ! git init -q "$_iso" >/dev/null 2>&1; then { rm -rf "$_iso" >/dev/null 2>&1; } || :; return 1; fi
+  # the prep runs BEFORE the identity and gpgsign keys below, so those keys (an unsigned commit) stay ours
+  if [ -n "$BC_KM_URL" ] && [ -z "$BC_URL_OVERRIDE" ]; then
+    if ! kit_mode_prep "$_iso" >/dev/null 2>&1; then { rm -rf "$_iso" >/dev/null 2>&1; } || :; return 12; fi
+  fi
+  git -C "$_iso" config user.name "$(git config user.name  2>/dev/null || echo kit)" >/dev/null 2>&1 || true
   git -C "$_iso" config user.email "$(git config user.email 2>/dev/null || echo kit@local)" >/dev/null 2>&1 || true
   git -C "$_iso" config commit.gpgsign false >/dev/null 2>&1 || true
   printf '%s\n' "$_iso"
@@ -294,6 +320,138 @@ BC_TMP_A=""; BC_TMP_B=""; BC_WROTE=""; BC_SWAP_RECHECK=""
 trap 'bc_cleanup' EXIT
 trap 'bc_cleanup; exit 130' INT
 trap 'bc_cleanup; exit 143' TERM
+
+# ── CONTRIBUTOR MODE (SWAS-1291 P3a, S6a) ────────────────────────────────────────────────────────
+# Every verb runs step 0 ONCE, in the parent shell, after its arguments are parsed (bc_km_step0), and the verbs that write
+# judge the clone before their first write (bc_km_enter). A contributor answer (the remote's default branch does not carry
+# the kit, or could not be read) refuses with status 12 and one message; adopted and own change nothing. `local` (no git
+# remote at all) keeps the local claims of SWAS-783 and refuses only the pushes. Status 12 is used by nothing else here.
+# bc_km_say <verb> <what was seen> <what is refused> <what to do instead> — the one refusal sentence, on stderr.
+bc_km_say() {
+  printf '%s: %s — %s refused: %s. Instead: %s.\n' "$1" "$2" "$1" "$3" "$4" >&2
+}
+# bc_km_step0 <verb> -> rc 0 and BC_ISO_ROOT made (template spelled out, TMPDIR checked first by step 0), or rc 12.
+bc_km_step0() {
+  # the repository-redirect refusal (rc 2, its own sentence) is older than step 0 and runs first, so a GIT_DIR / GIT_COMMON_DIR with no remote keeps it
+  if [ -n "${GIT_DIR:-}" ] || [ -n "${GIT_COMMON_DIR:-}" ]; then
+    if bc_remote_state >/dev/null; then :; else return 2; fi
+  fi
+  if kit_mode_step0 >&2; then :; else   # MUT-BC-STEP0
+    bc_km_say "$1" "contributor mode (the environment could not be read: a git variable, a shell function or a TMPDIR inside a repository is set)" "every write" "unset it and run $1 again"
+    return 12
+  fi
+  BC_ISO_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX" 2>/dev/null || echo '')
+  return 0
+}
+# bc_km_enter <verb> <what it writes> <instead> <local-mode> — step 0, then the judgement of this clone.
+# <local-mode> 0: refused when there is no remote (a ref-only push verb) · 1: allowed unless the remote is reachable (its pushes
+# are refused) · 2: allowed (it writes no push).
+bc_km_enter() {
+  bc_km_step0 "$1" || return $?
+  # Inside .git there is no work tree, and the git dir is judged; neither readable refuses (review item 2).
+  _kt=$(git rev-parse --show-toplevel 2>/dev/null) || _kt=$(git rev-parse --absolute-git-dir 2>/dev/null) || { echo "$1: not inside a git repository; nothing was changed." >&2; return 2; }   # MUT-TOPLEVEL
+  _kd=$(printf '%s' "$BC_REMOTE" | tr -d '[:cntrl:]')
+  if _ka=$(kit_mode "$_kt" "$BC_REMOTE"); then :; fi
+  case "$_ka" in
+    own) return 0 ;;
+    adopted) bc_km_record "$1" "$2" "$3" "$_kt" "$_ka"; return 0 ;;
+    local)
+      _kseen="no git remote is named here"; _kdo="add the team's remote with git remote add origin <url> and run $1 again"
+      case "$4" in
+        2) return 0 ;;
+        1) _kdo="add the remote by name: git remote add origin <url>"   # an alias (insteadOf) reaches origin, but no remote is named: it answers local, not contributor mode (errata E8; P3a GO Q3, N8)
+           if _ks=$(bc_remote_state 2>/dev/null); then :; else _ks=none; fi
+           [ "$_ks" = reachable ] || return 0 ;;   # MUT-BC-LOCALPUSH
+      esac
+      bc_km_say "$1" "$_kseen" "$2" "$_kdo" ;;
+    "contributor definite")
+      bc_km_say "$1" "contributor mode ($_kd's default branch does not carry the kit)" "$2" "$3" ;;
+    *)
+      bc_km_say "$1" "contributor mode ($_kd's default branch does not carry the kit, or: could not be read: ${_ka#contributor unverified })" "$2" "$3" ;;
+  esac
+  return 12   # MUT-BC-GATE
+}
+# bc_km_board <verb> <what it writes> <instead> — the board file is judged on its own (an absolute BOARD_CLAIM_BOARD can name a
+# file in another repository): anything but adopted, local or own refuses before the board is written.
+bc_km_board() {
+  # kit_mode_file clears a caller's GIT_CEILING_DIRECTORIES in its own discovery (BC04 proves it), so nothing is unset here
+  if _kb=$(kit_mode_file "$BC_BOARD"); then :; fi
+  case "$_kb" in
+    adopted|local|own) return 0 ;;
+  esac
+  bc_km_say "$1" "contributor mode (the repository holding the board $(printf '%s' "$BC_BOARD" | tr -d '[:cntrl:]') does not carry the kit, or could not be read)" "$2" "$3"
+  return 12   # MUT-BC-BOARD
+}
+# ── SWAS-1291 (P3a, S6b): the pushes and the deciding reads run on the URL the probe tested ─────────────────────────────────
+# bc_km_record <verb> <writes> <instead> <toplevel> <answer> — in the PARENT shell, after an `adopted` answer (kit_mode itself ran
+# in a subshell): loads the probe's inputs (no network) and keeps the tested push URL. When BC_REMOTE is not a configured
+# remote NAME (not listed by `git remote`), kit_mode_load takes BC_REMOTE itself, the literal URL or path, as the push URL
+# (docs/architecture/2026-12-05-contributor-mode-p3-design.md:120). The real kit_mode answers "contributor unverified url" for
+# such a remote, so this branch runs only from a copy whose lib answers adopted (the kit's own selftests); kit_mode_recheck reloads
+# through the same function, so the recheck and bc_f2_gate see the same URL. An empty URL is not refused here (a verb
+# that never pushes is unaffected); every push site fails closed on it (bc_f2_gate, and kit_mode_recheck for a form-1 push).
+bc_km_record() {
+  BC_KM_VERB=$1; BC_KM_WRITES=$2; BC_KM_INSTEAD=$3; BC_KM_TOP=$4; BC_KM_ANS=$5; BC_KM_URL=""
+  if kit_mode_load "$BC_KM_TOP" "$BC_REMOTE" >/dev/null 2>&1 && [ -n "${KM_PUSH_URLS-}" ]; then BC_KM_URL=${KM_PUSH_URLS%"$_nl"}; fi
+  return 0
+}
+# bc_km_refuse <step> — the one refusal sentence of a re-check or a gate that failed; rc 12
+bc_km_refuse() {
+  _kd=$(printf '%s' "$BC_REMOTE" | tr -d '[:cntrl:]')
+  bc_km_say "$BC_KM_VERB" "contributor mode ($_kd's default branch does not carry the kit, or: could not be read: $1)" "$BC_KM_WRITES" "$BC_KM_INSTEAD"
+  return 0
+}
+# bc_km_recheck — before EVERY push: steps 0-2 again, locally, and the push URL still the tested one; rc 0, or 12 with the sentence.
+# A clone judged anything but adopted (own, local, or not judged at all) has nothing to compare, and is as it was.
+bc_km_recheck() {
+  [ -n "$BC_KM_ANS" ] || return 0
+  if kit_mode_recheck "$BC_KM_TOP" "$BC_REMOTE" "$BC_KM_URL" "$BC_KM_ANS"; then return 0; fi   # MUT-BC-RECHECK
+  if _kp=$(_km_pre); then :; else _kp=""; fi
+  case "$_kp" in "contributor unverified "*) bc_km_refuse "${_kp#contributor unverified }" ;; *) bc_km_refuse url ;; esac
+  return 12
+}
+# bc_f2_gate <throwaway dir> — before a form-2 push: the scratch remote must give the tested URL back (no rewrite), then the
+# re-check. rc 0, or 12 with the dir removed. A clone that was not judged adopted pushes as it did.
+bc_f2_gate() {
+  [ -n "$BC_KM_ANS" ] || return 0
+  if [ -z "$BC_KM_URL" ]; then { rm -rf "$1" >/dev/null 2>&1; } || :; bc_km_refuse url; return 12; fi
+  if ! kit_mode_norewrite "$1" "$BC_KM_URL"; then { rm -rf "$1" >/dev/null 2>&1; } || :; bc_km_refuse url; return 12; fi
+  if bc_km_recheck; then return 0; fi
+  { rm -rf "$1" >/dev/null 2>&1; } || :
+  return 12
+}
+# bc_f2_push <throwaway dir> <git push args…> — the form-2 push: through the prepped dir's origin (the tested URL), under the
+# probe's own environment, unsigned (bc_iso_dir wrote commit.gpgsign false on top of the prep). Not judged: the old push.
+bc_f2_push() {
+  _fd=$1; shift
+  if [ -z "$BC_KM_ANS" ]; then KIT_CLAIM_FRONT_DOOR=1 git -C "$_fd" push "$(bc_remote_url)" "$@"; return $?; fi
+  ( KIT_CLAIM_FRONT_DOOR=1; export KIT_CLAIM_FRONT_DOOR; kit_mode_git "$_fd" push origin "$@" )   # MUT-BC-F2URL
+}
+# bc_fetch_in <dir> <src> <dst> — the bounded read fetch in a throwaway dir: on the tested URL (the prepped dir's origin) when the
+# clone was judged adopted, else on the fetch URL as it always was.
+bc_fetch_in() {
+  if [ -n "$BC_KM_URL" ] && [ -z "$BC_URL_OVERRIDE" ]; then kit_mode_git "$1" fetch --no-tags --depth=1 origin "$2:$3"; return $?; fi
+  git -C "$1" fetch --no-tags --depth=1 "$(bc_remote_url)" "$2:$3"
+}
+# bc_ls <ls-remote args…> — a deciding read of the remote's refs: through kit_mode_git on the tested URL when judged adopted
+# (a scratch dir carries the prepped origin), else `git ls-remote <remote>` as it was. Args are everything after the remote.
+bc_ls() {
+  _lso=""
+  while [ $# -gt 0 ]; do
+    case "$1" in -*) _lso="$_lso $1"; shift ;; *) break ;; esac
+  done
+  if [ -n "$BC_KM_URL" ] && [ -z "$BC_URL_OVERRIDE" ] && [ -n "$BC_ISO_ROOT" ]; then
+    _lsd=$(bc_iso_dir) || return 1
+    _lsr=0
+    # shellcheck disable=SC2086
+    kit_mode_git "$_lsd" ls-remote $_lso origin "$@" >"$_lsd/out" 2>"$_lsd/err" || _lsr=$?
+    cat "$_lsd/out"; cat "$_lsd/err" >&2
+    { rm -rf "$_lsd" >/dev/null 2>&1; } || :
+    return "$_lsr"
+  fi
+  # shellcheck disable=SC2086
+  git ls-remote $_lso "$BC_REMOTE" "$@"
+}
 
 bc_usage() {
   echo "usage:" >&2
@@ -469,7 +627,7 @@ bc_probe() { # <ref> -> stdout sha (when present); rc 0 present · 2 absent · 3
   # else-clause the status 0 when its condition FAILS, so `if cmd; then …; fi; rc=$?` reads 0 for a
   # command that just failed — every unreachable remote would have been reported as "present". The
   # same class (R-1) bit the previous slice; the shape below is the cure, and it is not optional.
-  if _bc_out=$(git ls-remote --exit-code "$BC_REMOTE" "$1" 2>/dev/null); then
+  if _bc_out=$(bc_ls --exit-code "$1" 2>/dev/null); then
     printf '%s\n' "$_bc_out" | awk '{print $1; exit}'
     return 0
   else
@@ -789,6 +947,7 @@ bc_publish_row() {
     echo "publish: not published: $_pr_row could not be re-minted from its validated fields" >&2
     BC_PUB_BAD=$((BC_PUB_BAD + 1)); return 0
   fi
+  if ! bc_km_recheck; then return 12; fi   # SWAS-1291 (S6b): steps 0-2 again, and the tested URL, right before the push
   if KIT_CLAIM_FRONT_DOOR=1 git push "$BC_REMOTE" "$_pr_new:refs/claims/$_pr_row" >/dev/null 2>&1; then   # MUT-LC17
     bc_pub_drop
     echo "publish: \`$_pr_row\` published to $BC_REMOTE as refs/claims/$_pr_row ($_pr_new); the local claim is gone."
@@ -831,7 +990,7 @@ bc_publish_local() { # <claim|release|publish> [<own row>] -> rc 0 handled · 2 
     fi
     return 2
   fi
-  if _pbrefs=$(git ls-remote "$BC_REMOTE" 'refs/claims/*' 2>/dev/null); then :; else
+  if _pbrefs=$(bc_ls 'refs/claims/*' 2>/dev/null); then :; else
     BC_PUB_STOPPED=1
     echo "$_pbverb: origin stopped answering before the local claims were published; nothing was pushed." >&2
     return 0
@@ -854,6 +1013,8 @@ bc_publish_local() { # <claim|release|publish> [<own row>] -> rc 0 handled · 2 
     # a release of a still-local row deletes it locally (bc_release_local); it is never published first
     if [ "$_pbverb" = release ] && [ "$_pbr" = "$_pbown" ]; then continue; fi   # MUT-LC20
     if bc_publish_row "$_pbr" "$_pburl" "$_pbme"; then :; else
+      _pbrc=$?
+      if [ "$_pbrc" = 12 ]; then return 12; fi   # SWAS-1291 (S6b): the re-check refused; nothing further is pushed
       BC_PUB_STOPPED=1
       echo "$_pbverb: origin stopped answering; no further local claim was pushed." >&2
       break
@@ -866,6 +1027,7 @@ bc_publish_local() { # <claim|release|publish> [<own row>] -> rc 0 handled · 2 
 # failed validation or was refused · 2 usage / no origin yet / unreachable / over the ceiling / origin stopped.
 do_publish() {
   if [ $# -gt 0 ]; then echo "publish: takes no arguments" >&2; bc_usage; return 2; fi
+  bc_km_enter publish "it pushes claims" "none needed" 1 || return $?
   if _bcst=$(bc_remote_state); then :; else return 2; fi
   _pn=$(bc_local_rows | awk 'END { print NR }')
   if [ "$_bcst" = none ]; then
@@ -1001,25 +1163,25 @@ bc_status_local() {
 BC_CLAIM_MAX_BYTES=4096
 bc_read_claim() {
   _rc_gd=$(bc_iso_dir) || return 1
-  if ! git -C "$_rc_gd" fetch --no-tags --depth=1 "$(bc_remote_url)" "$1:refs/scratch" >/dev/null 2>&1; then
-    rm -rf "$_rc_gd"; return 1
+  if ! bc_fetch_in "$_rc_gd" "$1" refs/scratch >/dev/null 2>&1; then
+    { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :; return 1
   fi
   if _bc_size=$(git -C "$_rc_gd" cat-file -s refs/scratch:CLAIM 2>/dev/null); then
     :
   else
-    rm -rf "$_rc_gd"; return 1
+    { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :; return 1
   fi
   case "$_bc_size" in
-    ''|*[!0-9]*) rm -rf "$_rc_gd"; return 1 ;;
+    ''|*[!0-9]*) { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :; return 1 ;;
   esac
   if [ "$_bc_size" -gt "$BC_CLAIM_MAX_BYTES" ]; then
-    rm -rf "$_rc_gd"
+    { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :
     echo "board-claim: the CLAIM blob at $1 is $_bc_size bytes, past the $BC_CLAIM_MAX_BYTES-byte" >&2
     echo "             bound. Refusing to read a holder out of it." >&2
     return 1
   fi
   _bc_txt=$(git -C "$_rc_gd" show refs/scratch:CLAIM 2>/dev/null)
-  rm -rf "$_rc_gd"
+  { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :
   case "$_bc_txt" in
     *"claimant: "*) ;;
     *)
@@ -1271,6 +1433,11 @@ do_claim() {
   # its branch explicitly rather than have an unusable value written into the CLAIM.
   bc_require_branch "$_branch" "claim --branch" || return 2
 
+  # SWAS-1291: step 0, then the contributor judgement, before the lease, the session mint and every other write. The board
+  # file is judged on its own too (it can sit in another repository).
+  bc_km_enter claim "it pushes $_ref and writes .kit-run/session.id" "assign yourself on the team's tracker" 1 || return $?
+  bc_km_board claim "it rewrites the board file" "assign yourself on the team's tracker" || return $?
+
   bc_lease_gate claim "$_ltok" || return $?
 
   # THE DECLARED SESSION — minted here, offline, before the board read and before any network, for
@@ -1377,7 +1544,7 @@ do_claim() {
   # the same blind decision the probe refuses to make.
   # A stale claim overcounts, conservatively; `release --stale` is the remedy.
   if [ -f "$BC_GUARD" ]; then
-    if _bc_refs=$(git ls-remote "$BC_REMOTE" 'refs/claims/*' 2>/dev/null); then :; else
+    if _bc_refs=$(bc_ls 'refs/claims/*' 2>/dev/null); then :; else
       bc_unreachable 'refs/claims/*'; return 2
     fi
     _wipn=$(printf '%s\n' "$_bc_refs" | awk -v me="$_ref" '$2 != "" && $2 != me { n++ } END { print n + 0 }')
@@ -1430,9 +1597,12 @@ do_claim() {
       # object present, which the fetch brings in; pushing a child whose parent the remote already
       # has is accepted even from a shallow dir (MEASURED on ubuntu). The dir carries the caller's
       # identity (bc_iso_dir), so `commit-tree` has a committer.
-      _rc_gd=$(bc_iso_dir) || { echo "claim: could not create a scratch area to extend the claim." >&2; return 2; }
-      if ! git -C "$_rc_gd" fetch --no-tags --depth=1 "$(bc_remote_url)" "$_ref:refs/scratch" >/dev/null 2>&1; then
-        rm -rf "$_rc_gd"
+      _rc_gd=$(bc_iso_dir) || {
+        _rcr=$?
+        if [ "$_rcr" = 12 ]; then bc_km_refuse config; return 12; fi
+        echo "claim: could not create a scratch area to extend the claim." >&2; return 2; }
+      if ! bc_fetch_in "$_rc_gd" "$_ref" refs/scratch >/dev/null 2>&1; then
+        { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :
         echo "claim: could not fetch the claim at $_ref to extend it; the existing claim is left untouched." >&2
         return 2
       fi
@@ -1441,14 +1611,15 @@ do_claim() {
                  "$_session" "$_when" | git -C "$_rc_gd" hash-object -w --stdin)
       _rtree=$(printf '100644 blob %s\tCLAIM\n' "$_rblob" | git -C "$_rc_gd" mktree)
       _rcommit=$(printf 'claim %s resumed by session %s\n' "$_row" "$_session" | git -C "$_rc_gd" commit-tree "$_rtree" -p "$_held")
-      if KIT_CLAIM_FRONT_DOOR=1 git -C "$_rc_gd" push "$(bc_remote_url)" --force-with-lease="$_ref:$_held" "$_rcommit:$_ref" >/dev/null 2>&1; then
-        rm -rf "$_rc_gd"
+      if ! bc_f2_gate "$_rc_gd"; then return 12; fi   # SWAS-1291 (S6b): no rewrite of the tested URL, then the re-check
+      if bc_f2_push "$_rc_gd" --force-with-lease="$_ref:$_held" "$_rcommit:$_ref" >/dev/null 2>&1; then
+        { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :
         echo "claim: OK — \`$_row\` RESUMED on $BC_REMOTE; session '$_wassess' -> '$_session' ($_rcommit)."
         echo "       The claim ref now carries both sessions as a chain; the board is NOT edited."
         echo "       Nothing here proves the previous session is gone — it is named, not judged."
         return 0
       fi
-      rm -rf "$_rc_gd"
+      { rm -rf "$_rc_gd" >/dev/null 2>&1; } || :
       echo "claim: REFUSED — the resume push on $_ref was rejected (the lease on $_held did not hold," >&2
       echo "       or the forge refused the update). The existing claim is left untouched." >&2
       echo "       Re-run: this verb re-reads the claim and will extend whatever is there now." >&2
@@ -1489,6 +1660,7 @@ do_claim() {
   # the arm would deny the exact door its own deny message points at. It is honoured ONLY from the
   # guard's PROCESS environment (typed into a command's text it is refused), and it is a DRIFT
   # CONTROL, not a boundary — an actor who can set the guard's environment can set this too.
+  if ! bc_km_recheck; then return 12; fi   # SWAS-1291 (S6b): steps 0-2 again, and the tested URL, right before the push
   if ! KIT_CLAIM_FRONT_DOOR=1 git push "$BC_REMOTE" "$_commit:$_ref" >/dev/null 2>&1; then
     # Rejected. Either someone claimed it between the probe and the push (the race this exists for),
     # or the push itself failed. Read the ref and say which.
@@ -2014,6 +2186,9 @@ do_move() {
   bc_require_row "$_row" || return 2
   bc_move_target || return 2
   bc_move_branch || return 2
+  # SWAS-1291: step 0 and the contributor judgement (the claim and claims-log refs, and the BACKLOG.md rewrite), before the lease.
+  bc_km_enter move "it reads the claim refs and rewrites BACKLOG.md" "move the card on the team's tracker" 2 || return $?
+  bc_km_board move "it rewrites the board file" "move the card on the team's tracker" || return $?
   _name=$(git config user.name  2>/dev/null || true)
   _email=$(git config user.email 2>/dev/null || true)
   if [ -z "$_name" ] || [ -z "$_email" ]; then
@@ -2085,7 +2260,7 @@ BC_LOG_NS="refs/claims-log"
 # dev-clone's local `origin/HEAD` can mis-point (measured), and every proof below would then be read
 # off the wrong branch.
 bc_default_branch() {
-  _dbo=$(git ls-remote --symref "$BC_REMOTE" HEAD 2>/dev/null) || return 1
+  _dbo=$(bc_ls --symref HEAD 2>/dev/null) || return 1
   printf '%s\n' "$_dbo" \
     | awk '$1 == "ref:" && $3 == "HEAD" { sub(/^refs\/heads\//, "", $2); print $2; exit }'
 }
@@ -2160,20 +2335,20 @@ bc_ev_row() { # <row> -> Ready|In Progress|In Review|Blocked|Released|Done|absen
   # ISOLATED (fix round 2): the default-branch board is fetched `--depth=1` into a throwaway dir, not
   # the caller's clone, so this read never leaves the operator shallow.
   _ev_gd=$(bc_iso_dir) || { printf 'unknown\n'; return 0; }
-  if ! git -C "$_ev_gd" fetch --no-tags --depth=1 "$(bc_remote_url)" "refs/heads/$_evdb:refs/scratch" >/dev/null 2>&1; then
-    rm -rf "$_ev_gd"; printf 'unknown\n'; return 0
+  if ! bc_fetch_in "$_ev_gd" "refs/heads/$_evdb" refs/scratch >/dev/null 2>&1; then
+    { rm -rf "$_ev_gd" >/dev/null 2>&1; } || :; printf 'unknown\n'; return 0
   fi
   _evbn=$(basename -- "$BC_BOARD")
   if _evsz=$(git -C "$_ev_gd" cat-file -s refs/scratch:"$_evbn" 2>/dev/null); then :; else
-    rm -rf "$_ev_gd"; printf 'unknown\n'; return 0
+    { rm -rf "$_ev_gd" >/dev/null 2>&1; } || :; printf 'unknown\n'; return 0
   fi
-  case "$_evsz" in ''|*[!0-9]*) rm -rf "$_ev_gd"; printf 'unknown\n'; return 0 ;; esac
+  case "$_evsz" in ''|*[!0-9]*) { rm -rf "$_ev_gd" >/dev/null 2>&1; } || :; printf 'unknown\n'; return 0 ;; esac
   if [ "$_evsz" -gt 1048576 ]; then
-    rm -rf "$_ev_gd"; printf 'unknown\n'; return 0
+    { rm -rf "$_ev_gd" >/dev/null 2>&1; } || :; printf 'unknown\n'; return 0
   fi
   _evtmp=$(mktemp)
   git -C "$_ev_gd" show refs/scratch:"$_evbn" > "$_evtmp" 2>/dev/null || true
-  rm -rf "$_ev_gd"
+  { rm -rf "$_ev_gd" >/dev/null 2>&1; } || :
   _evsec=$(bc_row_section "$_evtmp" "$1")
   rm -f "$_evtmp"
   printf '%s\n' "${_evsec:-absent}"
@@ -2197,26 +2372,30 @@ bc_log_release() { # <row> <proof> <reason> <released-sha> -> rc 0 logged · 1 c
   # the child's parent is already on the remote, so the push is accepted (MEASURED on ubuntu). The
   # first entry does no fetch, so its dir is not shallow and the orphan push is accepted. Either way
   # the caller's clone is never touched.
-  _lg_gd=$(bc_iso_dir) || return 1
+  _lg_gd=$(bc_iso_dir) || {
+    _lgr=$?
+    if [ "$_lgr" = 12 ]; then bc_km_refuse config; return 12; fi
+    return 1; }
   _lgblob=$(printf 'row: %s\nreleased-by: %s\nat: %s\nproof: %s\nreason: %s\nreleased-sha: %s\n' \
               "$1" "$_lgwho" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$_lgreason" "$4" \
-            | git -C "$_lg_gd" hash-object -w --stdin) || { rm -rf "$_lg_gd"; return 1; }
-  _lgtree=$(printf '100644 blob %s\tLOG\n' "$_lgblob" | git -C "$_lg_gd" mktree) || { rm -rf "$_lg_gd"; return 1; }
-  if git -C "$_lg_gd" fetch --no-tags --depth=1 "$(bc_remote_url)" "$_lgref:refs/scratch" >/dev/null 2>&1; then
+            | git -C "$_lg_gd" hash-object -w --stdin) || { { rm -rf "$_lg_gd" >/dev/null 2>&1; } || :; return 1; }
+  _lgtree=$(printf '100644 blob %s\tLOG\n' "$_lgblob" | git -C "$_lg_gd" mktree) || { { rm -rf "$_lg_gd" >/dev/null 2>&1; } || :; return 1; }
+  if bc_fetch_in "$_lg_gd" "$_lgref" refs/scratch >/dev/null 2>&1; then
     _lgparent=$(git -C "$_lg_gd" rev-parse refs/scratch 2>/dev/null || true)
   else
     _lgparent=""
   fi
   if [ -n "$_lgparent" ]; then
-    _lgcommit=$(printf 'release %s (%s)\n' "$1" "$2" | git -C "$_lg_gd" commit-tree "$_lgtree" -p "$_lgparent") || { rm -rf "$_lg_gd"; return 1; }
+    _lgcommit=$(printf 'release %s (%s)\n' "$1" "$2" | git -C "$_lg_gd" commit-tree "$_lgtree" -p "$_lgparent") || { { rm -rf "$_lg_gd" >/dev/null 2>&1; } || :; return 1; }
   else
-    _lgcommit=$(printf 'release %s (%s)\n' "$1" "$2" | git -C "$_lg_gd" commit-tree "$_lgtree") || { rm -rf "$_lg_gd"; return 1; }
+    _lgcommit=$(printf 'release %s (%s)\n' "$1" "$2" | git -C "$_lg_gd" commit-tree "$_lgtree") || { { rm -rf "$_lg_gd" >/dev/null 2>&1; } || :; return 1; }
   fi
-  if KIT_CLAIM_FRONT_DOOR=1 git -C "$_lg_gd" push "$(bc_remote_url)" "$_lgcommit:$_lgref" >/dev/null 2>&1; then
-    rm -rf "$_lg_gd"
+  if ! bc_f2_gate "$_lg_gd"; then return 12; fi   # SWAS-1291 (S6b): no rewrite of the tested URL, then the re-check
+  if bc_f2_push "$_lg_gd" "$_lgcommit:$_lgref" >/dev/null 2>&1; then
+    { rm -rf "$_lg_gd" >/dev/null 2>&1; } || :   # quiet: under install-shims a blocked rm must neither print nor change the status
     return 0
   fi
-  rm -rf "$_lg_gd"
+  { rm -rf "$_lg_gd" >/dev/null 2>&1; } || :
   return 1
 }
 
@@ -2233,6 +2412,10 @@ do_release() {
   done
   bc_require_row "$_row" || return 2
   _ref="refs/claims/$_row"
+
+  # SWAS-1291: step 0 and the contributor judgement (release and release --stale), before the lease and any write.
+  if [ "$_stale" = 1 ]; then _kv="release --stale"; else _kv=release; fi
+  bc_km_enter "$_kv" "it deletes the claim and writes the claims-log refs, and on a markdown board rewrites BACKLOG.md" "move the card on the team's tracker" 1 || return $?
 
   bc_lease_gate release "$_ltok" || return $?
 
@@ -2340,6 +2523,8 @@ do_release() {
     if bc_log_release "$_row" "$_proof" "${_force:-stale claim released on proof $_proof}" "$_sha"; then
       echo "release: logged to $BC_LOG_NS/$_row (proof $_proof)."
     else
+      _lgrc=$?
+      if [ "$_lgrc" = 12 ]; then echo "release: nothing was pushed; $_ref is UNCHANGED." >&2; return 12; fi   # SWAS-1291 (S6b)
       echo "release: REFUSED — could not write the release record to $BC_LOG_NS/$_row, so the claim is" >&2
       echo "         left alone. A non-holder release that leaves no trace is the thing this record exists" >&2
       echo "         to prevent; fix the push (or release by hand and say so on the board)." >&2
@@ -2350,6 +2535,10 @@ do_release() {
   # COMPARE-AND-SWAP ON THE DELETE. The lease's old-value is the sha this process OBSERVED, so a
   # claim that moved between the read and the delete is left ALONE — the delete can only ever remove
   # the exact claim that was inspected, never a newer one someone else has since taken.
+  if ! bc_km_recheck; then   # SWAS-1291 (S6b): steps 0-2 again, and the tested URL, right before the delete
+    if [ "$_stale" = 1 ] && [ -n "${_proof:-}" ]; then echo "release: the release record on $BC_LOG_NS/$_row was already written; $_ref is UNCHANGED." >&2; fi
+    return 12
+  fi
   if KIT_CLAIM_FRONT_DOOR=1 git push "$BC_REMOTE" --force-with-lease="$_ref:$_sha" ":$_ref" >/dev/null 2>&1; then
     echo "release: OK — $_ref deleted on $BC_REMOTE (was $_sha)"
     return 0
@@ -2392,6 +2581,8 @@ do_check() {
   if [ "$_all" = 1 ] && [ "$_def" = 1 ]; then
     echo "check: --default is for one row id, not --all" >&2; bc_usage; return 2
   fi
+  # SWAS-1291: a read-only verb. Step 0 runs (it also makes the scratch root); it judges nothing and refuses nothing else.
+  bc_km_step0 check || return $?
   if [ "$_all" = 1 ]; then
     if _bcst=$(bc_remote_state); then :; else return 2; fi
     if [ "$_bcst" = none ]; then bc_check_local_all; return $?; fi
@@ -2511,6 +2702,8 @@ do_status() {
       *)  echo "status: takes no arguments (it renders every claim on $BC_REMOTE)" >&2; return 2 ;;
     esac
   done
+  # SWAS-1291: a read-only verb. Step 0 runs (it also makes the scratch root); it judges nothing and refuses nothing else.
+  bc_km_step0 status || return $?
   if _bcst=$(bc_remote_state); then :; else return 2; fi
   if [ "$_bcst" = none ]; then bc_status_local; return $?; fi
   if _stout=$(git ls-remote "$BC_REMOTE" 'refs/claims/*' 2>/dev/null); then :; else
@@ -2641,8 +2834,11 @@ bc_claim_ref_held() {
 # bc_claim_ref_held's _rpold. The blob is built from FIXED fields only, so no unknown line of an
 # untrusted blob is copied forward. Returns 0 (re-pointed) or 2 (nothing written).
 bc_rp_push() {
-  _rp_gd=$(bc_iso_dir) || { echo "claim-ref: could not create a scratch area to re-point the claim." >&2; return 2; }
-  if ! git -C "$_rp_gd" fetch --no-tags --depth=1 "$(bc_remote_url)" "$_ref:refs/scratch" >/dev/null 2>&1; then
+  _rp_gd=$(bc_iso_dir) || {
+    _rpr=$?
+    if [ "$_rpr" = 12 ]; then bc_km_refuse config; return 12; fi
+    echo "claim-ref: could not create a scratch area to re-point the claim." >&2; return 2; }
+  if ! bc_fetch_in "$_rp_gd" "$_ref" refs/scratch >/dev/null 2>&1; then
     rm -rf "$_rp_gd"
     echo "claim-ref: could not fetch the claim at $_ref to re-point it; the existing claim is left untouched." >&2
     return 2
@@ -2657,7 +2853,8 @@ bc_rp_push() {
   _rptree=$(printf '100644 blob %s\tCLAIM\n' "$_rpblob" | git -C "$_rp_gd" mktree)
   _rpc=$(printf 'claim-ref %s re-pointed from %s to %s by session %s\n' "$_row" "$_rpold" "$_branch" "$_session" | git -C "$_rp_gd" commit-tree "$_rptree" -p "$_held")
   [ -n "$_rpc" ] || { rm -rf "$_rp_gd"; echo "claim-ref: REFUSED — the re-point commit for $_ref could not be built (the claim may have moved since it was read); nothing was re-pointed." >&2; return 2; }
-  if KIT_CLAIM_FRONT_DOOR=1 git -C "$_rp_gd" push "$(bc_remote_url)" --force-with-lease="$_ref:$_held" "$_rpc:$_ref" >/dev/null 2>&1; then   # MUT-RPLEASE
+  if ! bc_f2_gate "$_rp_gd"; then return 12; fi   # SWAS-1291 (S6b): no rewrite of the tested URL, then the re-check
+  if bc_f2_push "$_rp_gd" --force-with-lease="$_ref:$_held" "$_rpc:$_ref" >/dev/null 2>&1; then   # MUT-RPLEASE
     rm -rf "$_rp_gd"
     echo "claim-ref: OK — \`$_row\` re-pointed on $BC_REMOTE from '$_rpold' to '$_branch' ($_rpc)"
     echo "           claimed-at kept · session '$_session' · rebound-from: $_rpold"
@@ -2711,6 +2908,9 @@ do_claim_ref() {
     [ -z "$_then" ] || { echo "claim-ref: --expect-claim is the re-point route's argument and takes no --then" >&2; return 2; }
   fi
 
+  # SWAS-1291: step 0 and the contributor judgement, before the lease, the session mint and the push.
+  bc_km_enter claim-ref "it pushes $_ref and writes .kit-run/session.id" "assign yourself on the team's tracker" 0 || return $?
+
   bc_lease_gate claim-ref "$_ltok" || return $?
 
   if _session=$(bc_session_id --mint); then :; else return 2; fi
@@ -2752,6 +2952,7 @@ do_claim_ref() {
   _tree=$(printf '100644 blob %s\tCLAIM\n' "$_blob" | git mktree)
   _commit=$(printf 'claim-ref %s\n' "$_row" | git commit-tree "$_tree")
 
+  if ! bc_km_recheck; then return 12; fi   # SWAS-1291 (S6b): steps 0-2 again, and the tested URL, right before the push
   if ! KIT_CLAIM_FRONT_DOOR=1 git push "$BC_REMOTE" "$_commit:$_ref" >/dev/null 2>&1; then
     _txt=$(bc_read_claim "$_ref" || true)
     if [ -n "$_txt" ]; then
@@ -2783,6 +2984,10 @@ do_claim_ref() {
     _then_rc=$?
   fi
   echo "claim-ref: the following step FAILED (rc=$_then_rc) — compensating by deleting $_ref." >&2
+  if ! bc_km_recheck; then   # SWAS-1291 (S6b): the claim was pushed, the following step failed, and the compensating delete is refused
+    echo "claim-ref: $_ref is LEFT IN PLACE at $_commit (the claim was pushed; the delete was not). Run \`board-claim.sh release-ref $_row\` by hand to finish the compensation." >&2
+    return 12
+  fi
   if KIT_CLAIM_FRONT_DOOR=1 git push "$BC_REMOTE" --force-with-lease="$_ref:$_commit" ":$_ref" >/dev/null 2>&1; then
     echo "claim-ref: compensated — $_ref deleted (was $_commit). The claim is fully undone." >&2
     return 1
@@ -2814,6 +3019,10 @@ do_release_ref() {
   done
   bc_require_row "$_row" || return 2
   _ref="refs/claims/$_row"
+
+  # SWAS-1291: step 0 and the contributor judgement (release-ref and release-ref --stale), before the lease and any push.
+  if [ "$_stale" = 1 ]; then _kv="release-ref --stale"; else _kv=release-ref; fi
+  bc_km_enter "$_kv" "it deletes the claim and writes the claims-log refs" "move the card on the team's tracker" 0 || return $?
 
   bc_lease_gate release-ref "$_ltok" || return $?
 
@@ -2920,12 +3129,18 @@ do_release_ref() {
     if bc_log_release "$_row" "$_proof" "${_force:-stale claim released on proof $_proof}" "$_sha"; then
       echo "release-ref: logged to $BC_LOG_NS/$_row (proof $_proof)."
     else
+      _lgrc=$?
+      if [ "$_lgrc" = 12 ]; then echo "release-ref: nothing was pushed; $_ref is UNCHANGED." >&2; return 12; fi   # SWAS-1291 (S6b)
       echo "release-ref: REFUSED — could not write the release record to $BC_LOG_NS/$_row, so the claim is" >&2
       echo "             left alone." >&2
       return 2
     fi
   fi
 
+  if ! bc_km_recheck; then   # SWAS-1291 (S6b): steps 0-2 again, and the tested URL, right before the delete
+    if [ "$_stale" = 1 ]; then echo "release-ref: the release record on $BC_LOG_NS/$_row was already written; $_ref is UNCHANGED." >&2; fi
+    return 12
+  fi
   if KIT_CLAIM_FRONT_DOOR=1 git push "$BC_REMOTE" --force-with-lease="$_ref:$_sha" ":$_ref" >/dev/null 2>&1; then
     echo "release-ref: OK — $_ref deleted on $BC_REMOTE (was $_sha)"
     return 0
@@ -2998,6 +3213,15 @@ selftest() {
   rm -rf "$bc_ptmp"
 
   bc_base=$(mktemp -d)
+  # SWAS-1291 (S6a): the legs run THIS script from an adopted copy (BC_RUN); BC_SELF stays the real path, which the guard,
+  # kit-guard and mutant lookups below resolve from.
+  bc_mkcopy run adopted
+  BC_RUN=$bc_copy_script
+  # Every leg, mutant and fixture below that names BC_SELF (the direct runs, the shim and rbgit helpers, the mutant sed source and
+  # tree A's script copy) means "this script, answering as an adopted clone", so BC_SELF is the copy from here on. The copy is the
+  # whole scripts directory beside its own .kit/ and conformance/, so the guard, kit-guard and budget lookups resolve inside it.
+  BC_REAL_SELF=$BC_SELF   # the real script path, kept for the lookups that need the real scripts directory (kit-guard install-shims)
+  BC_SELF=$BC_RUN
   # HERMETIC BY CONSTRUCTION (conformance/selftest-hermetic.sh face (a)): no global/system git config
   # is read, HOME is inside the workdir, and every identity is set locally per clone. Real pushes to a
   # real bare remote — no simulation.
@@ -4780,7 +5004,11 @@ session: s-20261129-aaaabbbb (declared)"
     fi
   fi
 
-  # LC10 — an insteadOf rule with no `git remote` entry is a reachable remote, not "no remote".
+  # LC10 — an insteadOf rule with no `git remote` entry is a reachable remote, but no remote is NAMED: the library answers local (errata E8;
+  # P3a GO ruling, Q3 / N8), and the claim's push is refused with status 12 and the way out (add the remote by name). The refusal does not
+  # say "contributor mode". A clone with a NAMED origin claims as before. The refusal is the REAL library's answer (local, then the reachable
+  # alias), so it runs from a real-library copy; the named-origin cell and the mutant below run from the adopted copy, as every bare-remote
+  # fixture does.
   bc_lc10_setup() { # <name>
     bc_mklocal "$1" "Session L" l@example.com
     bc_lc10_origin="$bc_base/$1-origin.git"
@@ -4788,13 +5016,39 @@ session: s-20261129-aaaabbbb (declared)"
     git -C "$bc_base/$1" config "url.$bc_lc10_origin.insteadOf" origin
   }
   bc_lc10_setup L10
-  bc_run "$bc_base/L10" claim ROW-1 --branch feat/l
-  bc_expect_rc 0 "leg LC10/insteadOf: a claim through an insteadOf rule, with no git remote -> rc 0"
-  if git --git-dir="$bc_lc10_origin" rev-parse --verify -q refs/claims/ROW-1 >/dev/null \
-     && ! git -C "$bc_base/L10" rev-parse --verify -q refs/local-claims/ROW-1 >/dev/null; then
-    bc_pass "leg LC10/insteadOf: the claim went to the bare repository, not to a local ref"
+  bc_mkcopy lc10real real; bc_lc10_real=$bc_copy_script
+  bc_run_copy "$bc_lc10_real" "$bc_base/L10" claim ROW-1 --branch feat/l
+  bc_expect_rc 12 "leg LC10/insteadOf: a claim through an insteadOf rule, with no git remote named -> rc 12"
+  bc_has "leg LC10/insteadOf: the refusal says no remote is named" "claim: no git remote is named here — claim refused: "
+  bc_has "leg LC10/insteadOf: the refusal names the recovery" "Instead: add the remote by name: git remote add origin <url>."
+  case "$bc_out" in
+    *"contributor mode"*|*"could not be read"*) bc_fail "leg LC10/insteadOf: the refusal claims contributor mode or an unreadable url, but the answer is local" ;;
+    *) bc_pass "leg LC10/insteadOf: the refusal does not claim contributor mode or an unreadable url" ;;
+  esac
+  bc_lc10_ans=$(cd "$bc_base/L10" && env -u BOARD_CLAIM_REMOTE -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE -u GIT_EXEC_PATH -u GIT_SSH -u GIT_CONFIG \
+                  "KM_LIB=$(dirname -- "$BC_REAL_SELF")/kit-mode-lib.sh" sh -c '. "$KM_LIB"; kit_mode "$(pwd)" origin' 2>/dev/null) || :
+  if [ "$bc_lc10_ans" = local ]; then
+    bc_pass "leg LC10/insteadOf: the library's answer for this clone is local"
   else
-    bc_fail "leg LC10/insteadOf: the claim did not land on the reachable remote"
+    bc_fail "leg LC10/insteadOf: the library answered [$bc_lc10_ans] for a clone with no git remote and an insteadOf alias; wanted local"
+  fi
+  if ! git --git-dir="$bc_lc10_origin" rev-parse --verify -q refs/claims/ROW-1 >/dev/null \
+     && ! git -C "$bc_base/L10" rev-parse --verify -q refs/local-claims/ROW-1 >/dev/null \
+     && ! bc_lc_ip "$bc_base/L10" ROW-1; then
+    bc_pass "leg LC10/insteadOf: nothing was written (no claim on the bare repository, no local ref, the row did not move)"
+  else
+    bc_fail "leg LC10/insteadOf: the refused claim wrote a claim ref, a local ref or moved the row"
+  fi
+  # the same clone with a NAMED origin claims, rc 0, onto the bare repository
+  bc_lc10_setup L10n
+  git -C "$bc_base/L10n" remote add origin "$bc_lc10_origin"
+  bc_run "$bc_base/L10n" claim ROW-1 --branch feat/l
+  bc_expect_rc 0 "leg LC10/named-origin: the same clone with a NAMED origin claims -> rc 0"
+  if git --git-dir="$bc_lc10_origin" rev-parse --verify -q refs/claims/ROW-1 >/dev/null \
+     && ! git -C "$bc_base/L10n" rev-parse --verify -q refs/local-claims/ROW-1 >/dev/null; then
+    bc_pass "leg LC10/named-origin: the claim went to the bare repository, not to a local ref"
+  else
+    bc_fail "leg LC10/named-origin: the claim did not land on the named remote"
   fi
   if bc_mutant LC10 LC10 's/^\( *\).*/\1:/'; then
     bc_lc10_setup L10m
@@ -4905,9 +5159,12 @@ session: s-20261129-aaaabbbb (declared)"
   # publish push to a bare origin whose directory has NO `.git` suffix (the guard denies a `.git` URL segment).
   bc_run_shim() { # <clone-dir> <args…> — the verb with the shims first on PATH
     _bd=$1; shift
-    if bc_out=$( cd "$_bd" && PATH="$bc_base/lcshims:$PATH" sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+    # SWAS-1295 errata P3b-E4: CI sets no CLAUDE_PROJECT_DIR, so the shimmed git's `kit-guard cmd` placed the mode at
+    # this fixture clone and read contributor (the publish push was refused). Claude Code sets it to the kit root.
+    if bc_out=$( cd "$_bd" && CLAUDE_PROJECT_DIR=$bc_kgroot PATH="$bc_base/lcshims:$PATH" sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
   }
-  bc_kg=$(dirname -- "$BC_SELF")/kit-guard
+  bc_kg=$(dirname -- "$BC_REAL_SELF")/kit-guard   # the REAL scripts directory: the adopted copy lacks what install-shims needs
+  bc_kgroot=$(CDPATH='' cd "$(dirname -- "$BC_REAL_SELF")/.." 2>/dev/null && pwd -P)   # the real kit root, as Claude Code would set it
   if [ -f "$bc_kg" ] && mkdir -p "$bc_base/lcshims" && sh "$bc_kg" install-shims --dir "$bc_base/lcshims" >/dev/null 2>&1; then
     bc_mklocal L15 "Session L" l@example.com
     bc_run_shim "$bc_base/L15" claim ROW-1 --branch feat/l
@@ -4958,7 +5215,8 @@ session: s-20261129-aaaabbbb (declared)"
   # mutant is graded on the local ref SURVIVING the publish, never on the rc.
   bc_run_shim_mut() { # <clone-dir> <args…> — the mutant copy of this script, shims first on PATH
     _bd=$1; shift
-    if bc_out=$( cd "$_bd" && PATH="$bc_base/lcshims:$PATH" sh "$bc_mut_script" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+    # SWAS-1295 errata P3b-E4: same launch directory as bc_run_shim, so a mutant is refused by the sentinel rule and not by the mode.
+    if bc_out=$( cd "$_bd" && CLAUDE_PROJECT_DIR=$bc_kgroot PATH="$bc_base/lcshims:$PATH" sh "$bc_mut_script" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
   }
   if [ -d "$bc_base/lcshims" ]; then
     bc_mklocal L23 "Session L" l@example.com
@@ -5373,6 +5631,227 @@ session: s-20261129-aaaabbbb (declared)"
   if [ "$(bc_in_sec "$bc_base/BB/alt.md" 'In Progress' ROW-2)" = 1 ] && [ "$(bc_in_sec "$bc_base/BB/BACKLOG.md" 'In Progress' ROW-2)" = 0 ]; then
     bc_pass "leg BB/relative: the row moved on alt.md at the toplevel, and BACKLOG.md was left alone"
   else bc_fail "leg BB/relative: the relative board was not the one edited"; fi
+
+  # ---- legs BC01-BC08 (SWAS-1291 P3a, S6a): contributor mode. Two more copies: one whose library answers contributor-definite, and
+  # one with the REAL library (a clone with no remote answers `local`; a remote that is a path answers `contributor unverified url`).
+  bc_mkcopy cdef contributor-definite; bc_cdef=$bc_copy_script
+  bc_mkcopy real real; bc_real=$bc_copy_script
+  bc_ck_state() { # <clone> -> every ref in the clone and on the shared remote, the board's cksum and the session dir listing
+    { git -C "$1" for-each-ref; git --git-dir="$bc_remote_dir" for-each-ref; cksum < "$1/BACKLOG.md"; ls -A "$1/.kit-run" 2>/dev/null || echo no-kit-run; } 2>/dev/null
+  }
+  bc_ck_refuse() { # <label> <script> <clone> <args…> -> rc 12 and nothing changed
+    _ckl=$1; _cks=$2; _ckc=$3; shift 3
+    _ckb=$(bc_ck_state "$_ckc")
+    bc_run_copy "$_cks" "$_ckc" "$@"
+    _cka=$(bc_ck_state "$_ckc")
+    if [ "$bc_rc" -eq 12 ] && [ "$_ckb" = "$_cka" ]; then bc_pass "leg $_ckl: refused rc 12, and no ref, board or session file changed"
+    else bc_fail "leg $_ckl: rc=$bc_rc (wanted 12) or the state changed; out=[$bc_out]"; fi
+  }
+  bc_ck_run2() { # <script> <clone> <VAR=val> <VAR=val> <args…> -> bc_run with two environment settings
+    _crs=$1; _crd=$2; _cr1=$3; _cr2=$4; shift 4
+    if bc_out=$( cd "$_crd" && env "$_cr1" "$_cr2" sh "$_crs" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  }
+  # BC01 — every writing verb is refused in a contributor-definite copy, rc 12, refs / board / session file unchanged
+  bc_mkclone BC1 "Con Trib" c@example.com feat/bc1
+  bc_ck_refuse "BC01/claim" "$bc_cdef" "$bc_base/BC1" claim ROW-1 --branch feat/bc1
+  bc_has "leg BC02/message: the exact sentence (claim)" "claim: contributor mode (origin's default branch does not carry the kit) — claim refused: it pushes refs/claims/ROW-1 and writes .kit-run/session.id. Instead: assign yourself on the team's tracker."
+  case "$bc_out" in
+    *'!'*|*"dev clone"*|*"parent Q"*|*"KIT_"*) bc_fail "leg BC02/message: the sentence carries a forbidden word or an escape; out=[$bc_out]" ;;
+    *) bc_pass "leg BC02/message: no exclamation mark, no dev-clone wording, no kit-only escape" ;;
+  esac
+  bc_ck_refuse "BC01/claim-ref" "$bc_cdef" "$bc_base/BC1" claim-ref ROW-1 --branch feat/bc1
+  bc_ck_refuse "BC01/release" "$bc_cdef" "$bc_base/BC1" release ROW-1
+  bc_ck_refuse "BC01/release-stale" "$bc_cdef" "$bc_base/BC1" release ROW-1 --stale
+  bc_has "leg BC02/message: release --stale names itself" "release --stale: contributor mode"
+  bc_ck_refuse "BC01/release-ref" "$bc_cdef" "$bc_base/BC1" release-ref ROW-1
+  bc_ck_refuse "BC01/release-ref-stale" "$bc_cdef" "$bc_base/BC1" release-ref ROW-1 --stale
+  bc_ck_refuse "BC01/move" "$bc_cdef" "$bc_base/BC1" move ROW-1 in-review --pr 1 --branch feat/bc1
+  bc_ck_refuse "BC01/publish" "$bc_cdef" "$bc_base/BC1" publish
+  # BC08 — the read-only verbs are not refused in that copy
+  _ckb=$(bc_ck_state "$bc_base/BC1")
+  bc_run_copy "$bc_cdef" "$bc_base/BC1" status
+  if [ "$bc_rc" -ne 12 ] && [ "$_ckb" = "$(bc_ck_state "$bc_base/BC1")" ]; then bc_pass "leg BC08/status: status is not refused in a contributor copy (rc $bc_rc), state unchanged"
+  else bc_fail "leg BC08/status: rc=$bc_rc or the state changed; out=[$bc_out]"; fi
+  bc_run_copy "$bc_cdef" "$bc_base/BC1" check --all
+  if [ "$bc_rc" -ne 12 ] && [ "$_ckb" = "$(bc_ck_state "$bc_base/BC1")" ]; then bc_pass "leg BC08/check: check is not refused in a contributor copy (rc $bc_rc), state unchanged"
+  else bc_fail "leg BC08/check: rc=$bc_rc or the state changed; out=[$bc_out]"; fi
+  if bc_mutant BC1m BC-GATE 's/return 12/return 0/' contributor-definite; then
+    bc_run_mut "$bc_base/BC1" publish
+    if [ "$bc_rc" -ne 12 ]; then bc_pass "leg BC01/mutant: judgement-dropped is KILLED (the contributor answer no longer refused: rc $bc_rc)"
+    else bc_fail "leg BC01/mutant: judgement-dropped SURVIVED (still rc 12)"; fi
+  fi
+
+  # BC03 / BC04 — a board file that sits in ANOTHER repository (an absolute BOARD_CLAIM_BOARD) is judged on its own: the clone itself
+  # answers `local` (no remote), the board's repository answers contributor (its remote is a path), so the claim is refused, the file untouched.
+  bc_ck3_state() { { git -C "$bc_base/$1" for-each-ref; cksum < "$bc_base/$1X/BACKLOG.md"; cksum < "$bc_base/$1/BACKLOG.md"; ls -A "$bc_base/$1/.kit-run" 2>/dev/null || echo no-kit-run; } 2>/dev/null; }
+  bc_ck3_setup() { # <name> — a no-remote clone <name> and a remote-backed repository <name>X holding the board
+    bc_mklocal "$1" "Con Trib" c@example.com
+    bc_mkclone "$1X" "Other Repo" o@example.com feat/bc3x
+  }
+  bc_ck3_setup BC3
+  _ckb=$(bc_ck3_state BC3)
+  bc_ck_run2 "$bc_real" "$bc_base/BC3" "BOARD_CLAIM_BOARD=$bc_base/BC3X/BACKLOG.md" BC_CK_NOP=1 claim ROW-1 --branch feat/bc3
+  if [ "$bc_rc" -eq 12 ] && [ "$_ckb" = "$(bc_ck3_state BC3)" ]; then bc_pass "leg BC03/board-elsewhere: a board in a contributor repository is refused rc 12, the file and the clone unchanged"
+  else bc_fail "leg BC03/board-elsewhere: rc=$bc_rc (wanted 12) or something changed; out=[$bc_out]"; fi
+  bc_ck3_setup BC4
+  _ckb=$(bc_ck3_state BC4)
+  bc_ck_run2 "$bc_real" "$bc_base/BC4" "BOARD_CLAIM_BOARD=$bc_base/BC4X/BACKLOG.md" "GIT_CEILING_DIRECTORIES=$bc_base/BC4X" claim ROW-1 --branch feat/bc4
+  if [ "$bc_rc" -eq 12 ] && [ "$_ckb" = "$(bc_ck3_state BC4)" ]; then bc_pass "leg BC04/ceiling: the same with GIT_CEILING_DIRECTORIES naming the board's repository: refused rc 12, the file unchanged"
+  else bc_fail "leg BC04/ceiling: rc=$bc_rc (wanted 12) or something changed; out=[$bc_out]"; fi
+  if bc_mutant BC3m BC-BOARD 's/return 12/return 0/' real; then
+    bc_ck3_setup BC3m
+    bc_ck_run2 "$bc_mut_script" "$bc_base/BC3m" "BOARD_CLAIM_BOARD=$bc_base/BC3mX/BACKLOG.md" BC_CK_NOP=1 claim ROW-1 --branch feat/bc3
+    if [ "$bc_rc" -ne 12 ]; then bc_pass "leg BC03/mutant: board-judgement-dropped is KILLED (rc $bc_rc, not 12)"
+    else bc_fail "leg BC03/mutant: board-judgement-dropped SURVIVED (still rc 12)"; fi
+  fi
+
+  # BC05 — `local` keeps SWAS-783's local claims; a reachable remote that git does not name (an insteadOf alias) is not a licence to push
+  bc_ck5_setup() { # <name> — a no-remote clone holding a local ROW-1 claim, then an alias that makes `origin` reachable
+    bc_mklocal "$1" "Con Trib" c@example.com
+    bc_run_copy "$2" "$bc_base/$1" claim ROW-1 --branch feat/bc5
+    bc_ck5_origin="$bc_base/$1-origin.git"
+    git init -q --bare "$bc_ck5_origin"
+    git -C "$bc_base/$1" config "url.$bc_ck5_origin.insteadOf" origin
+  }
+  bc_mklocal BC5 "Con Trib" c@example.com
+  bc_run_copy "$bc_real" "$bc_base/BC5" claim ROW-1 --branch feat/bc5
+  bc_expect_rc 0 "leg BC05/local-claim: a claim in a clone with no remote works under the real library -> rc 0"
+  if git -C "$bc_base/BC5" rev-parse --verify -q refs/local-claims/ROW-1 >/dev/null; then bc_pass "leg BC05/local-claim: the local ref exists"
+  else bc_fail "leg BC05/local-claim: no local ref"; fi
+  bc_ck5_setup BC5b "$bc_real"
+  _ckb="$(git -C "$bc_base/BC5b" for-each-ref; git --git-dir="$bc_ck5_origin" for-each-ref)"
+  bc_run_copy "$bc_real" "$bc_base/BC5b" publish
+  if [ "$bc_rc" -eq 12 ] && [ "$_ckb" = "$(git -C "$bc_base/BC5b" for-each-ref; git --git-dir="$bc_ck5_origin" for-each-ref)" ]; then
+    bc_pass "leg BC05/push-refused: publish through an alias remote is refused rc 12, the local claim kept, nothing reached the remote"
+  else bc_fail "leg BC05/push-refused: rc=$bc_rc (wanted 12) or a ref changed; out=[$bc_out]"; fi
+  if bc_mutant BC5m BC-LOCALPUSH 's/\[ "$_ks" = reachable \] || return 0/return 0/' real; then
+    bc_ck5_setup BC5m "$bc_mut_script"
+    bc_run_mut "$bc_base/BC5m" publish
+    if [ "$bc_rc" -ne 12 ]; then bc_pass "leg BC05/mutant: reachable-test-dropped is KILLED (rc $bc_rc, not 12)"
+    else bc_fail "leg BC05/mutant: reachable-test-dropped SURVIVED (still rc 12)"; fi
+  fi
+
+  # BC06 — a TMPDIR inside a repository is refused by step 0 before anything is made there
+  bc_mklocal BC6 "Con Trib" c@example.com
+  mkdir -p "$bc_base/BC6/tmpd"
+  bc_ck_run2 "$bc_real" "$bc_base/BC6" "TMPDIR=$bc_base/BC6/tmpd" BC_CK_NOP=1 check ROW-1
+  if [ "$bc_rc" -eq 12 ] && [ -z "$(ls -A "$bc_base/BC6/tmpd" 2>/dev/null)" ]; then bc_pass "leg BC06/tmpdir: TMPDIR inside the repository -> rc 12 and board-claim.sh made no directory there"
+  else bc_fail "leg BC06/tmpdir: rc=$bc_rc (wanted 12) or tmpd is not empty: [$(ls -A "$bc_base/BC6/tmpd" 2>/dev/null)]; out=[$bc_out]"; fi
+  if bc_mutant BC6m BC-STEP0 's/.*/  if true; then :; else/' real; then
+    bc_ck_run2 "$bc_mut_script" "$bc_base/BC6" "TMPDIR=$bc_base/BC6/tmpd" BC_CK_NOP=1 check ROW-1
+    if [ "$bc_rc" -ne 12 ]; then bc_pass "leg BC06/mutant: step0-dropped is KILLED (rc $bc_rc, not 12)"
+    else bc_fail "leg BC06/mutant: step0-dropped SURVIVED (still rc 12)"; fi
+  fi
+
+  # BC07 — BOARD_CLAIM_REMOTE given as a path or a URL answers `unverified url`, so the write is refused
+  bc_mklocal BC7 "Con Trib" c@example.com
+  bc_ck7_origin="$bc_base/bc7-origin.git"
+  git init -q --bare "$bc_ck7_origin"
+  _ckb=$(git -C "$bc_base/BC7" for-each-ref; git --git-dir="$bc_ck7_origin" for-each-ref)
+  bc_ck_run2 "$bc_real" "$bc_base/BC7" "BOARD_CLAIM_REMOTE=$bc_ck7_origin" BC_CK_NOP=1 claim ROW-1 --branch feat/bc7
+  if [ "$bc_rc" -eq 12 ] && [ "$_ckb" = "$(git -C "$bc_base/BC7" for-each-ref; git --git-dir="$bc_ck7_origin" for-each-ref)" ]; then bc_pass "leg BC07/remote-path: BOARD_CLAIM_REMOTE as a path -> rc 12, nothing changed"
+  else bc_fail "leg BC07/remote-path: rc=$bc_rc (wanted 12) or a ref changed; out=[$bc_out]"; fi
+  bc_has "leg BC07/remote-path: the sentence names the unread step" "could not be read: url"
+
+  # BC09-BC13 (SWAS-1291 P3a, S6b): the pushes and the deciding reads run on the URL the probe tested; a push is re-checked right before it.
+  # Fixture: a clone whose fetch URL (url) and push URL (pushurl) are two different bare repositories, both holding ROW-1's claim.
+  bc_k9_setup() { # <name> <branch> [<claimant line>]
+    bc_mkclone "$1" "Con Trib" c@example.com "$2"
+    bc_k9_url="$bc_base/$1-url.git"; bc_k9_push="$bc_base/$1-push.git"
+    git init -q --bare "$bc_k9_url"; git init -q --bare "$bc_k9_push"
+    bc_origin_claim "$bc_k9_push" ROW-1 "${3:-Con Trib <c@example.com>}" "$2"
+    git --git-dir="$bc_k9_url" fetch -q "$bc_k9_push" refs/claims/ROW-1:refs/claims/ROW-1
+    git -C "$bc_base/$1" remote set-url origin "$bc_k9_url"
+    git -C "$bc_base/$1" config remote.origin.pushurl "$bc_k9_push"
+  }
+  bc_k9_urefs() { git --git-dir="$bc_k9_url" for-each-ref; }
+  bc_k9_prefs() { git --git-dir="$bc_k9_push" for-each-ref; }
+  # BC09 — a cold resume reads and pushes on the push URL (the tested one); the fetch URL receives nothing
+  bc_k9_setup BC9 feat/bc9
+  bc_k9_u0=$(bc_k9_urefs); bc_k9_old=$(git --git-dir="$bc_k9_push" rev-parse refs/claims/ROW-1)
+  bc_run "$bc_base/BC9" claim ROW-1 --branch feat/bc9
+  bc_expect_rc 0 "leg BC09/resume: a cold resume with url and pushurl apart -> rc 0"
+  bc_has "leg BC09/resume: it says it resumed" "RESUMED on"
+  if [ "$(git --git-dir="$bc_k9_push" rev-parse refs/claims/ROW-1^ 2>/dev/null)" = "$bc_k9_old" ] && [ "$bc_k9_u0" = "$(bc_k9_urefs)" ]; then
+    bc_pass "leg BC09/resume: the child commit landed on the push URL and the fetch URL's refs are unchanged"
+  else bc_fail "leg BC09/resume: the push did not land on the push URL only; url refs=[$(bc_k9_urefs)]"; fi
+  if bc_mutant BC9m BC-F2URL 's/kit_mode_git "$_fd" push origin/git -C "$_fd" push "$(bc_remote_url)"/'; then
+    bc_k9_setup BC9m feat/bc9m
+    bc_k9_u0=$(bc_k9_urefs)
+    bc_run_mut "$bc_base/BC9m" claim ROW-1 --branch feat/bc9m
+    if [ "$bc_k9_u0" != "$(bc_k9_urefs)" ]; then bc_pass "leg BC09/mutant: push-to-the-fetch-URL is KILLED (the fetch URL's refs moved)"
+    else bc_fail "leg BC09/mutant: push-to-the-fetch-URL SURVIVED (the fetch URL's refs are unchanged, rc $bc_rc)"; fi
+  fi
+  # BC10 — the resume commit is unsigned in a clone that signs every commit (the probe's config copy drops gpgsign and gpg.*)
+  bc_k9_setup BC10 feat/bc10
+  printf '#!/bin/sh\n: > "%s"\nexit 1\n' "$bc_base/gpg-called" > "$bc_base/fakegpg.sh"; chmod +x "$bc_base/fakegpg.sh"
+  git -C "$bc_base/BC10" config commit.gpgsign true
+  git -C "$bc_base/BC10" config gpg.program "$bc_base/fakegpg.sh"
+  bc_run "$bc_base/BC10" claim ROW-1 --branch feat/bc10
+  bc_expect_rc 0 "leg BC10/unsigned: a cold resume in a commit.gpgsign=true clone -> rc 0"
+  if ! git --git-dir="$bc_k9_push" cat-file commit refs/claims/ROW-1 | grep -q '^gpgsig' && [ ! -e "$bc_base/gpg-called" ]; then
+    bc_pass "leg BC10/unsigned: the resume commit carries no signature and the signing program never ran"
+  else bc_fail "leg BC10/unsigned: the resume commit was signed or the signing program ran"; fi
+  # BC11 — release --stale (forced): the claims-log entry is pushed on the push URL too, and the claim is deleted there
+  bc_k9_setup BC11 feat/bc11 'Other One <o@example.com>'
+  bc_k9_u0=$(bc_k9_urefs)
+  bc_run_force "$bc_base/BC11" 'cell BC11 forced release' release ROW-1 --stale
+  bc_expect_rc 0 "leg BC11/release-stale: a forced release --stale with url and pushurl apart -> rc 0"
+  if git --git-dir="$bc_k9_push" rev-parse --verify -q refs/claims-log/ROW-1 >/dev/null && ! git --git-dir="$bc_k9_push" rev-parse --verify -q refs/claims/ROW-1 >/dev/null \
+     && [ "$bc_k9_u0" = "$(bc_k9_urefs)" ]; then
+    bc_pass "leg BC11/release-stale: the record is on the push URL, the claim is gone there, and the fetch URL's refs are unchanged"
+  else bc_fail "leg BC11/release-stale: push refs=[$(bc_k9_prefs)] url refs=[$(bc_k9_urefs)]; out=[$bc_out]"; fi
+  # BC12 / BC13 — the re-check. A copy whose SECOND kit_mode_load first changes the clone: between the judgement and the push, origin's URL changes (BC12),
+  # or a receivepack is added to origin (BC13). Each refuses rc 12 with the sentence and moves nothing.
+  bc_k12_swap() { # <lib path> <counter file> <mutation command>
+    sed 's/^kit_mode_load() {$/_km_load_orig() {/' "$1" > "$1.2"
+    printf '%s\n' 'kit_mode_load() {' "  if [ -f '$2' ]; then $3; else : > '$2'; fi" '  _km_load_orig "$@"' '}' >> "$1.2"
+    mv "$1.2" "$1"
+  }
+  bc_k12_setup() { # <name> — a clone of an empty bare remote (url only), a second empty bare to move origin to, and this copy's counter
+    bc_mkclone "$1" "Con Trib" c@example.com "feat/$1"
+    bc_k12_url="$bc_base/$1-url.git"; bc_k12_other="$bc_base/$1-other.git"
+    git init -q --bare "$bc_k12_url"; git init -q --bare "$bc_k12_other"
+    git -C "$bc_base/$1" remote set-url origin "$bc_k12_url"
+  }
+  bc_k12_state() { # <name> -> the clone's refs, both bares' refs, the board
+    { git -C "$bc_base/$1" for-each-ref; git --git-dir="$bc_k12_url" for-each-ref; git --git-dir="$bc_k12_other" for-each-ref; cksum < "$bc_base/$1/BACKLOG.md"; } 2>/dev/null
+  }
+  bc_k12_check() { # <label> <step> — rc 12, the sentence, nothing moved (<before> in bc_k12_b)
+    bc_expect_rc 12 "leg $1: refused rc 12"
+    bc_has "leg $1: the sentence names the step" "contributor mode (origin's default branch does not carry the kit, or: could not be read: $2) — "
+    if [ "$bc_k12_b" = "$(bc_k12_state "$3")" ]; then bc_pass "leg $1: no ref, clone ref or board changed"
+    else bc_fail "leg $1: something changed"; fi
+  }
+  bc_mkcopy c12 adopted
+  bc_k12_setup BC12
+  bc_k12_swap "$(dirname -- "$bc_copy_script")/kit-mode-lib.sh" "$bc_base/BC12.cnt" "git -C '$bc_base/BC12' config remote.origin.url '$bc_k12_other'"
+  bc_k12_b=$(bc_k12_state BC12)
+  bc_run_copy "$bc_copy_script" "$bc_base/BC12" claim ROW-1 --branch feat/BC12
+  bc_k12_check "BC12/url-changed" url BC12
+  # the mutant keeps the call (the clone still changes under it) and drops its verdict
+  if bc_mutant BC12m BC-RECHECK 's#if \(kit_mode_recheck .*\); then return 0; fi#\1 >/dev/null; return 0#'; then
+    bc_k12_setup BC12m
+    bc_k12_swap "$(dirname -- "$bc_mut_script")/kit-mode-lib.sh" "$bc_base/BC12m.cnt" "git -C '$bc_base/BC12m' config remote.origin.url '$bc_k12_other'"
+    bc_run_mut "$bc_base/BC12m" claim ROW-1 --branch feat/BC12m
+    if [ "$bc_rc" -ne 12 ] && git --git-dir="$bc_k12_other" rev-parse --verify -q refs/claims/ROW-1 >/dev/null; then bc_pass "leg BC12/mutant: recheck-dropped is KILLED (the claim reached the URL origin was moved to, rc $bc_rc)"
+    else bc_fail "leg BC12/mutant: recheck-dropped SURVIVED (rc $bc_rc)"; fi
+  fi
+  bc_mkcopy c13 adopted
+  bc_k9_setup BC13 feat/BC13
+  bc_k12_url=$bc_k9_url; bc_k12_other=$bc_k9_push
+  bc_k12_swap "$(dirname -- "$bc_copy_script")/kit-mode-lib.sh" "$bc_base/BC13.cnt" "git -C '$bc_base/BC13' config remote.origin.receivepack /bin/true"
+  bc_k12_b=$(bc_k12_state BC13)
+  bc_run_copy "$bc_copy_script" "$bc_base/BC13" claim ROW-1 --branch feat/BC13
+  bc_k12_check "BC13/receivepack-added" config BC13
+  if bc_mutant BC13m BC-RECHECK 's#if \(kit_mode_recheck .*\); then return 0; fi#\1 >/dev/null; return 0#'; then
+    bc_k9_setup BC13m feat/BC13m
+    bc_k9_old=$(git --git-dir="$bc_k9_push" rev-parse refs/claims/ROW-1)
+    bc_k12_swap "$(dirname -- "$bc_mut_script")/kit-mode-lib.sh" "$bc_base/BC13m.cnt" "git -C '$bc_base/BC13m' config remote.origin.receivepack /bin/true"
+    bc_run_mut "$bc_base/BC13m" claim ROW-1 --branch feat/BC13m
+    if [ "$bc_rc" -ne 12 ] && [ "$(git --git-dir="$bc_k9_push" rev-parse refs/claims/ROW-1)" != "$bc_k9_old" ]; then bc_pass "leg BC13/mutant: recheck-dropped is KILLED (the resume pushed past the added receivepack, rc $bc_rc)"
+    else bc_fail "leg BC13/mutant: recheck-dropped SURVIVED (rc $bc_rc)"; fi
+  fi
 
   # M — `move` on a remote-backed clone. MV-2/3/4 carry claim refs on the bare remote; MV-2 is Move One's on feat/m1.
   bc_mkclone M "Move One" m1@example.com feat/m1
@@ -5848,6 +6327,132 @@ session: s-20261129-aaaabbbb (declared)"
     bc_fail "leg two-tree/no-row-in-cwd: a board changed or A's git status is not empty"
   fi
 
+  # SWAS-1291 PU — a BOARD_CLAIM_REMOTE that is a PATH, not a remote name. The real library answers `contributor unverified url`
+  # (design 2026-12-05-contributor-mode-p3-design.md:120), so a real copy refuses 12 and writes nothing; an adopted-stub copy takes the
+  # path itself as the push URL (kit_mode_load), so its recheck and gate see the tested URL and the claim goes through.
+  bc_pu_remote="$bc_base/pu-remote.git"
+  git init -q --bare "$bc_pu_remote"
+  bc_mkclone PUR "Session PUR" pur@example.com
+  bc_mkclone PUA "Session PUA" pua@example.com
+  bc_mkcopy pu-real real
+  cp "$bc_base/PUR/BACKLOG.md" "$bc_base/PUR.snap"
+  if bc_out=$( cd "$bc_base/PUR" && BOARD_CLAIM_REMOTE="$bc_pu_remote" sh "$bc_copy_script" claim ROW-1 --branch feat/pur 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  bc_expect_rc 12 "leg PU/real: a path as BOARD_CLAIM_REMOTE under the real library -> rc 12"
+  bc_has "leg PU/real: the refusal says the URL could not be read" "could not be read: url"
+  if [ -z "$(git --git-dir="$bc_pu_remote" for-each-ref refs/claims)" ] && cmp -s "$bc_base/PUR/BACKLOG.md" "$bc_base/PUR.snap"; then
+    bc_pass "leg PU/real: nothing was written (no claim ref, the board is byte-identical)"
+  else
+    bc_fail "leg PU/real: a claim ref exists or the board changed"
+  fi
+  if bc_out=$( cd "$bc_base/PUA" && BOARD_CLAIM_REMOTE="$bc_pu_remote" sh "$BC_RUN" claim ROW-1 --branch feat/pua 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  bc_expect_rc 0 "leg PU/adopted: the same path under the adopted stub library claims -> rc 0"
+  if git --git-dir="$bc_pu_remote" rev-parse --verify -q refs/claims/ROW-1 >/dev/null; then
+    bc_pass "leg PU/adopted: refs/claims/ROW-1 exists on the path remote"
+  else
+    bc_fail "leg PU/adopted: the claim ref is absent from the path remote"
+  fi
+
+  # BC2-1..BC2-5 (SWAS-1292 P4a-2, Q4): BOARD_CLAIM_REMOTE is deprecated and says so, once per run, on stderr only. Each run keeps stdout,
+  # stderr and the exit code apart. Four mutants (marked lines in a temp copy) each red the cell that grades them.
+  bc2_line="board-claim: BOARD_CLAIM_REMOTE is deprecated: it still names the claim remote in this release; a later release reads origin only (SWAS-1292 Q4)."
+  bc2_run() { # <script> <clone> <VAR=val | -> <args…> -> stdout in bc_out, stderr in bc_err, rc in bc_rc ("-" runs with the variable unset)
+    _b2s=$1; _b2d=$2; _b2e=$3; shift 3
+    if [ "$_b2e" = - ]; then
+      if bc_out=$( ( unset BOARD_CLAIM_REMOTE; cd "$_b2d" && sh "$_b2s" "$@" 2>"$bc_base/bc2.err" ) ); then bc_rc=0; else bc_rc=$?; fi
+    else
+      if bc_out=$( cd "$_b2d" && env "$_b2e" sh "$_b2s" "$@" 2>"$bc_base/bc2.err" ); then bc_rc=0; else bc_rc=$?; fi
+    fi
+    bc_err=$(cat "$bc_base/bc2.err" 2>/dev/null || true)
+  }
+  bc2_count() { printf '%s\n' "$bc_err" | grep -cxF -e "$bc2_line" || true; }   # how many whole stderr lines are the deprecation line
+  bc2_r="$bc_base/bc2-remote.git"
+  git init -q --bare "$bc2_r"
+  bc_mkclone BC2A "Session B2" b2@example.com
+  # BC2-1 — set to a path: the one line on stderr, and the claim goes to that path, as before
+  bc2_run "$BC_RUN" "$bc_base/BC2A" "BOARD_CLAIM_REMOTE=$bc2_r" claim ROW-1 --branch feat/bc2
+  bc_expect_rc 0 "leg BC2-1/claim: a claim with BOARD_CLAIM_REMOTE set to a path -> rc 0"
+  case "$bc_err" in
+    *"$bc2_line"*) bc_pass "leg BC2-1/line: the deprecation line is on stderr" ;;
+    *) bc_fail "leg BC2-1/line: the deprecation line is absent from stderr; err=[$bc_err]" ;;
+  esac
+  if git --git-dir="$bc2_r" rev-parse --verify -q refs/claims/ROW-1 >/dev/null; then
+    bc_pass "leg BC2-1/path: the claim went to the path the variable names"
+  else
+    bc_fail "leg BC2-1/path: refs/claims/ROW-1 is absent from the path remote"
+  fi
+  # BC2-4 — one line per run, though a claim reads the remote several times
+  if [ "$(bc2_count)" = 1 ]; then bc_pass "leg BC2-4/once: the claim run carries the line exactly once"
+  else bc_fail "leg BC2-4/once: the line count is [$(bc2_count)], wanted 1; err=[$bc_err]"; fi
+  # the planted claim comes after the claim run above, so it never counts toward that run's work-in-progress ceiling
+  bc_origin_claim "$bc2_r" BC2-P 'Planter <p@example.com>' feat/p
+  bc2_run "$BC_RUN" "$bc_base/BC2A" "BOARD_CLAIM_REMOTE=$bc2_r" check BC2-P
+  bc_expect_rc 0 "leg BC2-1/read: a read through the variable finds the claim planted on that path -> rc 0"
+  bc_has "leg BC2-1/read: it names the planted holder" "Planter"
+  # BC2-1 mutant: the line dropped
+  if bc_mutant BC2a BC2-WARN 's/^\( *\).*/\1:/'; then
+    bc2_run "$bc_mut_script" "$bc_base/BC2A" "BOARD_CLAIM_REMOTE=$bc2_r" check BC2-P
+    case "$bc_err" in
+      *"$bc2_line"*) bc_fail "leg BC2-1/mutant: warning-dropped SURVIVED (the line still printed)" ;;
+      *) if [ "$bc_rc" -eq 0 ]; then bc_pass "leg BC2-1/mutant: warning-dropped is KILLED (rc 0 and no line)"; else bc_fail "leg BC2-1/mutant: warning-dropped gave no line but rc $bc_rc, so the run may have crashed; err=[$bc_err]"; fi ;;
+    esac
+  fi
+  # BC2-2 — unset: no line. Mutant: the line printed always
+  bc2_run "$BC_RUN" "$bc_base/BC2A" - check BC2-P
+  if [ "$(bc2_count)" = 0 ]; then bc_pass "leg BC2-2/unset: no deprecation line with the variable unset"
+  else bc_fail "leg BC2-2/unset: the line printed with the variable unset; err=[$bc_err]"; fi
+  if bc_mutant BC2b BC2-SET 's/if \[ .* \]; then/if true; then/'; then
+    bc2_run "$bc_mut_script" "$bc_base/BC2A" - check BC2-P
+    if [ "$(bc2_count)" = 1 ]; then bc_pass "leg BC2-2/mutant: warning-always is KILLED (the line printed with the variable unset)"
+    else bc_fail "leg BC2-2/mutant: warning-always SURVIVED (count [$(bc2_count)]); err=[$bc_err]"; fi
+  fi
+  # BC2-3 — set but empty: the line (empty is set)
+  bc2_run "$BC_RUN" "$bc_base/BC2A" "BOARD_CLAIM_REMOTE=" check ROW-9
+  if [ "$(bc2_count)" = 1 ]; then bc_pass "leg BC2-3/empty: an EMPTY BOARD_CLAIM_REMOTE is set, so the line prints once"
+  else bc_fail "leg BC2-3/empty: the line count is [$(bc2_count)], wanted 1; err=[$bc_err]"; fi
+  # BC2-5 — stdout and the exit code are identical with and without the line (the remote word is the same, origin)
+  bc_origin_claim "$bc_remote_dir" BC2-K 'Planter <p@example.com>' feat/k
+  bc2_run "$BC_RUN" "$bc_base/BC2A" - check BC2-K
+  bc2_o1=$bc_out; bc2_r1=$bc_rc
+  bc2_run "$BC_RUN" "$bc_base/BC2A" BOARD_CLAIM_REMOTE=origin check BC2-K
+  if [ "$bc_rc" -eq 0 ] && [ "$bc2_r1" -eq 0 ] && [ -n "$bc2_o1" ] && [ "$bc_out" = "$bc2_o1" ] && [ "$(bc2_count)" = 1 ]; then
+    bc_pass "leg BC2-5/same: stdout and the exit code are identical with and without the line, which is on stderr"
+  else bc_fail "leg BC2-5/same: rc=$bc2_r1/$bc_rc out1=[$bc2_o1] out2=[$bc_out] err=[$bc_err]"; fi
+  # BC2-5 mutant: the line on stdout
+  if bc_mutant BC2c BC2-WARN 's/ >&2 #/ #/'; then
+    bc2_run "$bc_mut_script" "$bc_base/BC2A" BOARD_CLAIM_REMOTE=origin check BC2-K
+    if [ "$bc_out" != "$bc2_o1" ]; then bc_pass "leg BC2-5/mutant: warning-on-stdout is KILLED (stdout differs from the run without the line)"
+    else bc_fail "leg BC2-5/mutant: warning-on-stdout SURVIVED (stdout unchanged); out=[$bc_out]"; fi
+  fi
+  git --git-dir="$bc_remote_dir" update-ref -d refs/claims/BC2-K 2>/dev/null || true
+  # BC2-5 mutant: the line changes BC_REMOTE (the read goes to origin, which holds no BC2-P claim)
+  if bc_mutant BC2d BC2-WARN 's/ >&2 #/ >\&2; BC_REMOTE=origin #/'; then
+    bc2_run "$bc_mut_script" "$bc_base/BC2A" "BOARD_CLAIM_REMOTE=$bc2_r" check BC2-P
+    if [ "$bc_rc" -ne 0 ]; then bc_pass "leg BC2-5/mutant: warning-changes-remote is KILLED (rc $bc_rc: the read left the path the variable names)"
+    else bc_fail "leg BC2-5/mutant: warning-changes-remote SURVIVED (the read still found the planted claim)"; fi
+  fi
+  # SWAS-1291 TL (review item 2) — release-ref run from INSIDE <clone>/.git, where there is no work tree: the git dir is judged instead of the
+  # judgement being skipped, so a contributor clone still refuses 12 and deletes and pushes nothing. The mutant restores `|| return 0`.
+  # The claim is held by PUR's own identity, so an UNJUDGED release-ref (the mutant) really deletes it: the mutant is killed only when that deletion is observed.
+  bc_origin_claim "$bc_remote_dir" ROW-KT "Session PUR <pur@example.com>" feat/kt
+  bc_mkcopy kt contributor-definite
+  bc_kt_pre=$(git --git-dir="$bc_remote_dir" for-each-ref refs/claims)
+  bc_run_copy "$bc_copy_script" "$bc_base/PUR/.git" release-ref ROW-KT
+  bc_expect_rc 12 "leg TL/definite: release-ref from inside .git in a contributor clone -> rc 12"
+  bc_has "leg TL/definite: the refusal is the contributor sentence" "contributor mode"
+  if [ "$(git --git-dir="$bc_remote_dir" for-each-ref refs/claims)" = "$bc_kt_pre" ] && git --git-dir="$bc_remote_dir" rev-parse --verify -q refs/claims/ROW-KT >/dev/null; then
+    bc_pass "leg TL/definite: no ref was deleted or pushed (the claim list on the remote is unchanged)"
+  else
+    bc_fail "leg TL/definite: the claim list on the remote changed"
+  fi
+  if bc_mutant TL TOPLEVEL 's#.*#  _kt=$(git rev-parse --show-toplevel 2>/dev/null) || return 0#' contributor-definite; then
+    bc_run_mut "$bc_base/PUR/.git" release-ref ROW-KT
+    if [ "$bc_rc" -ne 12 ] && ! git --git-dir="$bc_remote_dir" rev-parse --verify -q refs/claims/ROW-KT >/dev/null; then
+      bc_pass "leg TL/mutant: restoring '|| return 0' skips the judgement (rc $bc_rc, not 12) and refs/claims/ROW-KT is deleted on the remote: the mutant is killed"
+    else
+      bc_fail "leg TL/mutant: the mutant refused 12 or refs/claims/ROW-KT survived on the remote (rc $bc_rc) — the .git case is not graded by this cell; out=[$bc_out]"
+    fi
+  fi
+
   if [ "$bc_st_fail" -ne 0 ]; then
     echo "board-claim --selftest: FAIL" >&2
     return 1
@@ -6029,10 +6634,43 @@ bc_mkchainlink() {
   )
 }
 
-# bc_run <clone-dir> <args...> — run THIS script inside the clone, capturing rc + merged output.
+# bc_mkcopy <name> <adopted|contributor-definite|real> — SWAS-1291 (S6a): a whole copy of this script's directory (the guard, the
+# lease, the TLS probe and the rest beside it), its .kit/budget.conf and conformance/backlog-lib.sh, with kit-mode-lib.sh replaced by a
+# stub that answers adopted or contributor-definite (kit_mode_stub_lib; step 0 and the probe's prep stay real) or left real. Sets
+# bc_copy_script. The 19 bare-remote fixtures run from the adopted copy: their remote is a PATH, which the real library answers
+# `contributor unverified url`.
+#
+# SWAS-1291 (S6b): bc_fixture_lib <dest> <adopted|contributor-definite> — kit_mode_stub_lib plus the library's own FIXTURE-ONLY
+# relaxation of its path-URL refusal (the sed its K cells use on the line tagged MUT-PATHURL-FIXTURE). The selftest remotes are paths;
+# every push now runs kit_mode_recheck, which refuses a path URL in the real library. The relaxed copy never leaves the selftest.
+bc_fixture_lib() {
+  kit_mode_stub_lib "$BC_KMLIB" "$1.stub" "$2" || return 1
+  sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$1.stub" > "$1"
+  rm -f "$1.stub"
+}
+bc_mkcopy() {
+  _mc_src=$(dirname -- "$BC_SELF")
+  _mc_dir="$bc_base/copy-$1"
+  mkdir -p "$_mc_dir"
+  cp -R "$_mc_src" "$_mc_dir/scripts"
+  # the copy sits where the real script does: .kit/ (the budget config) and conformance/ (the backlog library) beside scripts/
+  if [ -d "$_mc_src/../.kit" ]; then cp -R "$_mc_src/../.kit" "$_mc_dir/.kit" 2>/dev/null || true; else mkdir -p "$_mc_dir/.kit"; fi
+  if [ -d "$_mc_src/../conformance" ]; then cp -R "$_mc_src/../conformance" "$_mc_dir/conformance" 2>/dev/null || true; else mkdir -p "$_mc_dir/conformance"; fi
+  case "$2" in
+    real) cp "$BC_KMLIB" "$_mc_dir/scripts/kit-mode-lib.sh" ;;
+    *)    bc_fixture_lib "$_mc_dir/scripts/kit-mode-lib.sh" "$2" ;;
+  esac
+  bc_copy_script="$_mc_dir/scripts/board-claim.sh"
+}
+# bc_run <clone-dir> <args...> — run THIS script (the adopted copy, BC_RUN) inside the clone, capturing rc + merged output.
 bc_run() {
   _bd=$1; shift
-  if bc_out=$( cd "$_bd" && sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  if bc_out=$( cd "$_bd" && sh "$BC_RUN" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+}
+# bc_run_copy <script> <clone-dir> <args...> — the same, against any copy bc_mkcopy made (a contributor-definite or a real one).
+bc_run_copy() {
+  _bcs=$1; _bd=$2; shift 2
+  if bc_out=$( cd "$_bd" && sh "$_bcs" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
 }
 # bc_run_badremote — the same, with origin pointed at a path that does not exist. THE honest way to
 # make a remote unreachable: no stub pretending to fail, a genuinely absent remote.
@@ -6043,7 +6681,7 @@ bc_run() {
 bc_run_wipcfg() {
   _bd=$1; _bcfg=$2; shift 2
   if bc_out=$( cd "$_bd" && KIT_RUNAWAY_SANDBOX="$bc_base" RUNAWAY_BUDGET_CONFIG="$_bcfg" \
-                 sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+                 sh "$BC_RUN" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
 }
 # bc_ghstub <lines> — write a STUB `gh` whose `pr list` prints the given "<state> <isCross>" lines.
 # The P2 proof is the one evidence line that needs a forge, and a selftest must never touch the real
@@ -6066,16 +6704,16 @@ GHSTUB_EOF
 # bc_run_gh — the verb with the stub `gh` FIRST on PATH.
 bc_run_gh() {
   _bd=$1; shift
-  if bc_out=$( cd "$_bd" && PATH="$bc_base/ghstub:$PATH" sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  if bc_out=$( cd "$_bd" && PATH="$bc_base/ghstub:$PATH" sh "$BC_RUN" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
 }
 # bc_run_force <clone> <reason> <args…> — the human dial, declared exactly as a human declares it.
 bc_run_force() {
   _bd=$1; _breason=$2; shift 2
-  if bc_out=$( cd "$_bd" && KIT_CLAIM_FORCE_RELEASE="$_breason" sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  if bc_out=$( cd "$_bd" && KIT_CLAIM_FORCE_RELEASE="$_breason" sh "$BC_RUN" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
 }
 bc_run_badremote() {
   _bd=$1; shift
-  if bc_out=$( cd "$_bd" && BOARD_CLAIM_REMOTE="$bc_base/no-such-remote.git" sh "$BC_SELF" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
+  if bc_out=$( cd "$_bd" && BOARD_CLAIM_REMOTE="$bc_base/no-such-remote.git" sh "$BC_RUN" "$@" 2>&1 ); then bc_rc=0; else bc_rc=$?; fi
 }
 bc_expect_rc() { # <want> <label>
   if [ "$bc_rc" -eq "$1" ]; then bc_pass "$2"
@@ -6186,10 +6824,16 @@ bc_origin_claim() {
 # bc_mutant <cell> <marker> <sed-command> — a temp COPY of this script in which the line(s) ending `# MUT-<marker>`
 # take <sed-command>; it sets bc_mut_script. The copy sits beside a copy of the runaway guard and its config, so
 # the WIP ceiling reads as it does for the real script. rc 1, with a FAIL, when the copy equals the original.
+# SWAS-1291 (S6a): the copy sits beside a STUB kit-mode-lib.sh (adopted, unless a 4th argument names contributor-definite
+# or real), so the mutant's verbs answer as an adopted clone does and every existing leg runs as it did.
 bc_mutant() {
   bc_mut_dir="$bc_base/mut-$1"
   mkdir -p "$bc_mut_dir/scripts" "$bc_mut_dir/.kit"
   sed "/# MUT-$2\$/$3" "$BC_SELF" > "$bc_mut_dir/scripts/board-claim.sh"
+  case "${4:-adopted}" in
+    real) cp "$BC_KMLIB" "$bc_mut_dir/scripts/kit-mode-lib.sh" ;;
+    *)    bc_fixture_lib "$bc_mut_dir/scripts/kit-mode-lib.sh" "${4:-adopted}" ;;
+  esac
   cp "$(dirname -- "$BC_GUARD")/runaway-guard.sh" "$bc_mut_dir/scripts/" 2>/dev/null || true
   cp "$(dirname -- "$BC_GUARD")/../.kit/budget.conf" "$bc_mut_dir/.kit/" 2>/dev/null || true
   if cmp -s "$BC_SELF" "$bc_mut_dir/scripts/board-claim.sh"; then
@@ -6251,6 +6895,8 @@ bc_mktree_a() {
   _tsrc=$(dirname -- "$BC_SELF")
   mkdir -p "$_ta/scripts" "$_ta/conformance"
   cp "$_tsrc/board.sh" "$_tsrc/board-claim.sh" "$_ta/scripts/"
+  # SWAS-1291 (S6a): tree A's board-claim.sh answers as an adopted clone (its remote is a path), through a stub library beside it
+  bc_fixture_lib "$_ta/scripts/kit-mode-lib.sh" adopted
   cp "$_tsrc/../conformance/backlog-lib.sh" "$_ta/conformance/"
   printf '.kit-run/\n' > "$_ta/.gitignore"
   if [ -n "${3:-}" ]; then printf 'Backlog backend: %s\n' "$3" > "$_ta/CLAUDE.md"; fi
@@ -6286,8 +6932,20 @@ BC_GHTLS=$(dirname -- "$BC_SELF")/gh-tls.sh
 # shellcheck source=scripts/gh-tls.sh
 if [ -f "$BC_GHTLS" ]; then . "$BC_GHTLS"; fi
 
+# SWAS-1292 (P4a-2, Q4): BOARD_CLAIM_REMOTE is deprecated. One line on stderr, once per run, before any verb runs, in every mode;
+# it changes nothing else (not BC_REMOTE, not an exit code, not stdout). An empty value is set (the rule at the top of this file).
+bc_deprecation() {
+  if [ -n "${BOARD_CLAIM_REMOTE+x}" ]; then # MUT-BC2-SET
+    printf '%s\n' "board-claim: BOARD_CLAIM_REMOTE is deprecated: it still names the claim remote in this release; a later release reads origin only (SWAS-1292 Q4)." >&2 # MUT-BC2-WARN
+  fi
+  return 0
+}
+
 bc_cmd="${1:-}"
 [ $# -gt 0 ] && shift || true
+case "$bc_cmd" in
+  claim|release|move|check|status|claim-ref|release-ref|publish) bc_deprecation ;;
+esac
 case "$bc_cmd" in
   release|status|release-ref)
     if command -v kit_gh_tls_pin >/dev/null 2>&1; then kit_gh_tls_pin; fi ;;
@@ -6301,7 +6959,8 @@ case "$bc_cmd" in
   claim-ref)   if do_claim_ref   "$@"; then bc_rc_main=0; else bc_rc_main=$?; fi ;;
   release-ref) if do_release_ref "$@"; then bc_rc_main=0; else bc_rc_main=$?; fi ;;
   publish)     if do_publish     "$@"; then bc_rc_main=0; else bc_rc_main=$?; fi ;;
-  --selftest)  if selftest;            then bc_rc_main=0; else bc_rc_main=$?; fi ;;
+  --selftest)  BC_ISO_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX" 2>/dev/null || echo '')
+               if selftest;            then bc_rc_main=0; else bc_rc_main=$?; fi ;;
   -h|--help) bc_usage; bc_rc_main=2 ;;
   *)         bc_usage; bc_rc_main=2 ;;
 esac

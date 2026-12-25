@@ -32,7 +32,7 @@
 #   well-formed, name commits INSIDE this PR, name a Reviewer string that differs from the Builder
 #   string, close every round, dispose of every finding, resolve every design-promised control to an
 #   EXECUTABLE line, and carry a security-review verdict (or a waiver with all four D-240904-1
-#   criteria). A design doc this change adds carries the twelve lens names under a Lens review heading
+#   criteria). A design doc this change adds carries the thirteen lens names under a Lens review heading
 #   (presence, never content; DESIGN-SKILL-LENS-LIST).
 #
 #   ⚠️ THE REVIEWER TYPES NOTHING (owner ruling `D-240904-2`, 2026-09-04). Before that ruling the gate
@@ -78,14 +78,34 @@
 # Usage:
 #   sh conformance/review-lane.sh --pr <n> --head <sha> [--base-ref <ref>]   (the CI predicate)
 #   sh conformance/review-lane.sh --pre-push                                 (operator, branch-keyed)
+#   sh conformance/review-lane.sh --pr <n> --head <sha> --target <abs toplevel>  (contributor mode, SWAS-1292; also --pre-push)
 #   sh conformance/review-lane.sh --selftest
+#   `--target <abs>` (at most once; --pr and --pre-push only) grades THAT clone instead of this kit's own tree: RL_REPO is the
+#   target, the class child gets `--target` and `--mode`, and the graded head must be the target's checked-out HEAD (RL-TARGET-HEAD).
+#   Detection runs once (kit_mode, through scripts/kit-mode-lib.sh). `adopted` on a foreign target is refused (rc 2).
+#   CONTRIBUTOR (SWAS-1297, P4b-1): the record legs run, bound by sha256 and not by tree path. Each `Kit-Plan` and `Kit-Review` value
+#   is `sha256:<64 lower-case hex>` and is looked up BY HASH in the person's records dir (`kit_records_dir`; plans/ and reviews/), each
+#   candidate copied once and the COPY hashed (`kit_record_by_hash`); zero or two matches is rc 2. A review is graded by rules 3-7 and
+#   10 on that copy, and every commit it cites must lie inside this change (merge-base with the write remote's trunk). Rule 9 reads the
+#   design the head's GO record binds from `ceremony-binding.sh --print-bound-design` (a child, scrubbed env) and re-resolves it by
+#   hash with its own copy (`kit_record_named`). Rule 10's seat vocabulary is read from THIS kit's `agents/` (KIT_ROOT), never the
+#   target's tree. A tree-path value is refused (RL-PATH-CONTRIB). Every contributor pass line is labelled `(attested, local)`:
+#   the records are the person's own, so the verdict is a ceiling, not an authentication.
+#   An ORDINARY head that carries neither trailer prints the legs as `not run` (the size ceiling reads the team tracker; P9), rc 0,
+#   which grades nothing about them. UNION (any offline or odd answer): a SENSITIVE or CONTROL-PLANE head is refused
+#   (CONTRIB-MODE-UNVERIFIED, rc 2); an ordinary head runs the adopted legs as P4a-1 built them.
+#   SWAS-1270 (P6a): in CONTRIBUTOR mode only, `Kit-Plan` and `Kit-Review` are read at the sha `loop-state.sh --declaring <head>` names (rl_declaring_sha):
+#   the head, or the declared first parent behind a forge "Update branch" merge when loop-state's five legs hold. A child that fails answers the head.
+#   Adopted mode, union mode and a run with no --target never call it and read the head exactly as before.
+#   Every `--target` verdict prints the five identity lines (target, graded sha, remote, mode, team sensitive file) on stdout.
 #   `--pr <n>` is still ACCEPTED and still validated, and nothing reads it: the CI call site and the
 #   version-skew probe both key on the flag, and the number is what a future forge-side leg would need.
 #   The two modes now grade the SAME question; they differ only in how the head and base are supplied.
 #
-# What it changes: nothing — read-only. Reads git objects and the working tree's shipped docs. IT
-# READS NO FORGE STATE AND REQUIRES NO NETWORK, NO `gh` AND NO `jq`, in either mode — pinned by the
-# `forge never read` selftest case, whose aborting `gh` stub must never be invoked.
+# What it changes: nothing — read-only. Reads git objects and the working tree's shipped docs. WITHOUT
+# `--target` IT READS NO FORGE STATE AND REQUIRES NO NETWORK, NO `gh` AND NO `jq`, in either mode — pinned by
+# the `forge never read` selftest case, whose aborting `gh` stub must never be invoked. UNDER `--target` it
+# makes one forge read, `kit_mode` (the mode detection), and nothing else.
 set -eu
 # shellcheck disable=SC1007 # `CDPATH= cd` clears CDPATH for this one command so a user's CDPATH cannot
 # redirect the cd; the empty assignment is intentional, not a mistyped value.
@@ -95,6 +115,18 @@ DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 # fixtures IN-PROCESS. Deliberately NOT environment-overridable (the banked OBLIGATION-TESTMODE-ENV-FLAG
 # rule): a gate whose graded tree can be moved by an ambient variable grades nothing.
 RL_REPO="$DIR"
+# SWAS-1292 (contributor mode). Plain script variables, set unconditionally here and only ever reassigned by rl_target_entry (and by
+# selftest(), in-process): NEVER read from the environment. TGT is the graded clone under --target (empty = today's behaviour);
+# G_MODE is adopted|contributor|union; G_REMOTE is the target's write remote ('' = none found, which grades union).
+TGT=""; G_MODE=""; G_REMOTE=""; RL_CONTRIB=0; _rl_lib_loaded=0; _rl_target=""; _rl_target_n=0
+RL_NOTRUN='not run (contributor mode: the size ceiling reads the team tracker; P9)'
+# SWAS-1297: the in-process seam for rule 9's child (ceremony-binding --print-bound-design). A plain unconditional assignment: only selftest()
+# reassigns it, never the environment (the KIT_MODE_FN precedent). The child runs its own mode detection, which a selftest cannot stub across a process.
+RL_BOUND_FN=rl_bound_design
+# SWAS-1270 (P6a): the in-process seam for the declaring-commit resolver (rl_declaring_sha: one `loop-state.sh --declaring` child). Same rule as
+# RL_BOUND_FN: a plain unconditional assignment, only selftest() reassigns it (the child runs its own mode detection, which a selftest cannot stub
+# across a process; the real arm is graded by loop-state's own selftest, cells R1a and RB). Called ONLY under --target in contributor mode.
+RL_DECL_FN=rl_declaring_sha
 # RECORD SIZE BOUND — 16 KB since 2026-09-04 (orchestrator design amendment; design §7, §10).
 #
 # ⚠️ IT WAS 8192, AND THAT NUMBER WAS BORROWED FROM THE WRONG THING. 8 KB is the STEP-SUMMARY RENDER
@@ -118,9 +150,12 @@ RL_MAX_RECORD_BYTES=16384
 RL_TEMPLATE_MARKER='Copy into your project'
 RL_PLAN_PREFIX='docs/plans/'
 RL_REVIEW_PREFIX='docs/reviews/'
-# DESIGN-SKILL-LENS-LIST: the design docs this gate grades for lens PRESENCE, and the twelve lens names a
-# `## Lens review` table must carry. Constants, not environment-overridable (the rule above): the list is
-# the single copy in skills/design/SKILL.md, and the selftest copies that section so the two cannot drift.
+# DESIGN-SKILL-LENS-LIST: the design docs this gate grades for lens PRESENCE, and the thirteen lens names a
+# `## Lens review` table must carry. Constants, not environment-overridable (the rule above): there are two
+# copies, this list and the table in skills/design/SKILL.md, kept in step by two selftest cells (the positive
+# cell copies the skill's section, so a name here that the skill lacks reds it; the Team coexistence cell
+# reds a design that lacks that one row, so dropping lens 13 from this list cannot pass unseen). The second
+# direction is guarded for lens 13 only: a lens the skill gains later owes its own negative cell here.
 RL_DESIGN_GLOB='docs/architecture/*-design.md'
 RL_LENSES='Project principles
 Friction
@@ -133,7 +168,8 @@ Cost and efficiency
 Product
 Design
 Architecture
-UX and accessibility'
+UX and accessibility
+Team coexistence'
 # The four D-240904-1 waiver criteria, verbatim tokens. A security waiver must carry ALL FOUR — the
 # design's test made literal, so "waived" can never be a bare word.
 RL_WAIVER_CRITERIA='no-untrusted-input no-new-permission no-control-plane-surface no-operator-shell'
@@ -172,10 +208,30 @@ rl_presence_leg() {
 }
 
 # ── THE BASE. Same candidate-ladder SHAPE as ceremony-binding's containment_base: caller-first,
-#    LOCAL READS ONLY (a merge gate that needs the network fails for the network's reasons), and an
-#    unresolvable base is a DISCLOSED degradation, never a refusal. Prints merge-base(base, head).
+#    LOCAL READS ONLY (a merge gate that needs the network fails for the network's reasons). An
+#    unresolvable base makes rl_base return 1 and the caller decides: `--pr` refuses with RL-NO-BASE,
+#    `--pre-push` degrades (see below). Prints merge-base(base, head).
+#    A SUPPLIED base resolves through exact refs only (SWAS-1264). Every supplied candidate other than the
+#    40-hex sha is checked with `show-ref --verify`, so no name falls through git's lookup rules (even a
+#    refs/-prefixed one) to a tag; it is then resolved once to a commit id, and that id, not the name,
+#    reaches merge-base. The ladder, in order:
+#      40-hex sha      -> the sha as an object id, then refs/remotes/origin/<sha>
+#      refs/heads/* or refs/remotes/*  -> the value, then refs/remotes/origin/<value>
+#      origin/<rest>   -> refs/remotes/origin/<rest>, then refs/remotes/origin/origin/<rest>
+#      any other <b>   -> refs/heads/<b>, then refs/remotes/origin/<b> (local first)
+#    Narrowed spellings (an abbreviated sha, a tag, a 64-hex id, a bare HEAD (it resolves only as
+#    refs/remotes/origin/HEAD where that symref exists), FETCH_HEAD / origin, <other-remote>/<b>) no longer resolve. An unresolvable supplied base makes `--pr` refuse with RL-NO-BASE
+#    (rc 2, see rl_run); `--pre-push` grades the head commit's own files with the docs-only cut DISABLED.
+#    The no-base ladder (origin/HEAD, origin/main, ...) is unchanged: local short names, no show-ref.
 rl_base() {   # $1 = graded head
-  _rb_cands=""
+  _rb_cands=""; _rb_sup=0; _rb_hex=0
+  # SWAS-1292: the remote the ladder reads. `origin` without --target (byte-identical); the target's write remote under
+  # --target, and an empty one there is NO base (the caller's existing RL-NO-BASE path), never a fall-through to another remote.
+  _rb_rr=origin
+  if [ -n "$TGT" ]; then
+    [ -n "$G_REMOTE" ] || return 1
+    _rb_rr="$G_REMOTE"
+  fi
   if [ -n "${_rl_base_ref:-}" ]; then
     case "$_rl_base_ref" in
       -*) return 1 ;;
@@ -183,20 +239,328 @@ rl_base() {   # $1 = graded head
     case "$_rl_base_ref" in
       ''|*[!A-Za-z0-9_.:/-]*) return 1 ;;
     esac
-    _rb_cands="$_rl_base_ref origin/$_rl_base_ref refs/remotes/origin/$_rl_base_ref"
+    if [ "$RL_CONTRIB" = 1 ]; then
+      # SWAS-1297 (review R1): in contributor mode a supplied base is the write remote's trunk as an exact ref and nothing else: never a 40-hex sha
+      # (it skips show-ref), never another refs/remotes/<r>/* branch, never a local branch. Anything else is no base (RL-NO-BASE, rc 2).
+      # The trunk is derived as the unsupplied ladder derives it (the write remote's HEAD symref, then its main, then its master; the first that
+      # exists as an exact ref), never hardcoded: a team's trunk may be named anything. The symref target counts only inside this remote's namespace.
+      _rb_trunk=""
+      _rb_dh=$(git -C "$RL_REPO" symbolic-ref --quiet "refs/remotes/$_rb_rr/HEAD" 2>/dev/null || true)
+      case "$_rb_dh" in
+        "refs/remotes/$_rb_rr/"*) ;;
+        *) _rb_dh="" ;;
+      esac
+      for _rb_t in "$_rb_dh" "refs/remotes/$_rb_rr/main" "refs/remotes/$_rb_rr/master"; do
+        [ -n "$_rb_t" ] || continue
+        git -C "$RL_REPO" show-ref --verify --quiet -- "$_rb_t" 2>/dev/null || continue
+        _rb_trunk="$_rb_t"; break
+      done
+      [ -n "$_rb_trunk" ] || return 1
+      [ "$_rl_base_ref" = "$_rb_trunk" ] || [ "refs/remotes/$_rb_rr/$_rl_base_ref" = "$_rb_trunk" ] || return 1
+    fi
+    _rb_hex=0
+    case "$_rl_base_ref" in
+      *[!0-9a-f]*) ;;
+      *) if [ "${#_rl_base_ref}" -eq 40 ]; then _rb_hex=1; fi ;;
+    esac
+    _rb_sup=1
+    if [ "$RL_CONTRIB" = 1 ]; then
+      # Nit 8: under contributor mode the candidate is exactly the derived trunk ref; a 40-hex trunk NAME is never read as an object id.
+      _rb_cands="$_rb_trunk"; _rb_hex=0
+    elif [ "$_rb_hex" = 1 ]; then
+      _rb_cands="$_rl_base_ref refs/remotes/$_rb_rr/$_rl_base_ref"
+    elif [ -n "$TGT" ]; then
+      # SWAS-1292 (errata E2): under --target a supplied base comes only from refs/remotes/<G_REMOTE>/*, never a local branch, tag or short name.
+      case "$_rl_base_ref" in
+        refs/remotes/"$_rb_rr"/*) _rb_cands="$_rl_base_ref refs/remotes/$_rb_rr/$_rl_base_ref" ;;
+        *) _rb_cands="refs/remotes/$_rb_rr/$_rl_base_ref" ;;
+      esac
+    else
+      case "$_rl_base_ref" in
+        refs/heads/*|refs/remotes/*) _rb_cands="$_rl_base_ref refs/remotes/$_rb_rr/$_rl_base_ref" ;;
+        "$_rb_rr"/*) _rb_cands="refs/remotes/$_rl_base_ref refs/remotes/$_rb_rr/$_rl_base_ref" ;;
+        *) _rb_cands="refs/heads/$_rl_base_ref refs/remotes/$_rb_rr/$_rl_base_ref" ;;
+      esac
+    fi
   else
-    _rb_dh=$(git -C "$RL_REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
-    _rb_cands="$_rb_dh origin/main origin/master main master"
+    if [ -n "$TGT" ]; then
+      # SWAS-1292 (security finding 4, errata E2): under --target the ladder is the write remote's FULL refs only, each
+      # checked with show-ref --verify below — no short names, no local main/master fallback.
+      _rb_sup=1
+      _rb_cands="refs/remotes/$_rb_rr/HEAD refs/remotes/$_rb_rr/main refs/remotes/$_rb_rr/master"
+    else
+      _rb_dh=$(git -C "$RL_REPO" symbolic-ref --quiet --short "refs/remotes/$_rb_rr/HEAD" 2>/dev/null || true)
+      _rb_cands="$_rb_dh $_rb_rr/main $_rb_rr/master main master"
+    fi
   fi
-  # shellcheck disable=SC2086 # deliberate word-split; every element is a literal or charset-checked.
+  # shellcheck disable=SC2086 # deliberate word-split; under --target every element is a full ref built from a remote name kit_gate_remote validated (kit_remote_name_ok), else a literal or charset-checked value.
   for _rb_c in $_rb_cands; do
     [ -n "$_rb_c" ] || continue
-    git -C "$RL_REPO" rev-parse -q --verify "$_rb_c^{commit}" >/dev/null 2>&1 || continue
-    if _rb_mb=$(git -C "$RL_REPO" merge-base "$_rb_c" "$1" 2>/dev/null) && [ -n "$_rb_mb" ]; then
+    if [ "$_rb_sup" = 1 ]; then
+      # A supplied 40-hex value is the one candidate that skips the exact-ref check (SWAS-1264 E1).
+      if [ "$_rb_hex" != 1 ] || [ "$_rb_c" != "$_rl_base_ref" ]; then
+        git -C "$RL_REPO" show-ref --verify --quiet -- "$_rb_c" 2>/dev/null || continue
+      fi
+    fi
+    _rb_id=$(git -C "$RL_REPO" rev-parse -q --verify "$_rb_c^{commit}" 2>/dev/null) || continue
+    [ -n "$_rb_id" ] || continue
+    if _rb_mb=$(git -C "$RL_REPO" merge-base "$_rb_id" "$1" 2>/dev/null) && [ -n "$_rb_mb" ]; then
       printf '%s\n' "$_rb_mb"; return 0
     fi
   done
   return 1
+}
+
+# ── CONTRIBUTOR MODE (SWAS-1292, P4a-1). Everything below runs ONLY under --target; without it none of it is reached.
+# rl_load_lib — source scripts/kit-mode-lib.sh once, from the KIT's own tree ($DIR), never the target's. A failure is fail-closed.
+rl_load_lib() {
+  if [ "$_rl_lib_loaded" = 1 ]; then return 0; fi
+  [ -r "$DIR/scripts/kit-mode-lib.sh" ] || return 1
+  # shellcheck source=/dev/null
+  . "$DIR/scripts/kit-mode-lib.sh" || return 1
+  KIT_MODE_FN=kit_mode   # the in-process test seam (LS_CLASS_FN precedent): only selftest() reassigns it; never read from the env
+  _rl_lib_loaded=1
+  return 0
+}
+
+# rl_target_entry — I1/I3 at entry. Needs $_rl_target. Sets TGT, RL_REPO, G_REMOTE, G_MODE, RL_CONTRIB. rc 0 | 2.
+# DIALS (I8): this gate reads no dial (no .kit/dials.conf, no environment value), so there is nothing to pin to strict here.
+# Neither refusal message below names a path in the target.
+rl_target_entry() {
+  if ! rl_load_lib; then echo "RL-TARGET-LIB: scripts/kit-mode-lib.sh could not be loaded, so the mode cannot be detected — fail closed"; return 2; fi
+  _rt_top=$(kit_target_ok "$_rl_target") || { echo "RL-TARGET: --target '$(rl_safe "$_rl_target")' is refused (it must be the absolute toplevel of a git clone)"; return 2; }
+  [ -n "$_rt_top" ] || { echo "RL-TARGET: --target resolved to nothing — fail closed"; return 2; }
+  # kit_mode runs ONCE: the remote is found locally, then detection judges it. A failed remote read is union (never a downgrade).
+  G_REMOTE=$(kit_gate_remote "$_rt_top") || G_REMOTE=""
+  G_MODE=$(kit_gate_mode "$_rt_top" "$G_REMOTE") || G_MODE=union
+  case "$G_MODE" in
+    adopted|contributor|union) ;;
+    *) G_MODE=union ;;
+  esac
+  _rt_kit=$(cd -P -- "$DIR" && pwd -P)
+  if [ "$G_MODE" = adopted ] && [ "$_rt_top" != "$_rt_kit" ]; then
+    if kit_target_has_kit "$_rt_top"; then
+      echo "RL-TARGET-ADOPTED: adopted target: run the target's own gates."
+    else
+      echo "RL-TARGET-ADOPTED: detection says adopted, but this clone carries no kit: check the write remote (T6)."
+    fi
+    return 2
+  fi
+  TGT="$_rt_top"; RL_REPO="$_rt_top"
+  # Only a definite contributor takes the contributor arm (records by hash). Union runs every leg like adopted, except that a
+  # sensitive or control-plane union head is refused (CONTRIB-MODE-UNVERIFIED, in rl_run; PE1).
+  RL_CONTRIB=0
+  [ "$G_MODE" = contributor ] && RL_CONTRIB=1
+  return 0
+}
+
+# ── CONTRIBUTOR MODE, P4b-1 (SWAS-1297). The record legs, bound by sha256 from the person's records dir. Plan docs/plans/2026-12-06-contributor-mode-p4b-1-1297-plan.md
+# Task C; errata PE1 (union) and PE3 (the bound design). Every value read from the head is DATA (charset-checked, hash-form only); every record is read from a
+# COPY the lib made and hashed (kit_record_by_hash / kit_record_named), never from the original.
+
+# rl_bound_design <scratch> — rule 9's child: the design the head's GO record binds, as ceremony-binding prints it (PE3). Its stdout is the answer, its rc the verdict
+# (nonzero on ANY refusal), its stderr is kept in <scratch>/cb.err. The environment is scrubbed as rl_class's is: KIT_ADAPTERS_DIR and KIT_UNION_LIB move the
+# class set. The child runs its own mode detection (one more forge read, fail closed).
+rl_bound_design() {
+  env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/ceremony-binding.sh" --target "$TGT" --print-bound-design 2>"$1/cb.err"
+}
+
+# rl_declaring_sha <head> — SWAS-1270 (P6a): the sha the head's Kit-Plan and Kit-Review are read at. ONE derivation, loop-state's: this asks
+# `loop-state.sh --declaring <head> --target <TGT>` (plus --trunk when --base-ref named the trunk) and prints the sha it answers. A forge
+# "Update branch" merge carries no trailers, so a declared PR would otherwise red here at the merge head; loop-state moves to the declared first
+# parent only in contributor mode and only when its five legs hold. FAILS CLOSED TO THE HEAD: a child that fails, or prints anything but one
+# 40-hex object name that is a commit here, makes the answer the head, so a broken resolver can only keep today's reading.
+# SWAS-1270 (P6a review): the answer must also BE the head or an ANCESTOR of it (a name the child printed for some other commit is refused), and the child
+# runs with KIT_ADAPTERS_DIR / KIT_UNION_LIB scrubbed, as rl_bound_design's does (they move the class set the child's own mode read could consult).
+rl_declaring_sha() {   # $1 = head
+  _ds_t=""
+  # --base-ref may be given as a full ref, `<remote>/<name>` or a bare name; loop-state's --trunk takes the bare name.
+  if [ -n "${_rl_base_ref:-}" ]; then _ds_t="${_rl_base_ref#refs/remotes/"$G_REMOTE"/}"; _ds_t="${_ds_t#"$G_REMOTE"/}"; fi
+  if [ -n "$_ds_t" ]; then
+    _ds_o=$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/loop-state.sh" --declaring "$1" --trunk "$_ds_t" --target "$TGT" 2>/dev/null) || { printf '%s\n' "$1"; return 0; }
+  else
+    _ds_o=$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/loop-state.sh" --declaring "$1" --target "$TGT" 2>/dev/null) || { printf '%s\n' "$1"; return 0; }
+  fi
+  case "$_ds_o" in
+    *[!0-9a-f]*|'') printf '%s\n' "$1"; return 0 ;;
+  esac
+  if [ "${#_ds_o}" -ne 40 ] || ! git -C "$RL_REPO" cat-file -e "$_ds_o^{commit}" 2>/dev/null; then printf '%s\n' "$1"; return 0; fi
+  if [ "$_ds_o" != "$1" ] && ! git -C "$RL_REPO" merge-base --is-ancestor "$_ds_o" "$1" 2>/dev/null; then printf '%s\n' "$1"; return 0; fi
+  printf '%s\n' "$_ds_o"
+}
+
+# rl_contrib_lookup_err <err file> — each stderr line of a lib lookup, C0-stripped and tokened
+rl_contrib_lookup_err() {
+  while IFS= read -r _cle; do
+    printf '%s\n' "RL-RECORD-LOOKUP: $(rl_safe "$_cle")"
+  done < "$1"
+}
+
+# rl_contrib_one <key> <value> — one Kit-Plan / Kit-Review value in contributor mode: hash form only, looked up by hash in the records dir (the dir is $_cv_rec),
+# the copy graded. Prints one refusal per defect. 0 | 2.
+rl_contrib_one() {
+  if ! kit_hash_value_ok "$2"; then
+    case "$2" in
+      */*|*.md) echo "RL-PATH-CONTRIB: '$(rl_safe "$2")' is a tree path ($1 names a committed artifact; contributor mode binds by sha256) — fix: carry sha256:<64 lower-case hex> of the file in the records dir" ;;
+      *) echo "RL-HASH-MALFORMED: '$(rl_safe "$2")' is not an acceptable $1 value in contributor mode (it must be sha256: followed by exactly 64 lower-case hex characters)" ;;
+    esac
+    return 2
+  fi
+  _co_hex=${2#sha256:}
+  case "$1" in
+    Kit-Plan) _co_sub=plans; _co_cap=1048576 ;;
+    *) _co_sub=reviews; _co_cap="$RL_MAX_RECORD_BYTES" ;;
+  esac
+  _co_copy=$(kit_record_by_hash "$_cv_rec/$_co_sub" "$_co_hex" "$_co_cap" "$_rl_d" 2>"$_rl_d/lk.err") || _co_copy=""
+  if [ -z "$_co_copy" ] || [ ! -f "$_co_copy" ]; then
+    rl_contrib_lookup_err "$_rl_d/lk.err"
+    echo "RL-RECORD-MISSING: no single file in the records dir's $_co_sub/ answers $1 sha256:$_co_hex — fix: put exactly one file with these bytes there, or carry the hash of the file you meant"
+    return 2
+  fi
+  if [ "$1" = Kit-Plan ]; then
+    [ "$(wc -c < "$_co_copy" | tr -d ' ')" -ge 200 ] \
+      || { echo "RL-PLAN-STUB: the plan sha256:$_co_hex is under 200 bytes — a stub is not a plan"; return 2; }
+    echo "review-lane: plan sha256:$_co_hex matched on a fresh copy (attested, local)"
+    return 0
+  fi
+  _co_g=0; rl_grade_record "$_rl_head" "$2" "$_rl_d" "$_co_copy" "$_cv_dcopy" || _co_g=$?
+  [ "$_co_g" = 0 ] || return 2
+  echo "review-lane: review sha256:$_co_hex matched on a fresh copy and graded (attested, local)"
+  return 0
+}
+
+# rl_lens_check_file <file> <label> — the thirteen lens names under a `## Lens review` heading, presence only. 0 | 2. One list (RL_LENSES), two callers.
+# Writes <file>.lens and <file>.cells beside the file (a scratch dir the caller owns).
+rl_lens_check_file() {
+  _lc_rc=0
+  tr -d '\r' < "$1" > "$1.lens"
+  if ! LC_ALL=C grep -Eq -e "$RL_LENS_HEAD" "$1.lens"; then
+    echo "RL-DESIGN-NO-LENS-TABLE: $2 is a design doc added by this change and has no '## Lens review' section — the M/Sensitive/Control-plane design answers the thirteen lenses in skills/design/SKILL.md (N/A with a reason is an answer)"; return 2
+  fi
+  LC_ALL=C awk -v re="$RL_LENS_HEAD" 'BEGIN{i=0;d=0} /^## /{ if (d==0 && $0 ~ re) { i=1; d=1 } else { i=0 }; next } i==1 && /^\|/ { n=split($0, f, "|"); for (k=2; k<n; k++) { c=f[k]; gsub(/^[ \t]+/, "", c); gsub(/[ \t]+$/, "", c); if (length(c) > 4 && substr(c,1,2) == "**" && substr(c,length(c)-1) == "**") c=substr(c,3,length(c)-4); print c } }' "$1.lens" > "$1.cells"
+  # The heredoc's lone `\` first line is dropped by the shell (unquoted heredoc); semgrep's bash grammar needs it to parse this loop whole.
+  while IFS= read -r _lc_n; do
+    # LEGACY ALIAS (SWAS-288): lens 8 was named 'Cost and size' until 2026-10; a cell with the old name still satisfies it, so no
+    # in-flight or adopter design doc goes red on the rename. A second copy of a name (the single-copy rule bends here): the alias
+    # retires with its own follow-up card, SWAS-531, named in the CHANGELOG entry for SWAS-288.
+    _lc_alias=''
+    if [ "$_lc_n" = 'Cost and efficiency' ]; then _lc_alias='Cost and size'; fi
+    _lc_hit=no
+    if grep -qFx "$_lc_n" "$1.cells"; then _lc_hit=yes; fi
+    if [ -n "$_lc_alias" ] && grep -qFx "$_lc_alias" "$1.cells"; then _lc_hit=yes; fi
+    if [ "$_lc_hit" = no ]; then echo "RL-DESIGN-LENS-MISSING: $2 has a Lens review section but no row for '$_lc_n' — add the row; N/A with a reason is an answer"; _lc_rc=2; fi
+  done <<EOF
+\
+$RL_LENSES
+EOF
+  return "$_lc_rc"
+}
+
+# rl_contrib_bound — the design the head's GO binds (from the child, PE3), re-resolved by hash with this gate's own copy. Sets _cv_dcopy (the copy) and _cl_lbl. 0 | 2.
+# Run once, BEFORE the reviews are graded: rule 6 takes its promised-control list from this copy (PE6), and rule 9 reads its lens table.
+rl_contrib_bound() {
+  _cv_dcopy=""
+  : > "$_rl_d/cb.err"
+  _cl_b=0; _cl_out=$("$RL_BOUND_FN" "$_rl_d") || _cl_b=$?
+  if [ "$_cl_b" != 0 ]; then
+    echo "RL-DESIGN-UNBOUND: the design bound by this head's GO record could not be resolved (ceremony-binding refused, rc $_cl_b) — rule 9 fails closed"
+    while IFS= read -r _cl_l; do
+      printf '%s\n' "    | $(rl_safe "$_cl_l")"
+    done < "$_rl_d/cb.err"
+    return 2
+  fi
+  if [ "$(printf '%s\n' "$_cl_out" | grep -c .)" != 1 ] || ! kit_basis_parse "$_cl_out"; then
+    echo "RL-DESIGN-UNBOUND: ceremony-binding printed a value that is not 'sha256:<64 hex> design/<name>.md' — rule 9 fails closed"; return 2
+  fi
+  _cl_lbl="design/$KB_NAME"
+  _cl_copy=$(kit_record_named "$_cv_rec/design" "$KB_NAME" "$KB_HEX" 1048576 "$_rl_d" 2>"$_rl_d/lk.err") || _cl_copy=""
+  if [ -z "$_cl_copy" ] || [ ! -f "$_cl_copy" ]; then
+    rl_contrib_lookup_err "$_rl_d/lk.err"
+    echo "RL-DESIGN-UNBOUND: the bound design $_cl_lbl (sha256:$KB_HEX) could not be re-resolved in the records dir — rule 9 fails closed"; return 2
+  fi
+  _cv_dcopy="$_cl_copy"
+  return 0
+}
+
+# rl_contrib_lens — rule 9 in contributor mode: the lens check on the bound design's copy (_cv_dcopy, from rl_contrib_bound). 0 | 2.
+rl_contrib_lens() {
+  rl_lens_check_file "$_cv_dcopy" "$_cl_lbl" || return 2
+  echo "review-lane: rule 9 (design lens table) — $_cl_lbl carries the thirteen lens names, matched on a fresh copy (attested, local)"
+  return 0
+}
+
+# rl_contrib_verdict <class> <nobase> — the whole verdict for a CONTRIBUTOR head (RL_CONTRIB=1). 0 | 2.
+rl_contrib_verdict() {
+  if [ "$2" = 1 ]; then
+    echo "RL-NO-BASE: no base history could be resolved from the target's remote, so the change-set could not be derived — fail closed (contributor mode takes no scope cut on a change-set it never saw)"
+    return 2
+  fi
+  # SWAS-1270 (P6a, errata E1): Kit-Plan and Kit-Review are read at the sha loop-state's resolver names: the head itself, or the declared
+  # first parent behind a forge "Update branch" merge. This function runs ONLY when RL_CONTRIB=1 (contributor mode under --target); the
+  # adopted, union and no-target runs never reach it, so they read the head exactly as before. Everything else (the class, the containment
+  # of cited commits, the records) is still graded at the head.
+  _cv_decl=$("$RL_DECL_FN" "$_rl_head") || _cv_decl=""
+  [ -n "$_cv_decl" ] || _cv_decl="$_rl_head"
+  _cv_np=$(rl_trailer_count "$_cv_decl" Kit-Plan); _cv_nr=$(rl_trailer_count "$_cv_decl" Kit-Review)
+  if [ "$1" = ordinary ] && [ "$_cv_np" -eq 0 ] && [ "$_cv_nr" -eq 0 ]; then
+    # An ORDINARY head that carries neither record: every leg this mode cannot grade is printed `not run`, and the rc 0 grades NOTHING about them.
+    echo "review-lane: grading head $_rl_head (class=ordinary, mode=$G_MODE)"
+    echo "review-lane: rule 9 (design lens table) not run (contributor mode: no design GO is owed on an ordinary head)"
+    echo "review-lane: record legs (Kit-Plan, Kit-Review, the XS/S ceiling, rule 10 seat roles) $RL_NOTRUN"
+    echo "review-lane: the legs above did not run, so this rc 0 grades nothing about them"
+    return 0
+  fi
+  echo "review-lane: grading head $_rl_head (class=$1, mode=$G_MODE) (attested, local)"
+  # SWAS-1270 (P6a review): the RL-TRAILER message names the commit the trailers were read at (ceremony-binding's _kr_who way).
+  _cv_who="the head commit"
+  if [ "$_cv_decl" != "$_rl_head" ]; then
+    echo "review-lane: declaration read from $_cv_decl (clean trunk sync merge)"
+    _cv_who="the declaring commit $(printf '%.12s' "$_cv_decl") (clean trunk sync merge)"
+  fi
+  # --- rule 2: exactly one of each, as today (both are owed once either is carried, or the class is not ordinary).
+  _cv_rc=0
+  for _cv_k in Kit-Plan Kit-Review; do
+    _cv_n=$(rl_trailer_count "$_cv_decl" "$_cv_k")
+    if [ "$_cv_n" -ne 1 ]; then
+      echo "RL-TRAILER: $_cv_who carries $_cv_n '$_cv_k' trailer(s) — exactly one is required. The $1 change-set owes a plan and a review record, each as sha256:<64 hex>."
+      _cv_rc=2
+    fi
+  done
+  [ "$_cv_rc" = 0 ] || return 2
+  _cv_rec=$(kit_records_dir "$TGT" "$G_REMOTE" 2>"$_rl_d/rec.err") || _cv_rec=""
+  if [ -z "$_cv_rec" ]; then
+    while IFS= read -r _cv_l; do
+      printf '%s\n' "RL-RECORDS-DIR: $(rl_safe "$_cv_l") — contributor mode reads plans, reviews and the bound design from the records dir; fail closed"
+    done < "$_rl_d/rec.err"
+    return 2
+  fi
+  # The bound design is resolved first (PE6): its promised controls are what every review must list. An ordinary head owes no design GO.
+  _cv_dcopy=""; _cv_bound=0
+  if [ "$1" != ordinary ]; then
+    rl_contrib_bound && _cv_bound=1 || _cv_rc=2
+  fi
+  for _cv_k in Kit-Plan Kit-Review; do
+    # Each element of a comma set is judged on its own, the splitter never touching IFS (see rl_run's note).
+    _cv_vals=$(rl_trailer "$_cv_decl" "$_cv_k" | head -1 | tr ',' '\n')
+    # The heredoc's lone `\` first line is dropped by the shell (unquoted heredoc); semgrep's bash grammar needs it to parse this loop whole.
+    while IFS= read -r _cv_v; do
+      _cv_v=$(printf '%s' "$_cv_v" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+      rl_contrib_one "$_cv_k" "$_cv_v" || _cv_rc=2
+    done <<EOF
+\
+$_cv_vals
+EOF
+  done
+  # --- rule 9: the bound design's lens table. An ordinary head owes no design GO.
+  if [ "$1" = ordinary ]; then
+    echo "review-lane: rule 9 (design lens table) not run (contributor mode: no design GO is owed on an ordinary head)"
+  elif [ "$_cv_bound" = 1 ]; then
+    rl_contrib_lens || _cv_rc=2
+  fi
+  [ "$_cv_rc" = 0 ] || return 2
+  echo "review-lane: attestation — contributor mode: the approval is the team's own review; nothing here is a kit GO (attested, local)"
+  echo "review-lane: rc=0 (structural pass, attested, local: the records are the person's own)"
+  return 0
 }
 
 # rl_changed — the change-set listing this gate classifies, written to $2. Cumulative base..head, which
@@ -217,8 +581,17 @@ rl_changed() {   # $1 = head, $2 = out file
 # the control-plane path set and KIT_UNION_LIB selects the matcher, so an ambient variable would decide
 # whether the scope cut applies.
 rl_class() {   # $1 = listing file
-  _rc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" \
-              --changed "$1" --class 2>/dev/null | tail -1)" || _rc_out=""
+  if [ -n "$TGT" ] && [ -n "$G_REMOTE" ]; then
+    _rc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" \
+                --target "$TGT" --mode "$G_MODE" --remote "$G_REMOTE" --changed "$1" --class 2>/dev/null | tail -1)" || _rc_out=""
+  elif [ -n "$TGT" ]; then
+    # E5: no write remote was found (mode union), so the child gets NO --remote (it rejects an empty one).
+    _rc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" \
+                --target "$TGT" --mode "$G_MODE" --changed "$1" --class 2>/dev/null | tail -1)" || _rc_out=""
+  else
+    _rc_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" \
+                --changed "$1" --class 2>/dev/null | tail -1)" || _rc_out=""
+  fi
   case "$_rc_out" in
     ordinary|sensitive|control-plane) printf '%s\n' "$_rc_out"; return 0 ;;
     *) return 1 ;;
@@ -408,7 +781,7 @@ rl_added_designs() {   # $1 = head, $2 = out file
 }
 
 # rl_lens_leg — rule 9. Each added design doc needs a `## Lens review` heading (a section prefix such as
-# `9.`, `9a.` or `§9` is fine) and a table cell equal to each of the twelve names. PRESENCE only: content is
+# `9.`, `9a.` or `§9` is fine) and a table cell equal to each of the thirteen names. PRESENCE only: content is
 # never read (the skill's veto on prose scanners). One pattern, read by the heading grep AND the awk cell pass.
 RL_LENS_SECT=$(printf '\302\247')   # U+00A7 SECTION SIGN as its two UTF-8 bytes; the source stays ASCII
 RL_LENS_HEAD="^## ((${RL_LENS_SECT})?[0-9]+[a-zA-Z]*[.]? )?Lens review"
@@ -421,26 +794,8 @@ rl_lens_leg() {   # $1 = head, $2 = scratch dir -> 0 | 2
       # printf, never echo: dash and macOS sh turn a quoted name's literal \n back into a real newline (log forgery)
       printf '%s\n' "RL-DESIGN-PATH: '$(rl_safe "$_ll_p")' is an added design doc that is not a tracked regular file with a plain name — fail closed"; _ll_rc=2; continue
     fi
-    rl_blob "$1" "$_ll_p" | tr -d '\r' > "$2/design.md"
-    if ! LC_ALL=C grep -Eq -e "$RL_LENS_HEAD" "$2/design.md"; then
-      echo "RL-DESIGN-NO-LENS-TABLE: $_ll_p is a design doc added by this change and has no '## Lens review' section — the M/Sensitive/Control-plane design answers the twelve lenses in skills/design/SKILL.md (N/A with a reason is an answer)"; _ll_rc=2; continue
-    fi
-    LC_ALL=C awk -v re="$RL_LENS_HEAD" 'BEGIN{i=0;d=0} /^## /{ if (d==0 && $0 ~ re) { i=1; d=1 } else { i=0 }; next } i==1 && /^\|/ { n=split($0, f, "|"); for (k=2; k<n; k++) { c=f[k]; gsub(/^[ \t]+/, "", c); gsub(/[ \t]+$/, "", c); if (length(c) > 4 && substr(c,1,2) == "**" && substr(c,length(c)-1) == "**") c=substr(c,3,length(c)-4); print c } }' "$2/design.md" > "$2/cells.txt"
-    # The heredoc's lone `\` first line is dropped by the shell (unquoted heredoc); semgrep's bash grammar needs it to parse this loop whole.
-    while IFS= read -r _ll_n; do
-      # LEGACY ALIAS (SWAS-288): lens 8 was named 'Cost and size' until 2026-10; a cell with the old name still satisfies it, so no
-      # in-flight or adopter design doc goes red on the rename. A second copy of a name (the single-copy rule bends here): the alias
-      # retires with its own follow-up card, SWAS-531, named in the CHANGELOG entry for SWAS-288.
-      _ll_alias=''
-      if [ "$_ll_n" = 'Cost and efficiency' ]; then _ll_alias='Cost and size'; fi
-      _ll_hit=no
-      if grep -qFx "$_ll_n" "$2/cells.txt"; then _ll_hit=yes; fi
-      if [ -n "$_ll_alias" ] && grep -qFx "$_ll_alias" "$2/cells.txt"; then _ll_hit=yes; fi
-      if [ "$_ll_hit" = no ]; then echo "RL-DESIGN-LENS-MISSING: $_ll_p has a Lens review section but no row for '$_ll_n' — add the row; N/A with a reason is an answer"; _ll_rc=2; fi
-    done <<EOF
-\
-$RL_LENSES
-EOF
+    rl_blob "$1" "$_ll_p" > "$2/design.md"
+    rl_lens_check_file "$2/design.md" "$_ll_p" || _ll_rc=2
   done < "$2/added.txt"
   return "$_ll_rc"
 }
@@ -480,17 +835,30 @@ RL_SEAT_LINE_RE='^Seat role: ([a-z][a-z-]*)$'
 # strict grammar, or two definitions declaring the same role. A gate whose vocabulary is broken grades nothing.
 rl_seat_vocab() {
   : > "$1/vocab"
-  if [ -z "${_rl_mb:-}" ]; then
+  if [ "$RL_CONTRIB" = 1 ]; then
+    # SWAS-1297 (O5): in contributor mode the vocabulary is THIS KIT's own agents/*.agent.md (KIT_ROOT, $DIR), regular files only, never the
+    # target's tree: a team's tree has no agents/. No merge-base is needed for it.
+    : > "$1/defs"
+    for _sv_k in "$DIR"/agents/*.agent.md; do
+      if [ -f "$_sv_k" ] && [ ! -L "$_sv_k" ]; then printf '%s\n' "$_sv_k" >> "$1/defs"; fi
+    done
+  elif [ -z "${_rl_mb:-}" ]; then
     echo "RL-SEAT-VOCAB: no merge-base, so there is no trusted seat vocabulary (the agents/*.agent.md definitions are read from the base, never the head) — fail closed"; return 2
+  else
+    git -C "$RL_REPO" ls-tree --name-only "$_rl_mb" agents/ > "$1/defs" 2>/dev/null || : > "$1/defs"
   fi
   _sv=0
-  git -C "$RL_REPO" ls-tree --name-only "$_rl_mb" agents/ > "$1/defs" 2>/dev/null || : > "$1/defs"
   while IFS= read -r _sv_p; do
     case "$_sv_p" in
       agents/*.agent.md) ;;
+      "$DIR"/agents/*.agent.md) ;;
       *) continue ;;
     esac
-    rl_blob "$_rl_mb" "$_sv_p" > "$1/def.md" || : > "$1/def.md"
+    if [ "$RL_CONTRIB" = 1 ]; then
+      cat -- "$_sv_p" > "$1/def.md" 2>/dev/null || : > "$1/def.md"
+    else
+      rl_blob "$_rl_mb" "$_sv_p" > "$1/def.md" || : > "$1/def.md"
+    fi
     _sv_loose=$(grep -c '^Seat role:' "$1/def.md" || true)
     _sv_strict=$(grep -Ec "$RL_SEAT_LINE_RE" "$1/def.md" || true)
     if [ "$_sv_loose" != 1 ] || [ "$_sv_strict" != 1 ]; then
@@ -567,9 +935,14 @@ rl_seat_leg() {
 
 # ── THE RECORD GRADER (design 4.2 rules 2-7). Prints one refusal line per defect, each carrying a
 #    NAMED TOKEN so a consumer can key on the reason rather than on prose. Returns 0 or 2.
-rl_grade_record() {   # $1 = head, $2 = record path, $3 = scratch dir
+rl_grade_record() {   # $1 = head, $2 = record path (or, in contributor mode, the sha256: value), $3 = scratch dir, [$4 = a COPY of the record to read instead of the head blob], [$5 = a COPY of the bound design (PE6)]
   _gr=0; _gp="$2"; _gf="$3/record.md"
-  rl_blob "$1" "$_gp" > "$_gf" 2>/dev/null || true
+  if [ -n "${4:-}" ]; then
+    # SWAS-1297: the bytes come from the lib's hashed COPY (kit_record_by_hash), never from the original and never from the head's tree.
+    cat -- "$4" > "$_gf" 2>/dev/null || true
+  else
+    rl_blob "$1" "$_gp" > "$_gf" 2>/dev/null || true
+  fi
   if [ ! -s "$_gf" ]; then
     echo "RL-RECORD-EMPTY: $_gp is empty at the graded head — a stub is not a record"; return 2
   fi
@@ -723,6 +1096,22 @@ rl_grade_record() {   # $1 = head, $2 = record path, $3 = scratch dir
     esac
   done > "$3/ctlout" 2>/dev/null || true
   if grep -q '[^[:space:]]' "$3/ctlout" 2>/dev/null; then cat "$3/ctlout"; _gr=2; fi
+  # PE6 (SWAS-1297, contributor mode): the promised list comes from the BOUND DESIGN's copy ($5), not from the review's own table, so a review that
+  # omits a control the design promised is refused. Each control the review lists is resolved by the loop above; this leg adds presence.
+  if [ -n "${5:-}" ]; then
+    rl_section "$5" 'Design-promised controls' | rl_rows > "$3/dctl" 2>/dev/null || : > "$3/dctl"
+    rl_rows < "$_gsec" | while IFS= read -r _grow; do
+      [ -n "$_grow" ] || continue
+      rl_cell "$_grow" 1
+    done > "$3/rctl" 2>/dev/null || : > "$3/rctl"
+    while IFS= read -r _grow; do
+      [ -n "$_grow" ] || continue
+      _gk=$(rl_cell "$_grow" 1)
+      [ -n "$_gk" ] || continue
+      grep -qFx -- "$_gk" "$3/rctl" || echo "RL-CONTROL-OMITTED: the bound design promised the control '$(rl_safe "$_gk")' and $_gp does not list it — fix: add the row to the review's Design-promised controls, discharged by path::test-name"
+    done < "$3/dctl" > "$3/domit"
+    if grep -q '[^[:space:]]' "$3/domit" 2>/dev/null; then cat "$3/domit"; _gr=2; fi
+  fi
 
   # --- rule 7: the security review section (D-240904-1 made literal).
   _gsr=$(rl_section "$_gf" 'Security review' 2>/dev/null || true)
@@ -782,6 +1171,13 @@ rl_run() {   # uses $_rl_mode $_rl_pr $_rl_head $_rl_base_ref
   fi
   _rl_head=$(git -C "$RL_REPO" rev-parse -q --verify "${_rl_head}^{commit}" 2>/dev/null) || _rl_head=""
   [ -n "$_rl_head" ] || { echo "RL-NO-HEAD: the graded head could not be resolved — the gate evaluated nothing"; return 2; }
+  if [ -n "$TGT" ]; then
+    # O13: the class child diffs the target's checked-out HEAD, so the graded head must BE that HEAD, or the identity line would overstate.
+    _rt_h=$(git -C "$TGT" rev-parse -q --verify HEAD 2>/dev/null) || _rt_h=""
+    [ "$_rt_h" = "$_rl_head" ] || { echo "RL-TARGET-HEAD: the graded head is not the target's checked-out HEAD — check the target out at the head to grade"; return 2; }
+    kit_sensitive_globs "$TGT" "$G_REMOTE" >/dev/null || true
+    kit_identity_lines "$TGT" "$_rl_head" "$G_MODE" "$G_REMOTE" || true
+  fi
 
   # ── THE BASE, AND WHY AN UNRESOLVABLE ONE IS NOT A FREE PASS (security S-M1) ────────────────────
   # Without a merge-base, rl_changed falls back to the HEAD COMMIT's own file list. On a branch whose
@@ -799,7 +1195,7 @@ rl_run() {   # uses $_rl_mode $_rl_pr $_rl_head $_rl_base_ref
   _rl_mb=$(rl_base "$_rl_head") || { _rl_mb=""; _rl_nobase=1; }
   if [ "$_rl_nobase" = 1 ]; then
     if [ "$_rl_mode" = pr ]; then
-      echo "RL-NO-BASE: no base history could be resolved, so the change-set could not be derived. CI supplies --base-ref, so this is a broken checkout, not a shallow clone — and a gate that cannot see the change-set must not take the docs-only scope cut on it."
+      echo "RL-NO-BASE: no base history could be resolved, so the change-set could not be derived. CI supplies --base-ref, so this is a broken checkout, not a shallow clone (or a --base-ref spelling that no longer resolves, SWAS-1264: an abbreviated sha, a tag, <other-remote>/<b>) — and a gate that cannot see the change-set must not take the docs-only scope cut on it."
       return 2
     fi
     echo "review-lane: NOTE — no base history could be resolved. Containment runs with the reachability leg only, and the docs-only scope cut is DISABLED for this run (a cut taken on a change-set the gate could not derive is a pass bought by a missing remote)."
@@ -807,6 +1203,13 @@ rl_run() {   # uses $_rl_mode $_rl_pr $_rl_head $_rl_base_ref
 
   rl_changed "$_rl_head" "$_rl_d/changed.txt" || { echo "RL-NO-CHANGESET: the change-set could not be derived — fail closed"; return 2; }
   _rl_class=$(rl_class "$_rl_d/changed.txt") || { echo "RL-CLASS-UNDERIVABLE: the change-class could not be derived; fail closed (never an implicit 'ordinary')"; return 2; }
+  # PE1 (SWAS-1297): a SENSITIVE or CONTROL-PLANE head whose mode is not known (union: offline, or any odd answer) fails closed. An ordinary union head
+  # keeps P4a-1's legs as built (below). The refusal names no path in the target.
+  if [ -n "$TGT" ] && [ "$G_MODE" = union ] && [ "$_rl_class" != ordinary ]; then
+    echo "CONTRIB-MODE-UNVERIFIED: the mode is not known; rerun when the remote answers"
+    return 2
+  fi
+  if [ "$RL_CONTRIB" = 1 ]; then rl_contrib_verdict "$_rl_class" "$_rl_nobase"; return $?; fi
   if [ "$_rl_nobase" = 0 ] && [ "$_rl_class" = ordinary ] && rl_docs_only "$_rl_d/changed.txt"; then
     # DESIGN-SKILL-LENS-LIST amendment A1: a design doc added on a docs-only change-set is graded too, or
     # an M design filed in its own docs PR is never seen. No added design doc -> the N-A line below, unchanged.
@@ -879,7 +1282,7 @@ rl_run() {   # uses $_rl_mode $_rl_pr $_rl_head $_rl_base_ref
 $_rl_vals
 EOF
   done
-  # --- rule 9: an added design doc carries the twelve lens names (presence). After the trailer loop so its
+  # --- rule 9: an added design doc carries the thirteen lens names (presence). After the trailer loop so its
   # refusals print beside an RL-TRAILER one; past both scope cuts above, so XS/S ordinary is never graded.
   rl_lens_leg "$_rl_head" "$_rl_d" || _rl_rc=2
   [ "$_rl_rc" = 0 ] || return 2
@@ -1076,6 +1479,79 @@ Kit-Review: docs/reviews/2026-09-04-fixture.md" >/dev/null
   else
     echo "OK: no WAITING arm — the --pr output carries no waiting state"
   fi
+
+  # ── SWAS-1264: THE BASE LADDER READS FULL REFS ONLY. These cells call rl_base directly (the same way
+  #    fx_strip_base does) and compare the merge-base it prints, so the "rc" ck shows is a commit id.
+  #    Fixture: b0 <- b1 (main) <- head (feat/x). origin/main points at b0 or b1 per the fixture.
+  fx_b1264() {   # $1 = name, $2 = where refs/remotes/origin/main points (b0|b1); sets _r64 _b0 _b1 _h64
+    _r64=$(fx_new "$1")
+    _b0=$(git -C "$_r64" rev-parse HEAD)
+    git -C "$_r64" commit -q --allow-empty -m b1 >/dev/null
+    _b1=$(git -C "$_r64" rev-parse HEAD)
+    git -C "$_r64" checkout -qb feat/x
+    git -C "$_r64" commit -q --allow-empty -m head >/dev/null
+    _h64=$(git -C "$_r64" rev-parse HEAD)
+    case "$2" in
+      b0) git -C "$_r64" update-ref refs/remotes/origin/main "$_b0" ;;
+      *)  git -C "$_r64" update-ref refs/remotes/origin/main "$_b1" ;;
+    esac
+  }
+  fx_b1264_base() {   # $1 = repo, $2 = base ref as supplied, $3 = head -> prints the base or UNRESOLVED
+    RL_REPO="$1"; _rl_base_ref="$2"
+    _fb=$(rl_base "$3" 2>/dev/null) || _fb="UNRESOLVED"
+    RL_REPO="$_sv_repo"; _rl_base_ref=""; printf '%s' "$_fb"
+  }
+
+  # R1264-SPELL — main, refs/heads/main, refs/remotes/origin/main, origin/main and the 40-hex sha of main
+  # all give the same base. Kills: dropping the 40-hex step, the full-ref step or the origin/ mapping.
+  fx_b1264 spell1264 b1
+  for _sp in main refs/heads/main refs/remotes/origin/main origin/main "$_b1"; do
+    ck "R1264-SPELL base ref '$_sp'" "$_b1" "$(fx_b1264_base "$_r64" "$_sp" "$_h64")"
+  done
+
+  # R1264-LOCAL — a local main AHEAD of origin/main is the base for a bare main (local first).
+  # Kills: swapping refs/heads and refs/remotes in the bare-name ladder.
+  fx_b1264 local1264 b0
+  ck "R1264-LOCAL local main ahead of origin/main" "$_b1" "$(fx_b1264_base "$_r64" main "$_h64")"
+
+  # R1264-TAG — a tag named after the base branch points at ANOTHER commit; the base must not move.
+  # Two shapes: a developer clone (local main exists) and the CI checkout shape (no local branch, only
+  # the remote-tracking ref).
+  # Decoys are planted with update-ref (a tag named refs/heads/main cannot be made with `git tag`) and
+  # each is asserted to exist, so a decoy that failed to plant cannot turn the cell vacuously green.
+  # Kills: removing the show-ref check (M10). The bare-candidate and origin/* pass-through mutants are
+  # neutralized by show-ref, so they are not killed here; SPELL and LOCAL kill their replacing forms.
+  fx_b1264 tag1264 b1
+  git -C "$_r64" update-ref refs/tags/main "$_b0"
+  ck "R1264-TAG decoy tag 'main' planted" "$_b0" "$(git -C "$_r64" rev-parse refs/tags/main 2>/dev/null)"
+  ck "R1264-TAG tag 'main' beside local main" "$_b1" "$(fx_b1264_base "$_r64" main "$_h64")"
+  git -C "$_r64" branch -D main >/dev/null 2>&1 || true
+  git -C "$_r64" update-ref refs/tags/origin/main "$_b0"
+  git -C "$_r64" update-ref refs/tags/refs/heads/main "$_b0"
+  ck "R1264-TAG decoy tag 'origin/main' planted" "$_b0" "$(git -C "$_r64" rev-parse refs/tags/origin/main 2>/dev/null)"
+  ck "R1264-TAG decoy tag 'refs/heads/main' planted" "$_b0" "$(git -C "$_r64" rev-parse refs/tags/refs/heads/main 2>/dev/null)"
+  ck "R1264-TAG local main deleted (CI shape)" "gone" "$(git -C "$_r64" show-ref --verify --quiet refs/heads/main 2>/dev/null && echo present || echo gone)"
+  ck "R1264-TAG decoys, remote-tracking only (CI shape), base 'main'" "$_b1" "$(fx_b1264_base "$_r64" main "$_h64")"
+  ck "R1264-TAG decoys, remote-tracking only (CI shape), base 'origin/main'" "$_b1" "$(fx_b1264_base "$_r64" origin/main "$_h64")"
+  ck "R1264-TAG decoys, remote-tracking only (CI shape), base 'refs/heads/main'" "UNRESOLVED" "$(fx_b1264_base "$_r64" refs/heads/main "$_h64")"
+
+  # R1264-FALLBACK — a forge branch literally named origin/rel lives at refs/remotes/origin/origin/rel,
+  # and there is no refs/remotes/origin/rel. The base ref origin/rel must still resolve (E2 trailing
+  # candidate). Kills: dropping that trailing candidate.
+  fx_b1264 fallback1264 b1
+  git -C "$_r64" update-ref refs/remotes/origin/origin/rel "$_b1"
+  ck "R1264-FALLBACK no refs/remotes/origin/rel" "gone" "$(git -C "$_r64" show-ref --verify --quiet refs/remotes/origin/rel 2>/dev/null && echo present || echo gone)"
+  ck "R1264-FALLBACK base 'origin/rel' via refs/remotes/origin/origin/rel" "$_b1" "$(fx_b1264_base "$_r64" origin/rel "$_h64")"
+  # (a) the refs/* trailing candidate: refs/remotes/origin/refs/heads/rel exists, no local refs/heads/rel.
+  # Kills: dropping the trailing refs/remotes/origin/<value> candidate for a refs/heads|refs/remotes value.
+  git -C "$_r64" update-ref refs/remotes/origin/refs/heads/rel "$_b1"
+  ck "R1264-FALLBACK no local refs/heads/rel" "gone" "$(git -C "$_r64" show-ref --verify --quiet refs/heads/rel 2>/dev/null && echo present || echo gone)"
+  ck "R1264-FALLBACK base 'refs/heads/rel' via refs/remotes/origin/refs/heads/rel" "$_b1" "$(fx_b1264_base "$_r64" refs/heads/rel "$_h64")"
+  # (b) the 40-hex trailing candidate: this value is no object, so only refs/remotes/origin/<value> can resolve it.
+  # Kills: dropping the trailing refs/remotes/origin/<sha> candidate for a 40-hex value.
+  _h1264=1264126412641264126412641264126412641264
+  git -C "$_r64" update-ref "refs/remotes/origin/$_h1264" "$_b1"
+  ck "R1264-FALLBACK base '$_h1264' (no object) via refs/remotes/origin/<value>" "$_b1" "$(fx_b1264_base "$_r64" "$_h1264" "$_h64")"
 
   # (The cases that lived here — no approval, an author-only approval, an approval on a stale head, a
   # DISMISSED review, each expecting rc 1 and a WAITING verdict — are DELETED with the leg that
@@ -1522,8 +1998,8 @@ Kit-Plan: docs/plans/2026-09-30-vol.md
 Kit-Review: docs/reviews/2026-09-30-vol.md" >/dev/null
   ck "XS ordinary that volunteers the trailers is graded (stub plan refused)" 2 "$(fx_run "$r" prepush)" RL-PLAN-STUB
 
-  # ── DESIGN-SKILL-LENS-LIST — the lens leg. A design doc the change ADDS carries the twelve lens names.
-  # fx_design <repo> <mode: full|eleven|none> [heading] — writes an added design doc; `full` is the Lens review
+  # ── DESIGN-SKILL-LENS-LIST — the lens leg. A design doc the change ADDS carries the thirteen lens names.
+  # fx_design <repo> <mode: full|eleven|nocoexist|none> [heading] — writes an added design doc; `full` is the Lens review
   # section COPIED OUT OF the shipped skill, so a lens renamed in the skill or in RL_LENSES reds leg 1.
   fx_design() {
     mkdir -p "$1/docs/architecture"
@@ -1537,6 +2013,8 @@ Kit-Review: docs/reviews/2026-09-30-vol.md" >/dev/null
             case "$2" in
               eleven)
                 grep -v -e '| Cost and size |' -e '| Cost and efficiency |' "$_fd" > "$_fd.tmp"; mv "$_fd.tmp" "$_fd" ;;
+              nocoexist)
+                grep -v -e '| Team coexistence |' "$_fd" > "$_fd.tmp"; mv "$_fd.tmp" "$_fd" ;;
               rename8=*)
                 sed -e "s/^| 8 | [^|]* |/| 8 | ${2#rename8=} |/" "$_fd" > "$_fd.tmp"; mv "$_fd.tmp" "$_fd" ;;
             esac ;;
@@ -1549,11 +2027,16 @@ Kit-Review: docs/reviews/2026-09-30-vol.md" >/dev/null
   printf '# old design\namended, still no table\n' > "$r/docs/architecture/2026-01-01-old-design.md"
   fx_design "$r" full; git -C "$r" commit -q --amend --no-edit >/dev/null
   ck "added design doc carries the lens table -> pass" 0 "$(fx_run "$r" prepush)" "the approval is branch protection's"
-  # leg 2 (−): eleven rows, no lens 8 row (either name) -> named. LOAD-BEARING: the call site in rl_run.
+  # leg 2 (−): thirteen less one, no lens 8 row (either name) -> named. LOAD-BEARING: the call site in rl_run.
   r=$(fx_full lensmiss)
   fx_design "$r" eleven; git -C "$r" commit -q --amend --no-edit >/dev/null
   ck "M/CP design doc without a full lens table is named" 2 "$(fx_run "$r" prepush)" RL-DESIGN-LENS-MISSING
   grep -qF "Cost and efficiency" "$_fx/last.log" || { echo "selftest FAIL: the refusal must NAME the missing lens 'Cost and efficiency'"; st=1; }
+  # SWAS-1286: lens 13 (Team coexistence). A design that lacks only that row is named; this cell kills a mutant that drops the name from RL_LENSES.
+  r=$(fx_full lensnocoex)
+  fx_design "$r" nocoexist; git -C "$r" commit -q --amend --no-edit >/dev/null
+  ck "design doc without the Team coexistence row is named" 2 "$(fx_run "$r" prepush)" RL-DESIGN-LENS-MISSING
+  grep -qF "Team coexistence" "$_fx/last.log" || { echo "selftest FAIL: the refusal must NAME the missing lens 'Team coexistence'"; st=1; }
   # SWAS-239 heading grammar: a section prefix (9a. / §9) is accepted; a different word or an extra word is not.
   # LOAD-BEARING: the positives and the agreement leg red (rc 2) on the pre-change `^## ([0-9]+[.] )?Lens review`.
   _sec=$(printf '\302\247')
@@ -1569,7 +2052,7 @@ Kit-Review: docs/reviews/2026-09-30-vol.md" >/dev/null
   r=$(fx_full lensnot)
   fx_design "$r" full "## Not a Lens review"; git -C "$r" commit -q --amend --no-edit >/dev/null
   ck "heading '## Not a Lens review' is NO-LENS-TABLE" 2 "$(fx_run "$r" prepush)" RL-DESIGN-NO-LENS-TABLE
-  # agreement: the awk cell pass must see the section the grep accepted. LOAD-BEARING: revert only the awk and all twelve are named.
+  # agreement: the awk cell pass must see the section the grep accepted. LOAD-BEARING: revert only the awk and all thirteen are named.
   r=$(fx_full lensagree)
   fx_design "$r" eleven "## ${_sec}9 Lens review"; git -C "$r" commit -q --amend --no-edit >/dev/null
   ck "section-sign heading with eleven rows names only the missing lens" 2 "$(fx_run "$r" prepush)" RL-DESIGN-LENS-MISSING
@@ -1616,7 +2099,9 @@ LFROZENTABLE
       old)    fx_design "$1" "rename8=Cost and size" ;;
       c14)    fx_design "$1" "rename8=Cost and size" "## 14. Lens review" ;;
       landed) mkdir -p "$1/docs/architecture"
-              { printf '# fixture design\n\n'; l8_frozen_table; } > "$1/docs/architecture/2026-10-08-fixture-design.md"
+              # The frozen table is the twelve-row shape it landed in; an ADDED design owes lens 13 since SWAS-1286, so the row is
+              # appended here, outside the frozen text, and the cell still grades only the lens 8 alias.
+              { printf '# fixture design\n\n'; l8_frozen_table; printf '| 13 | Team coexistence | N/A: a fixture row; the frozen table predates lens 13. |\n'; } > "$1/docs/architecture/2026-10-08-fixture-design.md"
               git -C "$1" add -A >/dev/null ;;
     esac
   }
@@ -1662,9 +2147,9 @@ LFROZENTABLE
     r=$(fx_full "l8$_l8k"); l8_doc "$r" "$_l8k"; git -C "$r" commit -q --amend --no-edit >/dev/null
     ck "L8-OLD-$_l8k a design doc with the legacy row 'Cost and size' passes through the alias" 0 "$(fx_run "$r" pr main)" "the approval is branch protection's"
     l8_copy "$_fx/l8plain.sh" "$r"
-    # Anchored to the shipped alias line (an indented `if … then _ll_alias=`), so it cannot match the selftest line that quotes it.
+    # Anchored to the shipped alias line (an indented `if … then _lc_alias=`, now in rl_lens_check_file), so it cannot match the selftest line that quotes it.
     # The mutant token has no leading dash, so grep reads it as the pattern, not an option.
-    l8_copy "$_fx/l8mut.sh" "$r" "s/^\\( *if .*then _ll_alias=\\)'Cost and size'/\\1'DROPPED'/"
+    l8_copy "$_fx/l8mut.sh" "$r" "s/^\\( *if .*then _lc_alias=\\)'Cost and size'/\\1'DROPPED'/"
     if l8_vacuous "$_fx/l8plain.sh" "$_fx/l8mut.sh"; then echo "selftest FAIL: the lens 8 alias mutant changed nothing — L8-MUT-$_l8k would be vacuous"; st=1; fi
     ck "L8-CTRL-$_l8k the unmutated copy passes the same doc" 0 "$(l8_run "$_fx/l8plain.sh")" "structural pass"
     ck "L8-MUT-$_l8k the copy with the alias dropped refuses the same doc" 2 "$(l8_run "$_fx/l8mut.sh")" "no row for 'Cost and efficiency'"
@@ -1761,6 +2246,431 @@ Kit-Review: docs/reviews/2026-10-20-p1.md" >/dev/null
   r=$(fx_seat p3 "" '`Builder`: two seats' '**Reviewer**, deep tier' "ran — seat \`Security\`, verdict: PASS")
   ck "SEAT-P3 a decorated, mixed-case role word is read as the role" 0 "$(fx_run "$r" prepush)" "structural pass"
 
+  # ── SWAS-1292 (P4a-1) — THE `--target` CELLS. kit_mode and the remote finder are STUBBED IN-PROCESS (KIT_MODE_FN, KIT_REMOTE_FN:
+  # plain script variables, the LS_CLASS_FN precedent; never the environment), so no cell touches a forge. The stubs append a line to
+  # $_fx/stub-calls, which counts the calls. Fixtures are throwaway repos under $_fx, removed with it.
+  _stub_line=""; _stub_rc=0; _stub_remote=origin; _stub_remote_rc=0; _tgt_head=""
+  _rl_stub_mode() {   # $1 = clone, $2 = remote
+    printf 'x\n' >> "$_fx/stub-calls"
+    [ -n "$2" ] || { printf 'contributor unverified url\n'; return 3; }
+    printf '%s\n' "$_stub_line"; return "$_stub_rc"
+  }
+  _rl_stub_remote() {
+    if [ "$_stub_remote_rc" != 0 ]; then echo "kit: no write remote found - add the team forge as a remote (recovery line)" >&2; return 1; fi
+    printf '%s\n' "$_stub_remote"
+  }
+  if rl_load_lib; then
+    echo "OK: TARGET-LIB scripts/kit-mode-lib.sh loads from the kit tree"
+  else
+    echo "selftest FAIL: TARGET-LIB scripts/kit-mode-lib.sh could not be loaded"; st=1
+  fi
+  # shellcheck disable=SC2034  # read by the sourced lib (kit_gate_mode / kit_gate_remote)
+  KIT_MODE_FN=_rl_stub_mode
+  # shellcheck disable=SC2034  # read by the sourced lib (kit_gate_mode / kit_gate_remote)
+  KIT_REMOTE_FN=_rl_stub_remote
+  # SWAS-1297: the home and the push URL are stubbed in-process too (KIT_HOME_FN, KIT_REMOTE_URL_FN: plain variables, never the environment), so the records dir
+  # is a throwaway under $_fx and no cell reads the real account home. The records dir for the stubbed URL is $_fx/home/.sparkwright/repos/example.invalid/team/r/records.
+  _rl_stub_home() { printf '%s\n' "$_fx/home"; }
+  _rl_stub_url() { printf '%s\n' "https://example.invalid/team/r.git"; }
+  # shellcheck disable=SC2034  # read by the sourced lib (_p4_keydir_check / _p4_remote_url)
+  KIT_HOME_FN=_rl_stub_home
+  # shellcheck disable=SC2034  # read by the sourced lib (_p4_keydir_check / _p4_remote_url)
+  KIT_REMOTE_URL_FN=_rl_stub_url
+  # fx_tgt <name> <path> — a team clone: base main, head feat/x with one commit adding <path>.
+  fx_tgt() {
+    _tr=$(fx_new "$1"); git -C "$_tr" checkout -qb feat/x
+    git -C "$_tr" remote add origin https://example.invalid/team/r.git
+    mkdir -p "$(dirname "$_tr/$2")"; printf 'code\n' > "$_tr/$2"
+    git -C "$_tr" add -A >/dev/null; git -C "$_tr" commit -qm "team change" >/dev/null
+    printf '%s' "$_tr"
+  }
+  # fx_tgt_rt <name> <path> — fx_tgt plus the write remote's remote-tracking base refs/remotes/origin/main (= the local main). Under --target a
+  # supplied base resolves ONLY there (errata E2), so a cell that must reach a base needs it; the cells that pin its absence use plain fx_tgt.
+  fx_tgt_rt() {
+    _tr=$(fx_tgt "$1" "$2")
+    # SWAS-1297 S7: no read of the real global or system git config (the _p4b_git form, spelled out: this runs before that helper is defined).
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$_tr" update-ref refs/remotes/origin/main "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$_tr" rev-parse main)"
+    printf '%s' "$_tr"
+  }
+  # fx_run_t <repo> <pr|prepush> <mode-stub-line> <mode-stub-rc> [base ref; '-' = none] — the dispatch's own entry, then the gate.
+  fx_run_t() {
+    _stub_line="$3"; _stub_rc="$4"
+    _rl_target="$1"; _rl_mode="$2"; _rl_pr=1
+    _rl_head="${_tgt_head:-$(git -C "$1" rev-parse HEAD 2>/dev/null || true)}"
+    case "${5:-main}" in
+      -) _rl_base_ref="" ;;
+      *) _rl_base_ref="${5:-main}" ;;
+    esac
+    _o=0; ( rl_target_entry && rl_run ) > "$_fx/last.log" 2>&1 || _o=$?
+    _rl_target=""; _rl_head=""; _rl_base_ref=""; RL_REPO="$_sv_repo"; TGT=""; G_MODE=""; G_REMOTE=""; RL_CONTRIB=0
+    printf '%s' "$_o"
+  }
+  _stub_count() { if [ -f "$_fx/stub-calls" ]; then wc -l < "$_fx/stub-calls" | tr -d ' '; else printf '0'; fi; }
+
+  # (+) TARGET-ORD — an ORDINARY head in contributor mode: rc 0, the legs say `not run`, the line never reads as a pass,
+  #     the mode is detected exactly once, and the five identity lines name the TARGET (wrong-repo: not this kit).
+  r=$(fx_tgt_rt tgtord src/app.js); h=$(git -C "$r" rev-parse HEAD); _tc=$(cd -P -- "$r" && pwd -P); rm -f "$_fx/stub-calls"
+  ck "TARGET-ORD an ordinary head: the legs are not run, rc 0" 0 "$(fx_run_t "$r" prepush "contributor definite" 1)" "$RL_NOTRUN"
+  grep -F "$RL_NOTRUN" "$_fx/last.log" | grep -qiE 'pass|ok' && { echo "selftest FAIL: TARGET-ORD a not-run line reads as a pass"; st=1; }
+  [ "$(grep -cF "$RL_NOTRUN" "$_fx/last.log")" = 1 ] || { echo "selftest FAIL: TARGET-ORD the record legs must print the P9 not-run line exactly once"; st=1; }
+  grep -qF "rule 9 (design lens table) not run (contributor mode: no design GO is owed on an ordinary head)" "$_fx/last.log" || { echo "selftest FAIL: TARGET-ORD rule 9 must say no design GO is owed on an ordinary head"; st=1; }
+  [ "$(_stub_count)" = 1 ] || { echo "selftest FAIL: TARGET-ORD kit_mode must run exactly once, ran $(_stub_count) time(s)"; st=1; }
+  for _id in "target: $_tc" "graded sha: $h" "remote: " "mode: contributor" "team sensitive file: "; do
+    grep -qF "$_id" "$_fx/last.log" || { echo "selftest FAIL: TARGET-IDENTITY the identity line '$_id' is missing"; sed 's/^/    | /' "$_fx/last.log"; st=1; }
+  done
+  grep -qF "target: $_tc" "$_fx/last.log" && echo "OK: TARGET-IDENTITY five identity lines name the target, not the kit"
+  # (+) TARGET-DESIGN — a TEAM design doc with no lens table is not this kit's business under --target; the same head WITHOUT it is refused.
+  r=$(fx_tgt_rt tgtdes src/app.js)
+  mkdir -p "$r/docs/architecture"; printf '# x\nno table\n' > "$r/docs/architecture/x-design.md"
+  git -C "$r" add -A >/dev/null; git -C "$r" commit -q --amend --no-edit >/dev/null
+  ck "TARGET-DESIGN a team design doc without a lens table is not refused" 0 "$(fx_run_t "$r" prepush "contributor definite" 1)" "$RL_NOTRUN"
+  ! grep -q RL-DESIGN-NO-LENS-TABLE "$_fx/last.log" || { echo "selftest FAIL: TARGET-DESIGN the lens leg ran under --target"; st=1; }
+  ck "TARGET-DESIGN control: the same head without --target is refused" 2 "$(fx_run "$r" prepush)" RL-DESIGN-NO-LENS-TABLE
+  # (−) TARGET-SENS / TARGET-CP — a sensitive or control-plane head owes both records (P4b-1): with neither carried it is refused for the missing trailers.
+  # The old blanket refusal's token is built from two pieces so that this file never spells it on a code line (RLP4B-K01 reads the script).
+  _p4b_tok="RL-CONTRIBUTOR""-P4B"
+  r=$(fx_tgt_rt tgtsens auth/login.js)
+  ck "TARGET-SENS a sensitive head with no records is refused for its trailers" 2 "$(fx_run_t "$r" prepush "contributor definite" 1)" RL-TRAILER
+  ! grep -qF "$_p4b_tok" "$_fx/last.log" || { echo "selftest FAIL: TARGET-SENS the retired blanket refusal came back"; st=1; }
+  r=$(fx_tgt_rt tgtcp .github/workflows/ci.yml)
+  ck "TARGET-CP a control-plane head with no records is refused for its trailers" 2 "$(fx_run_t "$r" prepush "contributor definite" 1)" RL-TRAILER
+  ! grep -qF "$_p4b_tok" "$_fx/last.log" || { echo "selftest FAIL: TARGET-CP the retired blanket refusal came back"; st=1; }
+  # (+) TARGET-CONTRIB-ORD — scripts/deploy.sh is ORDINARY under --mode contributor but control-plane in the kit's own set. Kills the mutant
+  #     that drops --target/--mode/--remote from rl_class's with-remote child call: the kit set would grade it control-plane and refuse.
+  r=$(fx_tgt_rt tgtcord scripts/deploy.sh)
+  ck "TARGET-CONTRIB-ORD a head ordinary only under the contributor set: the legs are not run, rc 0" 0 "$(fx_run_t "$r" prepush "contributor definite" 1)" "$RL_NOTRUN"
+  ! grep -qF RL-TRAILER "$_fx/last.log" || { echo "selftest FAIL: TARGET-CONTRIB-ORD the class was graded by the kit's own set (the trailers were demanded)"; st=1; }
+  # (+) union — an offline or odd answer grades union, and union runs EVERY leg like adopted (security finding 3): the
+  #     fixture head carries no trailers, so the legs run and red with RL-TRAILER, and no leg prints `not run`.
+  r=$(fx_tgt tgtun src/app.js)
+  ck "TARGET-UNION local (exit 4) grades union and runs the legs" 2 "$(fx_run_t "$r" prepush local 4)" "mode: union"
+  grep -qF RL-TRAILER "$_fx/last.log" || { echo "selftest FAIL: TARGET-UNION local did not run the trailer leg"; st=1; }
+  ! grep -qF "$RL_NOTRUN" "$_fx/last.log" || { echo "selftest FAIL: TARGET-UNION local printed a not-run line"; st=1; }
+  ck "TARGET-UNION an unverified answer grades union and runs the legs" 2 "$(fx_run_t "$r" prepush "contributor unverified fetch" 3)" "mode: union"
+  grep -qF RL-TRAILER "$_fx/last.log" || { echo "selftest FAIL: TARGET-UNION unverified did not run the trailer leg"; st=1; }
+  ! grep -qF "$RL_NOTRUN" "$_fx/last.log" || { echo "selftest FAIL: TARGET-UNION unverified printed a not-run line"; st=1; }
+  # (−) TARGET-HEAD (O13) — the graded head is not the target's checked-out HEAD.
+  r=$(fx_tgt tgthead src/app.js); git -C "$r" commit -q --allow-empty -m "later" >/dev/null
+  _tgt_head=$(git -C "$r" rev-parse HEAD~1)
+  ck "TARGET-HEAD a head that is not the target's HEAD is refused" 2 "$(fx_run_t "$r" prepush "contributor definite" 1)" RL-TARGET-HEAD
+  _tgt_head=""
+  # (−) TARGET-ADOPTED — adopted on a foreign target: refused before any grading, both messages, and neither names the target.
+  r=$(fx_tgt tgtad1 src/app.js); _tc=$(cd -P -- "$r" && pwd -P)
+  ck "TARGET-ADOPTED a clone with no kit markers" 2 "$(fx_run_t "$r" prepush adopted 0)" "detection says adopted, but this clone carries no kit: check the write remote (T6)."
+  for _p in "$r" "$_tc"; do ! grep -qF "$_p" "$_fx/last.log" || { echo "selftest FAIL: TARGET-ADOPTED the refusal names a path in the target"; st=1; }; done
+  r=$(fx_tgt tgtad2 src/app.js); _tc=$(cd -P -- "$r" && pwd -P)
+  mkdir -p "$r/.claude/hooks"; printf '#\n' > "$r/.claude/hooks/guard-core.sh"; printf 'x\n' > "$r/REQUIRED-CHECKS.md"
+  git -C "$r" add -A >/dev/null; git -C "$r" commit -qm "kit markers" >/dev/null
+  ck "TARGET-ADOPTED a clone that carries the kit" 2 "$(fx_run_t "$r" prepush adopted 0)" "adopted target: run the target's own gates."
+  for _p in "$r" "$_tc"; do ! grep -qF "$_p" "$_fx/last.log" || { echo "selftest FAIL: TARGET-ADOPTED the refusal names a path in the target"; st=1; }; done
+  # (−) TARGET-BAD — a relative path and a non-repo are refused BEFORE detection runs.
+  rm -f "$_fx/stub-calls"; mkdir -p "$_fx/notrepo"
+  ck "TARGET-BAD a relative --target" 2 "$(fx_run_t relative/path prepush "contributor definite" 1)" "RL-TARGET: "
+  ck "TARGET-BAD a directory that is not a repo" 2 "$(fx_run_t "$_fx/notrepo" prepush "contributor definite" 1)" "RL-TARGET: "
+  [ "$(_stub_count)" = 0 ] || { echo "selftest FAIL: TARGET-BAD kit_mode ran for a refused target"; st=1; }
+  # (+/−) TARGET-FORK — the base is read from the WRITE remote: a fork-shaped clone (base only under refs/remotes/upstream).
+  r=$(fx_tgt tgtfork src/app.js); _b=$(git -C "$r" rev-parse main)
+  git -C "$r" remote add upstream https://example.invalid/up/r.git
+  git -C "$r" update-ref refs/remotes/upstream/main "$_b"; git -C "$r" branch -D main >/dev/null 2>&1 || true
+  _stub_remote=upstream
+  ck "TARGET-FORK the base resolves from refs/remotes/upstream (the write remote)" 0 "$(fx_run_t "$r" pr "contributor definite" 1)" "$RL_NOTRUN"
+  _stub_remote=origin
+  ck "TARGET-FORK control: the same clone with write remote origin has no base" 2 "$(fx_run_t "$r" pr "contributor definite" 1)" RL-NO-BASE
+  # (−) TARGET-BASE-LOCAL (errata E2) — a supplied base under --target comes only from refs/remotes/<write remote>/*. Here `main` exists
+  #     ONLY as the local branch refs/heads/main (fx_tgt's), nothing under refs/remotes/origin: it must refuse, not resolve the local branch.
+  r=$(fx_tgt tgtbaselocal src/app.js)
+  ck "TARGET-BASE-LOCAL precondition: refs/heads/main present" "present" "$(git -C "$r" show-ref --verify --quiet refs/heads/main 2>/dev/null && echo present || echo gone)"
+  ck "TARGET-BASE-LOCAL precondition: no refs/remotes/origin/main" "gone" "$(git -C "$r" show-ref --verify --quiet refs/remotes/origin/main 2>/dev/null && echo present || echo gone)"
+  ck "TARGET-BASE-LOCAL a supplied base that is only a local branch is refused under --target" 2 "$(fx_run_t "$r" pr "contributor definite" 1 main)" RL-NO-BASE
+  # (−) TARGET-BASE-TRUNK (SWAS-1297 R1) — in contributor mode a supplied base is only the write remote's trunk as an exact ref: another remote branch and a
+  #     40-hex sha are refused, the trunk (bare or full ref) resolves. Kills a rl_base that lets any refs/remotes/<r>/* or a sha through under contributor.
+  r=$(fx_tgt_rt tgtbasetrunk src/app.js); _bm=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" rev-parse main)
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" update-ref refs/remotes/origin/other "$_bm"
+  ck "TARGET-BASE-TRUNK precondition: refs/remotes/origin/other present" "present" "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" show-ref --verify --quiet refs/remotes/origin/other 2>/dev/null && echo present || echo gone)"
+  ck "TARGET-BASE-TRUNK a contributor head with a non-trunk remote branch as --base-ref" 2 "$(fx_run_t "$r" pr "contributor definite" 1 refs/remotes/origin/other)" RL-NO-BASE
+  ck "TARGET-BASE-TRUNK a contributor head with a 40-hex --base-ref" 2 "$(fx_run_t "$r" pr "contributor definite" 1 "$_bm")" RL-NO-BASE
+  ck "TARGET-BASE-TRUNK control: the full trunk ref resolves" 0 "$(fx_run_t "$r" pr "contributor definite" 1 refs/remotes/origin/main)" "$RL_NOTRUN"
+  # TARGET-BASE-DEVELOP — the trunk is whatever the write remote's HEAD symref names, not main: with origin/HEAD -> origin/develop, `develop` (bare or full
+  # ref) is the base and `main` (which also exists as refs/remotes/origin/main) is refused. Kills a rl_base that hardcodes main/master.
+  r=$(fx_tgt_rt tgtbasedev src/app.js); _bm=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" rev-parse main)
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" update-ref refs/remotes/origin/develop "$_bm"
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop
+  ck "TARGET-BASE-DEVELOP precondition: origin/HEAD names origin/develop" "refs/remotes/origin/develop" "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$r" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null)"
+  ck "TARGET-BASE-DEVELOP --base-ref develop is the trunk and passes" 0 "$(fx_run_t "$r" pr "contributor definite" 1 develop)" "$RL_NOTRUN"
+  ck "TARGET-BASE-DEVELOP --base-ref refs/remotes/origin/develop passes" 0 "$(fx_run_t "$r" pr "contributor definite" 1 refs/remotes/origin/develop)" "$RL_NOTRUN"
+  ck "TARGET-BASE-DEVELOP --base-ref main is not the trunk: refused" 2 "$(fx_run_t "$r" pr "contributor definite" 1 main)" RL-NO-BASE
+  # (−) TARGET-NOREMOTE — the remote finder fails: union, its recovery line is printed, and there is no base to read.
+  r=$(fx_tgt tgtnorem src/app.js); _stub_remote_rc=1
+  ck "TARGET-NOREMOTE a failed remote read grades union and refuses with no base" 2 "$(fx_run_t "$r" pr "contributor definite" 1)" RL-NO-BASE
+  grep -qF "recovery line" "$_fx/last.log" || { echo "selftest FAIL: TARGET-NOREMOTE the recovery line was not printed"; st=1; }
+  grep -qF "mode: union" "$_fx/last.log" || { echo "selftest FAIL: TARGET-NOREMOTE the mode is not union"; st=1; }
+  _stub_remote_rc=0
+  # (−) TARGET-NOBASE — no base in contributor mode is a refusal, never a not-run rc 0 on a change-set the gate never saw.
+  r=$(fx_tgt tgtnobase src/app.js); fx_strip_base "$r"
+  ck "TARGET-NOBASE contributor mode with no base is refused" 2 "$(fx_run_t "$r" prepush "contributor definite" 1 -)" RL-NO-BASE
+  # (+) NOTARGET-NO-MODE — without --target the detection is never called (and the forge-never-read cell above still stands).
+  rm -f "$_fx/stub-calls"; r=$(fx_full notarget)
+  ck "NOTARGET a plain run is unchanged" 0 "$(fx_run "$r" prepush)" "structural pass"
+  [ "$(_stub_count)" = 0 ] || { echo "selftest FAIL: NOTARGET kit_mode ran without --target"; st=1; }
+
+  # ── SWAS-1297 (P4b-1) — THE CONTRIBUTOR RECORD LEGS, BOUND BY SHA256 (plan Task C; errata PE1, PE3). Fixtures are throwaway clones under $_fx whose records dir lives at
+  # $_pb_root (the stubbed home and URL above). Rule 9's child (ceremony-binding --print-bound-design) runs its own mode detection, which a selftest cannot stub across a
+  # process, so RL_BOUND_FN is reassigned in-process to a stub (the KIT_MODE_FN precedent); the real child is graded by ceremony-binding's own selftest (CBP4B-K06).
+  _pb_root="$_fx/home/.sparkwright/repos/example.invalid/team/r"
+  _bound_rc=0; _bound_line=""; _pbv_plan=""; _pbv_rev=""; _pb=""; _pb_c=""; _cp_count="$_fx/cp-count"
+  _rl_stub_bound() { [ "$_bound_rc" = 0 ] || return "$_bound_rc"; printf '%s\n' "$_bound_line"; }
+  # a stub that PRINTS a design and still refuses: the gate must read the rc, never the output alone
+  _rl_stub_bound_bad() { printf '%s\n' "$_bound_line"; return 2; }
+  # counts only copies of a PLAN or REVIEW candidate: the bound design's copy (rule 9 and rule 6's list, PE6) is a legitimate lookup that runs whatever the trailers say
+  _rl_count_cp() {
+    case "$1" in
+      */plans/*|*/reviews/*) printf 'x\n' >> "$_cp_count" ;;
+    esac
+    cp -P -- "$1" "$2"
+  }
+  RL_BOUND_FN=_rl_stub_bound
+  # fx_p4b_open <name> <path> [noagents] — a contributor clone (fx_tgt_rt) and an empty 0700 records dir; sets _pb (the clone) and _pb_c (the change commit the review will cite).
+  # noagents removes agents/ from the base AND the head, so rule 10 can only be read from the kit.
+  # _p4b_git: every fixture git call of the P4b cells ignores the real global and system git config (SWAS-1297 S7).
+  _p4b_git() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git "$@"; }
+  fx_p4b_open() {
+    _pb=$(fx_tgt_rt "$1" "$2")
+    if [ "${3:-}" = noagents ]; then
+      _p4b_git -C "$_pb" checkout -q main && _p4b_git -C "$_pb" rm -rq agents && _p4b_git -C "$_pb" commit -qm "no agents" >/dev/null
+      _p4b_git -C "$_pb" update-ref refs/remotes/origin/main "$(_p4b_git -C "$_pb" rev-parse main)"
+      _p4b_git -C "$_pb" checkout -q feat/x && _p4b_git -C "$_pb" rebase -q main >/dev/null 2>&1
+    fi
+    _pb_c=$(_p4b_git -C "$_pb" rev-parse HEAD)
+    rm -rf "${_fx:?}/home"; rm -f "$_cp_count"
+    mkdir -p "$_pb_root/records/plans" "$_pb_root/records/reviews" "$_pb_root/records/design"; chmod 700 "$_pb_root"
+    _pbv_plan=""; _pbv_rev=""; _bound_rc=0; _bound_line=""
+  }
+  fx_p4b_plan() { fx_plan "$_pb" "$_pb_root/records/plans/p.md"; }
+  # fx_p4b_review [cited commit] — a well-formed review naming the change commit (or <cited>) as its one APPROVE round
+  # Its controls table lists BOTH controls the fixture design promises (PE6), each resolved to a line of conformance/probe.sh; <controls> overrides the table.
+  fx_p4b_review() {
+    _pb_ctl='| the grader refuses an unattested approval | `conformance/probe.sh::test_review_lane_grades` |
+| a second promised control | `conformance/probe.sh::test_review_lane_grades` |'
+    fx_record "$_pb_root/records/reviews/r.md" builder reviewer "${1:-$_pb_c}" APPROVE '' "${2-$_pb_ctl}"
+  }
+  # fx_p4b_design [full|nocoexist] — the Lens review section COPIED OUT OF the shipped skill, as fx_design does
+  fx_p4b_design() {
+    { printf '# fixture design\n\n'; awk '/^## /{ i = ($0 ~ /^## Lens review/) } i' "$DIR/skills/design/SKILL.md"
+      printf '\n## Design-promised controls\n| control | expected discharge |\n|---|---|\n'
+      printf '| the grader refuses an unattested approval | a test |\n| a second promised control | a test |\n'
+    } > "$_pb_root/records/design/d.md"
+    if [ "${1:-full}" = nocoexist ]; then
+      grep -v -e '| Team coexistence |' "$_pb_root/records/design/d.md" > "$_fx/d.tmp"; cat "$_fx/d.tmp" > "$_pb_root/records/design/d.md"
+    fi
+  }
+  # fx_p4b_seal [class] — hash what is in the records dir and commit an empty head that carries the two hash trailers (or _pbv_plan / _pbv_rev when set); sets _bound_line
+  fx_p4b_seal() {
+    _pb_hp=$(kit_sha256 "$_pb_root/records/plans/p.md" 2>/dev/null) || _pb_hp=""
+    _pb_hr=$(kit_sha256 "$_pb_root/records/reviews/r.md" 2>/dev/null) || _pb_hr=""
+    _pb_hd=$(kit_sha256 "$_pb_root/records/design/d.md" 2>/dev/null) || _pb_hd=""
+    _bound_line="sha256:$_pb_hd design/d.md"
+    _p4b_git -C "$_pb" commit -q --allow-empty -m "records
+
+Kit-Row: FIXTURE
+Kit-Class: ${1:-control-plane}
+Kit-Plan: ${_pbv_plan:-sha256:$_pb_hp}
+Kit-Review: ${_pbv_rev:-sha256:$_pb_hr}" >/dev/null
+  }
+  fx_p4b_all() { fx_p4b_open "$1" "$2" "${4:-}"; fx_p4b_plan; fx_p4b_review; fx_p4b_design; fx_p4b_seal "${3:-control-plane}"; }
+  fx_p4b_run() { fx_run_t "$_pb" prepush "${1:-contributor definite}" "${2:-1}"; }
+  _p4b_nolog() { ! grep -qF "$1" "$_fx/last.log" || { echo "selftest FAIL: $2"; sed 's/^/    | /' "$_fx/last.log"; st=1; }; }
+  _p4b_inlog() { grep -qF "$1" "$_fx/last.log" || { echo "selftest FAIL: $2"; sed 's/^/    | /' "$_fx/last.log"; st=1; }; }
+
+  # (+) RLP4B-C01 — a control-plane head: plan and review by hash, the bound design's lens table from the records dir; every pass line is labelled.
+  fx_p4b_all p4bc01 .github/workflows/ci.yml
+  ck "RLP4B-C01-green a control-plane contributor head passes with the records bound by sha256" 0 "$(fx_p4b_run)" "(attested, local)"
+  _p4b_inlog "rule 9 (design lens table) — design/d.md carries the thirteen lens names" "RLP4B-C01 rule 9 did not run on the bound design"
+  _p4b_inlog "review sha256:$_pb_hr matched on a fresh copy and graded (attested, local)" "RLP4B-C01 the review's pass line is not labelled"
+  _p4b_nolog "not run" "RLP4B-C01 a leg printed not-run on a control-plane head"
+  # (+) RLP4B-C02 — an ORDINARY head that carries both hashes is graded (rules 2-7, 10); rule 9 says no design GO is owed.
+  fx_p4b_all p4bc02 src/app.js ordinary
+  ck "RLP4B-C02-ordinary-carried an ordinary head carrying both hashes is graded" 0 "$(fx_p4b_run)" "(attested, local)"
+  _p4b_inlog "review sha256:$_pb_hr matched on a fresh copy and graded" "RLP4B-C02 the carried review was not graded"
+  _p4b_inlog "rule 9 (design lens table) not run (contributor mode: no design GO is owed on an ordinary head)" "RLP4B-C02 rule 9 must say no design GO is owed"
+  # (+) RLP4B-C03 — the target has no agents/ (base or head): rule 10 reads KIT_ROOT's vocabulary and passes. Kills the mutant that reads the target's agents/.
+  fx_p4b_all p4bc03 .github/workflows/ci.yml control-plane noagents
+  ck "RLP4B-C03-vocab-kit-root precondition: the target has no agents/" "gone" "$([ -e "$_pb/agents" ] && echo present || echo gone)"
+  ck "RLP4B-C03-vocab-kit-root the target has no agents/: rule 10 reads KIT_ROOT and passes" 0 "$(fx_p4b_run)" "(attested, local)"
+  # (−) RLP4B-N01 — no review file hashes to the value: refused, the hash is named.
+  fx_p4b_all p4bn01 .github/workflows/ci.yml; rm -f "$_pb_root/records/reviews/r.md"
+  ck "RLP4B-N01-zero no review file hashes to the value" 2 "$(fx_p4b_run)" RL-RECORD-MISSING
+  _p4b_inlog "$_pb_hr" "RLP4B-N01 the refusal must name the hash"
+  # (−) RLP4B-N02 — two review files with the same bytes: refused, both are named.
+  fx_p4b_all p4bn02 .github/workflows/ci.yml; cp "$_pb_root/records/reviews/r.md" "$_pb_root/records/reviews/r2.md"
+  ck "RLP4B-N02-duplicate two review files with the same bytes" 2 "$(fx_p4b_run)" RL-RECORD-LOOKUP
+  _p4b_inlog "r.md, r2.md" "RLP4B-N02 the refusal must name both files"
+  # (−) RLP4B-N03 — a review whose Rounds cite a commit already in the base (another change's): RL-ROUND-OUTSIDE.
+  fx_p4b_open p4bn03 .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review "$(_p4b_git -C "$_pb" rev-parse main)"; fx_p4b_design; fx_p4b_seal
+  ck "RLP4B-N03-foreign-review a review citing a commit outside this change" 2 "$(fx_p4b_run)" RL-ROUND-OUTSIDE
+  # (−) RLP4B-N04 — a review one byte over the 16384 bound is skipped by the lookup, so nothing matches.
+  fx_p4b_open p4bn04 .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review; fx_p4b_design
+  awk -v n="$RL_MAX_RECORD_BYTES" 'BEGIN{for(i=0;i<n;i++) printf "x"; printf "\n"}' >> "$_pb_root/records/reviews/r.md"
+  [ "$(wc -c < "$_pb_root/records/reviews/r.md" | tr -d ' ')" -gt "$RL_MAX_RECORD_BYTES" ] || { echo "selftest FAIL: RLP4B-N04 the oversize fixture is not over $RL_MAX_RECORD_BYTES bytes"; st=1; }
+  fx_p4b_seal
+  ck "RLP4B-N04-oversize a review over the size bound is no match" 2 "$(fx_p4b_run)" RL-RECORD-MISSING
+  # (−) RLP4B-N05 — the bound design lacks the Team coexistence row: RL-DESIGN-LENS-MISSING.
+  fx_p4b_open p4bn05 .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review; fx_p4b_design nocoexist; fx_p4b_seal
+  ck "RLP4B-N05-lens the bound design without the Team coexistence row" 2 "$(fx_p4b_run)" RL-DESIGN-LENS-MISSING
+  _p4b_inlog "Team coexistence" "RLP4B-N05 the refusal must name the missing lens"
+  # (−) RLP4B-N06 — a tree path in a contributor head's Kit-Review (and Kit-Plan) is refused before any lookup.
+  fx_p4b_open p4bn06 .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review; fx_p4b_design; _pbv_rev="docs/reviews/x.md"; fx_p4b_seal
+  ck "RLP4B-N06-tree-path Kit-Review as a tree path in contributor mode" 2 "$(fx_p4b_run)" RL-PATH-CONTRIB
+  fx_p4b_open p4bn06b .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review; fx_p4b_design; _pbv_plan="docs/plans/x.md"; fx_p4b_seal
+  ck "RLP4B-N06b-tree-path Kit-Plan as a tree path in contributor mode" 2 "$(fx_p4b_run)" RL-PATH-CONTRIB
+  # (−) RLP4B-N07 — union (offline or odd answer) and a CONTROL-PLANE or SENSITIVE head: CONTRIB-MODE-UNVERIFIED, whatever the trailers say (PE1).
+  fx_p4b_all p4bn07a .github/workflows/ci.yml
+  ck "RLP4B-N07a-union-cp union and a control-plane head" 2 "$(fx_p4b_run local 4)" CONTRIB-MODE-UNVERIFIED
+  _p4b_nolog "(attested, local)" "RLP4B-N07a a union refusal carries a pass label"
+  fx_p4b_all p4bn07b auth/login.js sensitive
+  ck "RLP4B-N07b-union-sensitive union and a sensitive head" 2 "$(fx_p4b_run local 4)" CONTRIB-MODE-UNVERIFIED
+  ck "RLP4B-N07c-union-unverified an unverified answer and a control-plane head" 2 "$(fx_p4b_run "contributor unverified fetch" 3)" CONTRIB-MODE-UNVERIFIED
+  # (−) RLP4B-N08 — union and an ORDINARY head carrying hash trailers: P4a-1's union legs run as built (PE1: ordinary union keeps them); the hash value is no tree
+  #     path, so the adopted path check refuses it. It is never a pass and never carries the contributor label.
+  fx_p4b_all p4bn08 src/app.js ordinary
+  ck "RLP4B-N08-union-ordinary-hash union, an ordinary head with hash trailers: never a pass" 2 "$(fx_p4b_run local 4)" "RL-PATH: "
+  _p4b_nolog "(attested, local)" "RLP4B-N08 a union verdict carries the contributor label"
+  # (−) RLP4B-N09 — a plan under 200 bytes.
+  fx_p4b_open p4bn09 .github/workflows/ci.yml; printf '%0150d' 0 > "$_pb_root/records/plans/p.md"; fx_p4b_review; fx_p4b_design; fx_p4b_seal
+  ck "RLP4B-N09-plan-stub a 150-byte plan" 2 "$(fx_p4b_run)" RL-PLAN-STUB
+  # (−) RLP4B-N10 — a malformed value (upper-case hex) is refused BEFORE any lookup: a counting stub on KIT_COPY_FN is never called. The control: a green head calls it.
+  fx_p4b_open p4bn10 .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review; fx_p4b_design
+  _pbv_plan="sha256:$(printf '%064d' 0 | tr 0 A)"; _pbv_rev="$_pbv_plan"; fx_p4b_seal
+  KIT_COPY_FN=_rl_count_cp; : > "$_cp_count"
+  ck "RLP4B-N10-malformed an upper-case hash is refused before any lookup" 2 "$(fx_p4b_run)" RL-HASH-MALFORMED
+  [ ! -s "$_cp_count" ] || { echo "selftest FAIL: RLP4B-N10 the lookup ran for a malformed value ($(wc -l < "$_cp_count" | tr -d ' ') copies)"; st=1; }
+  fx_p4b_all p4bn10c .github/workflows/ci.yml; : > "$_cp_count"
+  ck "RLP4B-N10-control the same seam is live on a well-formed head" 0 "$(fx_p4b_run)" "(attested, local)"
+  [ -s "$_cp_count" ] || { echo "selftest FAIL: RLP4B-N10 control: the copy seam was never called, so the counting stub proves nothing"; st=1; }
+  KIT_COPY_FN=_p4b_cp
+  # (−) RLP4B-N11 — the bound-design child refuses (rc 2) while printing a design: refused, never read from its output.
+  fx_p4b_all p4bn11 .github/workflows/ci.yml
+  RL_BOUND_FN=_rl_stub_bound_bad
+  ck "RLP4B-N11-unbound a child that prints a design and exits nonzero" 2 "$(fx_p4b_run)" RL-DESIGN-UNBOUND
+  RL_BOUND_FN=_rl_stub_bound; _bound_rc=3
+  ck "RLP4B-N11b-unbound a child that refuses" 2 "$(fx_p4b_run)" RL-DESIGN-UNBOUND
+  _bound_rc=0; _bound_line="not a basis value"
+  ck "RLP4B-N11c-unbound a child that prints a value of the wrong shape" 2 "$(fx_p4b_run)" RL-DESIGN-UNBOUND
+  # (−) RLP4B-N12 — the bound design is edited after the GO: re-resolved by hash with this gate's own copy, so it no longer matches.
+  fx_p4b_all p4bn12 .github/workflows/ci.yml; printf 'one more line\n' >> "$_pb_root/records/design/d.md"
+  ck "RLP4B-N12-design-edited the bound design edited after the GO" 2 "$(fx_p4b_run)" RL-DESIGN-UNBOUND
+  # (−) RLP4B-N13 — no records dir for the key: refused, naming the rule and no path.
+  fx_p4b_all p4bn13 .github/workflows/ci.yml; rm -rf "${_fx:?}/home"
+  ck "RLP4B-N13-no-records no records dir for the repo's key" 2 "$(fx_p4b_run)" RL-RECORDS-DIR
+  ! grep -F RL-RECORDS-DIR "$_fx/last.log" | grep -qF "$_fx" || { echo "selftest FAIL: RLP4B-N13 the refusal line names a path"; st=1; }
+  # (−) RLP4B-N15 (PE6) — the review drops ONE control the bound design promised (its own table is still all-resolved): refused, naming the control. A mutant that reads the
+  #     list from the review's table only passes this head, so this cell kills it. The control cell (both rows) is RLP4B-C01.
+  fx_p4b_open p4bn15 .github/workflows/ci.yml; fx_p4b_plan
+  fx_p4b_review "$_pb_c" '| the grader refuses an unattested approval | `conformance/probe.sh::test_review_lane_grades` |'
+  fx_p4b_design; fx_p4b_seal
+  ck "RLP4B-N15-control-omitted a review that omits a control the bound design promised" 2 "$(fx_p4b_run)" RL-CONTROL-OMITTED
+  _p4b_inlog "a second promised control" "RLP4B-N15 the refusal must name the omitted control"
+  # (−) RLP4B-N14 — Kit-Plan naming a file that exists only under reviews/: the lookup is per directory, so no plan matches.
+  fx_p4b_open p4bn14 .github/workflows/ci.yml; fx_p4b_plan; fx_p4b_review; fx_p4b_design
+  _pbv_plan="sha256:$(kit_sha256 "$_pb_root/records/reviews/r.md")"; fx_p4b_seal
+  ck "RLP4B-N14-wrong-dir a plan hash that names a review file" 2 "$(fx_p4b_run)" RL-RECORD-MISSING
+  # (+/−) RLP4B-K01 — the retired token appears on no code line of this script (comments are not code), and no cell's output above carried it.
+  _k01=$(grep -v '^[[:space:]]*#' "$0" | grep -cF "$_p4b_tok" || true)
+  ck "RLP4B-K01-no-p4b-token the retired blanket-refusal token is on no code line of the script" "0" "$_k01"
+  # (+) RLP4B-K02 — an ordinary head with neither trailer prints the P9 not-run line, rc 0, and says the rc grades nothing.
+  r=$(fx_tgt_rt p4bk02 src/app.js)
+  ck "RLP4B-K02-ordinary-p9 an ordinary head with no trailers" 0 "$(fx_run_t "$r" prepush "contributor definite" 1)" "(contributor mode: the size ceiling reads the team tracker; P9)"
+  _p4b_inlog "the legs above did not run, so this rc 0 grades nothing about them" "RLP4B-K02 the not-run rc must say it grades nothing"
+  _p4b_nolog "(attested, local)" "RLP4B-K02 a not-run verdict carries the pass label"
+  # (+) RLP4B-C05 — adopted mode on the kit's OWN checkout (the one adopted target the entry lets through) never takes the contributor arm: rc 0 and RL_CONTRIB=0.
+  #     Kills the mutant `[ "$G_MODE" = contributor ] || [ "$G_MODE" = adopted ]` at RL_CONTRIB. In-process, stubbed mode (KIT_MODE_FN via _stub_line/_stub_rc), a subshell.
+  #     RL_CONTRIB starts at 9 so an entry that returns before assigning it also fails the cell.
+  _c05=$( _stub_line=adopted; _stub_rc=0; _stub_remote=origin; _stub_remote_rc=0
+    _rl_target=$(cd -P -- "$DIR" && pwd -P); RL_CONTRIB=9
+    _c05_rc=0; rl_target_entry >/dev/null 2>&1 || _c05_rc=$?
+    printf '%s:%s' "$_c05_rc" "$RL_CONTRIB" )
+  ck "RLP4B-C05-adopted-self adopted mode on the kit's own checkout: the entry returns 0 and RL_CONTRIB stays 0 (rc:flag)" "0:0" "$_c05"
+
+  # ── SWAS-1270 (P6a) — THE DECLARING-COMMIT RESOLVER, review-lane's side (design §5 R1b, R10; errata E1 cell RA). review-lane reads Kit-Plan and Kit-Review through
+  # ONE derivation, loop-state's `--declaring` arm; the child runs its own mode detection, which a selftest cannot stub across a process, so RL_DECL_FN is
+  # reassigned in-process (the RL_BOUND_FN precedent) to stand in for it: _rl_stub_decl_p1 answers the head's first parent (what the resolver answers for a forge
+  # sync merge over a declared P1), _rl_stub_decl_head answers the head (the resolver off). Both count their calls. The real arm is graded by loop-state's own
+  # selftest (R1a, R5, RB). Fixture: a contributor clone sealed with both hashes (fx_p4b_all), then the trunk moves and the FORGE merges it in (a merge head with no trailers).
+  _decl_calls="$_fx/decl-calls"
+  _rl_stub_decl_p1() { printf 'x\n' >> "$_decl_calls"; git -C "$RL_REPO" rev-parse "$1^1"; }
+  _rl_stub_decl_head() { printf 'x\n' >> "$_decl_calls"; printf '%s\n' "$1"; }
+  _decl_count() { if [ -f "$_decl_calls" ]; then wc -l < "$_decl_calls" | tr -d ' '; else printf '0'; fi; }
+  # fx_rs_sync <repo> <trunk ref to move> — advance the trunk by one commit (same tree) and merge it into the checked-out head as the forge, with no trailers on the merge
+  fx_rs_sync() {
+    _rs_t=$(_p4b_git -C "$1" commit-tree "$(_p4b_git -C "$1" rev-parse 'main^{tree}')" -p main -m trunk-moved)
+    _p4b_git -C "$1" update-ref "$2" "$_rs_t"
+    env GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      git -C "$1" merge -q --no-ff -m "Merge branch main" "$_rs_t" >/dev/null 2>&1 || echo "selftest FAIL: R1b fixture — the forge merge could not be made"
+  }
+  # (+) R1b / R10b — a forge sync merge over a declared P1: Kit-Plan and Kit-Review are read at P1 and the record legs pass. Mutant: the trailers are read at the head.
+  fx_p4b_all rsr1b .github/workflows/ci.yml; fx_rs_sync "$_pb" refs/remotes/origin/main
+  _p4b_ph=$(_p4b_git -C "$_pb" rev-parse HEAD); _p4b_pp=$(_p4b_git -C "$_pb" rev-parse "HEAD^1")
+  ck "R1b precondition: the head is a two-parent merge whose first parent carries the seal" "2" "$(_p4b_git -C "$_pb" rev-list --parents -n 1 "$_p4b_ph" | awk '{print NF - 1}')"
+  RL_DECL_FN=_rl_stub_decl_head; rm -f "$_decl_calls"
+  ck "R1b-control the sync-merge head read AT the head (resolver answers the head) is refused for its trailers" 2 "$(fx_p4b_run)" RL-TRAILER
+  RL_DECL_FN=_rl_stub_decl_p1; rm -f "$_decl_calls"
+  ck "R1b a forge sync merge over a declared P1 passes, the records read at P1" 0 "$(fx_p4b_run)" "(attested, local)"
+  _p4b_inlog "declaration read from $_p4b_pp (clean trunk sync merge)" "R1b the verdict must say where the declaration was read"
+  _p4b_inlog "grading head $_p4b_ph" "R1b the head graded is still the merge head"
+  [ "$(_decl_count)" -ge 1 ] || { echo "selftest FAIL: R1b the resolver seam was never called under contributor mode"; st=1; }
+  # R1b-FAKE (SWAS-1270, P6a review) — the REAL rl_declaring_sha against a FAKE kit dir whose conformance/loop-state.sh is written below, run in a subshell with
+  # TGT, RL_REPO, G_REMOTE (origin), _rl_base_ref (set by the --base-ref parse, the dispatch above) and DIR pointed there. (a) 40 hex that is no commit here -> the head.
+  # (b) a real commit that is NOT an ancestor of the head (an orphan) -> the head; the positive control (the head's first parent) is answered as given, so (b)
+  # is not vacuous. (c) the child's arguments: --trunk <bare name> from `origin/main` and from `refs/remotes/origin/main`, none from an empty base ref.
+  # Mutants: (a) drop the cat-file check; (b) drop the ancestor check; (c) pass the --base-ref value through unstripped, or always pass --trunk.
+  _rs_fk="$_fx/rs-fakekit"; mkdir -p "$_rs_fk/conformance"; _rs_af="$_fx/rs-args"
+  _rs_real() {   # $1 = head, $2 = the --base-ref value
+    ( TGT="$_pb"; RL_REPO="$_pb"; G_REMOTE=origin; _rl_base_ref="$2"; DIR="$_rs_fk"; rl_declaring_sha "$1" 2>/dev/null ) || printf '<rc>'
+  }
+  _rs_has() {
+    _rs_args=" $(cat "$_rs_af" 2>/dev/null) "
+    case "$_rs_args" in
+      *" $1 "*) printf 1 ;;
+      *) printf 0 ;;
+    esac
+  }
+  printf 'echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$_rs_fk/conformance/loop-state.sh"
+  ck "R1b-FAKE-a a resolver answering 40 hex that is no commit here -> the head" "$_p4b_ph" "$(_rs_real "$_p4b_ph" "")"
+  _rs_orph=$(_p4b_git -C "$_pb" commit-tree "$(_p4b_git -C "$_pb" rev-parse "$_p4b_ph^{tree}")" -m orphan)
+  ck "R1b-FAKE-b precondition: the orphan commit was made" 1 "$([ -n "$_rs_orph" ] && printf 1 || printf 0)"
+  printf 'echo %s\n' "$_rs_orph" > "$_rs_fk/conformance/loop-state.sh"
+  ck "R1b-FAKE-b a commit that is not an ancestor of the head -> the head" "$_p4b_ph" "$(_rs_real "$_p4b_ph" "")"
+  printf 'echo %s\n' "$_p4b_pp" > "$_rs_fk/conformance/loop-state.sh"
+  ck "R1b-FAKE-b control: the head's first parent (an ancestor) is answered as given" "$_p4b_pp" "$(_rs_real "$_p4b_ph" "")"
+  printf 'echo "$*" > "%s"\necho %s\n' "$_rs_af" "$_p4b_ph" > "$_rs_fk/conformance/loop-state.sh"
+  for _rs_b in origin/main refs/remotes/origin/main; do
+    rm -f "$_rs_af"; _rs_real "$_p4b_ph" "$_rs_b" >/dev/null
+    ck "R1b-FAKE-c base ref '$_rs_b' reaches the child as --trunk main" 1 "$(_rs_has '--trunk main')"
+    ck "R1b-FAKE-c base ref '$_rs_b': the child gets --target the target" 1 "$(_rs_has "--target $_pb")"
+    ck "R1b-FAKE-c base ref '$_rs_b': the child gets --declaring the head" 1 "$(_rs_has "--declaring $_p4b_ph")"
+  done
+  rm -f "$_rs_af"; _rs_real "$_p4b_ph" "" >/dev/null
+  ck "R1b-FAKE-c an empty base ref: the child was run" 1 "$(_rs_has "--declaring $_p4b_ph")"
+  ck "R1b-FAKE-c an empty base ref: no --trunk" 0 "$(_rs_has '--trunk')"
+  # (−) RA (review-lane) — adopted/union never reach the resolver: union (an offline answer) grades the head and its trailers, and the seam is never called.
+  RL_DECL_FN=_rl_stub_decl_p1; rm -f "$_decl_calls"
+  ck "RA-union the same head in union mode is refused as today (the resolver is not called)" 2 "$(fx_p4b_run local 4)" CONTRIB-MODE-UNVERIFIED
+  _p4b_nolog "declaration read from" "RA-union a union run named a declaring commit"
+  [ "$(_decl_count)" = 0 ] || { echo "selftest FAIL: RA-union the resolver seam was called outside contributor mode"; st=1; }
+  # (−) RA (review-lane) — no --target: a forge sync merge over a declared head reds on the missing trailers, as today, and the seam is never called.
+  r=$(fx_full rsra)
+  _rs_t=$(_p4b_git -C "$r" commit-tree "$(_p4b_git -C "$r" rev-parse 'main^{tree}')" -p main -m trunk-moved)
+  _p4b_git -C "$r" update-ref refs/heads/main "$_rs_t"
+  env GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git -C "$r" merge -q --no-ff -m "Merge branch main" "$_rs_t" >/dev/null 2>&1 || echo "selftest FAIL: RA fixture — the forge merge could not be made"
+  RL_DECL_FN=_rl_stub_decl_p1; rm -f "$_decl_calls"
+  ck "RA no --target: a forge sync merge over a declared head reds on the missing trailers, as today" 2 "$(fx_run "$r" prepush)" RL-TRAILER
+  _p4b_nolog "declaration read from" "RA no --target: a declaring commit was named"
+  [ "$(_decl_count)" = 0 ] || { echo "selftest FAIL: RA no --target: the resolver seam was called"; st=1; }
+  RL_DECL_FN=rl_declaring_sha
+  RL_BOUND_FN=rl_bound_design
+  # shellcheck disable=SC2034 # KIT_COPY_FN is read by the sourced kit-mode-lib.sh (the copy seam)
+  KIT_COPY_FN=_p4b_cp; _pbv_plan=""; _pbv_rev=""
+
   # ── THE STRUCK MODE IS STILL AN ASSERTION. `--stamp` was removed by `D-240904-2`, and the failure to
   # guard against is not that it stops working — it is that it silently starts DOING NOTHING while
   # exiting 0, which is exactly how the arm behaved for one commit before it was deleted. A stale
@@ -1793,6 +2703,11 @@ while [ "$#" -gt 0 ]; do
     --head)     _rl_head="${2:-}"; shift 2 ;;
     --base-ref) _rl_base_ref="${2:-}"; shift 2 ;;
     --pre-push) _rl_mode=prepush; shift ;;
+    --target)
+      _rl_target_n=$((_rl_target_n + 1))
+      if [ "$_rl_target_n" -gt 1 ]; then echo "review-lane: --target may be given once" >&2; exit 2; fi
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "review-lane: --target needs an absolute path" >&2; exit 2; fi
+      _rl_target="$2"; shift 2 ;;
     # `--stamp` IS GONE (`D-240904-2`) and is deliberately NOT accepted as a no-op: an operator or a
     # stale script that still passes it gets the usage error and reads why, rather than a silent
     # success that leaves them believing they produced something the gate wants.
@@ -1801,17 +2716,30 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# rl_enter — under --target only: validate the target and detect the mode ONCE, after the arguments are validated.
+rl_enter() {
+  [ -n "$_rl_target" ] || return 0
+  _re=0; rl_target_entry || _re=$?
+  if [ "$_re" = 0 ]; then return 0; fi
+  echo "review-lane => rc=$_re (0 pass/N-A · 2 anomaly/refusal)"
+  exit "$_re"
+}
+
 case "$_rl_mode" in
-  selftest) selftest ;;
+  selftest)
+    [ -z "$_rl_target" ] || { echo "review-lane: --target does not apply to --selftest" >&2; exit 2; }
+    selftest ;;
   pr)
     case "$_rl_pr" in
       ''|*[!0-9]*) echo "review-lane: --pr needs a number" >&2; exit 2 ;;
     esac
     [ -n "$_rl_head" ] || { echo "review-lane: --pr requires --head <sha>" >&2; exit 2; }
+    rl_enter
     _rc=0; rl_run || _rc=$?
     echo "review-lane => rc=$_rc (0 pass/N-A · 2 anomaly/refusal)"
     exit "$_rc" ;;
   prepush)
+    rl_enter
     _rc=0; rl_run || _rc=$?
     echo "review-lane => rc=$_rc (0 pass/N-A · 2 anomaly/refusal)"
     exit "$_rc" ;;

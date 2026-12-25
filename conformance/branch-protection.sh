@@ -252,13 +252,17 @@ valid_repo() {
   return 0
 }
 
-# valid_login <login> — ^[A-Za-z0-9-]{1,39}$ with the class spelled out (no locale range): only a
-# well-formed login is ever echoed, so a hostile or garbled `api user` reply cannot reach the terminal.
+# valid_login <login>: a core of 1 to 39 bytes of [A-Za-z0-9-] (the class spelled out, no locale range), plus an optional
+# literal [bot] suffix, stripped once (SWAS-1084 PR 3, E4 C2): only a well-formed login is ever echoed, so a hostile or garbled
+# `api user` reply cannot reach the terminal. [BOT] in another case, a doubled suffix and a bare [bot] are malformed.
+# Duplicated byte for byte in scripts/branch-protection-apply.sh (that script is self-contained); this file's selftest diffs the two copies.
 valid_login() {
-  case "$1" in
+  _vl=$1
+  case "$_vl" in *\[bot\]) _vl=${_vl%\[bot\]} ;; esac
+  case "$_vl" in
     ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
   esac
-  [ "${#1}" -le 39 ]
+  [ "${#_vl}" -le 39 ]
 }
 
 # gh_identity_line — name the account the next `gh` calls act as, on STDERR (never stdout, never the rc).
@@ -537,6 +541,34 @@ bp_tip_blob() {
   _btb_o=${_btb_e#* }; _btb_o=${_btb_o#* }; _btb_o=${_btb_o%%"$(printf '\t')"*}
   git -C "$1" cat-file blob "$_btb_o" 2>/dev/null || return 2
 }
+# SWAS-1084 PR 3 (the account model, E4 C1/C2): the dial now says `one-account` (the new spelling) or `solo` (the alias, one release); the reading is the
+# fallback (REL_MODE=solo, the internal name, plan rule 4) only per plan section 3's table. KEEP IN STEP with the three other readers of that table:
+# pv_rel_from_tip (scripts/promotion-verify.sh), _fg_rel_read (scripts/doctor.sh) and ba_rel_from_text (scripts/branch-protection-apply.sh); the parity
+# cells (bp-rel-parity here, rel-parity-cross below) hold the four to one fixture table.
+# bp_agent_login <dial text> -> BP_AGENT_STATE (undeclared | malformed | ok) and BP_AGENT (the login, only when ok). Never the dial idiom: lines are
+# counted (two or more are malformed, whatever their values), the value is everything after `=` with spaces and tabs trimmed from both ends only, and
+# the trimmed value takes the login rule (a space, tab, # or quote left inside it, a carriage return included, is malformed).
+bp_agent_login() {
+  BP_AGENT_STATE=undeclared; BP_AGENT=""
+  _bal_n=$(printf '%s\n' "$1" | grep -c -E '^[[:space:]]*AGENT_LOGIN[[:space:]]*=' || true)
+  [ "${_bal_n:-0}" -ge 1 ] || return 0
+  if [ "$_bal_n" != 1 ]; then BP_AGENT_STATE=malformed; return 0; fi
+  _bal_ws=$(printf ' \t')
+  _bal_v=$(printf '%s\n' "$1" | grep -E '^[[:space:]]*AGENT_LOGIN[[:space:]]*=' | sed -E "s/^[[:space:]]*AGENT_LOGIN[[:space:]]*=//; s/^[$_bal_ws]*//; s/[$_bal_ws]*\$//")   # MUT-DIALIDIOM-BP
+  if valid_login "$_bal_v"; then BP_AGENT=$_bal_v; BP_AGENT_STATE=ok; else BP_AGENT_STATE=malformed; fi
+  return 0
+}
+# bp_owner_agrees <agent login> -> 0 only when the repository's owner (read from the forge API, never the URL) is exactly that login, compared
+# case-insensitively, and the owner's type is exactly `User`. A failed, empty or malformed read is 1: it reads team, never the fallback (E4 C1, L3: the
+# call strips GH_HOST, GH_REPO, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN as every gh call in this file does). Called only on a fallback spelling with an AGENT_LOGIN.
+bp_owner_agrees() {
+  _boa=$(unset GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; gh api "repos/${REPO:-}" --jq '.owner.login,.owner.type' 2>/dev/null) || return 1   # MUT-BPOWNEROPEN
+  _boa_l=$(printf '%s\n' "$_boa" | sed -n 1p); _boa_t=$(printf '%s\n' "$_boa" | sed -n 2p); _boa_x=$(printf '%s\n' "$_boa" | sed -n 3p)
+  [ -z "$_boa_x" ] || return 1
+  [ "$_boa_t" = User ] || return 1
+  valid_login "$_boa_l" || return 1
+  [ "$(printf '%s' "$_boa_l" | LC_ALL=C tr 'A-Z' 'a-z')" = "$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')" ]
+}
 read_merge_relationship() {
   REL_MODE=team; REL_TIPERR=0
   _rmr_dr=0; _rmr_d=$(bp_tip_blob "$1" .kit/dials.conf) || _rmr_dr=$?
@@ -544,7 +576,8 @@ read_merge_relationship() {
   [ "$_rmr_dr" = 0 ] || return 0
   _rmr_v=$(printf '%s\n' "$_rmr_d" | grep -E '^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=' | tail -n1 \
     | sed -E 's/^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*//; s/#.*$//; s/["'"'"']//g; s/[[:space:]].*$//') || _rmr_v=""
-  [ "$_rmr_v" = solo ] || return 0
+  case "$_rmr_v" in solo|one-account) : ;; *) return 0 ;; esac
+  bp_agent_login "$_rmr_d"   # MUT-SOLOGRANT-BP
   _rmr_cr=0; _rmr_c=$(bp_tip_blob "$1" CLAUDE.md) || _rmr_cr=$?
   if [ "$_rmr_cr" = 2 ]; then return 0; fi   # a CLAUDE.md that is not a regular file reads Governance team, as the verbs read it # MUT-BPGOV
   _rmr_g=undeclared
@@ -552,7 +585,13 @@ read_merge_relationship() {
     _rmr_gm=$GOV_MODE; _rmr_gn=$GOV_NOTE; _rmr_tf=$(mktemp) || return 0
     printf '%s\n' "$_rmr_c" > "$_rmr_tf"; read_governance "$_rmr_tf"; _rmr_g=$GOV_MODE; GOV_MODE=$_rmr_gm; GOV_NOTE=$_rmr_gn; rm -f "$_rmr_tf"
   fi
-  if [ "$_rmr_g" != team ]; then REL_MODE=solo; fi
+  if [ "$_rmr_g" = team ]; then return 0; fi   # the Governance team line turns either spelling to team # MUT-GOVONEACCT-BP
+  case "$_rmr_v:$BP_AGENT_STATE" in
+    solo:undeclared) : ;;   # the alias with no AGENT_LOGIN keeps the one-release grace (E1, design 324-331)
+    *:ok) bp_owner_agrees "$BP_AGENT" || return 0 ;;
+    *) return 0 ;;   # one-account with no well-formed agent, or any malformed agent: team
+  esac
+  REL_MODE=solo
   return 0
 }
 
@@ -593,7 +632,7 @@ classify() {
     read_merge_relationship "$REPO_ROOT"
     if [ "$REL_MODE" = solo ] && bp_solo_agent_ok "$body"; then SA_OK=1; fi
     # E6 R2-2: a missing origin/<branch> ref cannot say whether the tree is solo; where the checked-out tree CLAIMS solo, that is UNVERIFIED (name the fetch), never the team ZERO text
-    if [ "${_bp_rc_count:-9}" = 0 ] && [ "$REL_TIPERR" = 1 ] && grep -qE '^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*"?solo' "$REPO_ROOT/.kit/dials.conf" 2>/dev/null; then unverifiable "cannot read origin/$BRANCH: git fetch origin $BRANCH (a zero-approval state is judged by the dial and CLAUDE.md on that tip, never by the checked-out tree)"; fi   # MUT-BPTIPERR
+    if [ "${_bp_rc_count:-9}" = 0 ] && [ "$REL_TIPERR" = 1 ] && grep -qE '^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*"?(solo|one-account)' "$REPO_ROOT/.kit/dials.conf" 2>/dev/null; then unverifiable "cannot read origin/$BRANCH: git fetch origin $BRANCH (a zero-approval state is judged by the dial and CLAUDE.md on that tip, never by the checked-out tree)"; fi   # MUT-BPTIPERR
     if [ "${_bp_rc_count:-9}" = 0 ] && [ "$REL_MODE" = solo ]; then
       if [ "$SA_OK" = 1 ]; then
         printf '%s\n' "OK-solo: approvals=0 — solo-go-bound reads the recorded GO in place of a review"
@@ -954,7 +993,7 @@ selftest() {
   # REQUIRED-CHECKS.md are still read from the tree.
   _sa_git() { git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -C "$_sar" "$@"; }
   _sa_mk() {  # <name> <tip dial: solo|team|link|none> <tip CLAUDE.md: none|link|team> [<dial the working tree has AFTER the tip: solo|team>] -> a tree root under $_bpdir
-    _sar="$_bpdir/$1"; rm -rf "$_sar"; mkdir -p "$_sar/.kit" "$_sar/.github/workflows" "$_sar/scripts"; git init -q "$_sar"
+    _sar="$_bpdir/$1"; rm -rf "$_sar"; mkdir -p "$_sar/.kit" "$_sar/.github/workflows" "$_sar/scripts"; git init -q "$_sar"; git -C "$_sar" config core.autocrlf false; git -C "$_sar" config core.safecrlf false   # no line-ending conversion on commit: a fixture CR must survive (F24)
     if [ "$2" = link ]; then ln -s MERGE_RELATIONSHIP=solo "$_sar/.kit/dials.conf"; elif [ "$2" != none ]; then printf 'MERGE_RELATIONSHIP=%s\n' "$2" > "$_sar/.kit/dials.conf"; fi
     if [ "$3" = link ]; then ln -s x "$_sar/CLAUDE.md"; elif [ "$3" = team ]; then printf -- '- **Governance** (§ solo/team): team\n' > "$_sar/CLAUDE.md"; fi
     : > "$_sar/f"; _sa_git add -A; _sa_git commit -q -m tip; _sa_git update-ref refs/remotes/origin/main HEAD
@@ -991,7 +1030,7 @@ selftest() {
   _sa_mut() {  # <label> <sed> <cell> <desc>
     _sam="$_bpdir/sa-mut-$1.sh"; sed "$2" "$0" > "$_sam.full"
     if cmp -s "$0" "$_sam.full"; then echo "selftest FAIL: $1: the mutant changed nothing"; st=1; return 0; fi
-    : > "$_sam"; for _saf in bp_rsc_text extract_live_contexts bp_tip_blob read_merge_relationship bp_solo_agent_ok classify; do sed -n "/^$_saf() {\$/,/^}\$/p" "$_sam.full" >> "$_sam"; done
+    : > "$_sam"; for _saf in bp_rsc_text extract_live_contexts bp_tip_blob valid_login bp_agent_login bp_owner_agrees read_merge_relationship bp_solo_agent_ok classify; do sed -n "/^$_saf() {\$/,/^}\$/p" "$_sam.full" >> "$_sam"; done
     _sa_src="$_sam"
     if "$3"; then echo "selftest FAIL: $1: $4 -- the mutant SURVIVED"; st=1; else echo "selftest PASS: $1: $4 (the mutant is killed)"; fi
     _sa_src=""
@@ -1613,6 +1652,134 @@ STUBE2E
     if [ "$_bp_sib_ok" = 1 ]; then echo "selftest PASS: the MUT-BPSIB mutant is caught (both lines print the old lead on a block-less body, the absent cells would red)"; else echo "selftest FAIL: the MUT-BPSIB mutant did not restore the old lead on both lines (the absent cells would stay green)"; st=1; fi
   fi
   cp "$0" "$_e2e/conformance/branch-protection.sh"
+
+  # ── SWAS-1084 PR 3 (Task 5, E4 C1/C2): reader 3 and the login rule. One fixture table (F1-F26) is the contract for all four readers; each
+  # reader's own selftest runs it, and rel-parity-cross below holds readers 3, 4 and 1 to it in one cell. A mutant is a sed copy of THIS script
+  # (cmp-proven by _sa_mut): its login and relationship functions are extracted and sourced inside the cell's subshell, and the cell must then FAIL.
+  # The owner read is a shell function `gh` here (the stub), so no cell makes a network call.
+  _oa_c39=""; _oa_i=0; while [ "$_oa_i" -lt 39 ]; do _oa_c39="${_oa_c39}a"; _oa_i=$((_oa_i + 1)); done
+  _oa_c40="${_oa_c39}a"
+  gh() { case "$*" in *'.owner.login,.owner.type'*) [ -z "${OA_FAIL:-}" ] || return 1; printf '%s\n%s\n' "${OA_LOGIN-owner-login}" "${OA_TYPE-User}" ;; *) return 1 ;; esac; }
+  _oa_mk() {  # <name> <dial text> <CLAUDE.md text|-> -> a tree root ($_sar) whose default-branch tip carries exactly that dial and that CLAUDE.md
+    _sa_mk "$1" team none
+    printf '%s\n' "$2" > "$_sar/.kit/dials.conf"
+    if [ "${3:--}" != - ]; then printf '%s\n' "$3" > "$_sar/CLAUDE.md"; else rm -f "$_sar/CLAUDE.md"; fi
+    _sa_git add -A; _sa_git commit -q -m oa; _sa_git update-ref refs/remotes/origin/main HEAD
+  }
+  _oa_d() { _oad_k=$1; shift; printf 'MERGE_RELATIONSHIP=%s\n' "$_oad_k"; for _oad_l in "$@"; do printf '%s\n' "$_oad_l"; done; }
+  _rr_rows() {  # <callback>: called as cb <id> <dial text> <CLAUDE.md text|-> <owner login> <owner type> <want: fallback|team>
+    _rr_o=owner-login; _rr_g='- **Governance** (§ solo/team): team'; _rr_cr=$(printf '\r'); _rr_ag="AGENT_LOGIN=$_rr_o"
+    "$1" F1 "$(_oa_d one-account "$_rr_ag")" - "$_rr_o" User fallback
+    "$1" F2 "$(_oa_d one-account)" - "$_rr_o" User team
+    "$1" F3 "$(_oa_d one-account AGENT_LOGIN=other-login)" - "$_rr_o" User team
+    "$1" F4 "$(_oa_d one-account AGENT_LOGIN=Owner-Login)" - "$_rr_o" User fallback
+    "$1" F5a "$(_oa_d one-account 'AGENT_LOGIN=owner login')" - "$_rr_o" User team
+    "$1" F5b "$(_oa_d one-account "AGENT_LOGIN='owner-login'")" - "$_rr_o" User team
+    "$1" F5c "$(_oa_d one-account "AGENT_LOGIN=$_oa_c40")" - "$_rr_o" User team
+    "$1" F5d "$(_oa_d one-account 'AGENT_LOGIN=')" - "$_rr_o" User team
+    "$1" F6 "$(_oa_d one-account "$_rr_ag" AGENT_LOGIN=other-login)" - "$_rr_o" User team
+    "$1" F7 "$(_oa_d solo)" - "$_rr_o" User fallback
+    "$1" F8 "$(_oa_d solo AGENT_LOGIN=other-login)" - "$_rr_o" User team
+    "$1" F9 "$(_oa_d solo 'AGENT_LOGIN=owner login')" - "$_rr_o" User team
+    "$1" F10 "$(_oa_d one-account "$_rr_ag")" "$_rr_g" "$_rr_o" User team
+    "$1" F11 "$(_oa_d one-account "$_rr_ag")" - "$_rr_o" Organization team
+    "$1" F12 "$(_oa_d One-Account "$_rr_ag")" - "$_rr_o" User team
+    "$1" F13 "$(_oa_d team "$_rr_ag")" - "$_rr_o" User team
+    "$1" F14 "$(_oa_d one-account "AGENT_LOGIN=${_rr_o}[bot]")" - "$_rr_o" User team
+    "$1" F15a "$(_oa_d one-account "AGENT_LOGIN=$_oa_c39")" - "$_oa_c39" User fallback
+    "$1" F15b "$(_oa_d one-account "AGENT_LOGIN=$_oa_c40")" - "$_oa_c40" User team
+    "$1" F16 "$(_oa_d solo AGENT_LOGIN=other-login)" - "$_rr_o" User team
+    "$1" F17 "$(_oa_d one-account "$_rr_ag")" "$_rr_g" "$_rr_o" User team
+    "$1" F18 "$(_oa_d solo "$_rr_ag")" "$_rr_g" "$_rr_o" User team
+    "$1" F19 "$(_oa_d one-account "$_rr_ag" "$_rr_ag")" - "$_rr_o" User team
+    "$1" F20 "$(_oa_d one-account "AGENT_LOGIN=  $_rr_o  ")" - "$_rr_o" User fallback
+    "$1" F21 "$(_oa_d one-account "AGENT_LOGIN=$_rr_o extra")" - "$_rr_o" User team
+    "$1" F22 "$(_oa_d one-account "AGENT_LOGIN=$_rr_o # note")" - "$_rr_o" User team
+    "$1" F23 "$(_oa_d one-account "AGENT_LOGIN=\"$_rr_o\"")" - "$_rr_o" User team
+    "$1" F24 "$(_oa_d one-account "AGENT_LOGIN=${_rr_o}${_rr_cr}")" - "$_rr_o" User team
+    "$1" F25 "$(_oa_d one-account "$_rr_ag" 'APPROVER=a b')" - "$_rr_o" User fallback   # a void APPROVER set never touches the relationship reading
+    "$1" F26 "$(_oa_d one-account 'AGENT_LOGIN=')" - "$_rr_o" User team
+  }
+  _bp_rel_build() { _oa_mk "relrow-$1" "$2" "$3"; }
+  _rr_rows _bp_rel_build
+  _bp_rel_row() {  # id dial claude owner otype want -> reader 3 on that row's tree
+    _rr_n=$((_rr_n + 1))
+    # shellcheck source=/dev/null  # the mutant's extracted functions, written by _sa_mut
+    _bpr_got=$( ( REPO=selftest; BRANCH=main; OA_LOGIN=$4; OA_TYPE=$5; if [ -n "$_sa_src" ]; then . "$_sa_src"; fi; read_merge_relationship "$_bpdir/relrow-$1"; if [ "$REL_MODE" = solo ]; then echo fallback; else echo team; fi ) 2>/dev/null ) || _bpr_got=ERR
+    [ "$_bpr_got" = "$6" ] || _rr_bad="$_rr_bad [$1 want $6 got $_bpr_got]"
+  }
+  _bp_rel_parity() {  # 0 when reader 3 reads every F-row as the table says (and all 30 rows ran)
+    _rr_bad=""; _rr_n=0; _rr_rows _bp_rel_row
+    if [ "$_rr_n" != 30 ]; then _rr_bad="$_rr_bad [only $_rr_n rows ran]"; fi
+    if [ -n "$_rr_bad" ] && [ -z "$_sa_src" ]; then echo "selftest NOTE: bp-rel-parity rows that disagree:$_rr_bad"; fi
+    [ -z "$_rr_bad" ]
+  }
+  _sa_cell bp-rel-parity _bp_rel_parity "reader 3 (read_merge_relationship) reads F1-F26 as the fixture table says"
+  _sa_mut MUT-SOLOGRANT-BP 's/^.*# MUT-SOLOGRANT-BP$/  BP_AGENT_STATE=undeclared; _rmr_v=solo/' _bp_rel_parity "a reader that ignores AGENT_LOGIN grants the fallback to one-account with no agent (F2, F3)"
+  _sa_mut MUT-GOVONEACCT-BP '/# MUT-GOVONEACCT-BP$/s/= team ]; then/= team ] \&\& [ "$_rmr_v" != one-account ]; then/' _bp_rel_parity "a reader that skips the Governance team override for one-account grants the fallback under a team line (F10, F17)"
+  _sa_mut MUT-DIALIDIOM-BP 's|//")   # MUT-DIALIDIOM-BP$|//; s/#.*\\$//; s/[[:space:]].*\\$//")   # MUT-DIALIDIOM-BP|' _bp_rel_parity "the dial idiom for AGENT_LOGIN reads a trailing comment or extra word as the login (F21, F22)"
+  # the login rule (E4 C2): a 39-byte core, x[bot] and a 39-byte core plus [bot] are well-formed; a 40-byte core, [bot] alone, x[bot][bot] and x[BOT] are not.
+  _bp_lrc() {
+    # shellcheck source=/dev/null  # the mutant's extracted functions, written by _sa_mut
+    ( if [ -n "$_sa_src" ]; then . "$_sa_src"; fi
+      valid_login "$_oa_c39" && valid_login 'x[bot]' && valid_login "${_oa_c39}[bot]" \
+        && ! valid_login "$_oa_c40" && ! valid_login '[bot]' && ! valid_login 'x[bot][bot]' && ! valid_login 'x[BOT]' )
+  }
+  _sa_cell bp-login-rule-cases _bp_lrc "valid_login: 39-byte core, x[bot] and 39-byte core plus [bot] pass; 40-byte core, [bot], x[bot][bot] and x[BOT] fail"
+  _sa_mut MUT-BOTSUFFIX-BP '/^  case "\$_vl" in \*\\\[bot\\]) /d' _bp_lrc "a valid_login that drops the [bot] suffix rejects x[bot]"
+  # the two valid_login copies stay byte for byte (item 9's pattern); the mutant changes one copy only.
+  _vlc_same() { _vlc_a=$(sed -n '/^valid_login() {/,/^}/p' "$0"); _vlc_b=$(sed -n '/^valid_login() {/,/^}/p' "${1:-$REPO_ROOT/scripts/branch-protection-apply.sh}"); [ -n "$_vlc_a" ] && [ "$_vlc_a" = "$_vlc_b" ]; }
+  _sa_cell valid-login-copies-equal _vlc_same "valid_login() is identical in branch-protection.sh and branch-protection-apply.sh (no drift)"
+  _vlc_m="$_bpdir/vlc-apply.sh"; sed '/^  case "\$_vl" in \*\\\[bot\\]) /d' "$REPO_ROOT/scripts/branch-protection-apply.sh" > "$_vlc_m"
+  if cmp -s "$REPO_ROOT/scripts/branch-protection-apply.sh" "$_vlc_m"; then echo "selftest FAIL: MUT-VLCOPY: the mutant changed nothing"; st=1
+  elif _vlc_same "$_vlc_m"; then echo "selftest FAIL: MUT-VLCOPY: changing one valid_login copy only -- the mutant SURVIVED"; st=1
+  else echo "selftest PASS: MUT-VLCOPY: changing one valid_login copy only (the mutant is killed)"; fi
+  # the live leg: a one-account dial with the owner's login, at count 0, with the solo-agent state complete, is OK-solo; the same with another login,
+  # or with the owner read failing, reads team (the zero-approval FAIL), never OK-solo.
+  _oa_mk oa-ok "$(_oa_d one-account AGENT_LOGIN=owner-login)" -
+  _oa_mk oa-other "$(_oa_d one-account AGENT_LOGIN=other-login)" -
+  _oa_mk oa-noref "$(_oa_d one-account)" -; _sa_git update-ref -d refs/remotes/origin/main
+  _oa_ta() { _sa_chk 0 'OK-solo: approvals=0' "$_bpdir/oa-ok" 0 false true "$_sa_ctx"; }
+  _oa_tb() { _sa_chk 1 'a review requirement of ZERO' "$_bpdir/oa-other" 0 false true "$_sa_ctx"; }
+  _oa_tc() { ( OA_FAIL=1; _sa_chk 1 'a review requirement of ZERO' "$_bpdir/oa-ok" 0 false true "$_sa_ctx" ); }
+  _oa_td() { _sa_chk 2 'cannot read origin/main: git fetch origin main' "$_bpdir/oa-noref" 0 false true "$_sa_ctx" && ! printf '%s\n' "$out" | grep -qF 'a review requirement of ZERO'; }
+  _sa_cell bp-one-account-ok-solo _oa_ta "a one-account dial whose AGENT_LOGIN is the owner (a User), approvals=0 and the solo-agent state complete: OK-solo"
+  _sa_cell bp-one-account-agent-not-owner-red _oa_tb "a one-account dial whose AGENT_LOGIN is not the owner reads team: the zero-approval FAIL"
+  _sa_cell bp-one-account-owner-unread-team _oa_tc "a failed owner read sets REL_MODE=team: the zero-approval FAIL, never OK-solo"
+  _sa_mut MUT-BPOWNEROPEN '/# MUT-BPOWNEROPEN$/s/|| return 1/|| return 0/' _oa_tc "a failed owner read that keeps the fallback prints OK-solo"
+  _sa_cell bp-tiperr-one-account _oa_td "a one-account dial in the checked-out tree with no origin/<branch> ref reads UNVERIFIED naming the fetch, never the team ZERO FAIL"
+  # rel-parity-cross: readers 3 (in process), 4 (ba_rel_from_text and ba_owner_step, extracted from the apply script) and 1 (promotion-verify.sh
+  # go-bound, driven as the apply selftest's T14 drives it: na reads team) on the same F-rows, each held to the table. Reader 2 (doctor's _fg_rel_read)
+  # is NOT driven from here: doctor-rel-parity (Task 6) holds it to the same table, so the four agree by the table, not by a live four-way run.
+  _cx_ba="$_bpdir/cx-ba-readers.sh"; : > "$_cx_ba"
+  for _cxf in valid_login ba_agent_read ba_rel_from_text ba_owner_step; do sed -n "/^$_cxf() {\$/,/^}\$/p" "$REPO_ROOT/scripts/branch-protection-apply.sh" >> "$_cx_ba"; done
+  _cx_row() {  # id dial claude owner otype want
+    _rr_n=$((_rr_n + 1))
+    _cx3=$( ( REPO=selftest; BRANCH=main; OA_LOGIN=$4; OA_TYPE=$5; read_merge_relationship "$_bpdir/relrow-$1"; if [ "$REL_MODE" = solo ]; then echo fallback; else echo team; fi ) 2>/dev/null ) || _cx3=ERR
+    _cxcrc=0; [ "$3" != - ] || _cxcrc=1
+    # shellcheck source=/dev/null  # the apply script's reader functions, extracted above into $_cx_ba
+    _cx4=$( ( . "$_cx_ba"; _cxr=$(ba_rel_from_text 0 "$2" "$_cxcrc" "$3"); if [ "$_cxr" = solo ] && [ "$(ba_owner_step "$2" "$4" "$5")" = ok ]; then echo fallback; else echo team; fi ) 2>/dev/null ) || _cx4=ERR
+    _cx1=$6
+    if [ -f "$REPO_ROOT/scripts/promotion-verify.sh" ]; then
+      _cxg="$_bpdir/cxgb-$1"; rm -rf "$_cxg"; mkdir -p "$_cxg"
+      ( cd "$_cxg" && git init -q && git config core.autocrlf false && git config core.safecrlf false && git -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m base \
+          && mkdir -p .kit && printf '%s\n' "$2" > .kit/dials.conf && git add .kit/dials.conf \
+          && if [ "$3" != - ]; then printf '%s\n' "$3" > CLAUDE.md && git add CLAUDE.md; fi \
+          && git -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m rel \
+          && git update-ref refs/kit/solo-go-default HEAD ) >/dev/null 2>&1
+      _cxs=$(git -C "$_cxg" rev-parse HEAD 2>/dev/null) || _cxs=""
+      _cxo=$(cd "$_cxg" && sh "$REPO_ROOT/scripts/promotion-verify.sh" go-bound --approved-sha "$_cxs" --pr 7 --base-ref main --default-branch main --repo-owner "$4" --repo-owner-type "$5" 2>/dev/null) || _cxo=""
+      case "$_cxo" in   # na reads team; missing (the fallback with no GO note, reason text follows) and ok read fallback; an error, a crash or empty output is ERR and fails the row
+        "go-bound: na") _cx1=team ;;
+        "go-bound: missing"*|"go-bound: ok") _cx1=fallback ;;
+        *) _cx1="ERR($_cxo)" ;;
+      esac
+    fi
+    if [ "$_cx3" != "$6" ] || [ "$_cx4" != "$6" ] || [ "$_cx1" != "$6" ]; then _rr_bad="$_rr_bad [$1 want $6: bp=$_cx3 ba=$_cx4 pv=$_cx1]"; fi
+  }
+  _cx_all() { _rr_bad=""; _rr_n=0; _rr_rows _cx_row; if [ "$_rr_n" != 30 ]; then _rr_bad="$_rr_bad [only $_rr_n rows ran]"; fi; if [ -n "$_rr_bad" ]; then echo "selftest NOTE: rel-parity-cross rows that disagree:$_rr_bad"; fi; [ -z "$_rr_bad" ]; }
+  _sa_cell rel-parity-cross _cx_all "readers 3, 4 and 1 read F1-F26 the same way (the table; reader 2 is held to it by doctor-rel-parity)"
+  unset -f gh
 
   [ "$st" = "0" ] && echo "branch-protection --selftest: OK"
   return "$st"

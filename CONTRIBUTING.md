@@ -20,6 +20,7 @@ Good reports include: what you expected, what happened, the version (`VERSION`),
    ```sh
    sh conformance/verify.sh --require
    ```
+   When one CI job is red, `sh scripts/sparkwright prepush --job <job>` reproduces just that job; see [`docs/operations/dev-inner-loop.md`](docs/operations/dev-inner-loop.md) ("Reproduce a CI red").
 5. Open a PR against `main` and fill in the template. A maintainer reviews; **builder ≠ sole reviewer**.
 
 ## How the kit is built (for deeper changes)

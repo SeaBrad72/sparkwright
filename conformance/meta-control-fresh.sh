@@ -282,7 +282,10 @@ run() {
 # --------------------------------------------------------------------------- selftest
 if [ "${1:-}" = "--selftest" ]; then
   sfail=0
-  _t=$(mktemp -d)
+  _t=$(mktemp -d "${TMPDIR:-/tmp}/mcf.XXXXXX") && _t=$(cd "$_t" && pwd -P) && [ -n "$_t" ] && [ "$_t" != / ] || { echo "meta-control-fresh --selftest: FAIL (cannot create temp root)"; exit 1; }
+  GIT_CEILING_DIRECTORIES=$_t; export GIT_CEILING_DIRECTORIES
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
+  trap 'rm -rf "$_t"' EXIT
   # (the declared-process-mode prohibition is enforced by conformance/mode-enforcement-blind.sh across
   #  the whole enforcement surface — no redundant, self-matching self-grep here.)
 
@@ -325,6 +328,29 @@ if [ "${1:-}" = "--selftest" ]; then
     if [ "$2" = "$3" ]; then echo "PASS: selftest fixture — $1"
     else echo "meta-control-fresh --selftest: FAIL ($1: expected rc $2, got $3)"; sfail=1; fi
   }
+  # a git fixture is judged only if it is its own repo (top level == dir) holding exactly the expected tags.
+  _mcf_fixture_ok() { # <dir> <expected tags, space-separated, already sorted>; empty = no tags
+    _fk_why=''; _fk_top=''; _fk_got=''
+    _fk_dir=$(cd "$1" 2>/dev/null && pwd -P) || { _fk_why="cannot enter $1"; return 1; }
+    _fk_top=$(git -C "$_fk_dir" rev-parse --show-toplevel 2>/dev/null) || _fk_top=''
+    if [ "$_fk_top" != "$_fk_dir" ]; then
+      _fk_got=''
+      _fk_why="top level ${_fk_top:-none}, tags [${_fk_got:-}]"
+      return 1
+    fi
+    _fk_got=$(git -C "$_fk_dir" tag -l 2>/dev/null | sort | tr '\n' ' ')
+    _fk_got=${_fk_got% }
+    if [ "$_fk_got" != "$2" ]; then
+      _fk_why="top level ${_fk_top:-none}, tags [${_fk_got:-}]"
+      return 1
+    fi
+    return 0
+  }
+  _mcf_setup_fail() { # <label> <err-file>: name a broken fixture under its own label, with the first error line
+    _sf_msg=$(sed -n 1p "$2" 2>/dev/null || true)
+    [ -n "$_sf_msg" ] || _sf_msg="(no error text)"
+    echo "meta-control-fresh --selftest: FAIL ($1: fixture setup failed: $_sf_msg)"; sfail=1
+  }
 
   # A. adopter, no state → N/A (rc 0)
   _d="$_t/a"; mkdir -p "$_d/docs"; rc=0; ( ROOT="$_d"; META_CONTROL_TAGS="9.9.9" run ) >/dev/null 2>&1 || rc=$?; _expect "adopter no-state = N/A" 0 "$rc"
@@ -343,14 +369,55 @@ if [ "${1:-}" = "--selftest" ]; then
   # H. exactly N newer → FRESH (boundary: DUE is strictly > N)
   _d="$_t/h"; _mkfix "$_d" "1.0.0 GO" "1.0.0" "GO"; rc=0; ( ROOT="$_d"; META_CONTROL_TAGS="1.0.0 1.0.1 1.0.2 1.0.3 1.0.4 1.0.5" run ) >/dev/null 2>&1 || rc=$?; _expect "exactly N=5 newer = FRESH (boundary)" 0 "$rc"
   # I. REAL git-tag path (NO META_CONTROL_TAGS hook) — exercises tags_list's live
-  #    `git tag -l | grep X.Y.Z | sed | sort -V` pipeline + count_newer, the path drift-watch runs.
+  #    `git tag -l | grep X.Y.Z | sed` pipeline + count_newer, the path drift-watch runs.
   #    A non-semver tag must be ignored; the strict >N boundary must hold off the real list.
+  #    The fixture is built explicitly and checked to be its own repo before either cell reads it: a
+  #    broken build fails under its own label and skips both cells, never reading a parent repo's tags.
   _d="$_t/i"; _mkfix "$_d" "1.0.0 GO" "1.0.0" "GO"
-  ( cd "$_d" && git init -q && git -c user.email=c@k -c user.name=c commit -q --allow-empty -m s >/dev/null 2>&1 \
-    && for _tg in v1.0.0 v1.0.1 v1.0.2 nightly; do git tag "$_tg" >/dev/null 2>&1 || true; done )
-  rc=0; ( ROOT="$_d"; run ) >/dev/null 2>&1 || rc=$?; _expect "real git-tag path: 2 newer (non-semver ignored) = FRESH" 0 "$rc"
-  ( cd "$_d" && for _tg in v1.0.3 v1.0.4 v1.0.5 v1.0.6; do git tag "$_tg" >/dev/null 2>&1 || true; done )
-  rc=0; ( ROOT="$_d"; run ) >/dev/null 2>&1 || rc=$?; _expect "real git-tag path: 6 newer = OVERDUE" 1 "$rc"
+  _ibad=0
+  ( cd "$_d" && git -c init.defaultBranch=main init -q \
+    && git -c user.email=c@k -c user.name=c -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m s \
+    && for _tg in v1.0.0 v1.0.1 v1.0.2 nightly; do git -c tag.gpgSign=false tag "$_tg" || exit 1; done ) >/dev/null 2>"$_t/i.err" || _ibad=1
+  if [ "$_ibad" = 0 ] && ! _mcf_fixture_ok "$_d" "nightly v1.0.0 v1.0.1 v1.0.2"; then
+    _ibad=1; [ -s "$_t/i.err" ] || printf 'guard refused: %s\n' "$_fk_why" > "$_t/i.err"
+  fi
+  if [ "$_ibad" = 1 ]; then
+    _mcf_setup_fail "real git-tag path" "$_t/i.err"
+  else
+    rc=0; ( ROOT="$_d"; run ) >/dev/null 2>&1 || rc=$?; _expect "real git-tag path: 2 newer (non-semver ignored) = FRESH" 0 "$rc"
+    ( cd "$_d" && for _tg in v1.0.3 v1.0.4 v1.0.5 v1.0.6; do git -c tag.gpgSign=false tag "$_tg" || exit 1; done ) >/dev/null 2>"$_t/i.err" || _ibad=1
+    if [ "$_ibad" = 0 ] && ! _mcf_fixture_ok "$_d" "nightly v1.0.0 v1.0.1 v1.0.2 v1.0.3 v1.0.4 v1.0.5 v1.0.6"; then
+      _ibad=1; [ -s "$_t/i.err" ] || printf 'guard refused: %s\n' "$_fk_why" > "$_t/i.err"
+    fi
+    if [ "$_ibad" = 1 ]; then
+      _mcf_setup_fail "real git-tag path" "$_t/i.err"
+    else
+      rc=0; ( ROOT="$_d"; run ) >/dev/null 2>&1 || rc=$?; _expect "real git-tag path: 6 newer = OVERDUE" 1 "$rc"
+    fi
+  fi
+  # I2. the guard itself: a dir inside a foreign repo (tags v1.0.0..v1.0.9 above it) must be refused,
+  #     because the top level git finds is the outer repo, not the dir.
+  _obad=0
+  mkdir -p "$_t/outer/in"
+  ( cd "$_t/outer" && git -c init.defaultBranch=main init -q \
+    && git -c user.email=c@k -c user.name=c -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m s \
+    && for _tg in v1.0.0 v1.0.1 v1.0.2 v1.0.3 v1.0.4 v1.0.5 v1.0.6 v1.0.7 v1.0.8 v1.0.9; do git -c tag.gpgSign=false tag "$_tg" || exit 1; done ) >/dev/null 2>"$_t/o.err" || _obad=1
+  if [ "$_obad" = 1 ]; then
+    _mcf_setup_fail "real git-tag path: a dir inside a foreign repo is refused" "$_t/o.err"
+  else
+    _o_tags="v1.0.0 v1.0.1 v1.0.2 v1.0.3 v1.0.4 v1.0.5 v1.0.6 v1.0.7 v1.0.8 v1.0.9"
+    _o_top=$(git -C "$_t/outer/in" rev-parse --show-toplevel 2>/dev/null)
+    _o_want=$(cd "$_t/outer" && pwd -P)
+    if [ "$_o_top" != "$_o_want" ]; then
+      echo "meta-control-fresh --selftest: FAIL (real git-tag path: a dir inside a foreign repo is refused: control: git did not find the outer repo from in)"; sfail=1
+    elif ! _mcf_fixture_ok "$_t/outer" "$_o_tags"; then
+      echo "meta-control-fresh --selftest: FAIL (real git-tag path: a dir inside a foreign repo is refused: control: the guard refused the outer repo itself)"; sfail=1
+    else
+      rc=0; _mcf_fixture_ok "$_t/outer/in" "$_o_tags" || rc=$?
+      if [ "$rc" != 0 ]; then echo "PASS: selftest fixture — real git-tag path: a dir inside a foreign repo is refused"
+      else echo "meta-control-fresh --selftest: FAIL (real git-tag path: a dir inside a foreign repo is refused: the guard accepted it)"; sfail=1; fi
+    fi
+  fi
   # J. M2-S5 future-pinned marker (MVER 9.9.9 > VERSION 1.0.0) → FAIL
   _d="$_t/j"; _mkfix "$_d" "9.9.9 GO" "9.9.9" "GO" "1.0.0"; rc=0; ( ROOT="$_d"; META_CONTROL_TAGS="1.0.0" run ) >/dev/null 2>&1 || rc=$?; _expect "future-pinned marker (>VERSION) = FAIL" 1 "$rc"
   # K. M2-S5 two consecutive DEFERRED → OVERDUE (serial-defer cap), regardless of tag count

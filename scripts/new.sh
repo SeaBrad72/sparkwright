@@ -1,16 +1,16 @@
 #!/bin/sh
 # new.sh — `sparkwright new`: one command, five questions, from a kit checkout to an incepted project.
-#   sh scripts/new.sh <dest-dir> [--stack S] [--team solo|team] [--board md|jira] [--harness H[,H...]] [--name N] [--noninteractive] [--selftest]
+#   sh scripts/new.sh <dest-dir> [--stack S] [--team team] [--agent-login L] [--approver L]... [--board md|jira] [--harness H[,H...]] [--name N] [--noninteractive] [--selftest]
 # It wraps adopter-export and incept and never forks them: export, toolchain check, incept, preflight, in that order. Interactive by default
-# (it asks only what the flags left open); with --noninteractive all five flags are required. Exit: 0 ok · 1 a step failed (its stop line is
+# (it asks only what the flags left open); with --noninteractive the five flags and --agent-login are required. Exit: 0 ok · 1 a step failed (its stop line is
 # printed) · 2 usage or a refused answer (nothing was written). POSIX sh; dash-clean.
-# What it changes: Creates <dest-dir> through adopter-export.sh, then incepts it in place through incept.sh; appends an "Owed from Inception" section to <dest-dir>/CLAUDE.md; never writes inside the kit checkout, never writes a dial (.kit/dials.conf), never asks for, reads or stores a tracker token.
-# Guardrails: Every answer is checked against the registries incept uses (profiles/, adapters/, the board and team sets) before any step; each answer is passed to a step as one quoted argument (never a command string, never eval); never passes --allow-nested; a failed step prints its stop line and no later step runs; each step's own output is shown in full, never filtered.
+# What it changes: Creates <dest-dir> through adopter-export.sh, then incepts it in place through incept.sh (which stamps .kit/dials.conf from the --agent-login and --approver values new passes); appends an "Owed from Inception" section to <dest-dir>/CLAUDE.md; never writes inside the kit checkout, writes no dial itself, never asks for, reads or stores a tracker token.
+# Guardrails: Every answer is checked against the registries incept uses (profiles/, adapters/, the board and team sets) before any step; each answer is passed to a step as one quoted argument (never a command string, never eval); never passes --allow-nested; the one-account fallback (--one-account, --team solo, or the answer 1, solo or one-account) is refused before step 1 because new has no terminal step, and the refusal names sh scripts/sparkwright one-account; a failed step prints its stop line and no later step runs; each step's own output is shown in full, never filtered.
 set -eu
 
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 
-usage() { echo "usage: new.sh <dest-dir> [--stack S] [--team solo|team] [--board md|jira] [--harness H[,H...]] [--name N] [--noninteractive] [--selftest]" >&2; exit 2; }
+usage() { echo "usage: new.sh <dest-dir> [--stack S] [--team team] [--agent-login L] [--approver L]... [--board md|jira] [--harness H[,H...]] [--name N] [--noninteractive] [--selftest]" >&2; exit 2; }
 die2() { printf '%s\n' "new: $1" >&2; exit 2; }
 reqval() { [ "$1" -ge 2 ] || die2 "$2 requires a value"; }
 safe() {  # an answer echoed back never carries a control, bidi or zero-width character
@@ -66,7 +66,19 @@ dest_inside_kit() {
 }
 
 check_stack() { in_list "$(known_stacks)" "$STACK" || die2 "unknown stack '$(safe "$STACK")' (one of: $(known_stacks))"; }
-check_team() { case "$TEAM" in solo|team) : ;; *) die2 "--team is solo or team (got '$(safe "$TEAM")')" ;; esac; }
+refuse_one_account() {  # the fallback needs a person at a terminal; new has none, so it is refused before any step
+  die2 "the one-account fallback is not available in new (new has no terminal step). Run new with --agent-login <login>, then, as the step after new finishes, run sh scripts/sparkwright one-account --agent-login <your login> at a terminal. Nothing was written."
+}
+check_team() { case "$TEAM" in team) : ;; solo) refuse_one_account ;; *) die2 "--team is team (got '$(safe "$TEAM")')" ;; esac; }
+check_login_arg() {  # <what> <value>: one login travels to incept as one argument, so it has no space, control, bidi or zero-width character; incept judges the login itself
+  case "$2" in ''|*[[:space:][:cntrl:]]*) die2 "$1 needs a login with no spaces or control characters (got '$(safe "$2")')" ;; esac
+  if has_format_char "$2"; then die2 "$1 has a bidi or zero-width character"; fi
+}
+add_approver() {  # <login>: the approvers are kept one per line
+  check_login_arg "--approver" "$1"
+  if [ -n "$APPROVERS" ]; then APPROVERS="$APPROVERS
+$1"; else APPROVERS=$1; fi
+}
 check_board() { case "$BOARD" in md|jira) : ;; *) die2 "the board is md or jira (got '$(safe "$BOARD")'); other boards stay on incept" ;; esac; }
 check_harness() {
   _kh=$(known_harnesses)   # read once, before set -f: its glob must expand
@@ -94,34 +106,40 @@ check_given() {  # every value a flag already supplied
   [ -z "$HARNESS" ] || check_harness
   [ -z "$NAME" ] || check_name
 }
-require_flags() {  # --noninteractive: all five, or exit 2 naming the one that is missing
+require_flags() {  # --noninteractive: all five and the agent login, or exit 2 naming the one that is missing
   [ -n "$STACK" ] || die2 "--noninteractive requires --stack"
   [ -n "$TEAM" ] || die2 "--noninteractive requires --team"
   [ -n "$BOARD" ] || die2 "--noninteractive requires --board"
   [ -n "$HARNESS" ] || die2 "--noninteractive requires --harness"
   [ -n "$NAME" ] || die2 "--noninteractive requires a non-empty --name"
+  [ -n "$AGENT_LOGIN" ] || die2 "--noninteractive requires --agent-login"
 }
 
-# The forge-account question (docs/adoption/vc-hosts.md, Solo or team): 1 = solo, 2 or more = team. The words are accepted as typed.
-team_from_answer() {  # <typed answer> -> solo|team on stdout; rc 1 when it maps to nothing
-  case "$1" in
-    solo|team) printf '%s' "$1" ;;
-    ''|*[!0-9]*) return 1 ;;
-    1) printf '%s' solo ;;   # MUT-MAP1
-    [2-9]|[1-9][0-9]*) printf '%s' team ;;
-    *) return 1 ;;
-  esac
+# The agent-account question (docs/adoption/vc-hosts.md, Solo or team): the answer is the agent's own forge login. The answers 1, solo and one-account
+# ask for the fallback, which needs a person at a terminal, so they are refused here and the verb is named.
+agent_login_from_answer() {  # <typed answer> -> AGENT_LOGIN, or exit 2
+  _al=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+  case "$_al" in 1|solo|one-account) refuse_one_account ;; esac
+  check_login_arg "the agent login" "$1"
+  AGENT_LOGIN=$1
 }
 ask() {  # <question> <default> -> ANS. Prints "Question [default]: "; Enter or end of input takes the default
   if [ -n "$2" ]; then printf '%s [%s]: ' "$1" "$2"; else printf '%s: ' "$1"; fi
   ANS=""; read -r ANS || :
   [ -n "$ANS" ] || ANS=$2
 }
-prompt_answers() {  # exactly the five questions of the design, in order; a flag that is already set is not asked again
+prompt_answers() {  # the five questions of the design, in order, the account question now asking the agent's login and then the approvers; a flag that is already set is not asked again
   if [ -z "$STACK" ]; then ask "Which stack? ($(known_stacks))" typescript-node; STACK=$ANS; check_stack; fi
-  if [ -z "$TEAM" ]; then
-    ask "How many forge accounts will this work run under? 1 = solo, 2 or more = team" team
-    TEAM=$(team_from_answer "$ANS") || die2 "answer 1, 2 or more, solo or team (got '$(safe "$ANS")')"
+  [ -n "$TEAM" ] || TEAM=team
+  if [ -z "$AGENT_LOGIN" ]; then
+    ask "What is the agent account's forge login (the account the agent works under)" ""
+    agent_login_from_answer "$ANS"
+    if [ -z "$APPROVERS" ]; then
+      ask "Approver logins, space-separated (Enter for none)" ""
+      set -f
+      for _ap in $ANS; do add_approver "$_ap"; done
+      set +f
+    fi
   fi
   if [ -z "$BOARD" ]; then ask "Board: markdown or Jira? (md/jira)" md; BOARD=$ANS; check_board; fi
   if [ -z "$HARNESS" ]; then ask "Which harness(es)? (comma-separated, one or more of $(known_harnesses))" claude-code; HARNESS=$ANS; check_harness; fi
@@ -166,7 +184,15 @@ run_toolchain() {
 }
 run_incept() {
   need_dest || return 1
-  ( cd "$DEST" && sh scripts/incept.sh --noninteractive --name "$NAME" --intent-owner "[owed]" --stack "$STACK" --team "$TEAM" --backlog "$BOARD" --harness "$HARNESS" )   # MUT-DIAL
+  # Every value is one quoted argument: the login and each approver are added to the argv one at a time (never a command string, never eval).
+  set -- --noninteractive --name "$NAME" --intent-owner "[owed]" --stack "$STACK" --team "$TEAM" --backlog "$BOARD" --harness "$HARNESS" --agent-login "$AGENT_LOGIN"   # MUT-NEWDROPLOGIN
+  _oldifs=$IFS; IFS='
+'
+  set -f
+  for _ap in $APPROVERS; do set -- "$@" --approver "$_ap"; done
+  set +f
+  IFS=$_oldifs
+  ( cd "$DEST" && sh scripts/incept.sh "$@" )   # MUT-DIAL
 }
 # A boundary or egress FAIL is owed, not a stop (SWAS-881); a MISS, the runtime floor and any other refusal still exit 1.
 run_final_preflight() {
@@ -194,11 +220,8 @@ owed_items() {
     presentc) printf '%s\n' "- SECURITY.md: check that SECURITY.md names your project's own disclosure channel; incept left it alone (its LEFT ALONE note says why)." ;;
     *) printf '%s\n' "- SECURITY.md: add the real disclosure channel once the repository exists (there is no origin yet)." ;;
   esac
-  if [ "$TEAM" = team ]; then
-    printf '%s\n' "- Branch protection: once the repository and its first CI run exist, a person runs sh scripts/branch-protection-apply.sh --replace --team on an unprotected main, in a real terminal, with an admin credential (docs/operations/forge-identity-switch.md, step 5). Without --team a team repository gets the solo profile."   # MUT-TEAMPROT
-  else
-    printf '%s\n' "- Branch protection: once the repository and its first CI run exist, a person runs sh scripts/branch-protection-apply.sh --replace on an unprotected main, in a real terminal, with an admin credential (docs/operations/forge-identity-switch.md, step 5)."
-  fi
+  # new always incepts a team project now (the one-account fallback is refused before step 1), so the protection line is always the team line.
+  printf '%s\n' "- Branch protection: once the repository and its first CI run exist, a person runs sh scripts/branch-protection-apply.sh --replace --team on an unprotected main, in a real terminal, with an admin credential (docs/operations/forge-identity-switch.md, step 5). Without --team a team repository gets the solo profile."   # MUT-TEAMPROT
   printf '%s\n' "- Relaunch: start the agent session with the line incept printed above (\"Start your agent session here\")."
   printf '%s\n' "- Agent forge account: give the agent its own limited forge account (docs/operations/forge-identity-switch.md)."
   # SWAS-1089: when a name on the guard's first-push environment list is set in this run (incept's own seam answers, from the one list it holds), the guard declines the agent's push and a person makes it.
@@ -221,10 +244,6 @@ owed_items() {
     printf '%s\n' "- Tracker secrets: A person sets KIT_TRACKER_USER and KIT_TRACKER_TOKEN as repository Actions secrets (and in their own shell, if they use one). See JIRA-SETUP.md, minimum day-one rows. The agent does not set them."
     printf '%s\n' "- Waiver row: once tracker-board-gates is bound as a required check, backlog-presence and loop-state step aside and no row is owed. Where branch protection cannot be set (for example a free-plan private repository) a person fills [owner] and [security-owner] on the board-governance row of WAIVER-REGISTER.md instead (the agent may propose the text; the guard refuses its write to that file)."
     printf '%s\n' "- Required check: bind tracker-board-gates to branch protection before the first PR; that bind is what lets the board gates step aside."
-  fi
-  if [ "$TEAM" = solo ]; then
-    printf '%s\n' "- Declare solo: the repository reads team until this merges. (1) Open a PR that creates .kit/dials.conf with the line MERGE_RELATIONSHIP=solo. (2) Run sh scripts/promotion-verify.sh record --gate merge --rung integration on that PR's head sha: class control-plane, your own words in --token, your name in --go-by. (3) Merge that PR yourself, by hand: it is the last merge by hand, because once it has merged sh scripts/sparkwright doctor prints the handover line and from then on actuate and land merge on your recorded GO. See docs/adoption/vc-hosts.md, Solo or team."   # MUT-OWEDGATE
-    printf '%s\n' "- If you merged before you recorded: record the GO anyway, with --gate merge --rung integration, on the same head sha. record prints a WARN and marks the note order: recorded-after-merge, which trace shows. That note is an honest account of the trail, not an approval of the merge. Do not re-record a GO you already recorded before the merge."   # MUT-ORDERMISS
   fi
 }
 read_origin_state() {  # SWAS-1094: offline, once, after incept. Sets NEW_ORIGIN (absent|present) and, with origin present, NEW_SECSTATE (a|b|c) from the SECURITY.md incept wrote. Exit status and grep -q/cmp -s only: the origin URL and the file's content are never printed.
@@ -313,26 +332,24 @@ nrun() {  # <kit> <home> <ci|human> <stdin-file> args... -> OUT, RC. The env is 
 shim_on() { NPATH="$SHIM:$PATH"; }
 shim_off() { NPATH=""; }
 
-cell_n1() {  # solo / md, flags form
+cell_n1() {  # team / md, flags form, with the agent login incept stamps
   mk_dir; _d=$MKD/proj
   shim_on
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team solo --board md --harness claude-code --name "Solo One" --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --agent-login agent-login --board md --harness claude-code --name "Team One" --noninteractive
   shim_off
-  rc_is 0 "N1 solo/md flags run exits 0"
+  rc_is 0 "N1 team/md flags run exits 0"
   ordered "N1 steps 1-4 run in order" "Step 1 of 4" "Step 2 of 4" "Step 3 of 4" "Step 4 of 4"
   after_has "Step 4 of 4" "All prerequisites present." "N1 the final preflight is green"
   hasnt "Stopped at step" "N1 no step stopped"
-  has "- Declare solo:" "N1 the declaring-PR steps are printed and owed"
-  has "MERGE_RELATIONSHIP=solo" "N1 the declaring PR names the dial line"
-  has "promotion-verify.sh record" "N1 the declaring PR names the GO record"
-  has "promotion-verify.sh record --gate merge --rung integration on that PR's head sha" "N1 C6b the declaring PR step names the merge gate"
-  has "order: recorded-after-merge, which trace shows" "N1 C11 the owed list covers a merge before the record"
+  hasnt "Declare solo" "N1 no declaring-PR step is owed (new never incepts the fallback)"
   hasnt "KIT_TRACKER" "N1 an md board prints no tracker text"
   _o=$OUT
-  if grep -E 'Governance' "$_d/CLAUDE.md" 2>/dev/null | grep -Eq '\): solo( |$)'; then chk 0 "N1 incept stamped Governance: solo"; else chk 1 "N1 incept stamped Governance: solo"; fi
-  absent "$_d/.kit/dials.conf" "N1 no dial was written"
+  if grep -E 'Governance' "$_d/CLAUDE.md" 2>/dev/null | grep -Eq '\): team( |$)'; then chk 0 "N1 incept stamped Governance: team"; else chk 1 "N1 incept stamped Governance: team"; fi
+  file_has_line "$_d/.kit/dials.conf" "MERGE_RELATIONSHIP=team" "N1 incept stamped the team dial"
+  file_has_line "$_d/.kit/dials.conf" "AGENT_LOGIN=agent-login" "N1 incept stamped the agent login"
+  file_hasnt "$_d/.kit/dials.conf" "solo" "N1 the dial never reads solo"
   exists "$_d/BACKLOG.md" "N1 BACKLOG.md exists (md board)"
-  for _lb in "- Intent owner:" "- CI platform:" "- Mode:" "- Operator fluency:" "- Database archetype:" "- Deploy target:" "- Charter:" "- ADR-000:" "- Harness fit:" "- Roles:" "- Autonomy tiers:" "- SLO:" "- SECURITY.md:" "- Branch protection:" "- Agent forge account:" "- First push:" "- Agent boundary:" "- Declare solo:"; do
+  for _lb in "- Intent owner:" "- CI platform:" "- Mode:" "- Operator fluency:" "- Database archetype:" "- Deploy target:" "- Charter:" "- ADR-000:" "- Harness fit:" "- Roles:" "- Autonomy tiers:" "- SLO:" "- SECURITY.md:" "- Branch protection:" "- Agent forge account:" "- First push:" "- Agent boundary:"; do
     OUT=$_o; has "$_lb" "N1 printed owed item $_lb"
     file_has "$_d/CLAUDE.md" "$_lb" "N1 CLAUDE.md holds owed item $_lb"
   done
@@ -343,7 +360,7 @@ cell_n1() {  # solo / md, flags form
 cell_n2() {  # team / jira, tracker variables unset, no network
   mk_dir; _d=$MKD/proj
   shim_on
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board jira --harness claude-code --name "Team Two" --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board jira --harness claude-code --name "Team Two" --agent-login agent-login --noninteractive
   shim_off
   rc_is 0 "N2 team/jira flags run exits 0 with no tracker variable set"
   ordered "N2 steps 1-4 run in order" "Step 1 of 4" "Step 2 of 4" "Step 3 of 4" "Step 4 of 4"
@@ -360,21 +377,24 @@ cell_n2() {  # team / jira, tracker variables unset, no network
   if grep -E 'Governance' "$_d/CLAUDE.md" 2>/dev/null | grep -Eq '\): team( |$)'; then chk 0 "N2 incept stamped Governance: team"; else chk 1 "N2 incept stamped Governance: team"; fi
   exists "$_d/.kit/tracker.conf" "N2 tracker.conf exists"
   if find "$_d" -name JIRA-SETUP.md 2>/dev/null | grep -q .; then chk 0 "N2 JIRA-SETUP.md exists"; else chk 1 "N2 JIRA-SETUP.md exists"; fi
-  absent "$_d/.kit/dials.conf" "N2 no dial was written"
+  file_has_line "$_d/.kit/dials.conf" "MERGE_RELATIONSHIP=team" "N2 incept stamped the team dial"
+  file_has_line "$_d/.kit/dials.conf" "AGENT_LOGIN=agent-login" "N2 incept stamped the agent login"
 }
-cell_n3() {  # interactive: exactly the five questions
-  mk_dir; _d=$MKD/proj; printf '\n1\n\n\nThree Name\n' > "$MKD/in"
+cell_n3() {  # interactive: the five questions, the account question asking the login and then the approvers
+  mk_dir; _d=$MKD/proj; printf '\nagent-login\napprover-one\n\n\nThree Name\n' > "$MKD/in"
   shim_on
   nrun "$1" "$HOME_OK" ci "$MKD/in" "$_d"
   shim_off
   rc_is 0 "N3 interactive run exits 0"
-  # The prompts end without a newline and stdin is a file, so they share one line with the first banner: cut at the banner. Five prompts hold six ": ",
-  # because the board prompt ("Board: markdown or Jira? (md/jira) [md]: ") carries one more; a sixth prompt makes seven.
+  # The prompts end without a newline and stdin is a file, so they share one line with the first banner: cut at the banner. Six prompts (the five and the
+  # approvers question) hold seven ": ", because the board prompt ("Board: markdown or Jira? (md/jira) [md]: ") carries one more; a seventh prompt makes eight.
   _pre=${OUT%%Step 1 of 4*}
   _np=$(printf '%s' "$_pre" | awk '{ n += gsub(/: /, "&") } END { print n + 0 }')
-  if [ "$_np" -eq 6 ]; then chk 0 "N3 exactly five prompts"; else chk 1 "N3 exactly five prompts (saw $_np colon-spaces, wanted 6)"; fi
-  case "$_pre" in *"Which stack?"*"forge accounts"*"Board"*"harness"*"Project name"*) chk 0 "N3 the prompts come in the designed order" ;; *) chk 1 "N3 the prompts come in the designed order" ;; esac
-  if grep -E 'Governance' "$_d/CLAUDE.md" 2>/dev/null | grep -Eq '\): solo( |$)'; then chk 0 "N3 the answer 1 reads solo"; else chk 1 "N3 the answer 1 reads solo"; fi
+  if [ "$_np" -eq 7 ]; then chk 0 "N3 exactly six prompts"; else chk 1 "N3 exactly six prompts (saw $_np colon-spaces, wanted 7)"; fi
+  case "$_pre" in *"Which stack?"*"forge login"*"Approver logins"*"Board"*"harness"*"Project name"*) chk 0 "N3 the prompts come in the designed order" ;; *) chk 1 "N3 the prompts come in the designed order" ;; esac
+  if grep -E 'Governance' "$_d/CLAUDE.md" 2>/dev/null | grep -Eq '\): team( |$)'; then chk 0 "N3 a login answer reads team"; else chk 1 "N3 a login answer reads team"; fi
+  file_has_line "$_d/.kit/dials.conf" "AGENT_LOGIN=agent-login" "N3 the typed login is stamped"
+  file_has_line "$_d/.kit/dials.conf" "APPROVER=approver-one" "N3 the typed approver is stamped"
   exists "$_d/BACKLOG.md" "N3 an empty board answer takes md"
 }
 cell_n4() {  # every bad or empty answer exits 2 before any step
@@ -387,44 +407,47 @@ cell_n4() {  # every bad or empty answer exits 2 before any step
     absent "$_w/$_x4" "N4 $_l4 left no dest"
   }
   K4=$1
-  _n4 "an unknown stack" "" a --stack nope --team team --board md --harness claude-code --name P --noninteractive
-  _n4 "a team answer of 3 in the flags form" "" b --stack typescript-node --team 3 --board md --harness claude-code --name P --noninteractive
-  _n4 "the board github" "" c --stack typescript-node --team team --board github --harness claude-code --name P --noninteractive
-  _n4 "an unknown harness" "" d --stack typescript-node --team team --board md --harness nope --name P --noninteractive
-  _n4 "a name with a newline" "" e --stack typescript-node --team team --board md --harness claude-code --name "$(printf 'a\nb')" --noninteractive
-  _n4 "an empty name" "" f --stack typescript-node --team team --board md --harness claude-code --name "" --noninteractive
-  _n4 "a missing flag (--board)" "" g --stack typescript-node --team team --harness claude-code --name P --noninteractive
+  _n4 "an unknown stack" "" a --stack nope --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
+  _n4 "a team answer of 3 in the flags form" "" b --stack typescript-node --team 3 --board md --harness claude-code --name P --agent-login agent-login --noninteractive
+  _n4 "the board github" "" c --stack typescript-node --team team --board github --harness claude-code --name P --agent-login agent-login --noninteractive
+  _n4 "an unknown harness" "" d --stack typescript-node --team team --board md --harness nope --name P --agent-login agent-login --noninteractive
+  _n4 "a name with a newline" "" e --stack typescript-node --team team --board md --harness claude-code --name "$(printf 'a\nb')" --agent-login agent-login --noninteractive
+  _n4 "an empty name" "" f --stack typescript-node --team team --board md --harness claude-code --name "" --agent-login agent-login --noninteractive
+  _n4 "a missing flag (--board)" "" g --stack typescript-node --team team --harness claude-code --name P --agent-login agent-login --noninteractive
   _n4 "an interactive unknown stack" "nope
 " h
-  _n4 "an interactive forge answer of 0" "
-0
+  _n4 "an interactive agent login with a space" "
+agent login
 " i
   _n4 "an interactive board answer of github" "
+agent-login
 
 github
 " j
   _n4 "an interactive unknown harness" "
+agent-login
 
 
 nope
 " k
   _n4 "an interactive empty name (every default taken)" "
+agent-login
 
 
 
 " l
   has "[md]" "N4 the board question shows its default md"
-  _n4 "a name with a bidi override" "" m --stack typescript-node --team team --board md --harness claude-code --name "a$(printf '\342\200\256')b" --noninteractive
-  nrun "$K4" "$HOME_OK" ci /dev/null ".//x" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  _n4 "a name with a bidi override" "" m --stack typescript-node --team team --board md --harness claude-code --name "a$(printf '\342\200\256')b" --agent-login agent-login --noninteractive
+  nrun "$K4" "$HOME_OK" ci /dev/null ".//x" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 2 "N4 a dest of .//x exits 2 (it is not read as /x)"
-  nrun "$K4" "$HOME_OK" ci /dev/null "$_w/x/../y" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$K4" "$HOME_OK" ci /dev/null "$_w/x/../y" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 2 "N4 a dest with a .. component exits 2"
   absent "$_w/y" "N4 a dest with a .. component was not written"
-  nrun "$K4" "$HOME_OK" ci /dev/null "$K4/inside" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$K4" "$HOME_OK" ci /dev/null "$K4/inside" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 2 "N4 a dest inside the kit checkout exits 2"
   absent "$K4/inside" "N4 a dest inside the kit checkout was not written"
   ln -s "$K4" "$_w/lnk"
-  nrun "$K4" "$HOME_OK" ci /dev/null "$_w/lnk/sub/proj" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$K4" "$HOME_OK" ci /dev/null "$_w/lnk/sub/proj" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 2 "N4 a dest under a symlink into the kit exits 2"
   absent "$K4/sub" "N4 nothing was written in the kit through the symlink"
   nrun "$K4" "$HOME_OK" ci /dev/null
@@ -437,14 +460,14 @@ nope
   else
     for _mrk in $_mrks; do rm -rf "${K4:?}/$_mrk"; done
     mkdir -p "$_w/mirror"; : > "$_w/mirror/keep.txt"
-    nrun "$K4" "$HOME_OK" ci /dev/null "$_w/mirror" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+    nrun "$K4" "$HOME_OK" ci /dev/null "$_w/mirror" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
     has "Step 1 of 4: export" "N4 a tree without the kit-internal markers still reaches step 1"
     hasnt "run this from" "N4 a tree without the kit-internal markers is not refused as non-kit"
   fi
 }
 cell_n5() {  # a non-empty dest stops at step 1; incept never runs
   mk_dir; _d=$MKD/proj; mkdir -p "$_d"; : > "$_d/keep.txt"
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 1 "N5 a non-empty dest exits 1"
   has "Stopped at step 1 of 4 (export). Nothing was written to $_d." "N5 the step-1 stop line"
   has "refusing to clobber" "N5 adopter-export's own refusal is shown"
@@ -455,7 +478,7 @@ cell_n5() {  # a non-empty dest stops at step 1; incept never runs
 }
 cell_n6() {  # a dest inside a foreign git repo: step 2's preflight refuses it (nesting, preflight.sh) before incept runs; new never passes --allow-nested
   mk_dir; _f=$MKD/foreign; mkdir -p "$_f"; g -C "$_f" init -q; _d=$_f/proj
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 1 "N6 a dest inside a foreign repo exits 1"
   has "Stopped at step 2 of 4 (toolchain). $_d holds only the export; delete it, install what preflight lists above, then run new again." "N6 the step-2 stop line"
   has "ERROR: this directory" "N6 preflight's own nesting refusal is shown"
@@ -465,7 +488,7 @@ cell_n6() {  # a dest inside a foreign git repo: step 2's preflight refuses it (
 cell_n7() {  # no user-level egress step: a boundary gap is owed, not a stop (SWAS-881)
   mk_dir; _d=$MKD/proj
   shim_on
-  nrun "$1" "$HOME_NONE" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_NONE" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   rc_is 0 "N7 a HOME without the egress step exits 0"
   hasnt "Stopped at step" "N7 no step stopped"
@@ -476,7 +499,7 @@ cell_n8() {  # a runtime below the stack's floor stops at step 2, with only the 
   mk_dir; _d=$MKD/proj; mkdir -p "$MKD/fake"
   printf '#!/bin/sh\necho v18.0.0\n' > "$MKD/fake/node"; chmod +x "$MKD/fake/node"
   NPATH="$MKD/fake:$PATH"
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   NPATH=""
   rc_is 1 "N8 a runtime below the floor exits 1"
   has "Stopped at step 2 of 4 (toolchain). $_d holds only the export; delete it, install what preflight lists above, then run new again." "N8 the step-2 stop line"
@@ -500,13 +523,13 @@ cell_n9() {  # a guard-only refusal before incept is not a stop; a guard plus a 
   ( cd "$1" && g add -A && g commit -qm stub-preflight )
   shim_on   # the stub preflight needs no tools, but incept's other steps may call node or npm
   N9_STATE="$_w/s1"; N9_MODE=guard; export N9_STATE N9_MODE
-  nrun "$1" "$HOME_OK" ci /dev/null "$_w/p1" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_w/p1" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 0 "N9 a guard-only refusal at step 2 lets new continue"
   has "Step 3 of 4" "N9 incept ran"
   hasnt "Stopped at step 2" "N9 the toolchain stop line is not printed"
   exists "$_w/p1/ENGINEERING-PRINCIPLES.md" "N9 the dest is incepted"
   N9_STATE="$_w/s2"; N9_MODE=both; export N9_STATE N9_MODE
-  nrun "$1" "$HOME_OK" ci /dev/null "$_w/p2" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_w/p2" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   rc_is 1 "N9 a guard refusal plus a missing tool stops at step 2"
   has "Stopped at step 2 of 4 (toolchain)." "N9 the toolchain stop line is printed for a tool miss"
   shim_off
@@ -516,7 +539,7 @@ cell_n10() {  # a human-mode first run with the egress block set and no origin: 
   mk_dir; _d=$MKD/proj
   shim_on
   NRUN_NOSYS=0   # a plain run: none of the 14 first-push names is set (SWAS-1089), so the first-push line keeps main's form
-  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   NRUN_NOSYS=1
   shim_off
   rc_is 0 "N10 a human-mode first run with no origin exits 0"
@@ -545,7 +568,7 @@ cell_n13a() {  # SWAS-1094: origin set to a plain GitHub url: both lines drop th
   GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
   shim_on
   NRUN_NOSYS=0   # a plain run: none of the 14 first-push names is set (SWAS-1089), so the first-push line keeps main's form
-  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   NRUN_NOSYS=1
   shim_off
   unset GIT_ALLOW_PROTOCOL
@@ -566,7 +589,7 @@ cell_n13b() {  # SWAS-1094: origin set but not a GitHub url incept can read: inc
   mk_origin_dir "https://forge.example/grp/p.git"
   GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
   shim_on
-  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   unset GIT_ALLOW_PROTOCOL
   rc_is 0 "N13b a run with a non-GitHub origin exits 0"
@@ -579,7 +602,7 @@ cell_n13c() {  # SWAS-1094: a kit with no SECURITY template keeps the kit's own 
   mk_origin_dir "https://u:SENTINELTOK@github.com/example/p.git"
   GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
   shim_on
-  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   unset GIT_ALLOW_PROTOCOL
   has "MISSING the template" "N13c incept took the no-template route"
@@ -592,7 +615,7 @@ cell_n13d() {  # SWAS-1094: an origin url carrying a credential is not a url inc
   mk_origin_dir "https://u:SENTINELTOK@github.com/example/p.git"
   GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
   shim_on
-  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   unset GIT_ALLOW_PROTOCOL
   rc_is 0 "N13d a run with a credential-bearing origin exits 0"
@@ -605,7 +628,7 @@ cell_n13e() {  # SWAS-1089: origin set and a listed name set (nrun's default GIT
   mk_origin_dir "https://github.com/example/p.git"
   GIT_ALLOW_PROTOCOL='file'; export GIT_ALLOW_PROTOCOL
   shim_on
-  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" human /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   unset GIT_ALLOW_PROTOCOL
   rc_is 0 "N13e a run with origin set and a listed name set exits 0"
@@ -618,7 +641,7 @@ cell_n13f() {  # SWAS-1089: incept's __listed-names seam fails in the dest (the 
   cat "$_ni.seam" > "$_ni"; rm -f "$_ni.seam"
   ( cd "$1" && g add -A && g commit -qm seam-fails )
   shim_on
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   rc_is 0 "N13f a failing seam does not end the run"
   ordered "N13f steps 1-4 run in order" "Step 1 of 4" "Step 2 of 4" "Step 3 of 4" "Step 4 of 4"
@@ -638,7 +661,7 @@ cell_n11() {  # a real step-4 refusal still stops new: the stub refuses only onc
   ( cd "$1" && g add -A && g commit -qm stub-preflight )
   _d=$_w/p1
   shim_on
-  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
   shim_off
   rc_is 1 "N11 a step-4 refusal exits 1"
   has "Stopped at step 4 of 4 (preflight). The project is incepted at $_d. Fix what preflight lists above, then run it there again." "N11 the step-4 stop line"
@@ -648,11 +671,11 @@ cell_n11() {  # a real step-4 refusal still stops new: the stub refuses only onc
   exists "$_d/ENGINEERING-PRINCIPLES.md" "N11 the project is incepted"
 }
 
-cell_n12() {  # SWAS-907 C1: the protection line names --replace --team for a team repository and not for a solo one; the CLAUDE.md lines name the draft
-  mk_dir; _dt=$MKD/proj-team; mk_dir; _ds=$MKD/proj-solo
+cell_n12() {  # SWAS-907 C1: the protection line names --replace --team for a team repository (new incepts no other kind); the CLAUDE.md lines name the draft
+  mk_dir; _dt=$MKD/proj-team
   shim_on
   NRUN_NOSYS=0   # a plain run: none of the 14 first-push names is set (SWAS-1089), so the first-push line keeps main's form
-  nrun "$1" "$HOME_OK" ci /dev/null "$_dt" --stack typescript-node --team team --board md --harness claude-code --name "Team Twelve" --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_dt" --stack typescript-node --team team --board md --harness claude-code --name "Team Twelve" --agent-login agent-login --noninteractive
   NRUN_NOSYS=1
   rc_is 0 "N12 team run exits 0"
   has "sh scripts/branch-protection-apply.sh --replace --team on an unprotected main" "N12 a team owed list names --replace --team"
@@ -665,15 +688,79 @@ cell_n12() {  # SWAS-907 C1: the protection line names --replace --team for a te
   hasnt "a person pushes it from their own terminal" "N12 a plain run's first-push line is not the person form"
   # N12 twin (SWAS-1089): the redirected form. GIT_CONFIG_NOSYSTEM is set (nrun's default), so the guard will not admit the agent's first push and the owed line says a person pushes.
   mk_dir; _dn=$MKD/proj-nosys
-  nrun "$1" "$HOME_OK" ci /dev/null "$_dn" --stack typescript-node --team team --board md --harness claude-code --name "Nosys Twelve" --noninteractive
+  nrun "$1" "$HOME_OK" ci /dev/null "$_dn" --stack typescript-node --team team --board md --harness claude-code --name "Nosys Twelve" --agent-login agent-login --noninteractive
   rc_is 0 "N12 twin redirected run exits 0"
   has "the agent commits the baseline after the person's paste; then a person pushes it from their own terminal, from a shell without GIT_CONFIG_NOSYSTEM set, with git push origin main (the guard declines the agent's first push when this session carries a name on its environment list; see the line under \"Start your agent session here\" above), and the agent reads it back with git ls-remote --heads origin main." "N12 twin: the first-push line names the person's push and points at the line under the relaunch label"
   hasnt "pushes it with git push origin main and reads it back" "N12 twin: the agent-push wording is gone"
-  nrun "$1" "$HOME_OK" ci /dev/null "$_ds" --stack typescript-node --team solo --board md --harness claude-code --name "Solo Twelve" --noninteractive
   shim_off
-  rc_is 0 "N12 solo run exits 0"
-  has "sh scripts/branch-protection-apply.sh --replace on an unprotected main" "N12 a solo owed list names --replace"
-  hasnt "--replace --team" "N12 a solo owed list does not name --team"
+}
+cell_sx03() {  # SX03 (SWAS-1291 S12b): a dest inside a contributor tree is refused by the exporter new calls; new stops at step 1 and nothing is written
+  mk_dir; _w=$MKD; _d=$_w/team/proj; mkdir -p "$_w/team"
+  kit_mode_stub_lib "$ROOT/scripts/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.sh" contributor-definite
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --noninteractive
+  rc_is 1 "SX03 new stops when the exporter refuses a contributor dest"
+  has "adopter-export refused: it would write the kit's files into that clone" "SX03 the exporter's refusal is shown"
+  has "Instead: export into a directory outside the team's clone." "SX03 the refusal names the team-side action"
+  has "Stopped at step 1 of 4 (export). Nothing was written to $_d." "SX03 new's own stop line says nothing was written"
+  hasnt "Step 2 of 4" "SX03 no later step ran"
+  absent "$_d" "SX03 the dest was not created"
+  if [ -z "$(ls -A "$_w/team")" ]; then chk 0 "SX03 no staging dir is left beside the dest"; else chk 1 "SX03 no staging dir is left beside the dest"; fi
+}
+
+# SWAS-1084 PR 5a: the agent login, the approvers and the refused one-account fallback
+nx_refused() {  # <kit> <label> <stdin> <dest-name> <needle> args...: rc 2, the needle printed, no step run, no dest written
+  _xk=$1; _xl=$2; _xs=$3; _xd=$4; _xn=$5; shift 5
+  mk_dir; _xw=$MKD; printf '%s' "$_xs" > "$_xw/in"
+  nrun "$_xk" "$HOME_OK" ci "$_xw/in" "$_xw/$_xd" "$@"
+  rc_is 2 "$_xl exits 2"
+  has "$_xn" "$_xl prints: $_xn"
+  hasnt "Step 1 of 4" "$_xl ran no step"
+  absent "$_xw/$_xd" "$_xl left no dest"
+}
+cell_nx1() {  # new-one-account-refused: the flag and each interactive spelling are rc 2 before step 1, and the verb is named
+  _vb="sh scripts/sparkwright one-account --agent-login <your login>"
+  nx_refused "$1" "NX1 the --one-account flag" "" a "$_vb" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --one-account --noninteractive
+  nx_refused "$1" "NX1 the answer 1" "
+1
+" b "$_vb"
+  nx_refused "$1" "NX1 the answer solo" "
+solo
+" c "$_vb"
+  nx_refused "$1" "NX1 the answer one-account" "
+one-account
+" d "$_vb"
+  nx_refused "$1" "NX1 the answer One-Account (any case)" "
+One-Account
+" e "$_vb"
+}
+cell_nx2() {  # new-team-solo-refused: --team solo is the alias of the fallback, so it is refused the same way
+  _vb="sh scripts/sparkwright one-account --agent-login <your login>"
+  nx_refused "$1" "NX2 --team solo with an agent login" "" a "$_vb" --stack typescript-node --team solo --board md --harness claude-code --name P --agent-login agent-login --noninteractive
+  nx_refused "$1" "NX2 --team solo without an agent login" "" b "$_vb" --stack typescript-node --team solo --board md --harness claude-code --name P --noninteractive
+}
+cell_nx3() {  # new-noninteractive-needs-agent-login: all five flags and no --agent-login is rc 2 before step 1
+  nx_refused "$1" "NX3 a noninteractive run without --agent-login" "" a "--noninteractive requires --agent-login" --stack typescript-node --team team --board md --harness claude-code --name P --noninteractive
+}
+cell_nx4() {  # new-passes-agent-login: incept's argv carries --agent-login and each --approver as separate single arguments, and never solo
+  mk_dir; _d=$MKD/proj; _ni="$1/scripts/incept.sh"
+  # The kit's incept logs its own argv, one bracketed argument per line, before it runs as it is.
+  { printf '%s\n' '#!/bin/sh' 'if [ -n "${NX_ARGS:-}" ] && [ "${1:-}" != __listed-names ]; then : > "$NX_ARGS"; for _xa in "$@"; do printf "[%s]\n" "$_xa" >> "$NX_ARGS"; done; fi'; sed 1d "$_ni"; } > "$_ni.nx"
+  cat "$_ni.nx" > "$_ni"; rm -f "$_ni.nx"
+  ( cd "$1" && g add -A && g commit -qm log-incept-argv )
+  NX_ARGS="$MKD/args"; export NX_ARGS
+  shim_on
+  nrun "$1" "$HOME_OK" ci /dev/null "$_d" --stack typescript-node --team team --board md --harness claude-code --name P --agent-login agent-login --approver approver-one --approver approver-two --noninteractive
+  shim_off
+  rc_is 0 "NX4 a team run with an agent login and two approvers exits 0"
+  file_has_line "$NX_ARGS" "[--agent-login]" "NX4 incept got --agent-login"
+  file_has_line "$NX_ARGS" "[agent-login]" "NX4 the login is its own argument"
+  file_has_line "$NX_ARGS" "[--approver]" "NX4 incept got --approver"
+  file_has_line "$NX_ARGS" "[approver-one]" "NX4 the first approver is its own argument"
+  file_has_line "$NX_ARGS" "[approver-two]" "NX4 the second approver is its own argument"
+  file_has_line "$NX_ARGS" "[--team]" "NX4 incept got --team"
+  file_has_line "$NX_ARGS" "[team]" "NX4 the team value is team"
+  file_hasnt "$NX_ARGS" "[solo]" "NX4 incept never got solo"
+  unset NX_ARGS
 }
 
 mutant() {  # <label> <file in the kit> <sed script> <cell>...: the script is applied to a COPY in a fresh kit clone; every named cell must go red
@@ -724,10 +811,14 @@ selftest() {
   git -c core.quotepath=false -C "$ROOT" ls-files | while IFS= read -r _f; do if [ -f "$ROOT/$_f" ]; then printf '%s\n' "$_f"; fi; done > "$W/list"
   ( cd "$ROOT" && tar -cf - -T "$W/list" ) | ( cd "$KIT0" && tar -xf - )
   cp "$ROOT/scripts/new.sh" "$KIT0/scripts/new.sh"
+  # The exporter new calls judges its dest with the lib beside it (SWAS-1291 S12b). The fixture dests carry fixture remotes, so the fixture kit holds a stub
+  # (adopted) copy: no real probe ever runs against a fixture remote; SX03 swaps in the contributor stub for its own kit clone.
+  . "$ROOT/scripts/kit-mode-lib.sh"
+  kit_mode_stub_lib "$ROOT/scripts/kit-mode-lib.sh" "$KIT0/scripts/kit-mode-lib.sh" adopted
   if ! ( cd "$KIT0" && g init -q && g add -A -f && g commit -qm base ) >/dev/null 2>&1; then
     echo "FAIL: the fixture kit could not be built"; return 1
   fi
-  _cells="cell_n1 cell_n2 cell_n3 cell_n4 cell_n5 cell_n6 cell_n7 cell_n8 cell_n9 cell_n10 cell_n11 cell_n12 cell_n13a cell_n13b cell_n13c cell_n13d cell_n13e cell_n13f"
+  _cells="cell_n1 cell_n2 cell_n3 cell_n4 cell_n5 cell_n6 cell_n7 cell_n8 cell_n9 cell_n10 cell_n11 cell_n12 cell_n13a cell_n13b cell_n13c cell_n13d cell_n13e cell_n13f cell_sx03 cell_nx1 cell_nx2 cell_nx3 cell_nx4"
   for _c in $_cells; do
     mk_kit; "$_c" "$KITDIR"
     rm -rf "$KITDIR" "$W"/d[0-9]*   # each cell's dirs go when it ends
@@ -746,11 +837,10 @@ selftest() {
 /# MUT-S3$/s/run_incept/run_export/' cell_n1 cell_n5
   mutant "continue-after-a-failed-step" scripts/new.sh '/# MUT-CONTINUE$/s/exit 1/:/' cell_n5 cell_n6
   mutant "drop-one-owed-item" scripts/new.sh '/# MUT-OWED$/d' cell_n1
-  mutant "drop-order-miss-owed" scripts/new.sh '/# MUT-ORDERMISS$/d' cell_n1
-  mutant "owed-step-2-drops-merge-gate" scripts/new.sh '/# MUT-OWEDGATE$/s/ --gate merge --rung integration//' cell_n1
-  mutant "sixth-prompt" scripts/new.sh 's| # MUT-SIXTH$|; ask "Anything else?" ""  # MUT-SIXTH|' cell_n3
-  mutant "map-1-to-team" scripts/new.sh '/# MUT-MAP1$/s/solo/team/' cell_n3
-  mutant "write-a-dial" scripts/new.sh '/# MUT-DIAL$/s|)   # MUT-DIAL$|) \&\& { mkdir -p "$DEST/.kit"; echo MERGE_RELATIONSHIP=solo > "$DEST/.kit/dials.conf"; }   # MUT-DIAL|' cell_n1
+  mutant "seventh-prompt" scripts/new.sh 's| # MUT-SIXTH$|; ask "Anything else?" ""  # MUT-SIXTH|' cell_n3
+  mutant "overwrite-the-dial" scripts/new.sh '/# MUT-DIAL$/s|)   # MUT-DIAL$|) \&\& { mkdir -p "$DEST/.kit"; echo MERGE_RELATIONSHIP=solo > "$DEST/.kit/dials.conf"; }   # MUT-DIAL|' cell_n1
+  mutant "new-accepts-one-account" scripts/new.sh '/# MUT-NEWONEACCT$/s/refuse_one_account ;;/shift ;;/' cell_nx1
+  mutant "new-drops-agent-login" scripts/new.sh '/# MUT-NEWDROPLOGIN$/s/ --agent-login "\$AGENT_LOGIN"//' cell_nx4
   mutant "team-owed-drops-team-flag" scripts/new.sh '/# MUT-TEAMPROT$/s/--replace --team/--replace/' cell_n12
   mutant "owed-reads-as-filled-owner" conformance/inception-done.sh 's/(who owns|owed)/who owns/' cell_n1
   mutant "origin-always-absent" scripts/new.sh '/# MUT-ORIGIN$/s/if git [^;]*; then/if false; then/' cell_n13a
@@ -759,6 +849,7 @@ selftest() {
   mutant "security-value-without-cmp" scripts/new.sh '/# MUT-SECCMP$/s/ && ! cmp -s [^;]*;/;/' cell_n13c
   mutant "origin-url-printed" scripts/new.sh '/# MUT-ORIGIN$/s| >/dev/null 2>&1||' cell_n13d
   mutant "incept-origin-never-set" scripts/incept.sh '/# MUT-ORIGINSET$/s/.*/:/' cell_n13a
+  mutant "export-dest-not-judged" scripts/adopter-export.sh '/# MUT-AEJUDGE$/s/.*/  :/' cell_sx03
   if [ "$SELFTEST_BAD" -eq 0 ]; then echo "new --selftest: OK"; return 0; fi
   echo "new --selftest: FAIL ($SELFTEST_BAD)" >&2; return 1
 }
@@ -766,11 +857,14 @@ selftest() {
 # --- main ---
 if [ "${1:-}" = "--selftest" ]; then selftest; exit $?; fi
 
-DEST=""; STACK=""; TEAM=""; BOARD=""; HARNESS=""; NAME=""; NONINT=0; ANS=""; OWED_APPENDED=0; NEW_ORIGIN=absent; NEW_SECSTATE=a
+DEST=""; STACK=""; TEAM=""; BOARD=""; HARNESS=""; NAME=""; NONINT=0; ANS=""; OWED_APPENDED=0; NEW_ORIGIN=absent; NEW_SECSTATE=a; AGENT_LOGIN=""; APPROVERS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --stack) reqval $# --stack; STACK=$2; shift 2 ;;
     --team) reqval $# --team; TEAM=$2; shift 2 ;;
+    --agent-login) reqval $# --agent-login; check_login_arg "--agent-login" "$2"; AGENT_LOGIN=$2; shift 2 ;;
+    --approver) reqval $# --approver; add_approver "$2"; shift 2 ;;
+    --one-account) refuse_one_account ;;   # MUT-NEWONEACCT
     --board) reqval $# --board; BOARD=$2; shift 2 ;;
     --harness) reqval $# --harness; HARNESS=$2; shift 2 ;;
     --name) reqval $# --name; NAME=$2; shift 2 ;;

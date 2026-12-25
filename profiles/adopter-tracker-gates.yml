@@ -378,7 +378,7 @@ jobs:
               *) continue ;;
             esac
             pf_text=$(printf '%s' "$pf_text" | tr -d '\r' | sed 's/%/%25/g')
-            echo "::notice title=tracker preflight: ${pf_name}::${pf_verdict} ${pf_text}"
+            printf '::notice title=tracker preflight: %s::%s %s\n' "$pf_name" "$pf_verdict" "$pf_text"
             if [ "$pf_name" = reach-here ] && [ "$pf_verdict" = FAIL ]; then reach_fail=1; fi
           done < "$CARD"
           if [ "$reach_fail" = 1 ]; then

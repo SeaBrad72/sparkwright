@@ -64,6 +64,7 @@ Before the conf exists: `sh conformance/tracker-contract.sh --preflight --base h
 owner**: this is a Jira project-admin edit.
 Create/rename the project workflow statuses to exactly:
 `Backlog → Ready → In Progress → In Review → Released → Done`, plus `Blocked` (a status or the built-in flag). The board columns mirror these; moving a card is a state change.
+**On a shared board** (several repos, one Jira project) do not create or rename statuses: map the board's existing ones with `state.*` lines in `.kit/tracker.conf`. Give each repo its own label and set `scope.label=<label>` (`docs/work-tracking/adapters.md`, "Sharing one Jira project"). The scope is a team convention, not access control.
 Success signal (read-only): `sh conformance/tracker-contract.sh --discover` prints every status on
 the Jira site (its `/status` read is site-wide, not per-project); confirm the six mapped names (plus
 `Blocked`, if you made it a status) appear in that list.
@@ -143,7 +144,8 @@ pre-push hook, so CI and the owner's review are the checks on that branch.
   `sh conformance/tracker-contract.sh --discover`
   to print your instance's id↔name status map, and add one `state.<kit-state>=<tracker-status>`
   line per §4.1 kit state (`DEVELOPMENT-PROCESS.md` §4.1) — the **first** line for a given kit
-  state is the `move` target when more than one tracker status maps to it. See also
+  state is the `move` target when more than one tracker status maps to it.
+  A status name is 1 to 60 characters, any printable character (including `&`, quotes, a backslash and non-ASCII letters, which need valid UTF-8 and `iconv` on the loading machine), with no space at either end; control, bidirectional and invisible characters are refused. On a `state.*` line the whole text after `=` is the name, so an inline `# comment` is part of it: put comments on their own line. See also
   `docs/adoption/brownfield.md` for adopting the kit into an existing repository generally.
 
 ## 5. Credentials — two credentials, two jobs

@@ -34,6 +34,10 @@
 #   the row-id token. An unreadable/absent base board never binds by branch (fail-safe); PR-NUMBER
 #   binding is unconditional and was never affected. See row_bears_pr for the mechanism.
 set -eu
+# SWAS-1228: the kit root from this script's own location, taken BEFORE the cd (as backlog-lib.sh does for _srv_kitroot);
+# the scope gate runs tracker-conf.sh from here, never from the caller's cwd.
+# shellcheck disable=SC1007 # `CDPATH= cd` clears CDPATH so a user's CDPATH cannot redirect the cd.
+_BP_KITROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || _BP_KITROOT=""
 cd "$(dirname "$0")/.."
 . conformance/backlog-lib.sh
 
@@ -417,6 +421,43 @@ _btp_seam_call() {
   return "$_bsc_rc"
 }
 
+# _btp_scope_gate <row> (SWAS-1228): when the BASE conf the seam pinned the record to ($SEAM_ROOT/.kit/tracker.conf, never the
+# head's own) sets scope.label, the row must read `in-scope=yes`. `no` is rc 1 (name another card); a missing or other value is
+# rc 2 UNVERIFIED, never a pass. With no scope.label nothing is read and nothing changes. The scope is a team convention, not
+# access control. It runs right after the row's state binds, so an out-of-scope row is never told to claim itself.
+_btp_scope_gate() {
+  # Fail-closed: "no scope" is ONLY rc 1 with tracker-conf.sh's own no-such-key refusal for scope.label. A missing script, any
+  # other rc or refusal, or an empty value is UNVERIFIED (rc 2), never a pass.
+  _bsg_sh="${_BP_KITROOT:-}/scripts/tracker-conf.sh"
+  [ -n "${_BP_KITROOT:-}" ] && [ -f "$_bsg_sh" ] || { echo "FAIL: backlog-presence — scripts/tracker-conf.sh could not be located to read the base conf's scope.label — UNVERIFIED."; return 2; }
+  _bsg_errf=$(mktemp)
+  _bsg_rc=0
+  _bsg_scope=$(sh "$_bsg_sh" get scope.label "$SEAM_ROOT/.kit/tracker.conf" 2>"$_bsg_errf") || _bsg_rc=$?
+  _bsg_err=$(cat "$_bsg_errf" 2>/dev/null); rm -f "$_bsg_errf"
+  if [ "$_bsg_rc" -eq 1 ]; then
+    case "$_bsg_err" in
+      "refused: no such key 'scope.label' in "*) return 0 ;;
+    esac
+  fi
+  if [ "$_bsg_rc" -ne 0 ] || [ -z "$_bsg_scope" ]; then
+    echo "FAIL: backlog-presence — the base conf's scope.label could not be read (the conf script failed or refused) — UNVERIFIED."
+    return 2
+  fi
+  if ! _btp_seam_call seam_row_flag "$1" in-scope; then
+    echo "FAIL: backlog-presence — the base conf sets scope.label but the tracker record carries no 'in-scope' flag for row \`$1\` — UNVERIFIED."
+    return 2
+  fi
+  case "$_BTP_VAL" in
+    yes) return 0 ;;
+    no)
+      echo "FAIL: backlog-presence — row \`$1\` is outside this repo's scope (scope.label in .kit/tracker.conf): the card does not carry that label; remedy: name one of this repo's cards in the Kit-Row trailer."
+      return 1 ;;
+    *)
+      echo "FAIL: backlog-presence — the tracker record's 'in-scope' answer for row \`$1\` is not yes or no — UNVERIFIED."
+      return 2 ;;
+  esac
+}
+
 bp_tracker_presence() {
   _btp_head="$1"
   _btp_valid_head "$_btp_head" || {
@@ -444,6 +485,7 @@ bp_tracker_presence() {
   _btp_seam_call seam_row_state "$_btp_row" \
     || { echo "FAIL: backlog-presence — the tracker record does not bind row \`$_btp_row\` for this head — UNVERIFIED."; return 2; }
   _btp_state="$_BTP_VAL"
+  _btp_scope_gate "$_btp_row" || return $?
   case "$_btp_state" in
     in-progress|in-review) ;;
     *) echo "FAIL: backlog-presence — row \`$_btp_row\` sits '$_btp_state' on the tracker, not In Progress/In Review (gated change-class)."; return 1 ;;
@@ -1706,9 +1748,79 @@ Kit-Row: AB-4" leg9); t8_dir9=${t8_gr9% *}; t8_head9=${t8_gr9#* }
     "t8/h4-unset: KIT_TRACKER_RECORD unset stays today's rc3 NOT ENFORCED path, byte-identical (H-4)" "$d" 280 "$cfg"
   unset KIT_TRACKER_USER KIT_TRACKER_TOKEN   # hygiene: nothing later in this function inherits them
 
+  # SWAS-1228 D5 legs: a conf with scope.label makes the reader write `in-scope=yes|no` on the subject's row.
+  # scope-no: the card is outside the scope -> rc1, the verdict names scope.label. A mutant that ignores in-scope=no turns this red.
+  # scope-yes: the same round trip with `yes` -> rc0, so the record is accepted and the leg above is not red for another reason.
+  export KIT_TRACKER_USER="t8user" KIT_TRACKER_TOKEN="t8token"   # the reader needs a (dummy) credential again; unset right after the two legs
+  _t8_conf_scope=$(_t8_mkconf "scope.label=repo-a")
+  _t8_adapter 3 "In Progress" true no
+  t8_gr12=$(_t8_gitrepo "Kit-Row: AB-1" leg12 "$_t8_conf_scope"); t8_dir12=${t8_gr12% *}; t8_head12=${t8_gr12#* }
+  t8_rec12="$base/t8_rec_scope_no.txt"; : > "$t8_rec12"
+  if sh "$_t8_rr/scripts/tracker-read.sh" "$_t8_conf_scope" - "$t8_rec12" AB-1 "$t8_head12" >/dev/null 2>&1; then t8_r12rc=0; else t8_r12rc=$?; fi
+  KIT_TRACKER_RECORD="$t8_rec12"
+  t8_run "$t8_dir12" "$t8_head12"
+  case "$t8_out" in
+    *"scope.label"*) [ "$t8_rc" -eq 1 ] && [ "$t8_r12rc" -eq 0 ] && _t8_ok=1 || _t8_ok=0 ;;
+    *) _t8_ok=0 ;;
+  esac
+  if [ "$_t8_ok" = 1 ]; then echo "selftest PASS: t8/scope-no: a card whose record reads in-scope=no -> rc1 naming scope.label (reader rc0)"
+  else echo "selftest FAIL: t8/scope-no: wanted rc1 naming scope.label + reader rc0, got rc=$t8_rc reader-rc=$t8_r12rc out='$t8_out'"; st_fail=1; fi
+  _t8_adapter 3 "In Progress" true yes
+  t8_gr13=$(_t8_gitrepo "Kit-Row: AB-1" leg13 "$_t8_conf_scope"); t8_dir13=${t8_gr13% *}; t8_head13=${t8_gr13#* }
+  t8_rec13="$base/t8_rec_scope_yes.txt"; : > "$t8_rec13"
+  if sh "$_t8_rr/scripts/tracker-read.sh" "$_t8_conf_scope" - "$t8_rec13" AB-1 "$t8_head13" >/dev/null 2>&1; then t8_r13rc=0; else t8_r13rc=$?; fi
+  KIT_TRACKER_RECORD="$t8_rec13"
+  t8_run "$t8_dir13" "$t8_head13"
+  if [ "$t8_rc" -eq 0 ] && [ "$t8_r13rc" -eq 0 ] && grep -q 'in-scope=yes' "$t8_rec13"; then echo "selftest PASS: t8/scope-yes: a card whose record reads in-scope=yes -> rc0 (reader rc0, the record carries the flag)"
+  else echo "selftest FAIL: t8/scope-yes: wanted rc0 + reader rc0 + in-scope=yes in the record, got rc=$t8_rc reader-rc=$t8_r13rc out='$t8_out'"; st_fail=1; fi
+  # scope-missing: the base conf sets scope.label but the record's row has no in-scope flag (stripped by hand here; the pin
+  # covers the conf, not the record) -> rc2 UNVERIFIED with its own sentence, never a pass. Mutant: read a missing flag as pass.
+  t8_rec14="$base/t8_rec_scope_missing.txt"
+  sed 's/ in-scope=yes$//' "$t8_rec13" > "$t8_rec14"
+  KIT_TRACKER_RECORD="$t8_rec14"
+  t8_run "$t8_dir13" "$t8_head13"
+  case "$t8_out" in
+    *"carries no 'in-scope' flag"*) [ "$t8_rc" -eq 2 ] && ! grep -q 'in-scope' "$t8_rec14" && _t8_ok=1 || _t8_ok=0 ;;
+    *) _t8_ok=0 ;;
+  esac
+  if [ "$_t8_ok" = 1 ]; then echo "selftest PASS: t8/scope-missing: a scoped base conf with a record that has no in-scope flag -> rc2 UNVERIFIED"
+  else echo "selftest FAIL: t8/scope-missing: wanted rc2 + the no-flag sentence, got rc=$t8_rc out='$t8_out'"; st_fail=1; fi
+  # scope-conf-unreadable: a scoped base conf whose conf script is missing, or fails, is rc2 UNVERIFIED, never "no scope".
+  # Mutant: the old `|| _bsg_scope=""` (any failure reads as no scope -> rc0).
+  _bsg_savedroot=$_BP_KITROOT
+  _bsg_fake="$base/scope_fake_kit"; mkdir -p "$_bsg_fake/scripts"
+  SEAM_ROOT="$t8_dir13"
+  _BP_KITROOT="$base/scope_no_such_kit"
+  _bsg_out1=$(_btp_scope_gate AB-1 2>&1) && _bsg_rc1=0 || _bsg_rc1=$?
+  printf '#!/bin/sh\nexit 2\n' > "$_bsg_fake/scripts/tracker-conf.sh"
+  _BP_KITROOT="$_bsg_fake"
+  _bsg_out2=$(_btp_scope_gate AB-1 2>&1) && _bsg_rc2=0 || _bsg_rc2=$?
+  _BP_KITROOT=$_bsg_savedroot
+  if [ "$_bsg_rc1" -eq 2 ] && [ "$_bsg_rc2" -eq 2 ] && case "$_bsg_out1$_bsg_out2" in *UNVERIFIED*UNVERIFIED*) true ;; *) false ;; esac; then
+    echo "selftest PASS: t8/scope-conf-unreadable: a missing conf script and a failing one both give rc2 UNVERIFIED, never 'no scope'"
+  else
+    echo "selftest FAIL: t8/scope-conf-unreadable: rc=$_bsg_rc1/$_bsg_rc2 out1='$_bsg_out1' out2='$_bsg_out2'"; st_fail=1
+  fi
+  unset KIT_TRACKER_RECORD KIT_TRACKER_USER KIT_TRACKER_TOKEN
+  # seam/in-scope-token (SWAS-1228): the row-token grammar takes exactly in-scope=yes|no. A mutant that drops the case arm
+  # turns the first two red; a mutant that widens it to in-scope=* turns the third red. The flag allowlist admits `in-scope`.
+  _srl_have_state=0
+  _is_y=0; _is_n=0; _is_m=0; _is_e=0; _is_b=0
+  _seam_record_row_token 1 in-scope=yes >/dev/null 2>&1 && _is_y=1
+  _seam_record_row_token 1 in-scope=no >/dev/null 2>&1 && _is_n=1
+  _seam_record_row_token 1 in-scope=maybe >/dev/null 2>&1 && _is_m=1
+  _seam_record_row_token 1 'in-scope=' >/dev/null 2>&1 && _is_e=1
+  _seam_record_row_token 1 bogus=1 >/dev/null 2>&1 && _is_b=1
+  if [ "$_is_y" = 1 ] && [ "$_is_n" = 1 ]; then echo "selftest PASS: seam/in-scope-token-allow: the values in-scope=yes and in-scope=no are legal row tokens (mutant: drop the case arm)"
+  else echo "selftest FAIL: seam/in-scope-token-allow: yes=$_is_y no=$_is_n (wanted 1 1)"; st_fail=1; fi
+  if [ "$_is_m" = 0 ] && [ "$_is_e" = 0 ]; then echo "selftest PASS: seam/in-scope-token-deny: the values in-scope=maybe and an empty in-scope= are refused (mutant: widen the arm to in-scope=*)"
+  else echo "selftest FAIL: seam/in-scope-token-deny: maybe=$_is_m empty=$_is_e (wanted 0 0)"; st_fail=1; fi
+  if [ "$_is_b" = 0 ]; then echo "selftest PASS: seam/unknown-token-refused: bogus=1 is still refused (mutant: make the arm a catch-all)"
+  else echo "selftest FAIL: seam/unknown-token-refused: bogus=1 was accepted"; st_fail=1; fi
+
   # fix1 Q4 (hygiene): throwaway git repos carry no diagnostic value on FAIL (unlike the board-style
   # fixtures elsewhere in $base, deliberately left for inspection) — remove them explicitly.
-  for _t8_d in "$t8_dir1" "$t8_dir2" "$t8_dir3" "$t8_dir4" "$t8_dir5" "$t8_dir6" "$t8_dir7" "$t8_dir9"; do
+  for _t8_d in "$t8_dir1" "$t8_dir2" "$t8_dir3" "$t8_dir4" "$t8_dir5" "$t8_dir6" "$t8_dir7" "$t8_dir9" "$t8_dir12" "$t8_dir13"; do
     [ -n "$_t8_d" ] && [ -d "$_t8_d" ] && rm -rf "$_t8_d"
   done
   # T10-harden-A P1: _t8_mkconf's own copies live OUTSIDE $base (mktemp) — clean them explicitly,
@@ -2082,6 +2194,10 @@ _t8_adapter() {
   case "$3" in
     true|false) _t8a_extra='assignee-present\t'"$3"'\n' ;;
     *)          _t8a_extra='' ;;
+  esac
+  # SWAS-1228: an optional 4th argument (yes|no) is the adapter's `in-scope` answer; the reader only asks for it under a scope.
+  case "${4:-}" in
+    yes|no) _t8a_extra="$_t8a_extra"'in-scope\t'"$4"'\n' ;;
   esac
   cat > "$_t8_rr/scripts/tracker-jira.sh" <<EOF
 #!/bin/sh

@@ -149,7 +149,19 @@ selftest() {
   # Trap-clean: the derivation legs below create real git repos under $d. Leaking mktemp trees from
   # conformance selftests has twice filled this project's dev machine — clean up on every exit path.
   # `[ -n ]` guards the empty-var case so this can never widen to an unintended path.
-  trap '[ -n "${d:-}" ] && rm -rf "$d"; :' EXIT INT TERM
+  _pr_teamdir=""; _pr_mk1=""; _pr_mk2=""; _pr_mk3=""
+  # SWAS-1292: the sensitive-file cells create <home>/.sparkwright[/repos[/example.test]]/pr1292-wired-<pid>. The leaf goes with
+  # rm -rf (guarded by the case pattern); each parent THIS run created (recorded in _pr_mk1..3 before the mkdir) is then removed
+  # with rmdir only, deepest first, failures ignored, so a parent that already held anything is never touched. Idempotent.
+  _pr_team_cleanup() {
+    case "${_pr_teamdir:-}" in */.sparkwright/repos/*/pr1292-wired-*) rm -rf "$_pr_teamdir" ;; esac
+    _pr_teamdir=""
+    [ -z "${_pr_mk3:-}" ] || rmdir "$_pr_mk3" 2>/dev/null || true
+    [ -z "${_pr_mk2:-}" ] || rmdir "$_pr_mk2" 2>/dev/null || true
+    [ -z "${_pr_mk1:-}" ] || rmdir "$_pr_mk1" 2>/dev/null || true
+    _pr_mk1=""; _pr_mk2=""; _pr_mk3=""
+  }
+  trap '[ -n "${d:-}" ] && rm -rf "$d"; _pr_team_cleanup; :' EXIT HUP INT TERM
   printf 'conformance/x.sh\n'                                        > "$d/cp.txt"
   printf 'src/auth/login.ts\n'                                       > "$d/sens.txt"
   printf 'deploy/id_rsa\n'                                           > "$d/key.txt"
@@ -1402,6 +1414,385 @@ phantom	templates/PHANTOM-DERIVED-TEMPLATE.md	x	phantom: derived member absent f
   else
     echo "FAIL: gov corpus — could not locate guard-core at '$_inv_core'"; st=1
   fi
+
+  # ── SWAS-1258 — THE `--trunk` RUNG OF THE BASE LADDER (cells T1-T12, T4b, E3b; mutants M1-M4b). ─────
+  # Every cell stands up a REAL git repo and lets the producer derive (no --changed: that bypasses the
+  # ladder), and EVERY cell asserts BOTH seams — `--class` and `--changed-files` — because they share one
+  # derivation and a drift between them is the defect class this file exists to catch. The fixture's own
+  # change is README.md (ordinary, NON-EMPTY), so a wrong base that yields an EMPTY set reads differently
+  # from the right one: control-plane + an empty list, never the same answer by accident. obl_selftest
+  # (obligation-lib.sh) carries the PAIRED cells for obl_changeset — the two ladders are kept the same by
+  # hand under CHANGESET-DERIVATION-LOCK, and these two copies of T1-T12 are what catch drift.
+  _TR_SRC="$PR"; _TR_ENV=""
+  _tr_mk() {  # <repo> <trunk-branch> <push-to-origin 1|0> <change-path> : base on <trunk-branch>, then <change-path> on `feat`
+    _mr="$1"; _mb="$2"; _mp="$3"; _mc="$4"
+    rm -rf "$_mr" "$_mr.git"
+    mkdir -p "$_mr/conformance" "$_mr/.claude/hooks"
+    cp "$_TR_SRC" "$_mr/conformance/promotion-readiness.sh"
+    cp .claude/hooks/guard-core.sh "$_mr/.claude/hooks/guard-core.sh"
+    printf 'base\n' > "$_mr/README.md"
+    {
+      ( cd "$_mr" && git init -q && git config user.email t@t && git config user.name t \
+          && git add -A && git commit -q -m base && git branch -M "$_mb" ) \
+        && { [ "$_mp" = 0 ] || { git init -q --bare "$_mr.git" \
+               && ( cd "$_mr" && git remote add origin "$_mr.git" && git push -q origin "$_mb" && git fetch -q origin ); }; } \
+        && ( cd "$_mr" && git checkout -q -b feat ) \
+        && mkdir -p "$_mr/$(dirname "$_mc")" && printf 'change\n' > "$_mr/$_mc" \
+        && ( cd "$_mr" && git add -A && git commit -q -m change )
+    } >/dev/null 2>&1
+  }
+  # _tr_ok <repo> <want-class> <want-files|RC3> [producer args...] : silent; 0 iff BOTH seams answered as wanted.
+  # RC3 = the derive failure (class control-plane, --changed-files rc 3 with nothing on stdout).
+  _tr_ok() {
+    _tor="$1"; _twc="$2"; _twf="$3"; shift 3
+    # shellcheck disable=SC2086  # _TR_ENV is a deliberate word list (empty, or one NAME=value)
+    _tgc=$( ( cd "$_tor" && env $_TR_ENV sh conformance/promotion-readiness.sh --class --no-verify "$@" ) 2>/dev/null | tail -1 ) || true
+    [ "$_tgc" = "$_twc" ] || return 1
+    _trc=0
+    # shellcheck disable=SC2086
+    _tgf=$( cd "$_tor" && env $_TR_ENV sh conformance/promotion-readiness.sh --changed-files --no-verify "$@" 2>/dev/null ) || _trc=$?
+    if [ "$_twf" = RC3 ]; then [ "$_trc" = 3 ] && [ -z "$_tgf" ]; else [ "$_trc" = 0 ] && [ "$_tgf" = "$_twf" ]; fi
+  }
+  # _tr_err <repo> <needle> [producer args...] : 0 iff the --class run's STDERR carries <needle>.
+  _tr_err() {
+    _ter="$1"; _ten="$2"; shift 2
+    # shellcheck disable=SC2086
+    _tgs=$( cd "$_ter" && env $_TR_ENV sh conformance/promotion-readiness.sh --class --no-verify "$@" 2>&1 >/dev/null ) || true
+    case "$_tgs" in *"$_ten"*) return 0 ;; esac
+    return 1
+  }
+  _tr_t1()  { _tr_mk "$d/trx" trunk 1 README.md && _tr_ok "$d/trx" ordinary README.md --trunk trunk; }
+  _tr_t2()  { _tr_mk "$d/trx" trunk 1 README.md && _tr_ok "$d/trx" control-plane RC3; }
+  _tr_e3b() {
+    _tr_mk "$d/trx" trunk 1 README.md || return 1
+    _TR_ENV="KIT_TRUNK=trunk"
+    if _tr_ok "$d/trx" control-plane RC3; then _tre=0; else _tre=1; fi
+    _TR_ENV=""
+    return $_tre
+  }
+  _tr_t3() {
+    _tr_mk "$d/trx" main 1 README.md || return 1
+    _tr_ok "$d/trx" control-plane RC3 --trunk nosuch || return 1
+    _tr_err "$d/trx" "the trunk 'nosuch' did not resolve" --trunk nosuch
+  }
+  _tr_t4() {
+    _tr_mk "$d/trx" trunk 1 README.md || return 1
+    for _t4n in -x 'a..b' '@{-1}'; do
+      _tr_ok "$d/trx" control-plane RC3 --trunk "$_t4n" || return 1
+      _tr_err "$d/trx" "promotion-readiness: --trunk '$_t4n'" --trunk "$_t4n" || return 1
+      _tr_err "$d/trx" "git check-ref-format --branch" --trunk "$_t4n" || return 1
+    done
+  }
+  _tr_t4c() {  # --changed wins: a listing + a bad --trunk classifies from the listing, name never checked, no refusal on stderr
+    _tr_mk "$d/trx" trunk 1 README.md || return 1
+    printf 'README.md\n' > "$d/trx/list.txt"
+    _tgc=$( cd "$d/trx" && sh conformance/promotion-readiness.sh --class --no-verify --changed list.txt --trunk -x 2>/dev/null | tail -1 ) || true
+    [ "$_tgc" = ordinary ] || return 1
+    _tgs=$( cd "$d/trx" && sh conformance/promotion-readiness.sh --class --no-verify --changed list.txt --trunk -x 2>&1 >/dev/null ) || true
+    case "$_tgs" in *"--trunk"*) return 1 ;; esac
+    return 0
+  }
+  _tr_t4b() { _tr_mk "$d/trx" 'rel+1' 1 README.md && _tr_ok "$d/trx" ordinary README.md --trunk 'rel+1'; }
+  _tr_t5()  { _tr_mk "$d/trx" main 1 README.md && _tr_ok "$d/trx" ordinary README.md --trunk ''; }
+  _tr_t6()  { _tr_mk "$d/trx" main 1 README.md && _tr_ok "$d/trx" ordinary README.md; }
+  _tr_t7()  { _tr_mk "$d/trx" trunk 1 .github/workflows/x.yml && _tr_ok "$d/trx" control-plane .github/workflows/x.yml --trunk trunk; }
+  _tr_t8() {  # a TAG named origin/trunk on HEAD shadows the SHORT name; the full remote ref does not
+    _tr_mk "$d/trx" trunk 1 README.md || return 1
+    ( cd "$d/trx" && git tag origin/trunk ) >/dev/null 2>&1 || return 1
+    _tr_ok "$d/trx" ordinary README.md --trunk trunk
+  }
+  _tr_t8b() {  # no remote at all; a TAG named trunk on HEAD shadows the short LOCAL name; refs/heads/trunk does not
+    _tr_mk "$d/trx" trunk 0 README.md || return 1
+    ( cd "$d/trx" && git tag trunk ) >/dev/null 2>&1 || return 1
+    _tr_ok "$d/trx" ordinary README.md --trunk trunk
+  }
+  _tr_t9()  { _tr_mk "$d/trx" trunk 1 README.md && _tr_ok "$d/trx" control-plane "" --trunk feat; }
+  _tr_t10() {
+    _tr_mk "$d/trx" main 0 README.md || return 1
+    _tr_ok "$d/trx" control-plane RC3 --trunk trunk || return 1
+    _tr_err "$d/trx" "the trunk 'trunk' did not resolve" --trunk trunk
+  }
+  _tr_t11() {  # HEAD is a PR merge commit (the shape actions/checkout gives a pull_request run)
+    _tr_mk "$d/trx" trunk 1 README.md || return 1
+    ( cd "$d/trx" && git checkout -q --detach origin/trunk && git merge -q --no-ff -m merge feat ) >/dev/null 2>&1 || return 1
+    _tr_ok "$d/trx" ordinary README.md --trunk trunk
+  }
+  _tr_t12() {  # a depth-1 clone: origin/trunk RESOLVES but shares no history with the shallow head
+    _tr_mk "$d/trx" trunk 1 README.md || return 1
+    ( cd "$d/trx" && git push -q origin feat ) >/dev/null 2>&1 || return 1
+    rm -rf "$d/trx-sh"
+    git clone -q --depth 1 --no-single-branch --branch feat "file://$d/trx.git" "$d/trx-sh" >/dev/null 2>&1 || return 1
+    [ "$( cd "$d/trx-sh" && git rev-parse --is-shallow-repository )" = true ] || return 1
+    ( cd "$d/trx-sh" && git rev-parse --verify -q refs/remotes/origin/trunk >/dev/null ) || return 1
+    _tr_ok "$d/trx-sh" control-plane RC3 --trunk trunk
+  }
+  _tr_cell() {  # <label> <fn>
+    if "$2"; then echo "PASS: trunk $1"; else echo "FAIL: trunk $1"; st=1; fi
+  }
+  _tr_cell "T1 --trunk trunk on an ordinary change -> ordinary + the real change set (positive anchor, both seams)" _tr_t1
+  _tr_cell "T2 trunk 'trunk', no flag -> control-plane + derive failure (the unchanged fail-safe)" _tr_t2
+  _tr_cell "E3b KIT_TRUNK=trunk in the ENVIRONMENT, no flag -> as no flag (this script reads no environment)" _tr_e3b
+  _tr_cell "T3 --trunk nosuch beside a present main -> control-plane, NO fallback to main, and says so" _tr_t3
+  _tr_cell "T4 --trunk -x and a..b are REFUSED with a stderr line naming them and git check-ref-format" _tr_t4
+  _tr_cell "T4 also refuses --trunk '@{-1}' (git check-ref-format --branch would EXPAND it and accept it)" _tr_t4
+  _tr_cell "T4c --changed LISTING --trunk -x classifies from the listing, no refusal on stderr (--changed wins)" _tr_t4c
+  _tr_cell "T4b --trunk rel+1 (a valid branch git accepts) resolves and classifies" _tr_t4b
+  _tr_cell "T5 --trunk '' (empty) = the flag absent: the main ladder applies" _tr_t5
+  _tr_cell "T6 trunk main, no flag -> as today (the kit's own shape)" _tr_t6
+  _tr_cell "T7 --trunk trunk over a control-plane change -> control-plane (no downgrade)" _tr_t7
+  _tr_cell "T8 a TAG origin/trunk on HEAD cannot shadow the full remote ref" _tr_t8
+  _tr_cell "T8b a TAG trunk on HEAD cannot shadow refs/heads/trunk" _tr_t8b
+  _tr_cell "T9 --trunk naming a branch that contains HEAD -> control-plane (empty-set fail-safe), empty list, rc 0" _tr_t9
+  _tr_cell "T10 --trunk trunk with no origin/trunk and no local trunk -> derive failure, says so" _tr_t10
+  _tr_cell "T11 HEAD a PR merge commit over the trunk -> classifies the PR's own change set" _tr_t11
+  _tr_cell "T12 a shallow clone with --trunk trunk -> derive failure (fails closed)" _tr_t12
+  # _tr_mut <label> <sed-expr> <fn> : the mutated COPY of the producer must make <fn> RED (and must differ from the original).
+  _tr_mut() {
+    sed "$2" "$PR" > "$d/pr.mut"
+    if cmp -s "$PR" "$d/pr.mut"; then echo "FAIL: trunk-mutant [$1] — the mutation matched NOTHING (leg unbound)"; st=1; return 0; fi
+    _TR_SRC="$d/pr.mut"
+    if "$3"; then echo "FAIL: trunk-mutant [$1] — the cell stayed GREEN under the mutation"; st=1
+    else echo "PASS: trunk-mutant [$1] — the cell REDs, as required"; fi
+    _TR_SRC="$PR"
+  }
+  _tr_mut "M1: the --trunk read dropped from the ladder (always the main ladder) -> T1 REDs" 's/if \[ -z "\$TRUNK" \]; then/if :; then/' _tr_t1
+  _tr_mut "M2: a fallback to origin/main on an unresolved name -> T3 REDs" 's#"refs/heads/\$TRUNK" 2>/dev/null || true)#"refs/heads/$TRUNK" 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)#' _tr_t3
+  _tr_mut "M3: the leading-dash / check-ref-format refusal dropped -> T4 REDs (its stderr check)" 's#case "\$TRUNK" in -\*|.*esac$#:#' _tr_t4
+  _tr_mut "M3b: the *@{* refusal arm removed -> T4's @{-1} leg REDs" 's#-\*|\*@\\{\*) _t_bad=1#-*) _t_bad=1#' _tr_t4
+  _tr_mut "M4: the SHORT name origin/NAME on the remote rung -> T8 REDs" 's#"refs/remotes/origin/\$TRUNK"#"origin/$TRUNK"#' _tr_t8
+  _tr_mut "M4b: the SHORT name NAME on the local rung -> T8b REDs" 's#"refs/heads/\$TRUNK"#"$TRUNK"#' _tr_t8b
+
+  # ── SWAS-1292 (P4a-1) — THE TWO ROOTS: `--target`, `--mode`, `--remote`. ────────────────────────────────────────────
+  # Every cell passes --mode (and --remote) EXPLICITLY: promotion-readiness called with --target and NO --mode is held
+  # (plan O7) and refuses rc 2. Fixtures are real git repos under $d with LOCAL refs only (no network, no kit_mode call):
+  #   $_pk  the KIT (copy of the producer, guard core, union lib, adapters, kit-mode-lib); branch feat adds conformance/kitonly.sh
+  #   $_pt  the TARGET (a team repo): origin/trunk = C1, upstream/trunk = C0, feat adds scripts/deploy.sh; no kit files
+  # They differ in history and files, so a gate that grades the wrong repo answers differently. Every run starts from $d,
+  # a cwd that is neither root, so a relative input resolved against the cwd reads nothing.
+  _pt_init() { git init -q "$1" && git -C "$1" config user.email t@t && git -C "$1" config user.name t && git -C "$1" config commit.gpgsign false; }
+  _pt_commit() {  # <repo> <path> <text> : write the file, commit everything
+    mkdir -p "$1/$(dirname "$2")" && printf '%s\n' "$3" > "$1/$2" && git -C "$1" add -A && git -C "$1" commit -q -m "$3"
+  }
+  _pt_run() {  # <producer args...> : sets _prc _pout _perr
+    _prc=0
+    _pout=$( cd "$d" && sh "$_pk/conformance/promotion-readiness.sh" "$@" 2>"$d/pt.err" ) || _prc=$?
+    _perr=$(cat "$d/pt.err" 2>/dev/null || true)
+  }
+  _pt_ck() {  # <label> <want> <got>
+    if [ "$3" = "$2" ]; then echo "PASS: target $1 -> $3"; else echo "FAIL: target $1 want '$2' got '$3'"; st=1; fi
+  }
+  _pt_rc2() {  # <label> : the run just made must have been a usage refusal (rc 2) with nothing on stdout
+    if [ "$_prc" = 2 ] && [ -z "$_pout" ]; then echo "PASS: target $1 -> rc 2"; else echo "FAIL: target $1 rc=$_prc stdout='$_pout' stderr='$_perr', want rc 2 and nothing on stdout"; st=1; fi
+  }
+  _pk="$d/pk"; _pt="$d/pt"; _pu="$d/pu"; _pt2="$d/pt2"; _pk2="$d/pk2"
+  mkdir -p "$_pk/conformance" "$_pk/.claude/hooks" "$_pk/scripts" "$_pk2/conformance" "$_pk2/.claude/hooks" "$_pk2/scripts"
+  for _pf in "$_pk" "$_pk2"; do
+    cp "$PR" "$_pf/conformance/promotion-readiness.sh"
+    cp conformance/union-lib.sh "$_pf/conformance/union-lib.sh"
+    cp .claude/hooks/guard-core.sh "$_pf/.claude/hooks/guard-core.sh"
+    cp -R adapters "$_pf/adapters"
+  done
+  cp scripts/kit-mode-lib.sh "$_pk/scripts/kit-mode-lib.sh"
+  # the tripwire library: sourcing it leaves a flag file, so a no-target run that sources the mode library is caught
+  printf 'printf x > "%s/sourced.flag"\n' "$d" > "$_pk2/scripts/kit-mode-lib.sh"
+  _pt_init "$_pk" && _pt_commit "$_pk" base.txt base && git -C "$_pk" branch -M main \
+    && git -C "$_pk" remote add origin https://example.test/kit/r.git && git -C "$_pk" checkout -q -b feat \
+    && _pt_commit "$_pk" conformance/kitonly.sh kitonly >/dev/null 2>&1 || echo "FAIL: the target-root KIT fixture could not be built"
+  _pt_init "$_pt" && _pt_commit "$_pt" README.md c0 && git -C "$_pt" branch -M trunk \
+    && git -C "$_pt" remote add origin https://example.test/pr1292-wired-$$/r.git \
+    && git -C "$_pt" remote add upstream https://example.test/up/r.git \
+    && git -C "$_pt" update-ref refs/remotes/upstream/trunk HEAD \
+    && git -C "$_pt" symbolic-ref refs/remotes/upstream/HEAD refs/remotes/upstream/trunk \
+    && _pt_commit "$_pt" docs/a.md c1 \
+    && git -C "$_pt" update-ref refs/remotes/origin/trunk HEAD \
+    && git -C "$_pt" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk \
+    && git -C "$_pt" remote add third https://example.test/third/r.git \
+    && git -C "$_pt" checkout -q -b feat && _pt_commit "$_pt" scripts/deploy.sh c2 >/dev/null 2>&1 || echo "FAIL: the target-root TARGET fixture could not be built"
+  # a clone with ONLY an upstream remote and a local trunk (no origin): the shape errata E3 grades union
+  _pt_init "$_pu" && _pt_commit "$_pu" README.md u0 && git -C "$_pu" branch -M trunk \
+    && git -C "$_pu" remote add upstream https://example.test/up/r.git && git -C "$_pu" checkout -q -b feat \
+    && _pt_commit "$_pu" src/a.ts u1 >/dev/null 2>&1 || echo "FAIL: the only-upstream fixture could not be built"
+  # a foreign target whose tracked tree carries BOTH kit markers (the "run the target's own gates" message)
+  _pt_init "$_pt2" && _pt_commit "$_pt2" .claude/hooks/guard-core.sh g >/dev/null 2>&1 && _pt_commit "$_pt2" REQUIRED-CHECKS.md r >/dev/null 2>&1 \
+    && git -C "$_pt2" remote add origin https://example.test/ad/r.git || echo "FAIL: the marker-carrying target fixture could not be built"
+  _ptc=$(cd "$_pt" && pwd -P); _puc=$(cd "$_pu" && pwd -P); _pt2c=$(cd "$_pt2" && pwd -P); _pkc=$(cd "$_pk" && pwd -P)
+  printf 'README.md\n' > "$d/ordlist.txt"; printf 'README.md\n' > "$_pk/rel-list.txt"
+
+  # WRONG REPO. Without --target the producer follows the kit; with it, the target — for BOTH seams.
+  _pt_run --changed-files --no-verify
+  _pt_ck "wrong-repo: no --target lists the KIT's change-set (cwd is neither root)" "conformance/kitonly.sh" "$_pout"
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote origin
+  _pt_ck "wrong-repo: --target lists the TARGET's change-set" "scripts/deploy.sh" "$_pout"
+  _pt_run --class --no-verify
+  _pt_ck "wrong-repo: no --target classifies the kit's change (conformance/) control-plane" "control-plane" "$_pout"
+  _pt_run --class --no-verify --target "$_ptc" --mode contributor --remote origin
+  _pt_ck "wrong-repo: --target --mode contributor classifies the target's scripts/deploy.sh ordinary" "ordinary" "$_pout"
+
+  # BYTE-IDENTICAL without --target: the cwd is never consulted, and the mode library is never loaded.
+  _pt_run --class --no-verify --changed rel-list.txt
+  _pt_ck "no --target: a RELATIVE --changed resolves against the kit root, not the cwd" "ordinary" "$_pout"
+  cp "$_pk/conformance/union-lib.sh" "$_pk/alt-union.sh"
+  _prc=0; _pout=$( cd "$d" && KIT_UNION_LIB=alt-union.sh sh "$_pk/conformance/promotion-readiness.sh" --class --no-verify --changed "$d/ordlist.txt" 2>/dev/null ) || _prc=$?
+  _pt_ck "no --target: a RELATIVE KIT_UNION_LIB resolves against the kit root" "ordinary" "$_pout"
+  _prc=0; _pout=$( cd "$d" && KIT_ADAPTERS_DIR=adapters sh "$_pk/conformance/promotion-readiness.sh" --class --no-verify --changed "$d/ordlist.txt" 2>/dev/null ) || _prc=$?
+  _pt_ck "no --target: a RELATIVE KIT_ADAPTERS_DIR resolves against the kit root" "ordinary" "$_pout"
+  rm -f "$d/sourced.flag"
+  _pout=$( cd "$d" && sh "$_pk2/conformance/promotion-readiness.sh" --class --no-verify --changed "$d/ordlist.txt" 2>/dev/null ) || true
+  if [ "$_pout" = ordinary ] && [ ! -e "$d/sourced.flag" ]; then echo "PASS: target no --target never loads scripts/kit-mode-lib.sh (no mode call, no network)"
+  else echo "FAIL: target no --target output '$_pout' / mode library sourced=$([ -e "$d/sourced.flag" ] && echo yes || echo no)"; st=1; fi
+
+  # MODE, REMOTE and TARGET REFUSALS (all rc 2, nothing on stdout).
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --mode contributor;                       _pt_rc2 "--mode alone"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --remote origin;                          _pt_rc2 "--remote alone (no --target)"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode bogus --remote origin; _pt_rc2 "a bad --mode value"
+  _pt_run --no-verify --target "$_ptc" --mode contributor --remote origin;                         _pt_rc2 "--target on the full surfacing"
+  _pt_run --class --no-verify --changed ordlist.txt --target "$_ptc" --mode contributor --remote origin; _pt_rc2 "a relative --changed under --target"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc";                         _pt_rc2 "--target without --mode (held, O7)"
+  case "$_perr" in *"--target needs --mode until the P3a seam lands (O7)"*) echo "PASS: target the held direct path says why on stderr" ;;
+    *) echo "FAIL: target the held direct path (--target, no --mode) printed '$_perr'"; st=1 ;; esac
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode contributor;      _pt_rc2 "--mode contributor without --remote"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode adopted;          _pt_rc2 "--mode adopted without --remote"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode contributor --remote https://example.test/pr1292-wired-$$/r.git; _pt_rc2 "--remote that is a URL"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode contributor --remote nosuch; _pt_rc2 "--remote naming no remote"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode contributor --remote ''; _pt_rc2 "an empty --remote"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target relative/path --mode contributor --remote origin; _pt_rc2 "a relative --target"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$d" --mode contributor --remote origin;         _pt_rc2 "a --target that is not a repo"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc/scripts" --mode contributor --remote origin; _pt_rc2 "a --target that is a subdirectory"
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --target "$_ptc" --mode contributor --remote origin; _pt_rc2 "--target given twice"
+  # ADOPTED with a foreign target: rc 2, the two messages, and neither names a path in the target.
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_ptc" --mode adopted --remote origin
+  case "$_perr" in *"detection says adopted, but this clone carries no kit: check the write remote (T6)."*) _pt_ac=1 ;; *) _pt_ac=0 ;; esac
+  case "$_perr" in *"$_ptc"*|*"$_pt"*) _pt_ac=0 ;; esac
+  if [ "$_prc" = 2 ] && [ -z "$_pout" ] && [ "$_pt_ac" = 1 ]; then echo "PASS: target adopted + a marker-less foreign target -> rc 2, the T6 message, no target path named"
+  else echo "FAIL: target adopted + marker-less foreign target rc=$_prc stdout='$_pout' stderr='$_perr'"; st=1; fi
+  _pt_run --class --no-verify --changed "$d/ordlist.txt" --target "$_pt2c" --mode adopted --remote origin
+  case "$_perr" in *"adopted target: run the target's own gates."*) _pt_ac=1 ;; *) _pt_ac=0 ;; esac
+  case "$_perr" in *"$_pt2c"*|*"$_pt2"*) _pt_ac=0 ;; esac
+  if [ "$_prc" = 2 ] && [ -z "$_pout" ] && [ "$_pt_ac" = 1 ]; then echo "PASS: target adopted + a foreign target carrying both markers -> rc 2, 'run the target's own gates', no target path named"
+  else echo "FAIL: target adopted + marker-carrying foreign target rc=$_prc stdout='$_pout' stderr='$_perr'"; st=1; fi
+
+  # SETS: <path> <contributor> <union> <adopted, graded on the KIT itself as the target>. An empty adopted column is not asserted.
+  _pt_cls() {  # <target> <mode> <remote> : classify $d/set.txt
+    _pt_run --class --no-verify --changed "$d/set.txt" --target "$1" --mode "$2" --remote "$3"
+  }
+  _pt_set() {  # <path> <contributor> <union> <adopted>
+    printf '%s\n' "$1" > "$d/set.txt"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sets: '$1' in contributor" "$2" "$_pout"
+    _pt_cls "$_ptc" union origin;       _pt_ck "sets: '$1' in union" "$3" "$_pout"
+    if [ -n "$4" ]; then _pt_cls "$_pkc" adopted origin; _pt_ck "sets: '$1' in adopted (the kit grading itself)" "$4" "$_pout"; fi
+  }
+  _pt_set scripts/deploy.sh ordinary control-plane control-plane
+  _pt_set .github/x control-plane control-plane ordinary
+  _pt_set .github/workflows/x control-plane control-plane control-plane
+  _pt_set auth/x sensitive sensitive sensitive
+  _pt_set GEMINI.md control-plane control-plane control-plane
+  _pt_set .gemini/x ordinary control-plane control-plane
+  _pt_set .husky/pre-commit control-plane control-plane ''
+  _pt_set .GitHub/x control-plane control-plane ''
+  _pt_set src/app.ts ordinary ordinary ordinary
+  # the kit's own Tier-2 names are the team's code in contributor mode, in every spelling
+  for _pv in conformance/x.sh skills/a/SKILL.md adapters/x agents/x.agent.md profiles/x.md; do
+    printf '%s\n' "$_pv" > "$d/set.txt"; _pt_cls "$_ptc" contributor origin; _pt_ck "sets: kit Tier-2 name '$_pv' is ordinary in contributor" ordinary "$_pout"
+    _pt_cls "$_ptc" union origin;       _pt_ck "sets: kit Tier-2 name '$_pv' stays control-plane in union" control-plane "$_pout"
+  done
+  # a mixed listing aggregates to the highest class in contributor mode, too
+  printf 'src/app.ts\nauth/x\n.github/workflows/ci.yml\n' > "$d/set.txt"; _pt_cls "$_ptc" contributor origin
+  _pt_ck "sets: a mixed listing aggregates to control-plane" control-plane "$_pout"
+
+  # THE TEAM'S SENSITIVE FILE: <home>/.sparkwright/repos/<key>/sensitive-paths.conf, key from the origin URL. Additive only.
+  _ph=""
+  if command -v getent >/dev/null 2>&1; then _ph=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6) || _ph=""; fi
+  if [ -z "$_ph" ] && command -v dscl >/dev/null 2>&1; then
+    _ph=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p') || _ph=""
+  fi
+  if [ -z "$_ph" ] || [ ! -d "$_ph" ]; then
+    echo "FAIL: target the home directory could not be read from the account database, so the team sensitive-file cells did not run (do NOT read this as a pass)"; st=1
+  else
+    # record which parents do NOT exist yet, so cleanup removes only what this run created
+    [ -e "$_ph/.sparkwright" ] || _pr_mk1="$_ph/.sparkwright"
+    [ -e "$_ph/.sparkwright/repos" ] || _pr_mk2="$_ph/.sparkwright/repos"
+    [ -e "$_ph/.sparkwright/repos/example.test" ] || _pr_mk3="$_ph/.sparkwright/repos/example.test"
+    _pr_teamdir="$_ph/.sparkwright/repos/example.test/pr1292-wired-$$"
+    _pt_kdir="$_pr_teamdir/r"; _pt_kfile="$_pt_kdir/sensitive-paths.conf"
+    mkdir -p "$_pt_kdir" && chmod 700 "$_pr_teamdir" "$_pt_kdir"
+    printf 'billing/x\n' > "$d/set.txt"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sensitive file: absent -> defaults only, billing/x ordinary" ordinary "$_pout"
+    case "$_perr" in *ABSENT*) echo "PASS: target sensitive file absent -> the identity says ABSENT on stderr" ;; *) echo "FAIL: target sensitive file absent but stderr has no ABSENT: '$_perr'"; st=1 ;; esac
+    printf '# the team\nbilling/*\n\n' > "$_pt_kfile"; chmod 600 "$_pt_kfile"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sensitive file: a team 'billing/*' raises billing/x to sensitive" sensitive "$_pout"
+    case "$_perr" in *ABSENT*) echo "FAIL: target sensitive file present but stderr says ABSENT: '$_perr'"; st=1 ;; *"team sensitive file"*) echo "PASS: target sensitive file present -> the identity carries its digest line, not ABSENT" ;; *) echo "FAIL: target no 'team sensitive file' identity line on stderr: '$_perr'"; st=1 ;; esac
+    _pt_cls "$_ptc" union origin; _pt_ck "sensitive file: the team glob applies in union too" sensitive "$_pout"
+    printf 'auth/x\n' > "$d/set.txt"; _pt_cls "$_ptc" contributor origin
+    _pt_ck "sensitive file: a team file cannot lower a default (auth/x stays sensitive)" sensitive "$_pout"
+    printf '.github/x\n' > "$d/set.txt"; _pt_cls "$_ptc" contributor origin
+    _pt_ck "sensitive file: a team file cannot lower control-plane" control-plane "$_pout"
+    printf 'src/app.ts\n' > "$d/set.txt"; _pt_cls "$_ptc" contributor origin
+    _pt_ck "sensitive file: an unlisted ordinary path stays ordinary" ordinary "$_pout"
+    printf 'billing/x\n' > "$d/set.txt"
+    _pt_cls "$_pkc" adopted origin; _pt_ck "sensitive file: adopted mode never reads the team file" ordinary "$_pout"
+    printf 'billing/*\n/abs/path\n' > "$_pt_kfile"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sensitive file: ONE malformed line (a leading /) voids the whole file -> defaults only" ordinary "$_pout"
+    printf 'billing/*\n../up\n' > "$_pt_kfile"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sensitive file: a '..' segment voids the whole file" ordinary "$_pout"
+    printf 'billing/*\nb[a]d\n' > "$_pt_kfile"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sensitive file: a byte outside the glob charset voids the whole file" ordinary "$_pout"
+    printf 'billing/*\n' > "$_pt_kfile"; chmod 755 "$_pt_kdir"
+    _pt_cls "$_ptc" contributor origin; _pt_ck "sensitive file: a directory that is not 0700 is unusable -> defaults only" ordinary "$_pout"
+    chmod 700 "$_pt_kdir"
+    _pr_team_cleanup
+  fi
+
+  # THE BASE under --target: refs/remotes/<remote>/<trunk>, the remote as the CALLER named it.
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote origin --trunk trunk
+  _pt_ck "base: --trunk given, remote origin -> only the change above origin/trunk" "scripts/deploy.sh" "$_pout"
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote origin
+  _pt_ck "base: no --trunk -> refs/remotes/origin/HEAD resolved locally" "scripts/deploy.sh" "$_pout"
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote upstream
+  _pt_ck "base: a forwarded remote 'upstream' moves the base to refs/remotes/upstream/trunk" "$(printf 'docs/a.md\nscripts/deploy.sh')" "$_pout"
+  git -C "$_pt" config remote.pushDefault upstream
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote origin
+  _pt_ck "base: remote.pushDefault=upstream is the CALLER's concern; --remote origin still grades against origin" "scripts/deploy.sh" "$_pout"
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote upstream
+  _pt_ck "base: remote.pushDefault=upstream with --remote upstream -> the upstream base" "$(printf 'docs/a.md\nscripts/deploy.sh')" "$_pout"
+  git -C "$_pt" config --unset remote.pushDefault
+  _pt_run --class --no-verify --target "$_ptc" --mode contributor --remote third
+  _pt_ck "base: a remote with no refs/remotes/third/HEAD -> derive failure, control-plane" control-plane "$_pout"
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote third
+  if [ "$_prc" = 3 ] && [ -z "$_pout" ]; then echo "PASS: target base: an unresolved base is rc 3 with nothing printed on --changed-files"
+  else echo "FAIL: target base unresolved rc=$_prc stdout='$_pout', want rc 3 and nothing"; st=1; fi
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote third --trunk trunk
+  if [ "$_prc" = 3 ] && [ -z "$_pout" ]; then echo "PASS: target base: --trunk trunk with a remote that has no such ref -> rc 3 (no refs/heads fallback, never another remote)"
+  else echo "FAIL: target base fell back past the named remote: rc=$_prc stdout='$_pout'"; st=1; fi
+  # --mode union with NO --remote (the gate could not name a write remote)
+  _pt_run --class --no-verify --target "$_puc" --mode union
+  _pt_ck "base: --mode union with no --remote and no --trunk grades control-plane" control-plane "$_pout"
+  _pt_run --changed-files --no-verify --target "$_puc" --mode union
+  if [ "$_prc" = 3 ] && [ -z "$_pout" ]; then echo "PASS: target base: --mode union with no --remote and no --trunk -> rc 3 on --changed-files"
+  else echo "FAIL: target base: union with no remote and no trunk rc=$_prc stdout='$_pout', want rc 3"; st=1; fi
+  _pt_run --changed-files --no-verify --target "$_puc" --mode union --trunk trunk
+  _pt_ck "base: --mode union with no --remote but --trunk trunk -> the named trunk is the base" "src/a.ts" "$_pout"
+  _pt_run --class --no-verify --target "$_puc" --mode union --trunk trunk
+  _pt_ck "base: --mode union --trunk trunk, no --remote -> src/a.ts grades ordinary in union" "ordinary" "$_pout"
+  _pt_run --class --no-verify --target "$_puc" --mode union --trunk nosuch
+  _pt_ck "base: --mode union --trunk nosuch, no --remote -> control-plane" control-plane "$_pout"
+
+  # IDENTITY on STDERR ONLY: the --class and --changed-files stdout contracts are untouched.
+  printf 'README.md\n' > "$d/set.txt"
+  _pt_cls "$_ptc" contributor origin
+  if [ "$_pout" = ordinary ]; then echo "PASS: target --class stdout is exactly the class token under --target"
+  else echo "FAIL: target --class stdout was '$_pout', want exactly 'ordinary' (no identity line on stdout)"; st=1; fi
+  case "$_perr" in *"graded sha:"*"mode: contributor"*|*"mode: contributor"*"graded sha:"*) echo "PASS: target the identity lines (graded sha, mode) are on stderr" ;;
+    *) echo "FAIL: target stderr carries no identity lines: '$_perr'"; st=1 ;; esac
+  _pt_run --changed-files --no-verify --target "$_ptc" --mode contributor --remote origin
+  case "$_pout" in *"mode:"*|*"graded sha:"*|*"target:"*) echo "FAIL: target --changed-files stdout carries identity text: '$_pout'"; st=1 ;;
+    *) echo "PASS: target --changed-files stdout carries no identity text" ;; esac
+  case "$_perr" in *"graded sha:"*) echo "PASS: target --changed-files puts the identity on stderr" ;; *) echo "FAIL: target --changed-files printed no identity on stderr: '$_perr'"; st=1 ;; esac
+
+  # LENS 13 (static pin): no CI workflow and no adopter-gates entry passes --target to a gate. CI never grades a second
+  # repo, so no CI run calls kit_mode or opens the network. A read of the files, not a run.
+  _pt_l13=$( cat .github/workflows/*.yml profiles/adopter-gates.yml profiles/*/ci.yml 2>/dev/null | grep -e '--target' | grep -E 'promotion-readiness|loop-state|review-lane|ceremony-binding' || true )
+  if [ -z "$_pt_l13" ]; then echo "PASS: lens 13 — no workflow or adopter-gates line passes --target to promotion-readiness, loop-state, review-lane or ceremony-binding"
+  else echo "FAIL: lens 13 — CI passes --target to a gate (every CI run would call kit_mode): $_pt_l13"; st=1; fi
 
   if [ "$st" = 0 ]; then echo "OK: promotion-readiness-wired selftest"; else echo "FAIL: promotion-readiness-wired selftest"; fi
   return $st

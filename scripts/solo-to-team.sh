@@ -5,7 +5,7 @@
 # declarations (the MERGE_RELATIONSHIP dial, the CLAUDE.md Governance value, the CODEOWNERS governing rule), refuses every unsafe or
 # ambiguous state before it writes, makes the named edits, reads its own result back and undoes the run if it does not read as team.
 # It leaves the change in the working tree for `git diff`; it never stages, commits, pushes, calls the forge or reads a credential.
-# Exit: 0 ok or already team · 1 the read-back failed and the run was undone · 2 usage or a refusal (nothing was written). POSIX sh; dash-clean.
+# Exit: 0 ok or already team · 1 the read-back failed and the run was undone · 2 usage or a refusal (nothing was written) · 12 contributor mode: one of its files is in a team's clone that has not adopted the kit (nothing was written). POSIX sh; dash-clean.
 # What it changes: In the work tree it edits only: the one value token on the Governance line of CLAUDE.md (solo or the unfilled bracket becomes team); the value token of a solo MERGE_RELATIONSHIP line in .kit/dials.conf; the governing * rule of the CODEOWNERS file (the given handles are added; the file is created when there is none). It writes nothing else, in the work tree or outside it.
 # Guardrails: Refuses the default branch, a detached HEAD, a dirty tree, any target that is a symlink or resolves outside the work tree, a handle that is not an @login or @org/team (checked as text, never line by line), two CODEOWNERS files, a CRLF CODEOWNERS, an ambiguous dial or Governance line, a one-owner path rule that would shut the new people out, and a result with fewer than two people; every write goes through mktemp in the resolved directory plus mv; it re-reads its result and undoes the run on any disagreement; it never runs eval, never sources a file from the repository, never calls the forge or the network and never reads a token.
 set -eu
@@ -15,6 +15,29 @@ NL='
 WK=""; TMPF=""; WRITING=0; W_DIAL=0; W_CLAUDE=0; W_CO=none; CO_MKDIR=0
 DIAL_PATH=""; DIAL_DIR=""; CL_PATH=""; CL_DIR=""; CO_PATH=""; CO_DIR=""; CO_BASE=""; CO_REL=""
 F_DIR=""; F_PATH=""; RDIR=""
+KM_LIB="$(CDPATH='' cd "$(dirname "$0")" && pwd)/kit-mode-lib.sh"   # absolute: the verb cds into the work tree
+# shellcheck source=/dev/null
+. "$KM_LIB"
+kit_mode_kit_root "$0"   # before any cd
+
+km_refuse() {  # <verb> <destination> <answer> <reason> <instead>: contributor mode (SWAS-1291, design 3), status 12
+  _kr_dst=$(printf '%s' "$2" | tr -d '[:cntrl:]'); _kr_why=
+  case "$3" in "contributor unverified "*) _kr_why=", or: could not be read: ${3#contributor unverified }" ;; esac
+  printf "%s: contributor mode (%s's default branch does not carry the kit%s) — %s refused: %s. Instead: %s.\n" "$1" "$_kr_dst" "$_kr_why" "$1" "$4" "$5" >&2
+  exit 12
+}
+km_step0() {  # <verb> <destination> <reason> <instead>: step 0, once per call, after argument parsing
+  _k0_rc=0; _k0_ans=$(kit_mode_step0) || _k0_rc=$?
+  if [ "$_k0_rc" -eq 0 ]; then return 0; fi
+  kit_mode_valid_answer "$_k0_ans" || _k0_ans="contributor unverified env"
+  km_refuse "$1" "$2" "$_k0_ans" "$3" "$4"
+}
+km_judge() {  # <verb> <path> <destination> <reason> <instead>: only adopted, local and own go on
+  _kj_rc=0; _kj_ans=$(kit_mode_file "$2") || _kj_rc=$?
+  case "$_kj_rc" in 0|4|5) return 0 ;; esac
+  kit_mode_valid_answer "$_kj_ans" || _kj_ans="contributor unverified file"
+  km_refuse "$1" "$3" "$_kj_ans" "$4" "$5"
+}
 
 usage() { echo "usage: solo-to-team.sh <@handle> [<@handle> ...] [--owner <@handle>] [--selftest]" >&2; exit 2; }
 die2() { printf '%s\n' "team: $1" >&2; exit 2; }
@@ -885,6 +908,28 @@ cell_t13() {  # the @org/team notice
   has "@org-placeholder/maintainers is a team handle." "T13d the notice is printed on a no-op run"
 }
 
+cell_sx01() {  # SX01: a contributor answer on any one of the three files refuses 12 before a write; the recording lib beside each copy answers contributor for a path ending $KM_DENY
+  _sxs=$SUT
+  if [ "$SUT" = "$SELF" ]; then cp "$SELF" "$W/sxself.sh"; SUT="$W/sxself.sh"; fi
+  mk_repo solo 'MERGE_RELATIONSHIP=solo' "$CO1"
+  rm -f "$W/rec"; VENV="KM_REC=$W/rec KM_DENY=/none-denied"
+  vrun "$REPO" @second-placeholder
+  rc_is 0 "SX01 no contributor answer: exits 0"
+  if [ "$(grep -c '' "$W/rec" 2>/dev/null || true)" = 3 ]; then chk 0 "SX01 all three files are judged"; else chk 1 "SX01 all three files are judged"; fi
+  for _sd in /CLAUDE.md /dials.conf /CODEOWNERS; do
+    mk_repo solo 'MERGE_RELATIONSHIP=solo' "$CO1"
+    rm -f "$W/rec"; VENV="KM_REC=$W/rec KM_DENY=$_sd"
+    vrun "$REPO" @second-placeholder
+    rc_is 12 "SX01 a contributor answer on $_sd exits 12"
+    has "Instead: none: already a team repo." "SX01 $_sd: the Instead text is the team-side one"
+    has "team refused: it would edit CLAUDE.md, .kit/dials.conf and CODEOWNERS in that clone" "SX01 $_sd: the message names the verb and the reason"
+    hasnt "!" "SX01 $_sd: no bang in the message"
+    tree_is '' "SX01 $_sd: nothing was written"
+    if [ -z "$(ls -A "$W/tmp")" ]; then chk 0 "SX01 $_sd: no temp dir is left"; else chk 1 "SX01 $_sd: no temp dir is left"; fi
+  done
+  VENV=""; SUT=$_sxs
+}
+
 mutant() {  # <label> <sed script> <cell>...: applied to a COPY of this script; every named cell must go red
   _ml=$1; _msd=$2; shift 2
   SEQ=$((SEQ + 1)); _mf="$W/mut$SEQ.sh"
@@ -913,7 +958,14 @@ selftest() {
   mkdir -p "$W/home" "$W/tmp"
   SELF=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
   SUT=$SELF; VPATH=""; VENV=""
-  for _c in cell_t1 cell_t2 cell_t3 cell_t3b cell_t3c cell_t4 cell_t5 cell_t6 cell_t7 cell_t8 cell_t9 cell_t10 cell_t11 cell_t12 cell_t13; do
+  # every mutant and fault copy lives in $W and sources $W/kit-mode-lib.sh: a stub (adopted) that records each judged path and answers contributor for one suffix
+  kit_mode_stub_lib "$(dirname "$SELF")/kit-mode-lib.sh" "$W/kit-mode-lib.sh" adopted
+  cat >> "$W/kit-mode-lib.sh" <<'RECEOF'
+
+kit_mode_step0() { return 0; }
+kit_mode_file() { printf '%s\n' "$1" >> "${KM_REC:-/dev/null}"; case "$1" in *"${KM_DENY:-/no-such-suffix}") printf 'contributor definite\n'; return 1 ;; esac; printf 'adopted\n'; return 0; }
+RECEOF
+  for _c in cell_t1 cell_t2 cell_t3 cell_t3b cell_t3c cell_t4 cell_t5 cell_t6 cell_t7 cell_t8 cell_t9 cell_t10 cell_t11 cell_t12 cell_t13 cell_sx01; do
     "$_c"
     rm -rf "$W"/r[0-9]* "$W"/out[0-9]* "$W"/outk[0-9]* "$W"/fault[0-9]*
   done
@@ -936,6 +988,9 @@ selftest() {
   mutant "floor-dropped" '/# MUT-FLOOR$/s|.*|:   # MUT-FLOOR|' cell_t12
   mutant "step-2-text-from-the-dial-alone" '/# MUT-LANDREL$/s|"$GOVV" != team|"$DIAL" = solo|' cell_t3c
   mutant "team-notice-dropped" '/# MUT-NOTICE$/s|.*|    :   # MUT-NOTICE|' cell_t13
+  mutant "claude-md-not-judged" '/# MUT-SXCL$/s|.*|:   # MUT-SXCL|' cell_sx01
+  mutant "dials-conf-not-judged" '/# MUT-SXDIAL$/s|.*|:   # MUT-SXDIAL|' cell_sx01
+  mutant "codeowners-not-judged" '/# MUT-SXCO$/s|.*|:   # MUT-SXCO|' cell_sx01
   if [ "$SELFTEST_BAD" -eq 0 ]; then echo "solo-to-team --selftest: OK"; return 0; fi
   echo "solo-to-team --selftest: FAIL ($SELFTEST_BAD)" >&2; return 1
 }
@@ -1020,6 +1075,11 @@ else
   CO_DIR=$F_DIR
 fi
 CO_PATH="$CO_DIR/$CO_BASE"
+# 3b. contributor mode: each of the up-to-three files is judged before the first write; a team's clone is already a team repo
+km_step0 team "$TOP" "it would edit CLAUDE.md, .kit/dials.conf and CODEOWNERS in that clone" "none: already a team repo"
+km_judge team "$CL_PATH" "$TOP" "it would edit CLAUDE.md, .kit/dials.conf and CODEOWNERS in that clone" "none: already a team repo"   # MUT-SXCL
+if [ -n "$DIAL_PATH" ]; then km_judge team "$DIAL_PATH" "$TOP" "it would edit CLAUDE.md, .kit/dials.conf and CODEOWNERS in that clone" "none: already a team repo"; fi   # MUT-SXDIAL
+km_judge team "$CO_PATH" "$TOP" "it would edit CLAUDE.md, .kit/dials.conf and CODEOWNERS in that clone" "none: already a team repo"   # MUT-SXCO
 if [ "$CO_FILE" -eq 1 ]; then
   CR=$(printf '\r')
   if grep -q "$CR" "$CO_PATH"; then die2 "$CO_REL has carriage returns (CRLF): this verb does not edit it"; fi

@@ -160,3 +160,11 @@ doctor-advice	docs/onboarding/operator-card.md	about 20 s of tracker reads	docto
 doctor-advice	templates/JIRA-SETUP-TEMPLATE.md	runs as <agent>.*plus up to about 100 s when a network read does not answer	doctor-advice: site 10 present #22	kit
 doctor-advice	templates/JIRA-SETUP-TEMPLATE.md	prints it too: 3 s .*plus up to about 100 s when a network read does not answer	doctor-advice: site 11 present #23	kit
 doctor-advice	templates/JIRA-SETUP-TEMPLATE.md	plus up to about 20 s when it reads a tracker	doctor-advice: site 10/11 absent #24	kit	absent
+#
+# ── ci-local-map (SWAS-1450, errata E1) — docs/operations/dev-inner-loop.md carries the job map rendered from
+#    conformance/ci-local-map.tsv between a begin and an end marker. This row pins ONLY the begin marker: a phrase
+#    check cannot embed a table or compare one to a TSV. The comparison (the block must equal the rendering of the
+#    TSV byte for byte) is `prepush-lane.sh --census`'s job arm (census_jobs). Scope `kit`: the TSV and the lane's
+#    census are the kit's own.
+#    HONEST CEILING: proves the marker line is present, never that the block under it is current.
+ci-local-map	docs/operations/dev-inner-loop.md	<!-- ci-local-map:begin -->	ci-local-map: the begin marker of the rendered job map	kit

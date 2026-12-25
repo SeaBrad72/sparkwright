@@ -297,14 +297,15 @@ cat > "profiles/${STACK}/BRANCH-PROTECTION.md" <<'EOF'
 Enforces the §14 contract at the repo boundary: `main` protected, green CI to merge, builder ≠ sole merger. COPY & ADAPT — replace `OWNER/REPO` and team handles. `REQUIRED-CHECKS.md` (stamped from `templates/REQUIRED-CHECKS-TEMPLATE.md` at incept), not this file, is the source of truth `conformance/branch-protection.sh` and `scripts/branch-protection-apply.sh` read — declare your required contexts there.
 
 ## What to require
-- The status-check contexts declared in `REQUIRED-CHECKS.md`. **Inception declares the five it installs** — `ci`, `control-plane-ratification`, `backlog-presence`, `ceremony-binding`, `loop-state` — so the gates the kit installs become the gates your protection requires **once you bind them** (`--apply`); `inception-done` names any still unbound until then. The block below is paste-ready; opt-ins you add by hand:
+- The status-check contexts declared in `REQUIRED-CHECKS.md`. **Inception declares the six it installs** — `ci`, `control-plane-ratification`, `backlog-presence`, `ceremony-binding`, `loop-state`, `identity-owner` — so the gates the kit installs become the gates your protection requires **once you bind them** (`--apply`); `inception-done` names any still unbound until then. The block below is paste-ready; opt-ins you add by hand:
   ```
   ci
   control-plane-ratification
   backlog-presence
   ceremony-binding
   loop-state
-  # ^ the five above are what incept declares: ci = every profile's CI job key; ratification.yml; adopter-gates.yml x3
+  identity-owner
+  # ^ the six above are what incept declares: ci = every profile's CI job key; ratification.yml; adopter-gates.yml x3; identity-owner = adopter-identity-owner.yml
   # provenance             <- uncomment once this profile's ci.yml gates on SLSA provenance
   # image-provenance       <- uncomment once this profile builds + attests a container image
   # <add-your-check-here>

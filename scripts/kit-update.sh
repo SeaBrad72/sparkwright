@@ -11,6 +11,11 @@
 # is --advance-base (below): it moves `refs/heads/kit-base` and, when the release is FULLY taken, adds ONE tag,
 # and nothing else; then it publishes those refs to the remote (one atomic, never-forced push).
 #
+# CONTRIBUTOR MODE (SWAS-1291 P3a): in a clone of a team that has NOT adopted the kit, every write refuses with exit 12 and the one
+# message of design §3: --advance-base (judged before its --from clone, with or without --no-push), --publish-base and every push
+# (adv_push re-judges, as a child under the push's own env -u wrapper), and --reconstruct-base into a directory inside such a clone.
+# `--from` stays kept. Step 0 (the environment) runs in every mode. Exit 12 never means PUBLISH FAILED (3): nothing was pushed.
+#
 # ── THE FLOW (KIT-UPDATE-PARTIAL-ADOPTION) ────────────────────────────────────────────────────────────
 #   `--from <src>` (report + patch) -> you apply what you want, open the PR -> the PR merges and is pulled ->
 #   THE AGENT runs `--advance-base --from <src>` (mechanical; no human keystroke; `--from` never writes) ->
@@ -253,6 +258,7 @@ KUEOF
   chmod +x "$_pp_d/bin/git"
   cat > "$_pp_d/drv.sh" <<'KUEOF'
 . "$KU_D/defs.sh"
+_ku_prepush() { return 0; }
 REPO=$KU_D/repo; REMOTE=origin; ADV_GD=$KU_D/repo/.git; ADV_IDX=$KU_D/idx; ADV_WT=$KU_D/wt
 PATH=$KU_D/bin:$PATH; export PATH
 cd "$KU_D/repo"
@@ -368,6 +374,31 @@ case "${1:-}" in
   --sanitizer-selftest) _st=0; selftest_sanitizer_bash_unset || _st=1; selftest_proxy_passthrough || _st=1; exit "$_st" ;;
 esac
 
+# ── CONTRIBUTOR MODE (SWAS-1291 P3a, design §2-§3): the library that judges a push and a file write ──────────────────────
+# kit-update's writers are --advance-base and --publish-base (the one push, adv_push) and --reconstruct-base (an untracked
+# tree in a directory the caller names). A contributor answer (the team has not adopted the kit) refuses with status 12 and
+# the one message of design §3; adopted, local and own behave exactly as before. KM_LIB is exported: the judgement runs as a child.
+KM_LIB=$(CDPATH='' cd "$(dirname "$0")" 2>/dev/null && pwd -P)/kit-mode-lib.sh
+[ -f "$KM_LIB" ] || { echo "kit-update: scripts/kit-mode-lib.sh is missing beside this script — it judges every write. Restore it from the kit." >&2; exit 2; }
+export KM_LIB
+# shellcheck source=/dev/null
+. "$KM_LIB"
+kit_mode_kit_root "$0"
+
+# ku_contrib_refuse <verb> <destination> <answer line> <reason> <instead> — the §3 message (stderr). The caller exits 12.
+ku_contrib_refuse() {
+  case "$3" in
+    "contributor unverified "*) _kcr_why="could not be read: ${3#contributor unverified }" ;;
+    recheck) _kcr_why="could not be read: recheck" ;;
+    *) _kcr_why="does not carry the kit" ;;
+  esac
+  echo "$1: contributor mode ($2's default branch $_kcr_why) — $1 refused: $4. Instead: $5." >&2
+}
+# ku_step0_refuse <answer line> — the step 0 refusal (the environment cannot be judged); stderr. The caller exits 12.
+ku_step0_refuse() {
+  echo "kit-update: contributor mode (the environment could not be read: ${1#contributor unverified }) — kit-update refused: the environment holds a git locator or program override (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, GIT_EXEC_PATH, GIT_SSH), an exported shell function named like a command it runs, or a TMPDIR inside a repo, so no write can be judged. Instead: unset it, or point TMPDIR outside every repo." >&2
+}
+
 # --merge-impl: which 3-way merge implementation to use. `auto` (the default) PROBES the capability and
 # falls back — see merge3() below. The explicit values exist so the fallback can be exercised and compared
 # ON A MODERN GIT (conformance/kit-update-merge.sh runs the same fixture through both and requires the
@@ -419,6 +450,11 @@ if [ -n "$ADVANCE$PUBLISH" ]; then
     [ -z "$_egv" ] || die "$_ejob refuses with $_eg set in the environment: an ambient git locator would redirect the git that WRITES kit-base to a repo other than the one --repo names (CP-11). Unset it and re-run."
   done
 fi
+
+# STEP 0 (design §2), once per call, after argument parsing and in EVERY mode that makes a scratch dir (--from too): before TMP
+# and before the first write. A refusal is status 12.
+_ku_s0=0; _ku_a0=$(kit_mode_step0) || _ku_s0=$?   # MUT-KU-STEP0
+if [ "$_ku_s0" -ne 0 ]; then ku_step0_refuse "$_ku_a0"; exit 12; fi
 
 [ -n "$REPO" ] || REPO=$PWD
 REPO=$( CDPATH='' cd "$REPO" 2>/dev/null && pwd -P ) || die "--repo: no such directory"
@@ -597,6 +633,7 @@ if [ -n "$INFERRED" ]; then
 fi
 fi   # (end of: no stamps for --publish-base)
 
+# (The replay seam flag, --kit-update-replay, is NOT a stamp: run_incept adds it per side, by probe.)
 stamps_line() {
   echo "    name='$NAME' owner='$OWNER' stack=$STACK team=$TEAM backlog=$BACKLOG ci=$CI mode=$MODE harness=$HARNESS date=$DATE${DB_FLAG:+ $DB_FLAG}"
 }
@@ -616,7 +653,13 @@ run_incept() {  # <dir> <label>
          --date "$DATE"
   [ -n "$DB_FLAG" ] && set -- "$@" "$DB_FLAG"
   filled "$FLUENCY" && set -- "$@" --operator-fluency "$(printf '%s' "$FLUENCY" | tr '[:upper:]' '[:lower:]')"
-  _log=$(mktemp) || die "mktemp failed"
+  # The replay seam (SWAS-1084 PR 5a): only a side whose incept carries the marker line understands
+  # --kit-update-replay (it satisfies the agent-login rule and stamps no dial). An older side would
+  # refuse the unknown flag, so each side is probed on its OWN incept.sh before it is run.
+  _kseam=
+  sed 's/^[[:space:]]*//' "$_d/scripts/incept.sh" 2>/dev/null | grep -qxF '# KIT-INCEPT: replay-seam' && _kseam=--kit-update-replay   # MUT-REPLAYPROBE
+  [ -n "$_kseam" ] && set -- "$@" "$_kseam"
+  _log=$(mktemp "${TMPDIR:-/tmp}/kit.XXXXXX") || die "mktemp failed"
   if ! ( cd "$_d" && sh scripts/incept.sh "$@" ) >"$_log" 2>&1; then
     echo "kit-update: re-running ${_lbl}'s own incept FAILED:" >&2
     sed 's/^/    /' "$_log" >&2 || :
@@ -789,7 +832,7 @@ parse_kit_source() {
 head_kit_source() {
   KS_SHA=''; KS_VER=''
   git -C "$REPO" cat-file -e 'HEAD:.kit-source' 2>/dev/null || return 1
-  _hk=$(mktemp) || die "mktemp failed"
+  _hk=$(mktemp "${TMPDIR:-/tmp}/kit.XXXXXX") || die "mktemp failed"
   git -C "$REPO" show 'HEAD:.kit-source' > "$_hk" 2>/dev/null || :
   if parse_kit_source "$_hk"; then rm -f "$_hk"; return 0; fi
   rm -f "$_hk"; return 2
@@ -1204,11 +1247,47 @@ _ku_proxy_cfg() {
 # config-injection variables are scrubbed: GIT_SSH_COMMAND, GIT_SSH, GIT_ASKPASS and GIT_PROXY_COMMAND are the
 # user's own transport settings and pass through. HOME and the repo/user config files stay: the adopter's own
 # credentials and remotes are the point. The ONE config exception is _ku_proxy_cfg above: the proxy's own auth.
+#
+# CONTRIBUTOR MODE (design §2): adv_push is the ONE push site, so it holds the second judgement for every caller (--advance-base
+# and --publish-base). _ku_prepush runs kit_mode and the pre-push re-check as a CHILD under the push's own wrapper (below), so the
+# probe reads exactly the config the push will use; it returns 12 on a contributor answer (KU_ANS holds the answer) and the push is
+# never made. advance_publish maps that 12 to the verb's exit 12 — never into PUBLISH_RC=3.
+# The child's script: kit_mode, then (when asked) the re-check; prints the answer line, and `recheck` when the re-check refused.
+# Exit: 0 go · 4 local (no remote to push to) · 12 refused.
+_ku_kmscript='. "$KM_LIB"
+_a=$(kit_mode "$1" "$2"); _s=$?
+printf "%s\n" "$_a"
+if [ "$_s" -eq 4 ]; then exit 4; fi
+if [ "$_s" -ne 0 ]; then exit 12; fi
+if [ "$3" = 1 ]; then
+  _u=$(git -C "$1" remote get-url --push --all "$2" 2>/dev/null) || { echo recheck; exit 12; }
+  kit_mode_recheck "$1" "$2" "$_u" "$_a" || { echo recheck; exit 12; }
+fi
+exit 0'
+_ku_kmjudge() {  # <re-check 1|0> -> the child's output and status, run under adv_push's own wrapper (the same scrub, the same env -u list)
+  ( _ku_proxy_cfg
+    GIT_CONFIG_PARAMETERS=''; export GIT_CONFIG_PARAMETERS   # MUT-KU-PARAMS
+    env -u GIT_NAMESPACE -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG -u GIT_CONFIG_NOSYSTEM KM_LIB="$KM_LIB" /bin/sh -c "$_ku_kmscript" sh "$REPO" "$REMOTE" "$1" )   # MUT-KU-ENVU
+}
+KU_ANS=''
+_ku_prepush() {  # 0 = go, 12 = a contributor answer (or a failed re-check): the push is not made
+  _kp_s=0; KU_ANS=$(_ku_kmjudge 0) || _kp_s=$?
+  [ "$_kp_s" -eq 0 ] || return 12
+  return 0
+}
+# The pre-push re-check runs INSIDE the push's own subshell, directly before the push (review item 5), so no other subshell sits between the two.
+# A refusal writes the child's answer to $TMP/km.out; the parent reads it back into KU_ANS (the subshell's own variables are gone).
 adv_push() {
+  _ku_prepush || return 12   # MUT-KU-UNJUDGED
+  _kp_rc=0; rm -f "$TMP/km.out"
   ( _ku_proxy_cfg
     GIT_CONFIG_PARAMETERS=''; export GIT_CONFIG_PARAMETERS
+    _kr_s=0; _kr_o=$(_ku_kmjudge 1) || _kr_s=$?   # MUT-KU-RECHECKPUSH
+    if [ "$_kr_s" -ne 0 ]; then printf '%s\n' "$_kr_o" > "$TMP/km.out"; exit 12; fi
     env -u GIT_NAMESPACE -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG -u GIT_CONFIG_NOSYSTEM \
-        git -C "$REPO" push --atomic "$REMOTE" "$@" )
+        git -C "$REPO" push --atomic "$REMOTE" "$@" ) || _kp_rc=$?
+  if [ "$_kp_rc" -eq 12 ] && [ -s "$TMP/km.out" ]; then KU_ANS=$(cat "$TMP/km.out"); fi
+  return "$_kp_rc"
 }
 
 # _ku_proxy_refused <logfile> — true when git's output says the PROXY refused the connection (git: "Proxy CONNECT aborted";
@@ -1218,7 +1297,7 @@ _ku_proxy_refused() {
   grep -q -e 'Proxy CONNECT aborted' -e 'code 407' -e 'response 407' "$1" 2>/dev/null
 }
 
-# advance_publish — sets PUBLISH_RC (0 ok / skipped / no remote; 3 = the push failed).
+# advance_publish — sets PUBLISH_RC (0 ok / skipped / no remote; 3 = the push failed; 12 = refused, contributor mode: nothing pushed).
 PUBLISH_RC=0
 advance_publish() {
   # The remedy is the tool's OWN verb: the raw `git push --atomic …` refspec is denied to an agent by the guard, so printing
@@ -1237,6 +1316,16 @@ advance_publish() {
   _pb_rc=0
   # shellcheck disable=SC2086  # PUB_REFS is OUR list of validated ref names (no spaces possible in a ref)
   adv_push $PUB_REFS > "$TMP/push.log" 2>&1 || _pb_rc=$?
+  if [ "$_pb_rc" -eq 12 ]; then   # MUT-KU-FOLD3
+    # A contributor answer (or a failed pre-push re-check) from adv_push: nothing was pushed. §3's message in place of the PUBLISH
+    # FAILED block and its --publish-base hint; the verb's exit is 12, never PUBLISH_RC=3. For --advance-base the local advance stands.
+    PUBLISH_RC=12
+    _pb_verb=--publish-base; [ -z "$ADVANCE" ] || _pb_verb=--advance-base
+    ku_contrib_refuse "kit-update $_pb_verb" "$REMOTE" "$(printf '%s\n' "$KU_ANS" | sed -n '$p')" \
+      "it pushes refs/kit/base and the kit-base tags to '$REMOTE'" "none needed; the team has not adopted the kit"
+    [ -z "$ADVANCE" ] || echo "kit-update: the LOCAL kit-base advance stands (refs/heads/kit-base and its tag); nothing was pushed." >&2
+    return 0
+  fi
   if [ "$_pb_rc" -eq 0 ]; then
     echo "  publish:       pushed $_pb_n ref(s) to '$REMOTE' in ONE atomic, non-forced push ($REMOTE's refs/kit/base + the kit-base tags in the chain)"
     echo "                 a teammate's clone imports it, VERIFIED, on its next 'kit-update --from' (or '--advance-base') — nothing to fetch by hand"
@@ -1570,6 +1659,18 @@ sync_base() {
   echo ""
 }
 
+# ku_advance_judge — `--advance-base` is judged BEFORE its --from clone and sync_base (erratum E1): sync_base writes local refs
+# (refs/kit-import/base, refs/heads/kit-base, the chain's tags), so a judgement placed later refuses after a write. It runs with or
+# without --no-push, as the same child under the push's own wrapper as adv_push's (the second judgement, for every caller). A repo with
+# no remote answers local and proceeds, as today; a contributor answer is status 12, §3's message, and nothing written.
+ku_advance_judge() {
+  _kj_s=0; KU_ANS=$(_ku_kmjudge 0) || _kj_s=$?
+  case "$_kj_s" in 0|4) return 0 ;; esac
+  ku_contrib_refuse "kit-update --advance-base" "$REMOTE" "$(printf '%s\n' "$KU_ANS" | sed -n '1p')" \
+    "it moves refs/heads/kit-base, adds a tag, and pushes both to '$REMOTE'" "none needed; the team has not adopted the kit (kit-update --from is kept)"
+  exit 12
+}
+
 # publish_base — `--publish-base`: push the base this clone HAS, the same one atomic never-forced push the advance does.
 publish_base() {
   have_base || die "no 'kit-base' branch in $REPO — there is nothing to publish. See docs/operations/kit-base.md."
@@ -1587,6 +1688,16 @@ if [ -n "$OUT" ]; then
   if [ -e "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
     die "--reconstruct-base '$OUT' exists and is not empty — refusing to clobber."
   fi
+  # CONTRIBUTOR MODE (design §3, "Other kit writers named"): the directory it writes into is judged BEFORE the first write, so a
+  # destination inside a contributor tree is refused (status 12) and nothing is created, not even the directory.
+  _rc_s=0; _rc_a=$(kit_mode_file "$OUT") || _rc_s=$?   # MUT-KU-RECON
+  case "$_rc_s" in
+    0|4|5) : ;;   # adopted, local (no repo, or no remotes) or own: as today
+    *)
+      ku_contrib_refuse "kit-update --reconstruct-base" "that directory's repo" "$_rc_a" \
+        "it writes an untracked tree into '$OUT', inside the team's clone" "choose a directory outside the team's clone"
+      exit 12 ;;
+  esac
   mkdir -p "$OUT" || die "could not create '$OUT'"
   OUT=$( CDPATH='' cd "$OUT" && pwd -P )
   case "$OUT/" in
@@ -1651,7 +1762,7 @@ stale_base_gate() {
   exit 1
 }
 
-TMP=$(mktemp -d) || die "mktemp failed"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX") || die "mktemp failed"
 KBS_IMPORT_REF=''
 # K3: also drop the temporary refs/kit-import/base a killed import could leave behind (set only around that fetch).
 kbs_cleanup() { if [ -n "$KBS_IMPORT_REF" ]; then _ku_git -C "$REPO" update-ref -d refs/kit-import/base >/dev/null 2>&1 || :; fi; }
@@ -1698,6 +1809,7 @@ strip_ctl() { tr -d '\000-\010\013-\037\177'; }
 # nothing) -> the stale-base gate / the advance. --from is untrusted input whose code this tool EXECUTES: the warning is
 # printed BEFORE the clone, naming the source, while they can still stop.
 if [ -n "$ADVANCE" ]; then
+  ku_advance_judge   # MUT-KU-NOPUSHSKIP
   warn_untrusted "--advance-base --from '$FROM'" \
     "Recording the base means running THAT commit's OWN scripts/adopter-export.sh (it is checked out in a temp clone)"
   _clone_why="It must be a git repository (a URL or a local path) holding the vendor history that contains the release HEAD took."
@@ -2054,7 +2166,7 @@ N_OFF=$(n "$TMP/offered"); N_CON=$(n "$TMP/conflict"); N_UNT=$(n "$TMP/untouched
 # ── THE PATCH — at a SCRATCH path, outside the repo. They apply it, with their own tools. ─────────────
 PATCH=''
 if [ "$N_OFF" -gt 0 ]; then
-  _pd=$(mktemp -d) || die "mktemp failed"
+  _pd=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX") || die "mktemp failed"
   PATCH="$_pd/kit-update-v${NEWVER}.patch"
   # The patch is OURS->THEIRS on the offered paths: on each of them OURS is the kit's own content at some
   # release you took, so the patch applies to their working tree as-is, and it carries NOTHING that is in
@@ -2086,7 +2198,7 @@ ECFILE=''; REGIONS_PATCH=''
 ecr_region() { awk '/^## /{n++; if (n == 2) exit} n == 1'; }   # stdin -> the first '## ' section, every line
 ecr_have() { git -C "$W" cat-file -e "$1:$2" >/dev/null 2>&1; }   # <commit> <path>
 ecr_dump() { git -C "$W" show "$1:$2" 2>/dev/null | ecr_region > "$3"; }   # <commit> <path> <out>: that blob's section
-ecr_scratch() { [ -n "${_pd:-}" ] || { _pd=$(mktemp -d) || die "mktemp failed"; }; }   # the scratch dir the main patch uses
+ecr_scratch() { [ -n "${_pd:-}" ] || { _pd=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX") || die "mktemp failed"; }; }   # the scratch dir the main patch uses
 ecr_set() {  # $TMP/ecr.set = the contextFile paths THEIRS's manifests declare; an unsafe value is skipped with a line in $TMP/ecr.msgs
   : > "$TMP/ecr.set"
   git -C "$W" -c core.quotepath=false ls-tree -r --name-only "$C_THEIRS" | grep '^adapters/[^/]*/adapter\.json$' > "$TMP/ecr.manifests" || :

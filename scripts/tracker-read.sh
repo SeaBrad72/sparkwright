@@ -58,6 +58,8 @@ TR_ROW_BUDGET=480
 #   decoration on up to 480 non-subject ready rows, 4 dor-*=yes (60 B/row)  = 28,800 B
 #   64 KiB (65,536 B) - 409 B - 28,800 B = 36,327 B is the MOST the pre-decoration
 #   rows+lists blob can be. Set to 36000 B, a 327 B margin.
+#   (SWAS-1228: a conf with scope.label adds ` in-scope=yes`, 13 B, to the subject's row: fixed total 422 B,
+#   36,314 B, a 314 B margin. The budget stands.)
 TR_ROW_BYTE_BUDGET=36000
 
 # --- §8: keep only printable ASCII — SENTENCE USE ONLY (never to launder an id into a bound
@@ -91,7 +93,10 @@ tr_pin_check() {
   _lp=$(sh "$TR_CONF_SH" get project "$_local" 2>/dev/null || true)
   _ob=$(sh "$TR_CONF_SH" get base_url "$_origin" 2>/dev/null || true)
   _op=$(sh "$TR_CONF_SH" get project "$_origin" 2>/dev/null || true)
-  if [ "$_lb" != "$_ob" ] || [ "$_lp" != "$_op" ]; then
+  # SWAS-1228: the scope narrows what the reader grades, so it is pinned like the project. Unset on both sides is equal.
+  _ls=$(sh "$TR_CONF_SH" get scope.label "$_local" 2>/dev/null || true)
+  _os=$(sh "$TR_CONF_SH" get scope.label "$_origin" 2>/dev/null || true)
+  if [ "$_lb" != "$_ob" ] || [ "$_lp" != "$_op" ] || [ "$_ls" != "$_os" ]; then
     echo "refused: local .kit/tracker.conf pin diverges from origin's — token not sent (S-2)" >&2
     return 1
   fi
@@ -132,17 +137,12 @@ tr_valid_head() {
   case "$_v" in *[!0]*) : ;; *) return 1 ;; esac
   return 0
 }
-# a bounded, printable-ASCII charset for a tracker-reported status NAME (before it is compared
-# against the conf's own state.* values) — apostrophe admitted (a default Jira status is
-# literally "Won't Do", mirroring tracker-conf.sh's L-7 carve-out), quote/backslash/control not.
+# a tracker-reported status NAME (before it is compared against the conf's own state.* values) is
+# judged by the ONE grammar in tracker-conf.sh (SWAS-1238): this function delegates to its
+# `check-status` arm, so the reader and the conf cannot drift. Quiet: only the verdict is used, and
+# any failure to run the check (rc other than 0) is a refusal, never a pass.
 tr_valid_statusname() {
-  _v=$1
-  [ -n "$_v" ] || return 1
-  _l=${#_v}
-  [ "$_l" -le 60 ] || return 1
-  _noapos=$(printf '%s' "$_v" | tr -d "'")
-  case "$_noapos" in *[!A-Za-z0-9" "_-]*) return 1 ;; esac
-  return 0
+  sh "$TR_CONF_SH" check-status "$1" >/dev/null 2>&1
 }
 
 # --- L-1: the backend token grammar — the WHOLE string, not just its first character -----------
@@ -262,14 +262,28 @@ tr_write_record() {
   _record=$1; _backend=$2; _pindigest=$3; _head=$4; _reqid=$5; _day=$6; _cred=$7; _verdict=$8; _key=$9; _state=${10}; _extra=${11:-}; _hdrflags=${12:-}
   _wr_filtered=""
   if [ -n "$_extra" ]; then
-    # Q5 (quality m5): rc 1 (no match — every extra line was the subject's own, correctly dropped)
-    # is fine; any OTHER rc means grep itself errored — refuse rather than silently write nothing.
+    # Q5 (quality m5): only rc 0 is fine; any OTHER rc means grep itself errored — refuse rather than silently write nothing.
+    # rc 1 is refused too: the sentinel line below guarantees grep -v selects at least one line, so rc 1 can only mean grep did not run.
     # T5a2M leg 9: 2>/dev/null — grep's own diagnostic on a hostile key never reaches stderr.
-    _wr_filtered=$(printf '%s\n' "$_extra" | grep -v "^row $_key " 2>/dev/null); _wr_grc=$?
+    # SWAS-1349: grep is fed by a here-document, never a pipe — grep may exit on a bad pattern without reading,
+    # and a pipe writer cut off by it prints printf's own write-error line on stderr (a flake).
+    # SWAS-1349 N1: the here-document's first body line is a fixed sentinel '#' (never starts with "row "), so a
+    # successful grep -v always selects at least it and returns 0; rc 1 therefore means grep never ran (bash-as-sh
+    # cannot create the here-document's temp file) and is refused, never read as "every extra row was the subject's own".
+    _wr_filtered=$(grep -v "^row $_key " 2>/dev/null <<TR_EOF
+#
+$_extra
+TR_EOF
+); _wr_grc=$?
     case "$_wr_grc" in
-      0|1) ;;
+      0) ;;
       *) echo "refused: tr_write_record could not filter the subject's row (grep rc=$_wr_grc)" >&2; return 1 ;;
     esac
+    # strip exactly the sentinel line (and its newline) from the front, without a pipe
+    _wr_nl='
+'
+    _wr_filtered=${_wr_filtered#"#"}
+    _wr_filtered=${_wr_filtered#"$_wr_nl"}
   fi
   {
     echo "kit-tracker-read 1"
@@ -383,13 +397,18 @@ tr_load_conf() {
 # globals _key/_statusid/_statusname DIRECTLY on success (fix1 I-1/I-2: called directly by
 # tr_read, never inside a $(...) substitution — see tr_load_conf's own comment for why). The
 # unset (0e) lives in the function itself, first statement, below.
-# tr_adapter_read <adapter> <base> <flavour> <project> <reqid>
+# tr_adapter_read <adapter> <base> <flavour> <project> <reqid> [<scope-label>]
+# SWAS-1228: with a scope the adapter is asked `get-issue --scope <label> ...` and must answer `in-scope<TAB>yes|no`; the
+# answer lands in $_inscope. Without one the argv is exactly what it was and $_inscope stays empty.
 tr_adapter_read() {
   # 0e (m-2): unset first — this helper can be called directly, not only via tr_read's own unset.
   unset _TJ_CURL_BIN 2>/dev/null || true
-  _ar_adapter=$1; _ar_base=$2; _ar_flavour=$3; _ar_project=$4; _ar_reqid=$5
+  _ar_adapter=$1; _ar_base=$2; _ar_flavour=$3; _ar_project=$4; _ar_reqid=$5; _ar_scope=${6:-}
+  _inscope=""
 
-  _ar_out=$(sh "$_ar_adapter" get-issue "$_ar_base" "$_ar_flavour" "$_ar_project" "$_ar_reqid" 2>/dev/null) || {
+  set -- get-issue
+  [ -z "$_ar_scope" ] || set -- "$@" --scope "$_ar_scope"
+  _ar_out=$(sh "$_ar_adapter" "$@" "$_ar_base" "$_ar_flavour" "$_ar_project" "$_ar_reqid" 2>/dev/null) || {
     _ar_rc=$?
     # SWAS-113: rc 6 = Jira did not accept the credential (the answer was served anonymously, or the login was refused).
     # UNVERIFIED with that reason, never "refused" and never a silent empty read.
@@ -415,6 +434,15 @@ tr_adapter_read() {
   case "$_statusid" in
     ''|*[!0-9]*) echo "unverified: adapter returned a status id that failed grammar" >&2; return 2 ;;
   esac
+  # SWAS-1228: under a scope the answer is required and closed (yes|no). Absent or anything else is UNVERIFIED, never
+  # a default: an omitted flag would let a card outside the scope read as if the scope were not set.
+  if [ -n "$_ar_scope" ]; then
+    _inscope=$(printf '%s\n' "$_ar_out" | awk -F'\t' '$1=="in-scope"{print $2}')
+    case "$_inscope" in
+      yes|no) : ;;
+      *) _inscope=""; echo "unverified: adapter returned no in-scope answer for the scope" >&2; return 2 ;;
+    esac
+  fi
   return 0
 }
 
@@ -424,8 +452,13 @@ tr_adapter_read() {
 # tr_resolve_state_ids stays under the line guideline.
 # tr_valid_statusids <catalogue-tsv>
 tr_valid_statusids() {
-  printf '%s\n' "$1" | awk -F'\t' '$1!~/^[1-9][0-9]*$/{exit 1}' || return 1
-  printf '%s\n' "$1" | awk -F'\t' '{ k=$1 SUBSEP; if ((k in seen) && (seen[k] "") != ($2 "")) exit 1; seen[k]=$2 "" }' || return 1
+  # SWAS-1349: awk exits early on a bad line, so it is fed by a here-document, never a pipe (a cut-off writer leaks an I/O error line).
+  awk -F'\t' '$1!~/^[1-9][0-9]*$/{exit 1}' <<TR_EOF || return 1
+$1
+TR_EOF
+  awk -F'\t' '{ k=$1 SUBSEP; if ((k in seen) && (seen[k] "") != ($2 "")) exit 1; seen[k]=$2 "" }' <<TR_EOF || return 1
+$1
+TR_EOF
   return 0
 }
 
@@ -464,8 +497,9 @@ tr_resolve_state_ids() {
     # R3 (fix1 I-4): a team-managed Jira project can expose two DIFFERENT ids under the SAME
     # status name — emit EVERY matching id, never just the first (no `exit` after the match).
     # 0b (L-2): a quoted 3-arg string compare — awk's own numeric-string coercion would otherwise
-    # treat '010' and '10' as the equal NUMBER 10.
-    _rsi_id=$(printf '%s\n' "$_rsi_statusids" | awk -F'\t' -v n="$_rsi_wantname" '($2 "")==(n ""){print $1}')
+    # treat '010' and '10' as the equal NUMBER 10. SWAS-1238: the name travels in ENVIRON, never
+    # `awk -v` (which processes backslash escapes, so a name holding a backslash would never match).
+    _rsi_id=$(printf '%s\n' "$_rsi_statusids" | _rsi_n="$_rsi_wantname" awk -F'\t' '($2 "")==(ENVIRON["_rsi_n"] ""){print $1}')
     if [ -z "$_rsi_id" ]; then
       echo "unverified: state.$_rsi_state maps to a status name absent from status-ids" >&2
       return 2
@@ -509,6 +543,23 @@ EOF_TLK
   return 0
 }
 
+# --- SWAS-1228: the ONE list-in-states dispatch. Sets $_tros_keys and $_tros_lrc DIRECTLY (called plainly, never via
+# $(...)). The conf's scope.label, when set, narrows the read: `list-in-states --scope <label> ...`; unset, the call is
+# byte-for-byte what it was. The remaining arguments are the resolved status ids.
+# tr_list_dispatch <conf> <adapter> <base> <flavour> <project> <cap> <id>...
+tr_list_dispatch() {
+  _tld_conf=$1; _tld_adapter=$2; _tld_base=$3; _tld_flavour=$4; _tld_project=$5; _tld_cap=$6
+  shift 6
+  _tros_lrc=0
+  _tld_scope=$(sh "$TR_CONF_SH" get scope.label "$_tld_conf" 2>/dev/null || true)
+  if [ -n "$_tld_scope" ]; then
+    _tros_keys=$(sh "$_tld_adapter" list-in-states --scope "$_tld_scope" "$_tld_base" "$_tld_flavour" "$_tld_project" "$_tld_cap" "$@" 2>/dev/null) || _tros_lrc=$?
+  else
+    _tros_keys=$(sh "$_tld_adapter" list-in-states "$_tld_base" "$_tld_flavour" "$_tld_project" "$_tld_cap" "$@" 2>/dev/null) || _tros_lrc=$?
+  fi
+  return 0
+}
+
 # --- processes ONE requested state (F-4/F-10/F-6/R4/Q2) — extracted so tr_read_lists stays under
 # the line guideline. Prints its `row`/`list` lines on success; a resolvable omission (F-4, a failed
 # tracker query F-10/F-6, or a re-check failure R4) is a NORMAL return (rc 0, no output) — only a
@@ -534,8 +585,7 @@ $_tros_ids
 EOF_TROS_IDS
   # Q3: zero ids resolved (e.g. a state mapped to no names) omits too — say so, never silently.
   [ $# -ge 1 ] || { echo "omitted: list $_tros_state (no ids resolved for the state)" >&2; return 0; }
-  _tros_lrc=0
-  _tros_keys=$(sh "$_tros_adapter" list-in-states "$_tros_base" "$_tros_flavour" "$_tros_project" "$_tros_cap" "$@" 2>/dev/null) || _tros_lrc=$?
+  tr_list_dispatch "$_tros_conf" "$_tros_adapter" "$_tros_base" "$_tros_flavour" "$_tros_project" "$_tros_cap" "$@"
   if [ "$_tros_lrc" -eq 6 ]; then
     echo "omitted: list $_tros_state (the tracker rejected the credential; an anonymous answer is never a list)" >&2
     return 0
@@ -630,7 +680,11 @@ tr_race_poison_states() {
     _rps_ids=${_rps_rest#* }; [ "$_rps_ids" = "$_rps_rest" ] && _rps_ids=""
     for _rps_id in $_rps_ids; do
       _rps_bad=0
-      if [ -n "$_rps_dups" ] && printf '%s\n' "$_rps_dups" | grep -qx "$_rps_id"; then _rps_bad=1; fi
+      # SWAS-1349: grep -q exits on its first match, so it is fed by a here-document, never a pipe.
+      if [ -n "$_rps_dups" ] && grep -qx "$_rps_id" <<TR_EOF
+$_rps_dups
+TR_EOF
+      then _rps_bad=1; fi
       if [ "$_rps_id" = "$_rps_reqid" ] && [ "$_rps_st" != "$_rps_reqstate" ]; then _rps_bad=1; fi
       if [ "$_rps_bad" -eq 1 ]; then
         case " $_rps_poison " in *" $_rps_st "*) : ;; *) _rps_poison="$_rps_poison $_rps_st" ;; esac
@@ -855,6 +909,8 @@ tr_apply_flags() {
   _hdrflags=$(tr_append_hdrflag "$_hdrflags" dor-metric "$_subjmetric")
   _hdrflags=$(tr_append_hdrflag "$_hdrflags" dor-size "$_subjdorsize")
   _hdrflags=$(tr_append_hdrflag "$_hdrflags" dor-risk "$_subjrisk")
+  # SWAS-1228: set only under a scope (tr_adapter_read); empty is a no-op, so an unscoped record is unchanged.
+  _hdrflags=$(tr_append_hdrflag "$_hdrflags" in-scope "${_inscope:-}")
   return 0
 }
 
@@ -902,13 +958,18 @@ tr_answer_ok() {
   _tao_lines=$(printf '%s\n' "$_tao_answer" | grep -v '^$' || true)
   if [ "$_tao_mode" = exact ]; then
     [ -n "$_tao_lines" ] || return 1
-    printf '%s\n' "$_tao_lines" | awk -F'\t' 'NF!=2{exit 1} $2!~/^(0|[1-9][0-9]*)$/{exit 1}' || return 1
+    # SWAS-1349: awk exits early on a bad line, so it is fed by a here-document, never a pipe.
+    awk -F'\t' 'NF!=2{exit 1} $2!~/^(0|[1-9][0-9]*)$/{exit 1}' <<TR_EOF || return 1
+$_tao_lines
+TR_EOF
     _tao_keys=$(printf '%s\n' "$_tao_lines" | awk -F'\t' '{print $1}')
   else
     if [ -n "$_tao_lines" ]; then
       # T5bc fix1 B6: defence in depth, not the primary gate — a TAB-carrying key is already
       # refused below by tr_list_keys_ok's own tr_valid_id call.
-      printf '%s\n' "$_tao_lines" | awk -F'\t' 'NF!=1{exit 1}' || return 1
+      awk -F'\t' 'NF!=1{exit 1}' <<TR_EOF || return 1
+$_tao_lines
+TR_EOF
     fi
     _tao_keys=$_tao_lines
   fi
@@ -922,7 +983,9 @@ tr_answer_ok() {
   [ -n "$_tao_keys" ] || return 0
   while IFS= read -r _tao_k; do
     [ -n "$_tao_k" ] || continue
-    printf '%s\n' "$_tao_asked_sorted" | grep -qx "$_tao_k" || return 1
+    grep -qx "$_tao_k" <<TR_EOF || return 1
+$_tao_asked_sorted
+TR_EOF
   done <<EOF_TAO
 $_tao_keys
 EOF_TAO
@@ -996,7 +1059,9 @@ tr_read() {
   # via tr_adapter_read, permissions via tr_probe_credential) rather than only inside one helper's
   # own now-removed subshell (fix1 I-1/I-2).
   unset _TJ_CURL_BIN 2>/dev/null || true
-  tr_adapter_read "$_adapter" "$_base" "$_flavour" "$_project" "$_reqid" || return $?
+  # SWAS-1228: the scope is read from the SAME conf that pins base_url and project (the base conf in the trusted job).
+  _scope=$(sh "$TR_CONF_SH" get scope.label "$_conf" 2>/dev/null || true)
+  tr_adapter_read "$_adapter" "$_base" "$_flavour" "$_project" "$_reqid" "$_scope" || return $?
   # T5b1 leg 1: claimed on the subject, a closed mapping — absent/malformed omits (never defaults).
   _claimed=$(tr_claimed_value "$_assignpresent")
 
@@ -1036,7 +1101,11 @@ tr_whoami() {
   [ -f "$_tw_adapter" ] || { echo "tracker reader: ?"; return 0; }
   export KIT_TRACKER_USER="$_user" KIT_TRACKER_TOKEN="$_token" KIT_TRACKER_AUTH="$_auth"
   _tw_out=$(sh "$_tw_adapter" contract-read "$_base" "$_flavour" whoami --short 2>/dev/null) || { echo "tracker reader: ?"; return 0; }
-  _tw_id=$(printf '%s\n' "$_tw_out" | awk -F'\t' '$1 == "account-id" { print $2; exit }')
+  # SWAS-1349: this awk exits after its first match, so it is fed by a here-document, never a pipe.
+  _tw_id=$(awk -F'\t' '$1 == "account-id" { print $2; exit }' <<TR_EOF
+$_tw_out
+TR_EOF
+)
   # re-gate: [A-Za-z0-9:_-]{1,128}, spelled-out classes (this file runs under LC_ALL=C)
   _tw_set='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:_-'
   case "$_tw_id" in
@@ -1131,6 +1200,158 @@ EOF
     echo "PASS: selftest — a browse-only mypermissions probe folds through as 'credential ok' (S-11/T5)"
   else
     echo "FAIL: selftest — the record did not carry 'credential ok' (record: $(cat "$record" 2>/dev/null))"; sfail=1
+  fi
+
+  # --- SWAS-1229: a status NAME may hold `/`, `(`, `)` and `.` (the twin of tracker-conf.sh's state.* value set) ---
+  _sn_allow() {  # <label> <name>
+    if tr_valid_statusname "$2"; then
+      echo "PASS: selftest — SWAS-1229: tr_valid_statusname admits $1 ('$2')"
+    else
+      echo "FAIL: selftest — SWAS-1229: tr_valid_statusname wrongly refused $1 ('$2')"; sfail=1
+    fi
+  }
+  _sn_deny() {  # <label> <name>
+    if tr_valid_statusname "$2"; then
+      echo "FAIL: selftest — SWAS-1229: tr_valid_statusname wrongly admitted $1"; sfail=1
+    else
+      echo "PASS: selftest — SWAS-1229: tr_valid_statusname refuses $1"
+    fi
+  }
+  _sn_allow "a slash" "QA/Review"
+  _sn_allow "an open parenthesis" "Review (Dev"
+  _sn_allow "a close parenthesis" "Review Dev)"
+  _sn_allow "a period" "v2.1 Done"
+  _sn_allow "a slash, both parentheses and a period together" "In Review (Dev/QA v2.1)"
+  _sn_allow "an apostrophe (unchanged)" "Won't Do"
+  # SWAS-1238: a status name may be any printable name (the one grammar lives in tracker-conf.sh check-status)
+  _sn_allow "a double quote" 'Done"x'
+  _sn_allow "a backslash" 'Done\evil'
+  _sn_allow "an ampersand" 'R&D'
+  _sn_allow "a colon" 'QA: Review'
+  _sn_allow "a colon and a space (A2)" 'Blocked: Vendor'
+  _sn_allow "double quotes around a word (A4)" 'Say "Done"'
+  _sn_allow "a backslash (A5)" 'QA\Dev'
+  _sn_allow "a dollar sign (A6)" 'Fix $HOME'
+  _sn_allow "a backtick pair (A7)" 'Run `id` now'
+  _sn_allow "an accented letter (A9)" 'Terminé'
+  _sn_allow "non-Latin letters (A9)" '完了'
+  _sn_allow "a pipe (A10)" 'A|B'
+  _sn_allow "a glob character (A10)" 'QA*'
+  _sn_allow "a hash after a space (A12)" 'Fix #2'
+  _sn_allow "60 ASCII characters (A11)" "$(printf '%060d' 0 | tr 0 a)"
+  _sn_allow "60 two-byte characters, 120 bytes (A11)" "$(printf '%060d' 0 | sed 's/0/é/g')"
+  _sn_deny "a control byte (BEL)" "$(printf 'Do\007ne')"
+  _sn_deny "an escape byte (D1)" "$(printf 'Do\033ne')"
+  _sn_deny "a tab" "$(printf 'Do\tne')"
+  _sn_deny "a newline (D2)" "$(printf 'Do\nne')"
+  _sn_deny "a carriage return at the end (D4)" "$(printf 'Done\r')"
+  _sn_deny "a DEL byte (D5)" "$(printf 'Do\177ne')"
+  _sn_deny "a C1 control, U+009B (D6)" "$(printf 'Do\302\233ne')"
+  _sn_deny "a right-to-left override, U+202E (D7)" "$(printf 'Do\342\200\256ne')"
+  _sn_deny "an invalid UTF-8 byte (D8)" "$(printf 'Do\377ne')"
+  _sn_deny "an empty name" ''
+  _sn_deny "a leading space (D9)" ' Done'
+  _sn_deny "a trailing space (D9)" 'Done '
+  _sn_deny "a 61-character name (the bound is 60)" "$(printf '%061d' 0 | tr 0 a)"
+  _sn_deny "61 two-byte characters (D10)" "$(printf '%061d' 0 | sed 's/0/é/g')"
+  _sn_deny "a zero-width space, U+200B (D11)" "$(printf 'Do\342\200\213ne')"
+  _sn_deny "a trailing no-break space, U+00A0 (D12)" "$(printf 'Done\302\240')"
+  _sn_deny "a leading ideographic space, U+3000 (D12)" "$(printf '\343\200\200Done')"
+  # parity: the conf's state.* value check and tr_valid_statusname accept and refuse the SAME probes. The reader
+  # delegates to the conf's own check-status (one grammar, SWAS-1238), so there is no length gap to carve out. The conf is
+  # judged by the real tracker-conf.sh the reader dispatches to.
+  _sn_conf_ok() {
+    printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nstate.done=%s\n' "$1" > "$tmpd/parity.conf"
+    sh "$TR_CONF_SH" "$tmpd/parity.conf" >/dev/null 2>&1 </dev/null
+  }
+  _par_bad=0; _par_n=0
+  while IFS= read -r _par_p; do
+    [ -n "$_par_p" ] || continue
+    _par_n=$((_par_n + 1))
+    _par_r=0; tr_valid_statusname "$_par_p" || _par_r=1
+    _par_c=0; _sn_conf_ok "$_par_p" || _par_c=1
+    if [ "$_par_r" != "$_par_c" ]; then
+      echo "FAIL: selftest — SWAS-1229: parity — reader verdict $_par_r, conf verdict $_par_c for probe '$_par_p'"; _par_bad=1; sfail=1
+    fi
+  done <<'EOF_PAR'
+QA/Review
+In Review (Dev)
+Review (Dev
+Review Dev)
+v2.1 Done
+Won't Do
+In Progress
+Done_2-x
+Done"x
+Done\evil
+R&D
+QA: Review
+a+b
+a,b
+a;b
+a|b
+a$b
+a*b
+a?b
+a[b
+a]b
+a<b
+a>b
+a=b
+a@b
+a!b
+a%b
+a^b
+a~b
+{a}
+Blocked: Vendor
+Say "Done"
+QA\Dev
+Fix $HOME
+Run `id` now
+Terminé
+完了
+QA*
+Fix #2
+EOF_PAR
+  for _par_p in "$(printf 'Do\007ne')" "$(printf 'Do\tne')" "$(printf 'Do\033ne')"; do
+    _par_n=$((_par_n + 1))
+    _par_r=0; tr_valid_statusname "$_par_p" || _par_r=1
+    _par_c=0; _sn_conf_ok "$_par_p" || _par_c=1
+    if [ "$_par_r" != "$_par_c" ] || [ "$_par_r" -ne 1 ]; then
+      echo "FAIL: selftest — SWAS-1229: parity — a control-byte probe was not refused by both (reader $_par_r, conf $_par_c)"; _par_bad=1; sfail=1
+    fi
+  done
+  # SWAS-1238: probes with bytes a here-document cannot carry (built with printf octal escapes): the reader and the conf
+  # must agree on each, whichever way the verdict falls.
+  _par_zwj=$(printf '\360\237\221\250\342\200\215\360\237\221\251')
+  for _par_p in "$_par_zwj" "$(printf 'Do\302\233ne')" "$(printf 'Do\342\200\256ne')" "$(printf 'Do\342\200\213ne')" \
+    "$(printf 'Do\377ne')" "$(printf 'Do\177ne')" "$(printf 'Do\nne')" "$(printf 'Do\302\255ne')" \
+    "$(printf ' Done')" "$(printf 'Done ')" "$(printf 'Done\302\240')" "$(printf '\343\200\200Done')"; do
+    _par_n=$((_par_n + 1))
+    _par_r=0; tr_valid_statusname "$_par_p" || _par_r=1
+    _par_c=0; _sn_conf_ok "$_par_p" || _par_c=1
+    if [ "$_par_r" != "$_par_c" ]; then
+      echo "FAIL: selftest — SWAS-1238: parity — reader verdict $_par_r, conf verdict $_par_c for a printf-built probe (probe $_par_n)"; _par_bad=1; sfail=1
+    fi
+  done
+  [ "$_par_bad" -eq 0 ] && echo "PASS: selftest — SWAS-1229: tr_valid_statusname and the conf's state.* value check agree on all $_par_n probes"
+  # SWAS-1238 A5: a name holding a backslash resolves to its status id unchanged (the name travels in ENVIRON, never awk -v)
+  _rs_dir="$tmpd/resolve-bs"; mkdir -p "$_rs_dir"
+  printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nstate.in-progress=QA\\Dev\nstate.in-review=QA\\tDev\n' > "$_rs_dir/tracker.conf"
+  printf '#!/bin/sh\nprintf "%%s\\t%%s\\n" 3 "QA\\\\Dev"\nprintf "%%s\\t%%s\\n" 4 "Other"\nprintf "%%s\\t%%s\\n" 5 "QA\\\\tDev"\n' > "$_rs_dir/adapter.sh"
+  _rs_rc=0; _rs_out=$(tr_resolve_state_ids "$_rs_dir/tracker.conf" "$_rs_dir/adapter.sh" https://ex.atlassian.net cloud AB in-progress 2>/dev/null) || _rs_rc=$?
+  if [ "$_rs_rc" -eq 0 ] && [ "$_rs_out" = "3" ]; then
+    echo "PASS: selftest — SWAS-1238: a state name holding a backslash (QA\\Dev) resolves to its status id (the name is not escape-processed)"
+  else
+    echo "FAIL: selftest — SWAS-1238: a backslash state name did not resolve to id 3 (rc=$_rs_rc out='$_rs_out')"; sfail=1
+  fi
+  # the same with a literal backslash-t (some awks turn that into a TAB): QA\tDev must resolve to id 5, not to nothing
+  _rs_rc=0; _rs_out=$(tr_resolve_state_ids "$_rs_dir/tracker.conf" "$_rs_dir/adapter.sh" https://ex.atlassian.net cloud AB in-review 2>/dev/null) || _rs_rc=$?
+  if [ "$_rs_rc" -eq 0 ] && [ "$_rs_out" = "5" ]; then
+    echo "PASS: selftest — SWAS-1238: a state name holding a literal backslash-t (QA\\tDev) resolves to its status id (no TAB made of it)"
+  else
+    echo "FAIL: selftest — SWAS-1238: a backslash-t state name did not resolve to id 5 (rc=$_rs_rc out='$_rs_out')"; sfail=1
   fi
 
   # --- SWAS-101: no environment credential and a stored item (a stub store): the presence question lets the
@@ -2708,7 +2929,7 @@ omitted: list blocked (the state could not be resolved, F-4)"
     echo "FAIL: selftest — T5a2M leg 8: hostile adapter stderr leaked (rc=$rc, stderr='$t5a2m_l8err', expected='$t5a2m_l8expected')"; sfail=1
   fi
 
-  # --- T5a2M leg 9 (carried T5a2L fix1 security Low): tr_write_record's own grep -v pipeline gets
+  # --- T5a2M leg 9 (carried T5a2L fix1 security Low): tr_write_record's own grep -v filter gets
   # 2>/dev/null — grep's own diagnostic on a hostile key never reaches stderr; the fixed sentence
   # (leg Q5's same hostile key) is the ONLY line.
   rc=0
@@ -2725,6 +2946,85 @@ omitted: list blocked (the state could not be resolved, F-4)"
     echo "PASS: selftest — T5a2M leg 9: grep's own diagnostic on a hostile key never reaches stderr — the fixed sentence is the only line"
   else
     echo "FAIL: selftest — T5a2M leg 9: grep's own diagnostic leaked (rc=$rc, lines=$t5a2m_l9lines, stderr='$t5a2m_l9err')"; sfail=1
+  fi
+
+  # --- SWAS-1349 E1: leg 9's hostile key with an `_extra` over 64 KiB (built here by doubling, never a committed fixture).
+  # grep fails on the key and exits without reading, so a pipe writer would be cut off with certainty. SIGPIPE is ignored
+  # inside the subshell so the cut-off shows as printf's own write-error line on stderr (the default action would kill the
+  # writer silently and hide it). The fixed refusal sentence must be the ONLY stderr line, and the refusal (rc 1) must hold.
+  rc=0
+  t5a2m_e1record="$tmpd/e1-record.txt"
+  t5a2m_e1errfile="$tmpd/e1-err.txt"
+  : > "$t5a2m_e1record"
+  t5a2m_e1extra='row AB-2 state=ready'
+  t5a2m_e1n=0
+  while [ "$t5a2m_e1n" -lt 12 ]; do
+    t5a2m_e1extra="$t5a2m_e1extra
+$t5a2m_e1extra"
+    t5a2m_e1n=$((t5a2m_e1n + 1))
+  done
+  t5a2m_e1size=${#t5a2m_e1extra}
+  ( trap '' PIPE; tr_write_record "$t5a2m_e1record" fixture deadbeef "$_h40" AB-1 "$_t5a2l_day" ok bound 'AB-1[' in-progress "$t5a2m_e1extra" >/dev/null 2>"$t5a2m_e1errfile" ) || rc=$?
+  t5a2m_e1err=$(cat "$t5a2m_e1errfile" 2>/dev/null)
+  t5a2m_e1lines=$(printf '%s\n' "$t5a2m_e1err" | grep -c '.' || true)
+  if [ "$t5a2m_e1size" -gt 65536 ] && [ "$rc" -eq 1 ] && [ "$t5a2m_e1lines" = "1" ] && [ ! -s "$t5a2m_e1record" ] \
+     && printf '%s' "$t5a2m_e1err" | grep -q "^refused: tr_write_record could not filter the subject's row (grep rc="; then
+    echo "PASS: selftest — SWAS-1349 E1: a hostile key with a more-than-64-KiB extra blob leaks no printf I/O error — the fixed sentence is the only stderr line, rc 1, record untouched"
+  else
+    echo "FAIL: selftest — SWAS-1349 E1: the feed to grep leaked a diagnostic or the refusal did not hold (extra=${t5a2m_e1size} B, rc=$rc, lines=$t5a2m_e1lines, stderr='$t5a2m_e1err')"; sfail=1
+  fi
+
+  # --- SWAS-1349 E2 (security N1): a no-fail-open check, NOT a test of the refusal path. With TMPDIR unwritable, the intent was
+  # that bash-as-sh cannot create the here-document's temp file and the sentinel refuses. Measured 2026-12-08 under both macOS
+  # sh (bash 3.2) and dash: this leg passes on the KEEP branch (rc=0, every non-subject row kept) — bash 3.2 fell back from the
+  # unwritable TMPDIR, so the sentinel's refusal branch is not exercised by any cell. Pass: rc non-zero OR every non-subject row kept.
+  t5a2m_e2extra='row AB-2 state=ready
+row AB-1 state=ready
+row AB-3 state=done'
+  t5a2m_e2ro="$tmpd/e2-ro"
+  mkdir -p "$t5a2m_e2ro"
+  chmod 500 "$t5a2m_e2ro"
+  rc=0
+  t5a2m_e2record="$tmpd/e2-record.txt"
+  : > "$t5a2m_e2record"
+  ( TMPDIR="$t5a2m_e2ro"; export TMPDIR; tr_write_record "$t5a2m_e2record" fixture deadbeef "$_h40" AB-1 "$_t5a2l_day" ok bound AB-1 in-progress "$t5a2m_e2extra" >/dev/null 2>&1 ) || rc=$?
+  chmod 700 "$t5a2m_e2ro"
+  if [ "$rc" -ne 0 ] \
+     || { grep -q '^row AB-2 state=ready$' "$t5a2m_e2record" && grep -q '^row AB-3 state=done$' "$t5a2m_e2record"; }; then
+    echo "PASS: selftest — SWAS-1349 E2: with an unwritable TMPDIR no non-subject row is silently dropped (rc=$rc; the refusal branch is not exercised here)"
+  else
+    echo "FAIL: selftest — SWAS-1349 E2: the row filter failed open — rc 0 but a non-subject row is missing (rc=$rc, record: $(cat "$t5a2m_e2record" 2>/dev/null))"; sfail=1
+  fi
+
+  # --- SWAS-1349 E2 normal cases: rc 0 and no TMPDIR trick — every non-subject row kept, the subject's own rows dropped;
+  # and when every extra row is the subject's own, rc 0 and the record holds only the header row (no extra rows).
+  rc=0
+  t5a2m_e2nrecord="$tmpd/e2n-record.txt"
+  : > "$t5a2m_e2nrecord"
+  tr_write_record "$t5a2m_e2nrecord" fixture deadbeef "$_h40" AB-1 "$_t5a2l_day" ok bound AB-1 in-progress "$t5a2m_e2extra" >/dev/null 2>&1 || rc=$?
+  t5a2m_e2nrows=$(grep -c '^row ' "$t5a2m_e2nrecord" || true)
+  if [ "$rc" -eq 0 ] && [ "$t5a2m_e2nrows" = "3" ] \
+     && grep -q '^row AB-1 state=in-progress$' "$t5a2m_e2nrecord" \
+     && grep -q '^row AB-2 state=ready$' "$t5a2m_e2nrecord" \
+     && grep -q '^row AB-3 state=done$' "$t5a2m_e2nrecord" \
+     && ! grep -q '^row AB-1 state=ready$' "$t5a2m_e2nrecord"; then
+    echo "PASS: selftest — SWAS-1349 E2: normal case — every non-subject extra row kept, the subject's own extra row dropped, rc 0"
+  else
+    echo "FAIL: selftest — SWAS-1349 E2: normal case wrong (rc=$rc, rows=$t5a2m_e2nrows, record: $(cat "$t5a2m_e2nrecord" 2>/dev/null))"; sfail=1
+  fi
+
+  rc=0
+  t5a2m_e2erecord="$tmpd/e2e-record.txt"
+  : > "$t5a2m_e2erecord"
+  t5a2m_e2eextra='row AB-1 state=ready
+row AB-1 state=done'
+  tr_write_record "$t5a2m_e2erecord" fixture deadbeef "$_h40" AB-1 "$_t5a2l_day" ok bound AB-1 in-progress "$t5a2m_e2eextra" >/dev/null 2>&1 || rc=$?
+  t5a2m_e2erows=$(grep -c '^row ' "$t5a2m_e2erecord" || true)
+  if [ "$rc" -eq 0 ] && [ "$t5a2m_e2erows" = "1" ] && grep -q '^row AB-1 state=in-progress$' "$t5a2m_e2erecord" \
+     && [ "$(tail -n 1 "$t5a2m_e2erecord")" = "row AB-1 state=in-progress" ]; then
+    echo "PASS: selftest — SWAS-1349 E2: every extra row is the subject's own — rc 0, the record holds the header row only"
+  else
+    echo "FAIL: selftest — SWAS-1349 E2: all-subject case wrong (rc=$rc, rows=$t5a2m_e2erows, record: $(cat "$t5a2m_e2erecord" 2>/dev/null))"; sfail=1
   fi
 
   # --- T5a2M fix1 K1: a blank line among the raw list-in-states keys (interior or leading) must
@@ -2852,6 +3152,119 @@ EOF
     echo "PASS: selftest — T5b1 step 0b: a 23-digit list_cap is length-gated before any numeric compare, stderr is exactly the one R5 sentence, no integer-expression leak, round-trips"
   else
     echo "FAIL: selftest — T5b1 step 0b: an overflowing list_cap leaked a diagnostic or was not gated (rc=$rc, stderr='$_t5b1_bigcaperr', record: $(cat "$_t5b1_bigcaprecord" 2>/dev/null))"; sfail=1
+  fi
+
+  # --- SWAS-1228 (D4): scope.label. A conf with the key makes the reader pass `--scope <label>` to the subject's get-issue
+  # AND to list-in-states, and write `in-scope=yes|no` on the subject's row; a conf without it changes no argv and writes no
+  # token. The fake adapter learns `--scope` and `in-scope`; it logs each call's whole argv. (This block rewrites
+  # tracker-jira.sh, as the T5b1 block right after it does.)
+  _sc_root="$tmpd/scoperoot"; mkdir -p "$_sc_root/.kit"
+  _sc_conf="$_sc_root/.kit/tracker.conf"
+  cat > "$_sc_conf" <<'EOF'
+version=1
+backend=jira
+base_url=https://ex.atlassian.net
+flavour=cloud
+auth=basic
+project=AB
+list_cap=200
+state.in-progress=In Dev
+state.in-progress=In Review
+scope.label=repo-a
+EOF
+  _sc_log="$tmpd/scope-argv.log"
+  cat > "$fakedir/tracker-jira.sh" <<EOF
+#!/bin/sh
+case "\$1" in
+  get-issue)
+    printf '%s\n' "\$*" >> "$_sc_log"
+    printf 'key\tAB-1\n'; printf 'status-id\t10002\n'; printf 'status-name\tIn Dev\n'
+    if [ "\$2" = --scope ]; then
+      case "\${KIT_TRF_SCOPE:-yes}" in
+        absent) : ;;
+        *) printf 'in-scope\t%s\n' "\${KIT_TRF_SCOPE:-yes}" ;;
+      esac
+    fi
+    exit 0 ;;
+  permissions) echo ok; exit 0 ;;
+  status-ids) cat "$_t5a2l_statusids"; exit 0 ;;
+  list-in-states)
+    printf '%s\n' "\$*" >> "$_sc_log"
+    cat "$_t5a2l_ops/list-cloud-inprogress.out"; exit 0 ;;
+esac
+EOF
+  chmod +x "$fakedir/tracker-jira.sh"
+
+  # scope-yes: the subject read and the per-state read both carry `--scope repo-a` right after the op name, and the
+  # subject's row carries in-scope=yes. A mutant that drops --scope from either call turns this red (the fake only answers
+  # in-scope when it is asked, and the log line names the argv).
+  rc=0
+  : > "$_sc_log"; : > "$record"
+  KIT_TRF_SCOPE=yes tr_read "$_sc_conf" "-" "$record" AB-1 "$_h40" in-progress >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && grep -qxF 'row AB-1 state=in-progress in-scope=yes' "$record" \
+     && grep -qxF 'get-issue --scope repo-a https://ex.atlassian.net cloud AB AB-1' "$_sc_log" \
+     && grep -q '^list-in-states --scope repo-a https://ex.atlassian.net cloud AB 200 ' "$_sc_log"; then
+    echo "PASS: selftest — SWAS-1228 scope-yes: the subject read and list-in-states carry --scope repo-a after the op name, and the subject's row carries in-scope=yes"
+  else
+    echo "FAIL: selftest — SWAS-1228 scope-yes: (rc=$rc, argv log: $(tr '\n' ';' < "$_sc_log" 2>/dev/null), record: $(tr '\n' ';' < "$record" 2>/dev/null))"; sfail=1
+  fi
+
+  # scope-no: the adapter says the card is outside the scope -> the read still succeeds and the row says in-scope=no
+  # (the presence check refuses it; the reader only reports). A mutant that writes `yes` for everything turns this red.
+  rc=0
+  : > "$_sc_log"; : > "$record"
+  KIT_TRF_SCOPE=no tr_read "$_sc_conf" "-" "$record" AB-1 "$_h40" in-progress >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && grep -qxF 'row AB-1 state=in-progress in-scope=no' "$record"; then
+    echo "PASS: selftest — SWAS-1228 scope-no: an adapter answer of in-scope=no is written on the subject's row"
+  else
+    echo "FAIL: selftest — SWAS-1228 scope-no: (rc=$rc, record: $(tr '\n' ';' < "$record" 2>/dev/null))"; sfail=1
+  fi
+
+  # scope-unverified: under a scope an absent in-scope answer is UNVERIFIED (rc 2), never an omitted flag. A mutant that
+  # omits the flag when the adapter is silent turns this red (the read would end rc 0 with a bound record).
+  rc=0
+  : > "$record"
+  _sc_err=$(KIT_TRF_SCOPE=absent tr_read "$_sc_conf" "-" "$record" AB-1 "$_h40" in-progress 2>&1 >/dev/null) || rc=$?
+  if [ "$rc" -eq 2 ] && [ ! -s "$record" ] && printf '%s' "$_sc_err" | grep -qF 'no in-scope answer'; then
+    echo "PASS: selftest — SWAS-1228 scope-unverified: a scoped read with no in-scope answer is UNVERIFIED (rc 2), the record stays empty"
+  else
+    echo "FAIL: selftest — SWAS-1228 scope-unverified: (rc=$rc, stderr='$_sc_err', record: $(tr '\n' ';' < "$record" 2>/dev/null))"; sfail=1
+  fi
+
+  # scope-unset: the same fake, a conf with NO scope.label -> neither call carries --scope and the row carries no in-scope
+  # token (D7: unchanged bytes). A mutant that always passes --scope turns this red.
+  rc=0
+  : > "$_sc_log"; : > "$record"
+  KIT_TRF_SCOPE=yes tr_read "$lconf" "-" "$record" AB-1 "$_h40" in-progress >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && grep -qxF 'get-issue https://ex.atlassian.net cloud AB AB-1' "$_sc_log" \
+     && grep -q '^list-in-states https://ex.atlassian.net cloud AB 200 ' "$_sc_log" \
+     && ! grep -q -e '--scope' "$_sc_log" && ! grep -q 'in-scope' "$record"; then
+    echo "PASS: selftest — SWAS-1228 scope-unset: with no scope.label no call carries --scope and the record carries no in-scope token"
+  else
+    echo "FAIL: selftest — SWAS-1228 scope-unset: (rc=$rc, argv log: $(tr '\n' ';' < "$_sc_log" 2>/dev/null), record: $(tr '\n' ';' < "$record" 2>/dev/null))"; sfail=1
+  fi
+
+  # scope-pin: tr_pin_check refuses a local conf whose scope.label differs from origin's (the token is not sent), and
+  # accepts an identical pair. A mutant that drops the scope compare turns the first half red.
+  _sc_origin="$tmpd/scope-origin.conf"
+  cat > "$_sc_origin" <<'EOF'
+version=1
+backend=jira
+base_url=https://ex.atlassian.net
+flavour=cloud
+auth=basic
+project=AB
+list_cap=200
+state.in-progress=In Dev
+state.in-progress=In Review
+scope.label=repo-b
+EOF
+  rc=0; tr_pin_check "$_sc_conf" "$_sc_origin" >/dev/null 2>&1 || rc=$?
+  rc2=0; tr_pin_check "$_sc_conf" "$_sc_conf" >/dev/null 2>&1 || rc2=$?
+  if [ "$rc" -eq 1 ] && [ "$rc2" -eq 0 ]; then
+    echo "PASS: selftest — SWAS-1228 scope-pin: a scope.label that differs from origin's refuses the token send (rc 1); an identical pair passes"
+  else
+    echo "FAIL: selftest — SWAS-1228 scope-pin: (differing scope rc=$rc, wanted 1; identical rc=$rc2, wanted 0)"; sfail=1
   fi
 
   # --- T5b1 leg 1: `claimed` on the subject from get-issue's assignee-present — drift lock: the

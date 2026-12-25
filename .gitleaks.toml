@@ -5,9 +5,11 @@
 # would green on ZERO rules. conformance/secret-scan-wired.sh --live asserts this file keeps the
 # [extend] stanza and reds if it is ever dropped.
 #
-# The allowlist below masks ONLY the promotion-note `approval-token: "…"` free-text field that
+# The allowlist below masks TWO entries: the promotion-note `approval-token: "…"` free-text field that
 # scripts/promotion-verify.sh:593 emits into docs/governance/promotion-log.md (measured 2026-09-01:
-# gitleaks git . over 2,684 commits finds exactly 3 hits, all this field — no real leak). It is a
+# gitleaks git . over 2,684 commits finds exactly 3 hits, all this field — no real leak (before
+# SWAS-1254)); and (SWAS-1254) one exact line of a GO'd design note, a false positive of the default
+# generic-api-key rule. Each is a
 # LINE-TARGETED regex (regexTarget = "line"), never a `paths` allowlist on the log file itself (an
 # agent-written log is exactly where a real secret would be pasted) and never a `commits` list.
 #
@@ -71,8 +73,17 @@ regexes = [
 ]
 
 [allowlist]
-description = "promotion-note approval-token free-text field (scripts/promotion-verify.sh:593)"
+description = "promotion-note approval-token free-text field (scripts/promotion-verify.sh:593); SWAS-1254: one exact design line"
 regexTarget = "line"
 regexes = [
   '''^[[:space:]]*(- )?approval-token: "[^"]*"[[:space:]]*$''',
+  # SWAS-1254: ONE exact line, the GO'd design note's line 11
+  # (docs/architecture/2026-12-04-land-behind-dial-1254-design.md:11). The default generic-api-key
+  # rule reads its dial setting, quoted after the word naming it, as a credential (a false positive,
+  # measured 2026-12-04 on gitleaks 8.30.1). The design's bytes are bound by its GO record, so no
+  # inline gitleaks:allow; a .gitleaksignore fingerprint strands on the squash land (SWAS-1239).
+  # Anchored ^...$ to that WHOLE line, so it masks only that exact line text (in any file, since the
+  # mask names no path); any other line carrying the setting is still scanned. This file ships to
+  # adopters; their scans skip that one line text.
+  '''^[[:space:]]*- \*\*The change:\*\* one ke[y], `LAND_BEHIND=disjoint`, with a comment block in the file's style, in `\.kit/dials\.conf`\. No code, no cell, no gate changes\.[[:space:]]*$''',
 ]

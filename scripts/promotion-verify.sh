@@ -25,6 +25,10 @@
 #          A merge GO recorded after its merge (the approved sha is already on origin's default branch) is labelled
 #          `order: recorded-after-merge` and is not an approval of that merge (SWAS-1093).
 #
+#          `--gate ready` (SWAS-1331 P8) is the person's GO to mark a contributor-mode PR ready. `record` admits it only with --no-push,
+#          `--scope PR-<digits>` and a local mode reading of contributor (_pv_ready_admit); `land` never admits it, and its note carries the
+#          local label, because the forge-review upgrade is skipped for it.
+#
 #   log
 #       -> render refs/notes/promotions as a human-readable trail (a PROJECTION of the notes,
 #          not a second synced surface — replaces the retired docs/governance/promotion-log.md).
@@ -54,7 +58,10 @@
 #
 # Exit: 0 = ok . 1 = MISMATCH (loud: "SHIPPED != APPROVED") . 2 = usage/args . 5 = the checkout lease refused (`record`, `land` and `actuate`,
 # only in a checkout that opted in with `kit.checkoutLease`: they need `--lease-token <sha>`; the check runs before the verb's own argument checks).
-# 6 = `land --update-behind` asked the forge to update a behind head: update REQUESTED (202), NOT merged (nothing recorded; wait for CI on the new head, land again).
+# 6 = retired by SWAS-1250; land never returns it. 12 = refused in contributor mode (SWAS-1291: `record` without --no-push, `land` and `sync`
+# push to a remote whose default branch does not carry the kit, or could not be read; nothing is written. After land's merge, a re-check or a
+# nested refusal prints the partial state and returns 12 too. `actuate` and `land` also judge the target of their gh writes, the merge and the
+# solo-go re-run: a gh target whose default branch does not carry the kit, or could not be read, is refused with 12 before the first gh write).
 #
 # HONEST CEILING (do not overclaim):
 #   * `shipped == approved` is the GATEABLE guarantee — the record's existence, its SHA-binding,
@@ -116,17 +123,19 @@
 # The notes ref name is overridable with PROMOTION_NOTES_REF (default: promotions) for testing.
 # SOLO-GO-BOUND (SWAS-901): in a solo-declared repository whose origin tip carries the installed .github/workflows/solo-go.yml, `actuate` and `land` first read
 # the head's `solo-go-bound` check runs (gh api GETs), refuse a run that is not the base's own workflow, and re-run a red one (the one POST: actions/runs/<id>/rerun-failed-jobs) and wait for it.
-# What it changes: `record` binds a GO record as a git NOTE under refs/notes/promotions (tree-invariant — the commit's tree/SHA is unchanged); `actuate` performs a real ordinary/sensitive PR merge (default `gh pr merge --squash --match-head-commit <sha>`, swappable via a vetted, pinned --merge-cmd) bound to the approved SHA, and points a control-plane note at `land`; `sync` reconciles a diverged local ledger with origin's by tree content and publishes it (fast-forward only, never rewriting a published note; it moves refs/notes/promotions and leaves a local refs/kit/promotions-presync-<UTC> backup when it drops local content); `log`, `check`, `trace`, `evidence` and `go-bound` are read-only.
-# Guardrails: `check` asserts shipped==approved by TREE equality (exit 1 on MISMATCH); the approved-by assurance label is DERIVED from the commit's own evidence (never from input) — a note BINDS, it does not AUTHENTICATE. `actuate` fails CLOSED unless a SHA-bound GO exists on origin and the declared merge relationship's bar holds (team, the default: [authenticated: <forge>-review] and approver != author; solo, declared in .kit/dials.conf on origin's default branch: the named, sha- and tree-bound owner GO), rejects `$ref` metacharacters, NEVER emits `--admin`, and re-verifies shipped==approved after the merge. `record` derives `kit-row:` from the approved commit's own trailer (never a flag), records `(none)` rather than inventing one, and sanitises it with every other free-text field; `trace` matches a trunk commit to its note by TREE (never ancestry, which a squash breaks), reds on any recordless commit in a `--recent` window, and fails closed on an empty window. `sync` publishes only local-only notes that re-validate as exactly what `record` would write NOW (never a label it could not derive; the `order:` line, SWAS-1093, is grammar-checked, never re-derived), never rewrites, forces or merges, refuses a note origin once held and removed (voids visible in origin's history). Operator-only by policy (the script does not detect CI or a subagent): never CI, never a subagent, except the read-only `trace` and `go-bound` (the solo-go-bound workflow runs `go-bound` from the base branch).
+# What it changes: `record` binds a GO record as a git NOTE under refs/notes/promotions (tree-invariant — the commit's tree/SHA is unchanged); `actuate` performs a real ordinary/sensitive PR merge (default `gh pr merge --squash --match-head-commit <sha>`, swappable via a vetted, pinned --merge-cmd) bound to the approved SHA, and points a control-plane note at `land`; `sync` reconciles a diverged local ledger with origin's by tree content and publishes it (fast-forward only, never rewriting a published note; it moves refs/notes/promotions and leaves a local refs/kit/promotions-presync-<UTC> backup when it drops local content); `log`, `check`, `trace`, `evidence`, `go-bound`, `rel-read` and `agent-login` are read-only.
+# Guardrails: `check` asserts shipped==approved by TREE equality (exit 1 on MISMATCH); the approved-by assurance label is DERIVED from the commit's own evidence (never from input) — a note BINDS, it does not AUTHENTICATE. `actuate` fails CLOSED unless a SHA-bound GO exists on origin and the declared merge relationship's bar holds (team, the default: [authenticated: <forge>-review] and approver != author; solo, declared in .kit/dials.conf on origin's default branch: the named, sha- and tree-bound owner GO), rejects `$ref` metacharacters, NEVER emits `--admin`, and re-verifies shipped==approved after the merge. `record` derives `kit-row:` from the approved commit's own trailer (never a flag), records `(none)` rather than inventing one, and sanitises it with every other free-text field; `trace` matches a trunk commit to its note by TREE (never ancestry, which a squash breaks), reds on any recordless commit in a `--recent` window, and fails closed on an empty window. `sync` publishes only local-only notes that re-validate as exactly what `record` would write NOW (never a label it could not derive; the `order:` line, SWAS-1093, is grammar-checked, never re-derived), never rewrites, forces or merges, refuses a note origin once held and removed (voids visible in origin's history). Operator-only by policy (the script does not detect CI or a subagent): never CI, never a subagent, except the read-only `trace`, `go-bound`, `rel-read` and `agent-login` (the solo-go-bound workflow runs `go-bound` from the base branch; the trunk trace job runs `rel-read` on the pushed tip and on `before`; loop-state runs `agent-login` on the default-branch tip, SWAS-1257).
 set -eu
 # A `refs/replace/*` ref can make every object read (tree, blob, trailer, author) of an approved sha return a
 # crafted commit; the metering gate reads the approved commit, so it must read the REAL object.
-export GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_REPLACE_OBJECTS=1   # MUT-1151-NOREPL
 
-# ROOT — same idiom as hooks/pre-push (`ROOT=$(git rev-parse --show-toplevel) || ROOT=.`), used by
-# `land`'s A9 hygiene re-read (design §8) to locate conformance/backlog-lib.sh, .kit/tracker.conf,
-# and scripts/tracker-read.sh regardless of the caller's cwd within the working tree, and (SWAS-944) by
-# the design-basis legs 3 and 4, which read a repo-root-relative basis path from any subdirectory.
+# TWO ROOTS (SWAS-1292 P4a-2). ROOT is the toplevel of the repository the verb ACTS ON, taken from the cwd (same idiom as hooks/pre-push:
+# `ROOT=$(git rev-parse --show-toplevel) || ROOT=.`): git, the notes ledger, .kit/tracker.conf, .kit/dials.conf, BACKLOG.md, a design basis path
+# (SWAS-944's legs 3 and 4 read it from any subdirectory) and the token file's containment stay on it. KIT_ROOT (set below, beside PV_KMLIB) is the
+# KIT this script belongs to: the parent of its own directory. Every scripts/*.sh and conformance/*.sh the verb sources or runs (land's A9 reads of
+# conformance/backlog-lib.sh and scripts/tracker-read.sh, the tracker-backend read, preflight) and the path the ledger remedy prints come from KIT_ROOT,
+# so a verb run by absolute path from another repository uses ONE version of the kit. From the kit's own checkout the two are the same directory.
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=.
 
 # SWAS-903: the gh-reaching verbs set their own trust store inside the macOS agent sandbox (scripts/gh-tls.sh; the probe runs once, at dispatch,
@@ -134,6 +143,206 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=.
 _pv_ghtls=$(dirname -- "$0")/gh-tls.sh
 # shellcheck source=scripts/gh-tls.sh
 if [ -f "$_pv_ghtls" ]; then . "$_pv_ghtls"; fi
+
+# SWAS-1291 (P3a, S8a): contributor mode. The detection library is sourced from this script's own directory, its path made absolute
+# (KM_LIB) before anything changes directory. A missing library refuses the judged verbs (record without --no-push, land, sync) with rc 2
+# and changes nothing; the verbs that write no remote keep working without it. A contributor answer (the remote's default branch does
+# not carry the kit, or could not be read) refuses with status 12 and the one sentence of pv_km_say, before the verb's first write.
+# adopted, own and (without a reachable alias) local behave exactly as before. Status 12 is used by nothing else in this script.
+PV_KM=0
+# KIT_ROOT (see the two-root comment above ROOT): the parent of this script's own directory, resolved once, before anything changes directory.
+KIT_ROOT=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P) || KIT_ROOT=""
+if [ -z "$KIT_ROOT" ]; then
+  echo "promotion-verify: the kit root could not be resolved" >&2
+  exit 2
+fi
+PV_KMLIB=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)/kit-mode-lib.sh
+if [ -f "$PV_KMLIB" ]; then
+  export KM_LIB="$PV_KMLIB"
+  # shellcheck source=scripts/kit-mode-lib.sh
+  . "$PV_KMLIB"
+  PV_KM=1
+fi
+# PV_KM_ANS / PV_KM_TOP / PV_KM_URL: what pv_km_enter recorded when the clone was judged adopted (the tested push URL is the one the probe read);
+# empty for a verb that is not judged, or an own / local answer. PV_KM_NESTED is 12 when a nested verb (board-claim.sh, board.sh) refused.
+PV_KM_ANS=""; PV_KM_TOP=""; PV_KM_URL=""; PV_KM_VERB=""; PV_KM_WRITES=""; PV_KM_INSTEAD=""; PV_KM_NESTED=""
+# PV_KM_S0 is 1 once step 0 has passed in this run (pv_km_enter or pv_gh_enter), so it runs once.
+PV_KM_S0=0
+# pv_km_say <verb> <what was seen> <what is refused> <what to do instead> — the one refusal sentence (design section 3), on stderr.
+pv_km_say() {
+  printf '%s: %s — %s refused: %s. Instead: %s.\n' "$1" "$2" "$1" "$3" "$4" >&2
+}
+# pv_km_enter <verb> <what it pushes> <instead> — step 0, then the judgement of this clone's origin, once, before the verb's first write.
+# rc 0 (go on), 12 (a contributor answer: the sentence was printed) or 2 (the library is missing, or this is not inside a git
+# repository: either way one stderr sentence was printed and nothing was changed).
+pv_km_enter() {
+  PV_KM_VERB=$1; PV_KM_WRITES=$2; PV_KM_INSTEAD=$3; PV_KM_ANS=""; PV_KM_TOP=""; PV_KM_URL=""
+  if [ "$PV_KM" != 1 ]; then
+    echo "$1: scripts/kit-mode-lib.sh is missing beside this script; nothing was changed." >&2
+    return 2
+  fi
+  if kit_mode_step0 >&2; then :; else   # MUT-PV-STEP0
+    pv_km_say "$1" "contributor mode (the environment could not be read: a git variable, a shell function or a TMPDIR inside a repository is set)" "$2" "unset it and run $1 again"
+    return 12
+  fi
+  PV_KM_S0=1
+  # Inside .git there is no work tree, and the git dir is judged; neither readable refuses (review item 2).
+  _pvkt=$(git rev-parse --show-toplevel 2>/dev/null) || _pvkt=$(git rev-parse --absolute-git-dir 2>/dev/null) || { echo "$1: not inside a git repository; nothing was changed." >&2; return 2; }   # MUT-PV-TOPLEVEL
+  if _pvka=$(kit_mode "$_pvkt" origin); then :; fi
+  case "$_pvka" in
+    own) return 0 ;;
+    adopted)
+      PV_KM_TOP=$_pvkt; PV_KM_ANS=$_pvka
+      PV_KM_URL=$( kit_mode_load "$_pvkt" origin >/dev/null 2>&1 && printf '%s' "${KM_PUSH_URLS%"$_nl"}" ) || PV_KM_URL=""
+      return 0 ;;
+    local)
+      # no git remote is named here: today's refusals (origin unreadable) stand, unless an insteadOf alias of origin still reaches a forge,
+      # which is a push the design refuses (errata E8): add the remote by name
+      if git ls-remote origin >/dev/null 2>&1; then
+        pv_km_say "$1" "no git remote is named here" "$2" "add the remote by name: git remote add origin <url> and run $1 again"
+        return 12
+      fi
+      return 0 ;;
+    "contributor definite")
+      pv_km_say "$1" "contributor mode (origin's default branch does not carry the kit)" "$2" "$3" ;;
+    *)
+      pv_km_say "$1" "contributor mode (origin's default branch does not carry the kit, or: could not be read: ${_pvka#contributor unverified })" "$2" "$3" ;;
+  esac
+  return 12   # MUT-PV-GATE
+}
+# pv_km_recheck — before EVERY push: steps 0-2 again, locally, and the push URL still the tested one. rc 0, or 12 with the sentence.
+# A clone judged anything but adopted (own, local, or not judged at all) has nothing to compare, and is as it was.
+pv_km_recheck() {
+  [ -n "$PV_KM_ANS" ] || return 0
+  if ( kit_mode_recheck "$PV_KM_TOP" origin "$PV_KM_URL" "$PV_KM_ANS" ) >/dev/null 2>&1; then return 0; fi   # MUT-PV-RECHECK
+  _pvkp=$( kit_mode_load "$PV_KM_TOP" origin >/dev/null 2>&1; _km_pre ) || _pvkp=""
+  case "$_pvkp" in
+    "contributor unverified "*) _pvks=${_pvkp#contributor unverified } ;;
+    *) _pvks=url ;;
+  esac
+  pv_km_say "$PV_KM_VERB" "contributor mode (origin's default branch does not carry the kit, or: could not be read: $_pvks)" "$PV_KM_WRITES" "$PV_KM_INSTEAD"
+  return 12
+}
+# pv_km_partial <verb> <note text> — after land's merge: the state, then the one rerun line (design section 2, partial state). The row is the note's own
+# kit-row, grammar-checked; a note with none names <ROW>.
+pv_km_partial() {
+  _pkr=$(printf '%s\n' "$2" | sed -n 's/^kit-row: //p' | head -1 | tr -d '[:cntrl:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case "$_pkr" in
+    ''|'(none)'|[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]*) _pkr='<ROW>' ;;
+  esac
+  printf '%s: merged, note pushed, claim not released.\n' "$1" >&2
+  printf '%s: rerun `sh scripts/board.sh release %s` when online.\n' "$1" "$_pkr" >&2
+}
+
+# SWAS-1292 (P4a-2, plan I2): how `record` learns the mode without the network. pv_cm_mode reads it ONCE per run, lazily, from this clone's own refs (the last
+# fetch) through kit_gate_remote and kit_gate_mode_local, and sets PV_CM_MODE (adopted | contributor | union), PV_CM_REMOTE (the write remote, or empty),
+# PV_CM_URL (its push URL, or empty) and PV_CM_NOTE (kit_remote's recovery line when it refused, cleaned). No library, no write remote, or any answer the
+# E1 map cannot read: union. It never calls kit_mode (no network) and takes nothing from the environment or the arguments: the four variables are assigned
+# here, unconditionally, so a caller's values never reach them. The only consumer today is the ledger remedy (_pv_dl_remedy); a plain --no-push record that
+# reaches no remedy never calls it. A record WITHOUT --no-push keeps P3a's live judgement of origin (pv_km_enter), unchanged.
+PV_CM_DONE=0; PV_CM_MODE=""; PV_CM_REMOTE=""; PV_CM_URL=""; PV_CM_NOTE=""; PV_CM_NOHEAD=0
+pv_cm_mode() {
+  if [ "$PV_CM_DONE" = 1 ]; then return 0; fi
+  PV_CM_DONE=1; PV_CM_MODE=union; PV_CM_REMOTE=""; PV_CM_URL=""; PV_CM_NOTE=""; PV_CM_NOHEAD=0
+  if [ "$PV_KM" != 1 ]; then return 0; fi
+  _cm_out=""; _cm_rc=0
+  _cm_out=$(kit_gate_remote "$ROOT" 2>&1) || _cm_rc=$?
+  if [ "$_cm_rc" != 0 ]; then
+    PV_CM_NOTE=$(printf '%s\n' "$_cm_out" | sed -n '1p' | _pv_sync_clean)
+    return 0
+  fi
+  PV_CM_REMOTE=$(printf '%s\n' "$_cm_out" | tail -n 1 | _pv_sync_clean)
+  if [ -z "$PV_CM_REMOTE" ] || ! command -v kit_gate_mode_local >/dev/null 2>&1; then PV_CM_REMOTE=""; return 0; fi
+  # no recorded default branch for the remote (a git init + remote add + fetch clone on git before 2.48, or any clone after set-head -d, has no <remote>/HEAD): the local reading cannot be trusted to name the mode
+  if git -C "$ROOT" symbolic-ref -q "refs/remotes/$PV_CM_REMOTE/HEAD" >/dev/null 2>&1; then :; else PV_CM_NOHEAD=1; fi   # MUT-PV-NOHEAD
+  PV_CM_MODE=$(kit_gate_mode_local "$ROOT" "$PV_CM_REMOTE" 2>/dev/null) || PV_CM_MODE=union
+  case "$PV_CM_MODE" in
+    adopted|contributor|union) ;;
+    *) PV_CM_MODE=union ;;
+  esac
+  # shellcheck disable=SC2034  # plan I2 sets PV_CM_URL for the later consumers it names (P4b's repo key, P8's ready gate); nothing in this PR reads it yet
+  PV_CM_URL=$("${KIT_REMOTE_URL_FN-kit_remote_url}" "$ROOT" "$PV_CM_REMOTE" 2>/dev/null | _pv_sync_clean) || PV_CM_URL=""
+}
+
+# ---- SWAS-1291 (S8b): the `gh` writes. Each one (actuate's and land's merge, the solo-go re-run POST) treats its target as a destination of its own:
+# it is resolved as the write resolves it today (`gh repo view --json nameWithOwner,url`, which honours GH_REPO and gh-resolved), judged with
+# kit_mode_gh <host> <owner>/<repo> (a read through gh, never a git credential), and then BOUND: the default merge gets -R <host>/<owner>/<repo>, the
+# re-run POST the literal path with --hostname, and a custom --merge-cmd receives KIT_BOUND_REPO, which nothing makes it use (conduct, not enforced; it is
+# on the ceiling list). A target that cannot be read, or reads in a shape this does not know, is REFUSED with status 12
+# ("could not be read: gh-target", errata E11): nothing unjudged is written. Only a missing library (no judgement is possible) leaves the write unbound.
+PV_GH_BOUND=""; PV_GH_HOST=""; PV_GH_SLUG=""
+# pv_gh_target -> 0 and sets PV_GH_HOST / PV_GH_SLUG from `gh repo view`; 1 (both empty) when it cannot be read or reads in a shape this does not know.
+pv_gh_target() {
+  PV_GH_HOST=""; PV_GH_SLUG=""
+  _ght=$(gh repo view --json nameWithOwner,url --jq '[.nameWithOwner, .url] | @tsv' 2>/dev/null) || return 1
+  _ght_tab=$(printf '\t')
+  case "$_ght" in
+    *"$_ght_tab"*) ;;
+    *) return 1 ;;
+  esac
+  _ght_s=${_ght%%"$_ght_tab"*}; _ght_u=${_ght#*"$_ght_tab"}
+  case "$_ght_u" in
+    https://*) ;;
+    *) return 1 ;;
+  esac
+  _ght_h=${_ght_u#https://}; _ght_h=${_ght_h%%/*}
+  case "$_ght_h" in
+    ''|-*|*[!A-Za-z0-9.:-]*) return 1 ;;
+  esac
+  case "$_ght_s" in
+    ''|*/*/*|*/|/*) return 1 ;;
+    */*) ;;
+    *) return 1 ;;
+  esac
+  case "$_ght_s" in
+    *[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  PV_GH_HOST=$_ght_h; PV_GH_SLUG=$_ght_s
+  return 0
+}
+# pv_gh_enter <verb> <what it does> <instead> — judge the gh target once, before the verb's first gh write; then bind it. rc 0 (go on) or 12 (the sentence was printed).
+pv_gh_enter() {
+  PV_GH_BOUND=""
+  unset KIT_BOUND_REPO
+  if [ "$PV_KM" != 1 ]; then   # MUT-PV-GHNOLIB
+    echo "$1: scripts/kit-mode-lib.sh is missing beside this script; nothing was changed." >&2
+    return 2
+  fi
+  pv_gh_target || { pv_km_say "$1" "contributor mode (the repository's default branch does not carry the kit, or: could not be read: gh-target)" "$2" "$3"; return 12; }   # MUT-PV-GHTARGET
+  if [ "$PV_KM_S0" != 1 ]; then
+    if kit_mode_step0 >&2; then PV_KM_S0=1; else
+      pv_km_say "$1" "contributor mode (the environment could not be read: a git variable, a shell function or a TMPDIR inside a repository is set)" "$2" "unset it and run $1 again"
+      return 12
+    fi
+  fi
+  _pga=$(kit_mode_gh "$PV_GH_HOST" "$PV_GH_SLUG") || :   # MUT-PV-GHJUDGE
+  case "$_pga" in
+    adopted) ;;
+    "contributor definite")
+      pv_km_say "$1" "contributor mode (the repository's default branch does not carry the kit)" "$2" "$3"
+      return 12 ;;
+    *)
+      _pgs=gh
+      if kit_mode_valid_answer "$_pga"; then
+        case "$_pga" in
+          "contributor unverified "*) _pgs=${_pga#contributor unverified } ;;
+        esac
+      fi
+      pv_km_say "$1" "contributor mode (the repository's default branch does not carry the kit, or: could not be read: $_pgs)" "$2" "$3"
+      return 12 ;;
+  esac
+  PV_GH_BOUND="$PV_GH_HOST/$PV_GH_SLUG"
+  KIT_BOUND_REPO=$PV_GH_BOUND; export KIT_BOUND_REPO   # MUT-PV-GHENV
+  return 0
+}
+# pv_gh_rerun <workflow run id> — the one gh POST of solo-go-bound: bound to the judged target (literal path and --hostname) when there is one, else as it always was.
+pv_gh_rerun() {
+  if [ -n "$PV_GH_BOUND" ]; then   # MUT-PV-GHBIND-RERUN
+    gh api --hostname "$PV_GH_HOST" -X POST "repos/$PV_GH_SLUG/actions/runs/$1/rerun-failed-jobs" >/dev/null 2>&1
+  else
+    gh api -X POST "repos/{owner}/{repo}/actions/runs/$1/rerun-failed-jobs" >/dev/null 2>&1
+  fi
+}
 
 NOTES_REF="${PROMOTION_NOTES_REF:-promotions}"
 # VALIDATE THE REF NAME AT THE FRONT DOOR (security review SEC-M2). `PROMOTION_NOTES_REF` is a
@@ -192,9 +401,37 @@ kit_note_records() {
 # END kit_note_records
 # _pv_rec_field <record> <key> -> the first `<key>: ` value of a record (a record holds each key once).
 _pv_rec_field() { printf '%s\n' "$1" | sed -n "s/^$2: //p" | head -1; }
-# _pv_note_with <note> -> the note with the GO record keyed (scope, gate) = ($scope, $gate) replaced by $nbody, which goes last
-# (a different key is kept beside it: SWAS-323). Every record of another type is kept. A note with no whole record (a defective
-# one, which binds nothing) is replaced outright, as a re-record always did, and says so.
+# _pv_basis_role <gate> <basis> -> the role half of a GO record's key (SWAS-1473): errata:<basis> for a design GO whose basis is a
+# bare docs/architecture/*-errata.md or *-errata-<digits>.md path, else design. Mirrors E2's globs (record, below) and ceremony-binding's
+# _cb_errata_basis. An inherited basis (<7-40 hex>:<path>) starts with hex, never docs/, so it is never errata.
+_pv_basis_role() {
+  [ "$1" = design ] || { echo design; return 0; }
+  case "$2" in
+    ''|/*|*..*) echo design; return 0 ;;
+  esac
+  case "$2" in
+    *\**|*\?*|*\[*) echo design; return 0 ;;
+  esac
+  # a basis the design glob matches is a design basis (E2's precedence); CB_DESIGN_GLOB is set only inside record
+  # shellcheck disable=SC2254  # the glob is meant to expand as a pattern
+  case "$2" in
+    ${CB_DESIGN_GLOB:-docs/architecture/*-design.md}) echo design; return 0 ;;
+  esac
+  case "$2" in
+    docs/architecture/*-errata.md) echo "errata:$2"; return 0 ;;
+    docs/architecture/*-errata-*.md)
+      _br_n="${2%.md}"; _br_n="${_br_n##*-errata-}"
+      case "$_br_n" in
+        ''|*[!0-9]*) ;;
+        *) echo "errata:$2"; return 0 ;;
+      esac ;;
+  esac
+  echo design
+}
+# _pv_note_with <note> -> the note with the GO record keyed (scope, gate, role) = ($scope, $gate, role of $basis) replaced by $nbody,
+# which goes last. The role is design or errata:<file> for a design-gate record, and plain (scope, gate) for any other gate (SWAS-323,
+# SWAS-1473: an errata GO no longer erases the design GO on the same commit). Every record of another type is kept. A note with no
+# whole record (a defective one, which binds nothing) is replaced outright, as a re-record always did, and says so.
 _pv_note_with() {
   _nw_out=""; _nw_kept=0; _nw_nl='
 '
@@ -207,7 +444,8 @@ _pv_note_with() {
     _nw_rec="$(printf '%s\n' "$1" | kit_note_records body "$_nw_i")"
     _nw_t="$(printf '%s\n' "$1" | kit_note_records type "$_nw_i")"
     if [ "$_nw_t" = record ] \
-       && [ "$(_pv_rec_field "$_nw_rec" scope)" = "$scope" ] && [ "$(_pv_rec_field "$_nw_rec" gate)" = "$gate" ]; then
+       && [ "$(_pv_rec_field "$_nw_rec" scope)" = "$scope" ] && [ "$(_pv_rec_field "$_nw_rec" gate)" = "$gate" ] \
+       && [ "$(_pv_basis_role "$(_pv_rec_field "$_nw_rec" gate)" "$(_pv_rec_field "$_nw_rec" basis)")" = "$(_pv_basis_role "$gate" "$basis")" ]; then   # MUT-PV-ROLEKEY
       continue
     fi
     # SWAS-323b: a land record is keyed (scope, land), so a land record of the same scope is superseded by the one written with this GO.
@@ -256,6 +494,22 @@ _pv_land_go() {
     _lg_s="$(printf '%s\n' "$_lg_r" | pv_sha256)" || return 1
     if [ "${#_lg_s}" != 64 ]; then return 1; fi   # no sha256 tool: nothing binds (fail closed)
     if [ "$_lg_s" = "$_lg_h" ] && [ "$(_pv_rec_field "$_lg_r" approved-tree)" = "$_lg_t" ]; then printf '%s\n' "$_lg_r"; return 0; fi
+  done
+  return 1
+}
+# _pv_land_go_hashed <note> <land record> -> prints the GO record a BEHIND-DISJOINT land record binds by hash ALONE; rc 1 when it binds none (SWAS-1151, design 4.4). Unlike _pv_land_go it
+# does not compare landed-tree with approved-tree: a behind land's landed-tree is merge-tree's predicted tree, never the approved one. The caller (trace) re-proves everything else from git objects.
+_pv_land_go_hashed() {
+  _lh_h="$(_pv_rec_field "$2" go-record-sha256)"
+  if [ -z "$_lh_h" ]; then return 1; fi
+  _lh_n="$(printf '%s\n' "$1" | kit_note_records n)"; _lh_i=0
+  while [ "$_lh_i" -lt "$_lh_n" ]; do
+    _lh_i=$((_lh_i + 1))
+    [ "$(printf '%s\n' "$1" | kit_note_records type "$_lh_i")" = record ] || continue
+    _lh_r="$(printf '%s\n' "$1" | kit_note_records body "$_lh_i")"
+    _lh_s="$(printf '%s\n' "$_lh_r" | pv_sha256)" || return 1
+    if [ "${#_lh_s}" != 64 ]; then return 1; fi   # no sha256 tool: nothing binds (fail closed)
+    if [ "$_lh_s" = "$_lh_h" ]; then printf '%s\n' "$_lh_r"; return 0; fi
   done
   return 1
 }
@@ -386,7 +640,33 @@ _pv_dl_hexprefix() {
 # Neither line carries a glob or a leading plus.
 _pv_dl_remedy() {
   _rm_fetch="git fetch origin refs/notes/$NOTES_REF:refs/notes/$NOTES_REF"
-  _rm_sync="sh scripts/promotion-verify.sh sync"
+  # P4a-2 (I4, O8): the sync line carries the KIT's own path, absolute and single-quoted, control bytes stripped (a path may hold a space or a quote).
+  _rm_kit=$(printf '%s' "$KIT_ROOT" | _pv_sync_clean | tr -d '\n' | sed "s/'/'\\\\''/g")
+  _rm_sync="sh '$_rm_kit/scripts/promotion-verify.sh' sync"
+  # P4a-2 (I4, O2): the mode is read locally (no network); only adopted keeps today's probe of origin. A contributor clone's ledger is local, and
+  # sync is refused there. A mode that could not be read (union) prints both texts, probing nothing, so an adopted repo with an unusual URL keeps today's remedy.
+  pv_cm_mode
+  # R2 (Designer B): a clone with no recorded default branch for its remote (git init + remote add + fetch) is read as the union, whatever the local reading said
+  _rm_mode=$PV_CM_MODE
+  if [ "$PV_CM_NOHEAD" = 1 ]; then _rm_mode=union; fi   # MUT-PV-NOHEAD-REMEDY
+  case "$_rm_mode" in
+    contributor)
+      _pv_dl_say "        contributor mode: this clone's ledger is local (record runs --no-push, and sync is refused); record the parent design GO in this clone first. (local reading: from the last fetch)"
+      return 0 ;;
+    union)
+      _pv_dl_say "        the mode could not be read locally (from the last fetch${PV_CM_NOTE:+: $PV_CM_NOTE}); one of these applies:"
+      _pv_dl_say "        if this is a contributor clone: this clone's ledger is local (record runs --no-push, and sync is refused); record the parent design GO in this clone first."
+      _pv_dl_say "        if this repository adopted the kit and its ledger lives on origin:"
+      _pv_dl_say "        if your local ledger is absent, behind or equal to origin's, fetch it:"
+      _pv_dl_say "        $_rm_fetch"
+      _pv_dl_say "        if your local ledger holds notes origin does not have, reconcile it:"
+      _pv_dl_say "        $_rm_sync"
+      if [ "$PV_CM_NOHEAD" = 1 ]; then
+        _rm_rem=$(printf '%s' "$PV_CM_REMOTE" | _pv_sync_clean | tr -d '\n' | sed "s/'/'\\\\''/g")
+        _pv_dl_say "        the remote's default branch is not recorded in this clone; to read the mode, run: git remote set-head '$_rm_rem' -a"
+      fi
+      return 0 ;;
+  esac
   _rm_loc="$(git rev-parse -q --verify "refs/notes/$NOTES_REF^{commit}" 2>/dev/null)" || _rm_loc=""
   _rm_state=unreadable
   # E3: no fetch, no write. An ls-remote of origin's tip, then local tests only.
@@ -426,7 +706,15 @@ _pv_dl_remedy() {
 # _pv_dl_nofetch <what> — the refusal for a parent GO that is not in the ledger this run can see.
 _pv_dl_nofetch() {
   if [ "$nopush" = 1 ]; then
-    _pv_dl_say "record: $1 in the local ledger, NOT FETCHED (--no-push fetches and writes nothing; one ls-remote reads origin's tip to choose the remedy). Fetch the ledger, or run without --no-push. Nothing was written."
+    # P4a-2: the ls-remote is named only where the remedy runs it (adopted); the mode is read once (pv_cm_mode is memoised).
+    pv_cm_mode
+    _nf_mode=$PV_CM_MODE
+    if [ "$PV_CM_NOHEAD" = 1 ]; then _nf_mode=union; fi   # the lead follows the remedy's reading (MUT-PV-NOHEAD-REMEDY)
+    case "$_nf_mode" in
+      adopted) _pv_dl_say "record: $1 in the local ledger, NOT FETCHED (--no-push fetches and writes nothing; one ls-remote reads origin's tip to choose the remedy). Fetch the ledger, or run without --no-push. Nothing was written." ;;
+      contributor) _pv_dl_say "record: $1 in the local ledger (--no-push reads only this clone's ledger). Nothing was written. (local reading: from the last fetch)" ;;
+      *) _pv_dl_say "record: $1 in the local ledger, NOT FETCHED (--no-push fetches and writes nothing). Fetch the ledger, or run without --no-push. Nothing was written. (local reading: from the last fetch)" ;;
+    esac
     _pv_dl_remedy
   elif [ "$_pv_sync_none" = 1 ]; then
     _pv_dl_say "record: origin has no ledger yet, so no parent design GO at $_dl_ip is published ($1). Nothing was written."
@@ -521,7 +809,14 @@ _pv_dl_errata_go() {
     done
   done
   if [ "$nopush" = 1 ]; then
-    _pv_dl_say "record: an errata GO needs its design GO first (scope $scope): none naming '$1' is in the local ledger, NOT FETCHED (--no-push fetches and writes nothing; one ls-remote reads origin's tip to choose the remedy). Nothing was written."
+    pv_cm_mode   # P4a-2: see _pv_dl_nofetch (one reading per run)
+    _eg_mode=$PV_CM_MODE
+    if [ "$PV_CM_NOHEAD" = 1 ]; then _eg_mode=union; fi   # the lead follows the remedy's reading (MUT-PV-NOHEAD-REMEDY)
+    case "$_eg_mode" in
+      adopted) _pv_dl_say "record: an errata GO needs its design GO first (scope $scope): none naming '$1' is in the local ledger, NOT FETCHED (--no-push fetches and writes nothing; one ls-remote reads origin's tip to choose the remedy). Nothing was written." ;;
+      contributor) _pv_dl_say "record: an errata GO needs its design GO first (scope $scope): none naming '$1' is in the local ledger (--no-push reads only this clone's ledger). Nothing was written. (local reading: from the last fetch)" ;;
+      *) _pv_dl_say "record: an errata GO needs its design GO first (scope $scope): none naming '$1' is in the local ledger, NOT FETCHED (--no-push fetches and writes nothing). Nothing was written. (local reading: from the last fetch)" ;;
+    esac
     _pv_dl_remedy
   else
     _pv_dl_say "record: an errata GO needs its design GO first (scope $scope): the ledger holds no design GO with this scope and kit-row naming '$1'. Nothing was written."
@@ -617,6 +912,8 @@ usage() {
   echo "        a design GO is checked before it is written (a hex --approved-sha; the basis a design file the approved commit touches):" >&2
   echo "          --gate design --basis docs/architecture/<date>-<slice>-design.md                 (the design you are approving now)" >&2
   echo "          --gate design --basis <P>:docs/architecture/<date>-<slice>-design.md             (inherited: quotes the design GO already recorded at an earlier commit P)" >&2
+  echo "                         the inherited form needs no --token and no --go-by: record composes them from the parent (or checks the ones given against it, rc 2 on a mismatch)" >&2
+  echo "          --gate design --basis docs/architecture/<date>-<slice>-design.md --go-act comment --pr <n> --scope branch/<name>   (the owner's GO is a PR comment 'GO design <the full approved sha>'; origin's DESIGN_GO_ACT=comment requires it; no --token, --token-file, --go-by or --approved-by)" >&2
   echo "        record is a TRANSACTION: it fetches refs/notes/<ref> from origin first, refuses if" >&2
   echo "        the local ledger has diverged, writes the note, PUBLISHES it, and unwinds its own" >&2
   echo "        unpublished note if the push is rejected (retrying once on a non-fast-forward)." >&2
@@ -640,6 +937,7 @@ usage() {
   echo "                      component, no secret shape. Use it when the words must stay off the command line." >&2
   echo "        --class must be one of: ordinary | sensitive | control-plane (case-insensitive)" >&2
   echo "        --gate must be one of: design | plan | governance | merge | release-candidate (case-insensitive; stored lowercase)" >&2
+  echo "        --gate ready (contributor mode only): record only, with --no-push and --scope PR-<digits>; land refuses it" >&2
   echo "        --rung must be one of: spike | integration | rc | staging | production (case-insensitive; stored lowercase)" >&2
   echo "          --gate design --rung integration   (a design GO; --basis names the design)" >&2
   echo "          --gate plan --rung integration     (a plan-presentation record)" >&2
@@ -668,20 +966,31 @@ usage() {
   echo "        exits 130/143." >&2
   echo "        Operator-only by policy (the script does not detect CI or a subagent): never CI, never a subagent (D-240805-3)." >&2
   echo "  promotion-verify.sh trace --ref <sha> | --recent <n> [--from <trunk-ref>]" >&2
-  echo "        recover the board row for a commit that already landed (squash loses the trailer)" >&2
+  echo "        recover the board row for a commit that already landed (squash loses the trailer); a behind-disjoint land (LAND_BEHIND=disjoint) is bound by the patch recomputed from git objects, and trace fetches nothing (an approved head absent here reads unresolvable: fetch refs/pull/*/head first)" >&2
   echo "        --recent also runs a DETECTIVE evidence leg (SWAS-537): with a forge credential, a trunk commit merged without a completed light-or-full CI run on its approved head prints a FLAG line and is counted (the exit code is unchanged); the FIRST failed forge read turns it off with ONE 'evidence leg: UNVERIFIED' line, a later failed read is that commit's own UNVERIFIED line (summary PARTIAL); outside the kit pipeline it prints one N/A line." >&2
   echo "  promotion-verify.sh evidence --pr <n> --approved-sha <sha>" >&2
   echo "        READ-ONLY: would land find exact-head CI evidence for that head now? Exit 0 yes, 1 refused (the token and the wait are printed), 2 usage." >&2
+  echo "  promotion-verify.sh identity-owner --from-dir <dir> --event-head <40-hex> --pr <n> --repo-owner <login> --repo-owner-type <User|Organization> --default-branch <name>" >&2
+  echo "        OFFLINE (SWAS-1084 P1; the identity-owner workflow runs it from the checked-out DEFAULT branch): prints exactly ONE line, identity-owner: na|green|red|error <reason>. Exit 0 na/green, 1 red/error." >&2
   echo "  promotion-verify.sh go-bound --approved-sha <40-hex> --pr <n> --base-ref <name> --default-branch <name>" >&2
   echo "        READ-ONLY (SWAS-901; the solo-go-bound workflow runs it from the checked-out BASE branch): prints exactly ONE line, go-bound: na|ok|missing|error [reason]." >&2
   echo "        na = the base reads team; ok = one merge-gate GO record scoped to this PR binds exactly this head; missing = none does; error = it could not be judged." >&2
   echo "        Exit 0 for na, ok and missing; 2 for error. It reads the note from the LOCAL notes ref (it never fetches) and writes no ref, no note and no file." >&2
+  echo "  promotion-verify.sh rel-read --tip <40-hex> --branch <name> --repo-owner <login> --repo-owner-type <User|Organization>" >&2
+  echo "        READ-ONLY (SWAS-1084; the trunk trace's identity legs run it): reads .kit/dials.conf and CLAUDE.md at the tip and prints exactly five lines:" >&2
+  echo "        rel-read: v1, then rel:, agent:, approvers: and owner:. Exit 0 on a reading, 2 on an error (the five lines still print). It makes no forge call and writes nothing." >&2
+  echo "  promotion-verify.sh agent-login --tip <40-hex>" >&2
+  echo "        READ-ONLY and offline (SWAS-1257; loop-state's applicability check runs it): reads AGENT_LOGIN from .kit/dials.conf at the tip and prints exactly ONE line," >&2
+  echo "        agent-login: ok <login>|undeclared <why>|malformed <why>|error <why>. Exit 0 on a reading, 2 on a usage error. No forge call, no network, no write." >&2
+  echo "  promotion-verify.sh overlap --pr <n> --head <40-hex> --base <40-hex>" >&2
+  echo "        READ-ONLY and dial-blind (SWAS-1151): would the PR head's files and origin's tip --base overlap since their merge base? Reads git objects only, no forge. Exit 0 disjoint or up to date, 1 overlap or another refusal (the cause is printed), 2 unreadable or usage." >&2
   echo "  promotion-verify.sh check  --ref <merged-ref|tag> [--approved-sha <sha>]" >&2
   echo "  promotion-verify.sh actuate --ref <head-branch> --approved-sha <sha> [--merge-cmd \"<cmd>\"]" >&2
   echo "        --ref is the PR's head branch, fetched, and must equal <sha> (refused before any merge otherwise); a" >&2
   echo "        caller --merge-cmd is vetted like land's, must pin --match-head-commit <sha> and must merge --ref in this repo" >&2
   echo "        (no other PR, --repo or -R, --auto, NAME=value, a token before gh, or another gh command); the GO note is read from" >&2
-  echo "        origin. The real shipped == approved check on the trunk is promotion-verify.sh trace --recent (the kit's CI runs it on every pull request; on GitHub the trunk-trace job in adopter-trunk-trace.yml runs it on every push to your default branch, reporting only until you set TRUNK_TRACE_MODE: enforce; on another host, run it on your trunk yourself)." >&2
+  echo "        origin. actuate merges only an UP-TO-DATE head: after the land lease is taken it refuses a head that origin's default branch is not an ancestor of (an unreadable tip refuses too; the relief for a behind head is land with LAND_BEHIND=disjoint, never actuate), and under LAND_BEHIND=disjoint the land lease is mandatory (no lease token is rc 5)." >&2
+  echo "        The real shipped == approved check on the trunk is promotion-verify.sh trace --recent (the kit's CI runs it on every pull request; on GitHub the trunk-trace job in adopter-trunk-trace.yml runs it on every push to your default branch, reporting only until you set TRUNK_TRACE_MODE: enforce; on another host, run it on your trunk yourself)." >&2
   echo "  promotion-verify.sh land --ref <pr|tag|merged-ref> --merge-cmd \"<cmd>\" \\" >&2
   echo "                           --approved-sha <sha> --approved-by <id> --gate <g> --rung <r> \\" >&2
   echo "                           --class <c> --scope <s> --token <str> --go-by <the GO-giver> [--basis <t>]" >&2
@@ -691,11 +1000,11 @@ usage() {
   echo "        the forge login of a non-author reviewer whose APPROVED review is on <sha> (checked BEFORE the" >&2
   echo "        record, so a refusal writes no note, and again from the note on origin BEFORE the merge); the" >&2
   echo "        owner who gave the GO goes in --go-by, recorded [self-asserted]. --scope must be the PR id (a" >&2
-  echo "        branch/<name> scope has no reviews to read, so land refuses it). SOLO-DECLARED (MERGE_RELATIONSHIP=solo" >&2
-  echo "        in .kit/dials.conf on the default branch): no second approver is needed — land judges the solo bar" >&2
+  echo "        branch/<name> scope has no reviews to read, so land refuses it). ONE-ACCOUNT FALLBACK (MERGE_RELATIONSHIP=one-account" >&2
+  echo "        and AGENT_LOGIN=<the owner's login> in .kit/dials.conf on the default branch; solo is the old spelling, read for one release): no second approver is needed — land judges the solo bar" >&2
   echo "        (a named --go-by, the tree, a non-design/plan gate) on the note read back from origin. An UNDECLARED" >&2
-  echo "        one-account repo reads team: land refuses; record the GO with 'record' and the HUMAN merges (admin" >&2
-  echo "        merge is the human's act, never the agent's). docs/adoption/vc-hosts.md explains declaring solo." >&2
+  echo "        one-account repo reads team: land refuses; record the merge GO with 'record --gate merge --rung integration' and the HUMAN" >&2
+  echo "        merges (admin merge is the human's act, never the agent's). docs/adoption/vc-hosts.md explains declaring solo." >&2
   echo "        GO_ACT (.kit/dials.conf on origin's default branch; team mode only; design and plan GOs stay typed): absent = the two acts" >&2
   echo "        above, exactly. separate = the same plus --go-by must differ from --approved-by (land and actuate). review = an APPROVED" >&2
   echo "        forge review on the exact head by a GO_GIVERS login IS the GO: land takes NO --token and NO --go-by, records go-act: review," >&2
@@ -709,21 +1018,30 @@ usage() {
   echo "        merge: gh pr merge <ref> --squash --match-head-commit <sha> — NEVER --admin, NEVER --delete-branch." >&2
   echo "        A caller --merge-cmd must pin --match-head-commit <the approved sha> and merge --ref in this repo (no other PR, --repo or -R, --auto, NAME=value, a token before gh, or another gh command); a refusal leaves the GO note recorded." >&2
   echo "        land also writes a LAND record beside the GO (one transaction) and refuses a head that origin's default branch is not an" >&2
-  echo "        ancestor of (serial land; it assumes the PR targets that branch). Exit 3 = the merge HAPPENED but origin's new tip carries a" >&2
-  echo "        tree that is not the landed tree (SHIPPED != APPROVED): never read 3 as 'refused, nothing merged'." >&2
-  echo "        --update-behind (land only, never passed to record): on a head that origin's default branch is not an ancestor of, ask the forge to" >&2
-  echo "        update the PR branch (pinned to the head land was given: the approved head where a forge approval is read; under a solo relationship, the --approved-sha given), then exit 6 = update REQUESTED (202), NOT merged and nothing recorded: wait for CI on the new head and land again." >&2
+  echo "        ancestor of (serial land; it assumes the PR targets that branch), unless LAND_BEHIND=disjoint is set (below). Exit 3 = the merge HAPPENED but origin's new tip carries a" >&2
+  echo "        tree that is not the landed tree (SHIPPED != APPROVED), or, for a behind-disjoint land, a squash whose patch is not the approved patch: never read 3 as 'refused, nothing merged'." >&2
+  echo "        land fetches a missing approved commit, or origin's default-branch tip, from origin (objects only: no ref, no FETCH_HEAD); in a checkout opted in to the checkout lease it syncs that checkout after a clean merge (SWAS-1280)." >&2
+  echo "        LAND_BEHIND=disjoint (.kit/dials.conf on origin's default branch; absent or any other value = today): a behind head lands without a catch-up when main's latest graded ci.yml push run" >&2
+  echo "        is green and the overlap test passes (no path changed on both sides, no live-set or attributes file on a side, merge-tree predicts exactly the approved patch). The land lease is then MANDATORY:" >&2
+  echo "        no --lease-token is rc 5 with the cure. Step 4d re-reads origin's tip under the lease and re-checks the merge base, the red-main leg and the overlap test when it moved; step 5b walks first-parent" >&2
+  echo "        history back to that tip and requires the squash's patch to equal the approved patch (both recomputed from git objects; a mismatch is exit 3). trace binds such a squash by the same recomputed patch." >&2
+  echo "        --update-behind (land only, never passed to record): RETIRED (SWAS-1250). It is still parsed, so an old command line does not fail on an unknown flag, but on a behind head land refuses (rc 1) and makes no forge update call, because the forge's merge carries no Kit-* trailers." >&2
+  echo "        The route for a behind head: catch up in your clone: fetch, merge origin's default branch into the PR branch, add one commit on top whose message ends with the head's Kit-* trailer block, run the fast gates, push once; wait for CI on the new head, then land again; land binds the approval to the exact head, so the new head needs a fresh approval." >&2
   echo "        A merge head must be a plain update from main (two parents, the second on origin's default branch, merge-tree's tree) or land refuses it (rc 1)." >&2
   echo "        Verb-scoped: land refuses a recordless merge on its OWN path; the universal net for a" >&2
   echo "        recordless merge is the recordless-merge backstop (promotion-verify.sh trace --recent: the kit's CI runs it; on GitHub an adopter's trunk-trace job in adopter-trunk-trace.yml runs it on each push to the default branch, observe by default; on another host, run it on your trunk yourself)." >&2
   echo "  BOARD TAIL (land AND actuate): after the merge both verbs release the row's claim and, on a JIRA" >&2
-  echo "        backend, close its card (\`board.sh release <ROW> --stale\`: card -> Done). On every run that MERGED" >&2
+  echo "        backend, close its card (\`board.sh release <ROW> --stale\`: card -> Done, or Ready when kept open under" >&2
+  echo "        land.keep_open=on in .kit/tracker.conf). On every run that MERGED" >&2
   echo "        the LAST line of stdout is exactly one of (a stable contract; read this line, not the exit code):" >&2
   echo "          board: row closes with the PR (md); claim released" >&2
   echo "          board: row closes with the PR (md); claim NOT released — see the WARN above" >&2
   echo "          board: row closes with the PR (md); no claim to release   (md, the note has no kit-row)" >&2
   echo "          board: closed                                        (jira: card Done; proven by post-read when a" >&2
   echo "                                                                claim ref was held, else the output says so)" >&2
+  echo "          board: kept open — see the line above                (jira, land.keep_open=on: unticked checklist items," >&2
+  echo "                                                                the kit-keep-open label or an unreadable checklist;" >&2
+  echo "                                                                the card is at Ready, the claim released or none held)" >&2
   echo "          board: NOT CLOSED — see the WARN above               (merge done; the WARN names the one command;" >&2
   echo "                                                                also any other tracker: no write adapter)" >&2
   echo "        rc stays 0 on all of them: the merge succeeded and no rc can undo it. A forge-UI merge moves no card:" >&2
@@ -797,7 +1115,9 @@ derive_assurance() {
 # a read that fails, or an id that is not digits, holds). PV_FR_OWN is 1 when the approval itself holds, PV_FR_LATER the digits-only ids of
 # the later rows that held on their words or line comments, PV_FR_LATERERR the ones held because a read failed (an id, `bad` for an id that is not digits, `scan` for a failed scan); PV_FR_BODY is then the approval's body and each
 # holding later body, joined by one line feed.
-PV_FR_WHY=""; PV_FR_ID=""; PV_FR_BODY=""; PV_FR_HELD=0; PV_FR_OWN=0; PV_FR_LATER=""; PV_FR_LATERERR=""
+# SWAS-1253: PV_FR_OWNERR is 1 when the approval's own line-comments read failed or returned something other than digits (the
+# hold is then a read failure, not a comment); PV_FR_OWN stays 1 only for a real comment (words or a counted line comment).
+PV_FR_WHY=""; PV_FR_ID=""; PV_FR_BODY=""; PV_FR_HELD=0; PV_FR_OWN=0; PV_FR_OWNERR=0; PV_FR_LATER=""; PV_FR_LATERERR=""
 
 # _fr_fallback <reason> <label> — print the fixed-enumeration notice, echo the unchanged label.
 _fr_fallback() {
@@ -900,15 +1220,17 @@ _fr_review_go() {
   if ! _fr_body_read "$_rg_n" "$_rg_id"; then _fr_fallback api-error "$_rg_lab"; return 1; fi
   _rg_b="$_fb_body"
   PV_FR_ID="$_rg_id"; PV_FR_BODY="$_rg_b"
-  if [ -n "$(printf '%s' "$_rg_b" | LC_ALL=C tr -d '[:space:]')" ]; then PV_FR_HELD=1; fi
+  if [ -n "$(printf '%s' "$_rg_b" | LC_ALL=C tr -d '[:space:]')" ]; then PV_FR_OWN=1; fi
   # LINE COMMENTS hold the approval too: they are the review's comments on the diff, and may hold a condition as a body does. The
   # count is read as DATA (digits only); a failed or unparsable read is a HOLD, never a one-act GO (an unread comment is not "none").
-  if _rg_c="$(gh api "repos/{owner}/{repo}/pulls/$_rg_n/reviews/$_rg_id/comments" --jq 'length' 2>/dev/null)"; then
-    if [ "$_rg_c" != 0 ]; then PV_FR_HELD=1; fi
-  else
-    PV_FR_HELD=1
-  fi
-  PV_FR_OWN="$PV_FR_HELD"
+  # SWAS-1253: a failed or non-digit read is PV_FR_OWNERR (the read failed), apart from PV_FR_OWN (a real comment); both hold.
+  if ! _rg_c="$(gh api "repos/{owner}/{repo}/pulls/$_rg_n/reviews/$_rg_id/comments" --jq 'length' 2>/dev/null)"; then _rg_c=bad; fi
+  case "$_rg_c" in
+    ''|*[!0-9]*) _rg_c=bad ;;
+  esac
+  if [ "$_rg_c" = bad ]; then PV_FR_OWNERR=1; fi
+  if [ "$_rg_c" != bad ] && [ "$_rg_c" != 0 ]; then PV_FR_OWN=1; fi
+  if [ "$PV_FR_OWN" = 1 ] || [ "$PV_FR_OWNERR" = 1 ]; then PV_FR_HELD=1; fi
   _fr_later_scan "$_rg_n" "$_rg_id" "$_rg_giv" "$_rg_rows"
   return 0
 }
@@ -916,7 +1238,7 @@ _fr_review_go() {
 # forge_review_upgrade <scope> <approved-sha> <approved-by> <fallback-label> [<go-givers>] -> the label to record.
 forge_review_upgrade() {
   _fr_scope="$1"; _fr_sha="$2"; _fr_by="$3"; _fr_lab="$4"; _fr_givers="${5:-}"; _fr_n=""
-  PV_FR_WHY=""; PV_FR_ID=""; PV_FR_BODY=""; PV_FR_HELD=0; PV_FR_OWN=0; PV_FR_LATER=""; PV_FR_LATERERR=""
+  PV_FR_WHY=""; PV_FR_ID=""; PV_FR_BODY=""; PV_FR_HELD=0; PV_FR_OWN=0; PV_FR_OWNERR=0; PV_FR_LATER=""; PV_FR_LATERERR=""
   # 1. TRIGGER — a PR number, DIGITS-ANCHORED. The number is interpolated into an API path, so the
   #    remainder after a recognised prefix must be ALL digits or the scope is simply not a PR scope.
   #    `branch/<name>` skips outright: the design-GO path binds BEFORE a PR exists and must not be
@@ -938,7 +1260,7 @@ forge_review_upgrade() {
   # 2. RESOLVE THE APPROVED SHA IN FULL before comparing. 27 of this repo's own records carry an
   #    ABBREVIATED sha; comparing the raw caller string against the API's 40-hex commit_id would make
   #    every one of them silently never-upgrade — a permanent false negative wearing a green.
-  _fr_full="$(git rev-parse -q --verify "${_fr_sha}^{commit}" 2>/dev/null || true)"
+  _fr_full="$(git -C "$ROOT" rev-parse -q --verify "${_fr_sha}^{commit}" 2>/dev/null || true)"
   [ -n "$_fr_full" ] || { _fr_fallback sha-unresolvable "$_fr_lab"; return 0; }
   # 3. PROBE. `gh api` (REST) is the transport, MEASURED at build time against both candidates: it is
   #    the only one that exposes `user.type` (the Bot belt below), and it exposes `commit_id`, `state`
@@ -1093,6 +1415,21 @@ _pv_vocab_refuse() {
   echo "        --gate governance --rung integration   (a meta-control panel's GO)" >&2
   echo "        --gate merge --rung integration    (a PR's merge GO)" >&2
   echo "        --gate release-candidate --rung rc (a release-candidate go/no-go)" >&2
+  echo "        --gate ready (contributor mode only): record only, with --no-push and --scope PR-<digits>; land refuses it" >&2
+}
+# _pv_ready_admit — SWAS-1331 P8 (plan I5): `record --gate ready` is the person's GO for marking a contributor-mode PR ready. It is admitted for `record` ONLY,
+# and only when every leg holds: not called from land, --no-push, --scope PR-<digits>, and the local mode reading (pv_cm_mode, no network) says contributor with
+# the remote's default branch recorded (PV_CM_NOHEAD=1 reads as not contributor: fail closed). Any other case is rc 2 with one stderr line and nothing written.
+# _pv_gate_ok is unchanged, so land still refuses `ready`. Reads do_record's scope and nopush.
+_pv_ready_admit() {
+  if [ "$PV_REC_LAND" = 1 ]; then echo "record: --gate ready is not a land gate (contributor mode records it with record --no-push)" >&2; return 2; fi
+  if [ "$nopush" != 1 ]; then echo "record: --gate ready needs --no-push (its GO stays in this clone's ledger)" >&2; return 2; fi   # MUT-PV-READY-NOPUSH
+  _ra_n=""
+  if [ "${scope#PR-}" != "$scope" ]; then _ra_n="${scope#PR-}"; fi
+  if [ -z "$_ra_n" ] || [ -n "$(printf '%s' "$_ra_n" | LC_ALL=C tr -d '0-9')" ]; then echo "record: --gate ready needs --scope PR-<digits>" >&2; return 2; fi   # MUT-PV-READY-SCOPE
+  pv_cm_mode
+  if [ "$PV_CM_MODE" != contributor ] || [ "$PV_CM_NOHEAD" = 1 ]; then echo "record: --gate ready is for contributor mode only (this clone's local reading is not contributor)" >&2; return 2; fi   # MUT-PV-READY-MODE
+  return 0
 }
 # _pv_scope_shape <scope> — 0 ok · 1 `branch/` names no branch · 2 a charset the gate cannot express.
 # Non-`branch/` scopes keep the hygiene they already had (see do_record's D11 note).
@@ -1223,6 +1560,10 @@ PV_REC_GOACT=""; PV_REC_GOWORDS=""; PV_REC_GOSHA=""
 # then writes the land record beside the GO record in the SAME transaction (one read-modify-write, one push). Plain assignments here at the
 # top of the script, so no environment variable of these names reaches a verb; the public `record` verb leaves both empty.
 PV_REC_LAND=""; PV_LAND_BASE=""
+# SWAS-1151: a BEHIND-DISJOINT land (LAND_BEHIND=disjoint, design 4.2). `land` alone sets PV_LAND_BEHIND=1 at step 0f, with the merge base (PV_LAND_MB), the approved patch's
+# sha256 (PV_LAND_PATCH) and merge-tree's predicted tree (PV_LAND_T) the overlap test found; pv_compose_land then adds the behind fields. Plain assignments here, so no
+# environment variable of these names reaches a verb; every other land leaves them empty and its record is byte-identical to today's.
+PV_LAND_BEHIND=""; PV_LAND_MB=""; PV_LAND_PATCH=""; PV_LAND_T=""
 # THE ORDER TEST'S RESULT (SWAS-1093), set by do_record for `--gate merge` and read by its transaction: the note line (empty when none) and 1 when labelled.
 PV_ORD_LINE=""; PV_ORD_AFTER=0
 # pv_compose_land — sets `lbody`, the land record of a serial land (a batch of one), from do_record's locals (asha, atree, scope, kitrow,
@@ -1230,6 +1571,9 @@ PV_ORD_LINE=""; PV_ORD_AFTER=0
 # $nbody, each ending in a newline). It is the AUDIT projection of what land landed (no control decision reads it, design 4): `trace`
 # binds it only after checking the hash and the tree. landed-tree = tested-tree = approved-tree holds because land refused an
 # approved head that is not up to date with base (serial land); the queue and verdict fields read `(none: serial)`.
+# SWAS-1151: a BEHIND-DISJOINT land (PV_LAND_BEHIND=1: LAND_BEHIND=disjoint and a behind head the overlap test passed) differs: landed-tree is merge-tree's predicted tree T
+# on origin's tip (audit only: the forge's squash is a different tree from the approved one), tested-tree is `(none: ...)` because no run graded T (main's CI grades the
+# landed tree after the land), and three new lines (land-mode, merge-base, approved-patch) carry what `trace` re-proves from git objects. A serial land's record is untouched.
 pv_compose_land() {
   _pl_full="$(git rev-parse -q --verify "${asha}^{commit}" 2>/dev/null)" || _pl_full=""
   _pl_hash="$(printf '%s\n' "$nbody" | pv_sha256)" || _pl_hash=""   # pv_sha256 (sha256sum, shasum, openssl) prints nothing without a tool: fail closed
@@ -1241,6 +1585,19 @@ pv_compose_land() {
   _pl_n="$(pv_ev_pr_number "$scope" 2>/dev/null)" || _pl_n=""
   _pl_id="PR-$_pl_n"; if [ -z "$_pl_n" ]; then _pl_id="$scope"; fi
   _pl_utc="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo unknown)"
+  _pl_nl='
+'
+  _pl_lt="$atree"; _pl_tt="$atree"; _pl_q="(none: serial)"; _pl_mode=""   # a serial land: landed-tree = tested-tree = approved-tree
+  if [ "$PV_LAND_BEHIND" = 1 ]; then
+    case "$PV_LAND_MB$PV_LAND_PATCH$PV_LAND_T" in
+      *[!0123456789abcdef]*) echo "record: could not compose the behind-disjoint land record (the merge base, the approved patch or the predicted tree is not a plain id) — nothing was written." >&2; return 2 ;;
+    esac
+    if [ -z "$PV_LAND_MB" ] || [ "${#PV_LAND_PATCH}" != 64 ] || [ -z "$PV_LAND_T" ]; then
+      echo "record: could not compose the behind-disjoint land record (the merge base, the approved patch or the predicted tree is missing) — nothing was written." >&2; return 2
+    fi
+    _pl_lt="$PV_LAND_T"; _pl_tt="(none: behind-disjoint; main CI grades the landed tree)"; _pl_q="(none: behind-disjoint)"
+    _pl_mode="land-mode: behind-disjoint${_pl_nl}merge-base: $PV_LAND_MB${_pl_nl}approved-patch: $PV_LAND_PATCH${_pl_nl}"
+  fi
   lbody="$(printf '%s\n' \
       "land: promotion LAND (approve->execute->log)" \
       "approved-sha: $asha" \
@@ -1251,13 +1608,15 @@ pv_compose_land() {
       "batch: serial-$_pl_utc-${_pl_n:-none}" \
       "member: 1/1" \
       "members: $_pl_id@$(printf '%s' "$_pl_full" | cut -c1-12)" \
-      "base-sha: $PV_LAND_BASE" \
+      "base-sha: $PV_LAND_BASE")"
+  if [ -n "$_pl_mode" ]; then lbody="$lbody${_pl_nl}${_pl_mode%"$_pl_nl"}"; fi
+  lbody="$lbody${_pl_nl}$(printf '%s\n' \
       "prefix-prev-tree: $_pl_btree" \
-      "landed-tree: $atree" \
-      "tested-tree: $atree" \
-      "queue-sha: (none: serial)" \
-      "queue-run: (none: serial)" \
-      "verdict-run: (none: serial)" \
+      "landed-tree: $_pl_lt" \
+      "tested-tree: $_pl_tt" \
+      "queue-sha: $_pl_q" \
+      "queue-run: $_pl_q" \
+      "verdict-run: $_pl_q" \
       "recorded-at: $ts")"
   # the same belt as the GO record's: no line but the header may read as a record header
   if printf '%s\n' "$lbody" | sed 1d | grep -Eq '^(record|land): promotion '; then
@@ -1304,7 +1663,7 @@ go-words-sha256: $PV_REC_GOSHA" ;;
 # checked" (a WARN, no label), never read as "before the merge". No origin remote at all: no check, no output.
 _pv_ord_hex40() {
   case "$1" in
-    ''|*[!0-9a-f]*) return 1 ;;
+    ''|*[!0123456789abcdef]*) return 1 ;;
   esac
   [ "${#1}" = 40 ]
 }
@@ -1418,8 +1777,707 @@ _pv_order_test() {
   return 0
 }
 
+# SWAS-1355 T2: the design GO's act. PV_GC_ACT (--go-act's value), PV_GC_PR (--pr's value) and the three *_SET flags are reset at the top of
+# do_record, so no environment variable of these names reaches a note. _pv_gc_refuse <token> <cause> [<second line>] prints the one refusal
+# shape (first line carries the fixed token; no byte of any user-supplied input is echoed) and returns 2.
+PV_GC_ACT=""; PV_GC_PR=""; PV_GC_ACT_SET=0; PV_GC_PR_SET=0; PV_GC_ABY_SET=0
+PV_REC_GOACT=""   # land alone sets it, later; a plain load-time assignment, so no environment value reaches record
+_pv_gc_refuse() {
+  echo "record: design GO refused ($1): $2" >&2
+  if [ -n "${3:-}" ]; then echo "        $3" >&2; fi
+  return 2
+}
+# _pv_gc_flags — the I1 flag parse, run right after the argument loop and before any token-file read. rc 0 or 2 (refused, printed).
+_pv_gc_flags() {
+  if [ "$PV_GC_ACT_SET" = 1 ] && [ "$PV_GC_ACT" != comment ]; then
+    _pv_gc_refuse go-act-value "--go-act takes only the value comment"; return 2
+  fi
+  if [ "$PV_GC_PR_SET" = 1 ] && [ "$PV_GC_ACT" != comment ]; then
+    _pv_gc_refuse pr-without-comment "--pr belongs to --go-act comment"; return 2
+  fi
+  [ "$PV_GC_ACT" = comment ] || return 0
+  case "$PV_GC_PR" in
+    ''|*[!0-9]*|0*) _pv_gc_refuse pr-invalid "--go-act comment needs --pr <n> (1 to 20 digits, no leading zero)"; return 2 ;;
+  esac
+  if [ "${#PV_GC_PR}" -gt 20 ]; then _pv_gc_refuse pr-invalid "--go-act comment needs --pr <n> (1 to 20 digits, no leading zero)"; return 2; fi
+  if [ "$tok_arg" = 1 ]; then _pv_gc_refuse "flag-given:--token" "the GO is the owner's comment; do not give --token"; return 2; fi
+  if [ "$tok_file" = 1 ]; then _pv_gc_refuse "flag-given:--token-file" "the GO is the owner's comment; do not give --token-file"; return 2; fi
+  if [ "$goby_given" = 1 ]; then _pv_gc_refuse "flag-given:--go-by" "the GO-giver is read from the comment; do not give --go-by"; return 2; fi
+  if [ "$PV_GC_ABY_SET" = 1 ]; then _pv_gc_refuse "flag-given:--approved-by" "the GO-giver is read from the comment; do not give --approved-by"; return 2; fi
+  _gfg="$(_pv_gate_ok "$gate" 2>/dev/null)" || _gfg="$gate"
+  if [ "$_gfg" != design ]; then _pv_gc_refuse go-act-gate "--go-act comment is the design gate's act only"; return 2; fi
+  case "$scope" in
+    branch/?*) ;;
+    *) _pv_gc_refuse pr-binding:ref "--go-act comment binds the pull request's head branch: --scope must be branch/<name>"; return 2 ;;
+  esac
+  case "$basis" in
+    *:*) _pv_gc_refuse go-act-inherited "--go-act comment takes a bare design path, not an inherited or hash-form basis"; return 2 ;;
+  esac
+  return 0
+}
+# _pv_gc_gate — after the basis check, for a design GO. In order: the one-account fallback (the dial is not read; the comment path is refused),
+# contributor mode (the comment path only), then the dial (a typed bare-path GO under DESIGN_GO_ACT=comment). It runs before pv_km_enter, any
+# ledger fetch and any write. Origin's dial comes from the same read as GO_ACT (pv_merge_relationship keeps the text; under --no-push, the last fetch, PE9, else HEAD's committed dial, PE10); never the approved tree
+# or the environment. An inherited <P>:<path> (or hash-form) basis is not touched by the dial. rc 0 or 2.
+_pv_gc_gate() {
+  [ "$gate" = design ] || return 0
+  _gcm=0; if [ "$PV_GC_ACT" = comment ]; then _gcm=1; fi
+  if [ "$_gcm" = 0 ]; then
+    # ONLY the inherited <P>:<path> form (P = 7-40 hex, the rest a path, not sha256:; one rule, _pv_ih_form) is exempt; a hash-form basis goes through the dial read (TM-18, E5).
+    if _pv_ih_form; then return 0; fi
+  fi
+  if [ "$nopush" = 1 ]; then
+    # PE9/PE10 (with SWAS-1292 P4a-2): --no-push probes nothing. The relationship and the dial come from the last fetch: origin/HEAD's branch,
+    # else main, at refs/remotes/origin/<branch>, no ls-remote. With no tracking tip, the F-A fallback below reads HEAD's committed dial and refuses only on comment, the same as the push path when ls-remote fails (PE10).
+    PV_REL=team; PV_REL_TIP=""; PV_REL_DIALRC=1; PV_REL_DIALTXT=""; PV_REL_AGENT=""; _mrtip=""; _mrbr=""
+    _gcnb="$(git -C "$ROOT" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+    case "$_gcnb" in
+      refs/remotes/origin/?*) _gcnb="${_gcnb#refs/remotes/origin/}" ;;
+      *) _gcnb=main ;;
+    esac
+    case "$_gcnb" in
+      *[!A-Za-z0-9._/-]*) _gcnb=main ;;
+    esac
+    case "$_gcnb" in
+      -*|*..*) _gcnb=main ;;
+    esac
+    _gcnt="$(git -C "$ROOT" rev-parse -q --verify "refs/remotes/origin/$_gcnb^{commit}" 2>/dev/null || true)"
+    if _pv_gc_hex40 "$_gcnt"; then
+      pv_rel_from_tip record "$_gcnt" "$_gcnb" >/dev/null || true
+    fi
+  else
+    pv_merge_relationship record >/dev/null || true
+  fi
+  # F-A: origin's tip was seen (ls-remote) but is not in this clone: fetch its objects, then read its dials from it. Never fall to the working-tree file.
+  _gcseen=0
+  if [ -z "$PV_REL_TIP" ] && _pv_gc_hex40 "${_mrtip:-}"; then
+    _gcseen=1
+    pv_fetch_commit record "$_mrtip" "origin's ${_mrbr:-default} tip" >/dev/null 2>&1 || true
+    if git -C "$ROOT" cat-file -e --end-of-options "${_mrtip}^{commit}" 2>/dev/null; then   # validated hex40 operand (F-H)
+      pv_rel_from_tip record "$_mrtip" "${_mrbr:-main}" >/dev/null || true
+    fi
+  fi
+  # F-D: the one-account fallback holds only when AGENT_LOGIN is the origin's owner (parsed from origin's URL; the type is taken as User).
+  if [ "$PV_REL" = solo ] && [ -n "$PV_REL_AGENT" ]; then
+    if _pv_gc_origin >/dev/null 2>&1; then
+      pv_rel_owner_apply record "$PV_GC_OWNER" User >/dev/null || true
+    else
+      PV_REL=team
+    fi
+  fi
+  if [ "$PV_REL" = solo ]; then
+    if [ "$_gcm" = 1 ]; then _pv_gc_refuse relationship-one-account "the one-account fallback records its GO typed; --go-act comment is not available"; return 2; fi
+    return 0
+  fi
+  if [ "$_gcm" = 1 ]; then
+    if [ "$PV_KM" = 1 ]; then
+      _gca=""
+      if kit_mode_step0 >/dev/null 2>&1; then
+        _gct=$(git rev-parse --show-toplevel 2>/dev/null) || _gct=""
+        if [ -n "$_gct" ]; then if _gca=$(kit_mode "$_gct" origin 2>/dev/null); then :; fi; fi
+      else
+        _gca="contributor unverified env"
+      fi
+      case "$_gca" in
+        "contributor "*) _pv_gc_refuse contributor-mode "--go-act comment is not available in contributor mode"; return 2 ;;
+      esac
+    fi
+    return 0   # F-B: the forge read and the pick (_pv_gc_read, _pv_gc_pick) now run in do_record after the design legs
+  fi
+  _gcv=""
+  if [ -n "$PV_REL_TIP" ]; then
+    if [ "$PV_REL_DIALRC" = 0 ]; then _gcv="$(pv_dial_rest "$PV_REL_DIALTXT" DESIGN_GO_ACT | sed 's/[[:space:]].*$//')"; fi
+    [ "$_gcv" = comment ] || return 0
+  elif [ "$_gcseen" = 1 ]; then
+    _pv_gc_refuse origin-unreadable "origin's tip was seen but could not be fetched, so its .kit/dials.conf is unreadable"; return 2
+  else
+    # F-A: ls-remote itself failed. The local fallback is the dial as COMMITTED at HEAD (a regular file), never the working tree.
+    _gcmo="$(git -C "$ROOT" ls-tree HEAD -- .kit/dials.conf 2>/dev/null | cut -c1-3)"
+    if [ "$_gcmo" = 100 ]; then _gcv="$(pv_dial_rest "$(git -C "$ROOT" cat-file blob HEAD:.kit/dials.conf 2>/dev/null || true)" DESIGN_GO_ACT | sed 's/[[:space:]].*$//')"; fi
+    [ "$_gcv" = comment ] || return 0   # MUT-1355-FALLBACK
+    _pv_gc_refuse origin-unreadable "origin's .kit/dials.conf could not be read and the local copy sets DESIGN_GO_ACT=comment"; return 2   # MUT-1355-FALLBACK-REFUSE
+  fi
+  _gcs="$(git rev-parse -q --verify "${asha}^{commit}" 2>/dev/null || printf '%s' "$asha" | LC_ALL=C tr -d '[:cntrl:]')"
+  _pv_gc_refuse dial-typed "origin sets DESIGN_GO_ACT=comment: the design GO is the owner's comment, not a typed record" "post on the PR as a comment: GO design $_gcs"
+  return 2
+}
+
+# _pv_id_notice — SWAS-1355 plan I7: on the typed path, where origin sets DESIGN_GO_ACT or GO_ACT, a --go-by that is not a GO_GIVERS login prints one
+# NOTICE line to stderr. A notice, never a refusal (R6): the rc is 0 and nothing else changes. GO_GIVERS and GO_ACT come from pv_go_dials (origin's
+# default-branch tip, never the approved tree or the environment); DESIGN_GO_ACT from the dial text pv_merge_relationship kept, when it was read.
+# The value is printed control-stripped and cut to 80 bytes; a go-by outside the login charset still names itself, quoted.
+_pv_id_notice() {
+  [ -n "$goby" ] || return 0
+  [ "$PV_GC_ACT" = comment ] && return 0
+  pv_go_dials record >/dev/null 2>&1 || true
+  _idact=""
+  case "$PV_GO_ACT" in
+    ''|absent) : ;;
+    *) _idact="$PV_GO_ACT" ;;
+  esac
+  if [ -z "$_idact" ] && [ "${PV_REL_TIP:-}" != "" ] && [ "${PV_REL_DIALRC:-1}" = 0 ]; then
+    _idact="$(pv_dial_rest "$PV_REL_DIALTXT" DESIGN_GO_ACT | sed 's/[[:space:]].*$//')"
+  fi
+  [ -n "$_idact" ] || return 0
+  _idl="$(printf '%s' "$goby" | LC_ALL=C tr 'A-Z' 'a-z')"
+  for _idg in $PV_GO_GIVERS; do
+    if [ "$(printf '%s' "$_idg" | LC_ALL=C tr 'A-Z' 'a-z')" = "$_idl" ]; then return 0; fi
+  done
+  _ids="$(printf '%s' "$goby" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-80)"
+  echo "record: NOTICE — --go-by '$_ids' is not a GO_GIVERS login (SWAS-1351)" >&2
+  return 0
+}
+
+# SWAS-1355 T3a: the forge read of the owner's comment path (I2 tokens; design errata E3 blob, E4 repo; threat model GC-BIND-*, GC-READ-*). Plain
+# assignments here and at _pv_gc_read's entry, so no environment variable of these names reaches a note. Every failure is rc 2 with an I2 token and
+# no fallback; no byte the forge said is echoed. The comment rows go to PV_GC_ROWS (one row per line: id, login, user type, created_at, updated_at,
+# body, tab-separated, @tsv-escaped) for T3b; PV_GC_AUTHOR is the PR author, PV_GC_GIVERS the GO_GIVERS list, PV_GC_FULL the full
+# approved sha, PV_GC_HEAD the PR's head sha.
+PV_GC_HOST=""; PV_GC_OWNER=""; PV_GC_REPO=""; PV_GC_FULL=""; PV_GC_HEAD=""; PV_GC_AUTHOR=""; PV_GC_GIVERS=""; PV_GC_COUNT=0; PV_GC_ROWS=""
+# SWAS-1355 T3b: the picked GO comment's result for _pv_gc_note (the GO_GIVERS entry's bytes, the digits-only comment id, the made-safe words and the sha256 of the raw body).
+PV_GC_ID=""; PV_GC_ENTRY=""; PV_GC_WORDS=""; PV_GC_WSHA=""
+_pv_gc_fold() { printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z'; }
+_pv_gc_hex40() { printf '%s' "$1" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$'; }
+# _pv_gc_origin — owner, repo and host from origin's URL (E4), never from gh's defaults. https://host/owner/repo[.git], ssh://[user@]host/owner/repo[.git] or
+# [git@]host:owner/repo[.git]; anything else (a local path, a port, a path of other than two parts, a byte outside the forge charsets) is rc 1.
+_pv_gc_origin() {
+  PV_GC_HOST=""; PV_GC_OWNER=""; PV_GC_REPO=""
+  _go_u="$(git -C "$ROOT" config --get remote.origin.url 2>/dev/null)" || _go_u=""
+  case "$_go_u" in
+    https://*) _go_r="${_go_u#https://}" ;;
+    ssh://*) _go_r="${_go_u#ssh://}" ;;
+    git@*:*) _go_r="${_go_u#git@}"; _go_r="${_go_r%%:*}/${_go_r#*:}" ;;
+    *) return 1 ;;
+  esac
+  _go_h="${_go_r%%/*}"; _go_p="${_go_r#*/}"
+  [ "$_go_h" != "$_go_r" ] || return 1
+  _go_h="${_go_h#*@}"; _go_p="${_go_p%/}"; _go_p="${_go_p%.git}"
+  _go_o="${_go_p%%/*}"; _go_n="${_go_p#*/}"
+  [ "$_go_o" != "$_go_p" ] || return 1
+  case "$_go_n" in
+    */*) return 1 ;;
+  esac
+  case "$_go_h" in
+    ''|-*|.*|*[!A-Za-z0-9.-]*) return 1 ;;
+  esac
+  case "$_go_o" in
+    ''|-*|*[!A-Za-z0-9-]*) return 1 ;;
+  esac
+  case "$_go_n" in
+    ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  PV_GC_HOST="$_go_h"; PV_GC_OWNER="$_go_o"; PV_GC_REPO="$_go_n"
+}
+# _pv_gc_givers — GO_GIVERS, read by pv_go_dials exactly as the GO_ACT=review path reads it (origin's default-branch tip, never the approved tree or the
+# environment; an entry outside A-Za-z0-9- voids the whole list). rc 1 = empty or unreadable. pv_go_dials' own lines are discarded.
+_pv_gc_givers() {
+  PV_GC_GIVERS=""
+  pv_go_dials record >/dev/null || true
+  PV_GC_GIVERS="$PV_GO_GIVERS"
+  [ -n "$PV_GC_GIVERS" ]
+}
+# _pv_gc_pr — GET repos/<owner>/<repo>/pulls/<n> (explicit --hostname and a literal path: GH_REPO, GH_HOST and {owner}/{repo} choose nothing) and judge the
+# binding in the order: number, head sha shape (before any git call), author, base repo = origin's, head repo present and = the base repo, head ref = the
+# --scope branch, comment count. The answer is read as ONE tab-separated row (@tsv escapes any tab or newline in a value).
+_pv_gc_pr() {
+  _pc_nl='
+'
+  if ! _pc_out="$(gh api --hostname "$PV_GC_HOST" "repos/$PV_GC_OWNER/$PV_GC_REPO/pulls/$PV_GC_PR" \
+      --jq '[((.number//"")|tostring),(.head.ref//""),(.head.repo.full_name//""),(.base.repo.full_name//""),(.head.sha//""),(.user.login//""),((.comments//"")|tostring)]|@tsv' 2>/dev/null)"; then
+    _pv_gc_refuse read-failed:api "the forge read of the pull request failed"; return 2   # MUT-GC-FALLOPEN
+  fi
+  case "$_pc_out" in
+    ''|*"$_pc_nl"*) _pv_gc_refuse read-failed:nonjson "the pull request answer is not one row"; return 2 ;;
+  esac
+  if [ "$(printf '%s' "$_pc_out" | LC_ALL=C tr -cd '\t' | wc -c | tr -d ' ')" != 6 ]; then
+    _pv_gc_refuse read-failed:nonjson "the pull request answer is not the row this read asked for"; return 2
+  fi
+  _pc_n="$(printf '%s' "$_pc_out" | cut -f1)"; _pc_r="$(printf '%s' "$_pc_out" | cut -f2)"; _pc_hr="$(printf '%s' "$_pc_out" | cut -f3)"
+  _pc_br="$(printf '%s' "$_pc_out" | cut -f4)"; _pc_h="$(printf '%s' "$_pc_out" | cut -f5)"; _pc_a="$(printf '%s' "$_pc_out" | cut -f6)"
+  _pc_c="$(printf '%s' "$_pc_out" | cut -f7)"
+  if [ "$_pc_n" != "$PV_GC_PR" ]; then _pv_gc_refuse read-failed:pr "the forge answered for another pull request"; return 2; fi
+  if ! _pv_gc_hex40 "$_pc_h"; then _pv_gc_refuse read-failed:pr "the pull request head sha is not 40 lowercase hex"; return 2; fi   # MUT-GC-SHAPE
+  case "$_pc_a" in
+    ''|*[!A-Za-z0-9-]*) _pv_gc_refuse read-failed:author "the pull request author did not resolve to a forge login"; return 2 ;;
+  esac
+  if [ "${#_pc_a}" -gt 39 ]; then _pv_gc_refuse read-failed:author "the pull request author did not resolve to a forge login"; return 2; fi
+  _pc_ob="$(_pv_gc_fold "$PV_GC_OWNER/$PV_GC_REPO")"; _pc_bb="$(_pv_gc_fold "$_pc_br")"
+  if [ "$_pc_bb" != "$_pc_ob" ]; then _pv_gc_refuse pr-binding:repo "the pull request's base repository is not origin's"; return 2; fi   # MUT-GC-REPO
+  if [ -z "$_pc_hr" ]; then _pv_gc_refuse pr-binding:fork "the pull request's head repository is gone or not named"; return 2; fi   # MUT-GC-FORKNULL
+  if [ -n "$_pc_hr" ] && [ "$(_pv_gc_fold "$_pc_hr")" != "$_pc_bb" ]; then _pv_gc_refuse pr-binding:fork "the pull request's head is in another repository"; return 2; fi
+  if [ "$_pc_r" != "${scope#branch/}" ]; then _pv_gc_refuse pr-binding:ref "the pull request's head branch is not the --scope branch"; return 2; fi   # MUT-GC-REFCHK
+  case "$_pc_c" in
+    ''|*[!0-9]*) _pv_gc_refuse read-failed:nonjson "the pull request carries no comment count"; return 2 ;;
+  esac
+  if [ "${#_pc_c}" -gt 9 ]; then _pv_gc_refuse read-failed:nonjson "the pull request carries no comment count"; return 2; fi
+  PV_GC_HEAD="$_pc_h"; PV_GC_AUTHOR="$_pc_a"; PV_GC_COUNT="$_pc_c"
+}
+# _pv_gc_head — the head object (fetched by sha when absent, with --no-write-fetch-head so a shared FETCH_HEAD is never written), the approved sha is its
+# ancestor, and the basis path's blob and mode at the approved sha equal those at the head (E3: the owner GOs the design the PR carries now).
+_pv_gc_head() {
+  PV_GC_FULL="$(git -C "$ROOT" rev-parse -q --verify "${asha}^{commit}" 2>/dev/null)" || PV_GC_FULL=""
+  if ! _pv_gc_hex40 "$PV_GC_FULL"; then _pv_gc_refuse pr-binding:ancestry "the approved sha does not resolve to a commit in this clone"; return 2; fi
+  if ! git -C "$ROOT" cat-file -e --end-of-options "${PV_GC_HEAD}^{commit}" 2>/dev/null; then
+    # F-H: pv_fetch_commit fetches the object only (no ref, no FETCH_HEAD); PV_GC_HEAD is hex40-validated in _pv_gc_pr.
+    pv_fetch_commit record "$PV_GC_HEAD" "the pull request head" >/dev/null 2>&1 || true   # MUT-GC-NOFH
+    if ! git -C "$ROOT" cat-file -e --end-of-options "${PV_GC_HEAD}^{commit}" 2>/dev/null; then
+      _pv_gc_refuse read-failed:fetch "the pull request's head commit could not be fetched from origin"; return 2
+    fi
+  fi
+  _ph_rc=0; git -C "$ROOT" merge-base --is-ancestor --end-of-options "$PV_GC_FULL" "$PV_GC_HEAD" >/dev/null 2>&1 || _ph_rc=$?
+  case "$_ph_rc" in
+    0) ;;
+    1) _pv_gc_refuse pr-binding:ancestry "the approved sha is not an ancestor of the pull request's head"; return 2 ;;
+    *) _pv_gc_refuse read-failed:fetch "the approved sha and the pull request's head could not be compared"; return 2 ;;
+  esac
+  _ph_ba="$(git -C "$ROOT" ls-tree --full-tree "$PV_GC_FULL" -- "$basis" 2>/dev/null | head -1)" || _ph_ba=""
+  _ph_bh="$(git -C "$ROOT" ls-tree --full-tree "$PV_GC_HEAD" -- "$basis" 2>/dev/null | head -1)" || _ph_bh=""
+  if [ -z "$_ph_ba" ] || [ "$_ph_ba" != "$_ph_bh" ]; then _pv_gc_refuse pr-binding:blob "the design file at the pull request's head is not the file at the approved sha"; return 2; fi   # MUT-GC-BLOB
+}
+# _pv_gc_comments — the paginated issue comments, one row per comment into PV_GC_ROWS. A row of other than six fields is not the answer this read asked
+# for; fewer rows than the pull request's own comment count is a truncated read (an exit status of 0 does not prove the read was whole).
+_pv_gc_comments() {
+  PV_GC_ROWS=""
+  if ! _cm_out="$(gh api --hostname "$PV_GC_HOST" "repos/$PV_GC_OWNER/$PV_GC_REPO/issues/$PV_GC_PR/comments" --paginate \
+      --jq '.[]|[((.id//"")|tostring),(.user.login//""),(.user.type//""),(.created_at//""),(.updated_at//""),(.body//"")]|@tsv' 2>/dev/null)"; then
+    _pv_gc_refuse read-failed:api "the forge read of the issue comments failed"; return 2   # MUT-GC-FALLOPEN
+  fi
+  _cm_n=0
+  if [ -n "$_cm_out" ]; then
+    if ! printf '%s\n' "$_cm_out" | LC_ALL=C awk -F'\t' 'NF != 6 { bad = 1 } END { exit bad }'; then
+      _pv_gc_refuse read-failed:nonjson "an issue comment row is not the row this read asked for"; return 2
+    fi
+    _cm_n="$(printf '%s\n' "$_cm_out" | wc -l | tr -d ' ')"
+  fi
+  if [ "$_cm_n" -lt "$PV_GC_COUNT" ]; then _pv_gc_refuse read-failed:partial "the issue comments read holds fewer rows than the pull request's comment count"; return 2; fi   # MUT-GC-COUNT
+  PV_GC_ROWS="$_cm_out"
+}
+# _pv_gc_read — the whole T3a path: origin's owner/repo/host, GO_GIVERS, the PR and its binding, the head object and ancestry and blob, the comments.
+# rc 0 = every read and binding held (PV_GC_* set for _pv_gc_pick); rc 2 = refused, printed.
+_pv_gc_read() {
+  PV_GC_HOST=""; PV_GC_OWNER=""; PV_GC_REPO=""; PV_GC_FULL=""; PV_GC_HEAD=""; PV_GC_AUTHOR=""; PV_GC_GIVERS=""; PV_GC_COUNT=0; PV_GC_ROWS=""
+  PV_GC_ID=""; PV_GC_ENTRY=""; PV_GC_WORDS=""; PV_GC_WSHA=""
+  if ! _pv_gc_origin; then _pv_gc_refuse read-failed:api "origin is not a forge URL this read can name (https, ssh or scp form of host/owner/repo)"; return 2; fi
+  if ! _pv_gc_givers; then _pv_gc_refuse givers-empty "GO_GIVERS on origin's default branch is empty or unreadable, so no comment can be a GO"; return 2; fi
+  if ! command -v gh >/dev/null 2>&1; then _pv_gc_refuse read-failed:api "gh is not available"; return 2; fi
+  _pv_gc_pr || return 2
+  _pv_gc_head || return 2
+  _pv_gc_comments || return 2
+  return 0
+}
+
+# SWAS-1355 T3b: the GO comment, its holds and its note (I4, I5; design errata E2 holds from reviews, E6 the line terminator). Every refusal is _pv_gc_cref or
+# _pv_gc_refuse: a fixed I2 token and a fixed cause, and no byte of any forge field is echoed. The picked row's fields stay in globals (_pk_*) for the hold scans.
+# _pv_gc_cref <token> <cause> — a refusal about the comment: the one refusal shape plus the line to post; returns 2.
+_pv_gc_cref() { _pv_gc_refuse "$1" "$2" "post on PR #$PV_GC_PR: GO design $PV_GC_FULL"; }
+# _pv_gc_scan <pick|body> [<row n>] — over PV_GC_ROWS, in awk (C locale; no brace intervals, which older awks lack). The escapes @tsv wrote (\n \t \r \\) are decoded
+# in one left-to-right pass. `pick` prints "<row n> M" for each row whose first line, after ONE trailing CR is removed (E6), is `GO design <the full approved sha>` or that
+# and a space and words, by a login that is charset-anchored and on GO_GIVERS (folded) and holds no control byte; "<row n> C" for the same row when the line holds a
+# control byte (so it is refused, never silently skipped). `body` prints row n's decoded body, nothing else. The sha and the givers go in through the ENVIRONMENT.
+_pv_gc_scan() {
+  printf '%s\n' "$PV_GC_ROWS" | GC_MODE="$1" GC_N="${2:-0}" GC_SHA="$PV_GC_FULL" GC_GIV="$PV_GC_GIVERS" LC_ALL=C awk -F'\t' '
+    function dec(s,   o, i, n, c, d) {
+      o = ""; n = length(s); i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i < n) {
+          d = substr(s, i + 1, 1)
+          if (d == "n") { o = o "\n"; i += 2; continue }
+          if (d == "t") { o = o "\t"; i += 2; continue }
+          if (d == "r") { o = o "\r"; i += 2; continue }
+          if (d == "\\") { o = o "\\"; i += 2; continue }
+        }
+        o = o c; i++
+      }
+      return o
+    }
+    function hasctl(s,   i, n, c) {
+      n = length(s)
+      for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c < " " || c == sprintf("%c", 127)) return 1 }
+      return 0
+    }
+    BEGIN { k = split(tolower(ENVIRON["GC_GIV"]), gv, " "); for (j = 1; j <= k; j++) on[gv[j]] = 1 }
+    ENVIRON["GC_MODE"] == "body" { if (NR == ENVIRON["GC_N"] + 0) printf "%s", dec($6); next }
+    {
+      if (substr($6, 1, 10) != "GO design ") next
+      d = dec($6)
+      p = index(d, "\n"); first = (p ? substr(d, 1, p - 1) : d)
+      if (substr(first, length(first), 1) == "\r") first = substr(first, 1, length(first) - 1)   # MUT-GC-CRSTRIP
+      hex = substr(first, 11, 40)
+      if (length(hex) != 40 || hex !~ /^[0-9a-f]+$/) next
+      tail = substr(first, 51)
+      if (tail != "" && substr(tail, 1, 1) != " ") next
+      if (hex != ENVIRON["GC_SHA"]) next
+      lg = $2
+      if (length(lg) < 1 || length(lg) > 39 || lg !~ /^[A-Za-z0-9-]+$/) next
+      if (!(tolower(lg) in on)) next
+      if (hasctl(first)) { print NR "\tC"; next }
+      print NR "\tM"
+    }'
+}
+# _pv_gc_words <decoded raw body> — PV_GC_WORDS (the text after the sha on the first line and every further line, made safe and capped exactly as land makes a held
+# review's words, pv_words_safe) and PV_GC_WSHA (the sha256 of the raw body, as land hashes a review body); both empty when there are no words. rc 2 = refused (printed).
+_pv_gc_words() {
+  _wd_nl='
+'
+  _wd_cr="$(printf '\r')"
+  PV_GC_WORDS=""; PV_GC_WSHA=""
+  case "$1" in
+    *"$_wd_nl"*) _wd_first="${1%%"$_wd_nl"*}"; _wd_rest="${1#*"$_wd_nl"}" ;;
+    *) _wd_first="$1"; _wd_rest="" ;;
+  esac
+  _wd_first="${_wd_first%"$_wd_cr"}"
+  _wd_tail="${_wd_first#"GO design $PV_GC_FULL"}"; _wd_tail="${_wd_tail# }"
+  _wd_raw="$_wd_tail"
+  if [ -n "$_wd_rest" ]; then _wd_raw="${_wd_raw:+$_wd_raw$_wd_nl}$_wd_rest"; fi
+  PV_GC_WORDS="$(pv_words_safe "$_wd_raw")"
+  [ -n "$PV_GC_WORDS" ] || return 0
+  PV_GC_WSHA="$(printf '%s' "$1" | pv_sha256)"
+  if [ "${#PV_GC_WSHA}" != 64 ]; then
+    echo "record: no sha256 tool (sha256sum, shasum, openssl) is available to hash the GO comment's words. Nothing was written." >&2
+    return 2
+  fi
+}
+# _pv_gc_holds — a later comment by a GO_GIVERS login holds the GO (I5), under the _fr_later_ids order: a row counts as earlier only when it is listed earlier AND both
+# carry a well-formed created_at with its stamp strictly earlier; a tie, a malformed stamp or a later position counts as later. The picked row is the anchor (its id
+# is digits). A later row holds unless its whole body is byte-identical to the picked one (a repeat of the same GO line). A different sha's GO line, prose, a typo and a
+# NO-GO all hold; a failed scan holds.
+_pv_gc_holds() {
+  if ! _hd_rows="$(printf '%s\n' "$PV_GC_ROWS" | LC_ALL=C awk -F'\t' '{ printf "COMMENTED\t\t%s\t%s\t%s\t%s\n", $2, $3, $1, $4 }')" \
+     || ! _hd_late="$(_fr_later_ids "$_hd_rows" "$_pk_id" "$PV_GC_GIVERS")"; then
+    _pv_gc_cref comment-held "the later comments could not be scanned, so the GO is held"; return 2
+  fi
+  for _hd_t in $_hd_late; do   # MUT-GC-LATER
+    case "$_hd_t" in
+      D[0-9]*)
+        _hd_b="$(printf '%s\n' "$PV_GC_ROWS" | HD_ID="${_hd_t#D}" LC_ALL=C awk -F'\t' '("" $1) == ("" ENVIRON["HD_ID"]) && !seen++ { print $6 }')" || _hd_b=""
+        if [ "$_hd_b" = "$_pk_body" ]; then continue; fi ;;
+    esac
+    _pv_gc_cref comment-held "a later comment by a GO_GIVERS login holds this GO (a repeat of the same GO line holds nothing)"; return 2
+  done
+  return 0
+}
+# _pv_gc_reviews — E2: the PR's reviews, read paginated with the same fields the land read uses (and the body's length). A review by a GO_GIVERS login that is not provably
+# earlier than the GO comment (the _fr_later_ids order, the picked comment's created_at as the anchor row) holds the GO when its state is CHANGES_REQUESTED, its body is
+# not empty, or it carries line comments (one explicit read per such review). A read that fails, or a row that is not the row asked for, refuses read-failed:reviews.
+_pv_gc_reviews() {
+  _rv_base="repos/$PV_GC_OWNER/$PV_GC_REPO/pulls/$PV_GC_PR"
+  if ! _rv_out="$(gh api --hostname "$PV_GC_HOST" "$_rv_base/reviews" --paginate \
+      --jq '.[]|[(.state//""),(.commit_id//""),(.user.login//""),(.user.type//""),((.id//"")|tostring),(.submitted_at//""),((.body//"")|length|tostring)]|@tsv' 2>/dev/null)"; then
+    _pv_gc_refuse read-failed:reviews "the forge read of the pull request's reviews failed"; return 2
+  fi
+  if [ -n "$_rv_out" ] && ! printf '%s\n' "$_rv_out" | LC_ALL=C awk -F'\t' 'NF != 7 { bad = 1 } END { exit bad }'; then
+    _pv_gc_refuse read-failed:reviews "a review row is not the row this read asked for"; return 2
+  fi
+  _rv_rows="$(printf '%s\n' "$_rv_out"; printf 'COMMENTED\t\t%s\t\tGOANCHOR\t%s\t0\n' "$PV_GC_ENTRY" "$_pk_cr")"
+  if ! _rv_late="$(_fr_later_ids "$_rv_rows" GOANCHOR "$PV_GC_GIVERS")"; then
+    _pv_gc_cref comment-held "the later reviews could not be scanned, so the GO is held"; return 2
+  fi
+  for _rv_t in $_rv_late; do   # MUT-GC-REVHOLD
+    case "$_rv_t" in
+      D[0-9]*) _rv_id="${_rv_t#D}" ;;
+      *) _pv_gc_cref comment-held "a later review by a GO_GIVERS login could not be read as one review, so the GO is held"; return 2 ;;
+    esac
+    if [ "${#_rv_id}" -gt 20 ]; then _pv_gc_cref comment-held "a later review by a GO_GIVERS login holds this GO"; return 2; fi
+    _rv_row="$(printf '%s\n' "$_rv_out" | RV_ID="$_rv_id" LC_ALL=C awk -F'\t' '("" $5) == ("" ENVIRON["RV_ID"]) && !seen++ { print $1 "\t" $7 }')" || _rv_row=""
+    if [ "$(printf '%s' "$_rv_row" | cut -f1)" != COMMENTED ] && [ "$(printf '%s' "$_rv_row" | cut -f1)" != APPROVED ] && [ "$(printf '%s' "$_rv_row" | cut -f1)" != DISMISSED ]; then
+      _pv_gc_cref comment-held "a later review by a GO_GIVERS login requests changes (or its state is not one that holds nothing), so the GO is held"; return 2
+    fi
+    if [ "$(printf '%s' "$_rv_row" | cut -f2)" != 0 ]; then _pv_gc_cref comment-held "a later review by a GO_GIVERS login carries words, so the GO is held"; return 2; fi
+    if ! _rv_c="$(gh api --hostname "$PV_GC_HOST" "$_rv_base/reviews/$_rv_id/comments" --jq 'length' 2>/dev/null)"; then
+      _pv_gc_refuse read-failed:reviews "the forge read of a later review's line comments failed"; return 2
+    fi
+    case "$_rv_c" in
+      ''|*[!0-9]*) _pv_gc_refuse read-failed:reviews "a later review's line-comment count is not a number"; return 2 ;;
+    esac
+    if [ "$_rv_c" != 0 ]; then _pv_gc_cref comment-held "a later review by a GO_GIVERS login carries line comments, so the GO is held"; return 2; fi
+  done
+  return 0
+}
+# _pv_gc_pick — I4/I5 over PV_GC_ROWS (after _pv_gc_read). Order of the checks: the pick (the latest row whose first line is the GO line for the full approved sha by a
+# listed, charset-valid login) -> the PR author -> a Bot -> the id (1-20 digits) -> edited -> the later-comment holds -> the reviews read and its holds -> the words.
+# Sets PV_GC_ID, PV_GC_ENTRY (the GO_GIVERS entry's bytes, never the forge's), PV_GC_WORDS and PV_GC_WSHA. rc 0 or 2 (printed); writes nothing.
+_pv_gc_pick() {
+  PV_GC_ID=""; PV_GC_ENTRY=""; PV_GC_WORDS=""; PV_GC_WSHA=""
+  if ! _pk_out="$(_pv_gc_scan pick)"; then _pv_gc_refuse read-failed:nonjson "the issue comments could not be scanned"; return 2; fi
+  _pk_n="$(printf '%s\n' "$_pk_out" | LC_ALL=C awk -F'\t' '$2 == "M" { m = $1 } END { print m }')"
+  if [ -z "$_pk_n" ]; then
+    _pk_c="$(printf '%s\n' "$_pk_out" | LC_ALL=C awk -F'\t' '$2 == "C" { c = 1 } END { print c + 0 }')"
+    if [ "$_pk_c" = 1 ]; then _pv_gc_cref comment-none "a GO line by a GO_GIVERS login carries a control byte (one trailing CR is allowed, nothing else), so it is not a GO"; return 2; fi
+    _pv_gc_cref comment-none "no comment by a GO_GIVERS login carries the first line GO design <the full approved sha>"; return 2
+  fi
+  _pk_row="$(printf '%s\n' "$PV_GC_ROWS" | sed -n "${_pk_n}p")"
+  _pk_id="$(printf '%s' "$_pk_row" | cut -f1)"; _pk_login="$(printf '%s' "$_pk_row" | cut -f2)"; _pk_type="$(printf '%s' "$_pk_row" | cut -f3)"
+  _pk_cr="$(printf '%s' "$_pk_row" | cut -f4)"; _pk_up="$(printf '%s' "$_pk_row" | cut -f5)"; _pk_body="$(printf '%s' "$_pk_row" | cut -f6)"
+  for _pk_g in $PV_GC_GIVERS; do
+    if [ "$(_pv_gc_fold "$_pk_g")" = "$(_pv_gc_fold "$_pk_login")" ]; then PV_GC_ENTRY="$_pk_g"; break; fi
+  done
+  if [ -z "$PV_GC_ENTRY" ]; then _pv_gc_cref comment-none "the GO comment's author is not on GO_GIVERS"; return 2; fi
+  if [ "$(_pv_gc_fold "$_pk_login")" = "$(_pv_gc_fold "$PV_GC_AUTHOR")" ]; then _pv_gc_cref comment-author "the GO comment is by the pull request's own author, who cannot give the GO"; return 2; fi   # MUT-GC-AUTHOR
+  if [ "$_pk_type" = Bot ]; then _pv_gc_cref comment-bot "the GO comment is by a Bot account"; return 2; fi   # MUT-GC-BOT
+  case "$_pk_id" in
+    ''|*[!0-9]*) _pv_gc_cref comment-id "the GO comment's id is not 1 to 20 digits"; return 2 ;;
+  esac
+  if [ "${#_pk_id}" -gt 20 ]; then _pv_gc_cref comment-id "the GO comment's id is not 1 to 20 digits"; return 2; fi
+  [ -n "$_pk_cr" ] || { _pv_gc_cref comment-edited "the GO comment carries no created_at, so it cannot be shown unedited"; return 2; }
+  if [ "$_pk_up" != "$_pk_cr" ]; then _pv_gc_cref comment-edited "the GO comment was edited (updated_at differs from created_at), so it is not the owner's act"; return 2; fi   # MUT-GC-EDIT
+  _pv_gc_holds || return 2
+  _pv_gc_reviews || return 2
+  _pk_dec="$(_pv_gc_scan body "$_pk_n"; printf x)"; _pk_dec="${_pk_dec%x}"
+  _pv_gc_words "$_pk_dec" || return 2
+  PV_GC_ID="$_pk_id"
+  return 0
+}
+# _pv_gc_note — after _pv_design_legs and every sanitiser, in place of derive_assurance and forge_review_upgrade: sets do_record's aby_id, assurance, token, goby_line and
+# _rec_extra from the pick. Every label is a fixed literal; the entry is the dial file's bytes, the id is digits, the words are made safe. A last-door check on each.
+_pv_gc_note() {
+  case "$PV_GC_ID" in
+    ''|*[!0-9]*) echo "record: the GO comment's id is not digits — nothing was written." >&2; return 2 ;;
+  esac
+  case "$PV_GC_ENTRY" in
+    ''|*[!A-Za-z0-9-]*) echo "record: the GO-giver is not a GO_GIVERS login — nothing was written." >&2; return 2 ;;
+  esac
+  if [ "$(printf '%s' "$PV_GC_WORDS" | LC_ALL=C tr -d '[:cntrl:]')" != "$PV_GC_WORDS" ]; then
+    echo "record: go-words holds a control character — rejected (fail closed). Nothing was written." >&2; return 2
+  fi
+  aby_id="$PV_GC_ENTRY"; assurance="authenticated: github-comment"; token="forge-comment:$PV_GC_ID"
+  goby_line="$PV_GC_ENTRY [authenticated: github-comment]"
+  _rec_extra="go-act: comment
+go-pr: $PV_GC_PR"
+  if [ -n "$PV_GC_WORDS" ]; then
+    _rec_extra="$_rec_extra
+go-words: \"$PV_GC_WORDS\"
+go-words-sha256: $PV_GC_WSHA"
+  fi
+  return 0
+}
+
+# SWAS-1355 T5 (SWAS-1364; plan I6, design section 5, plan errata PE1, threat model IH-PARENT-CTRL): the inherited child. For `--gate design --basis <P>:<path>` (P 7-40 hex, as
+# the legs read it; a `<P>:sha256:...` hash form is NOT this form and passes through untouched, PE1) --token, --token-file and --go-by are optional. Absent, the child's
+# token and go-by are COMPOSED from the parent design record at P; given, each is compared to the parent's (the token byte-equal to `inherits <P as written>: <the parent
+# token, outer quotes removed>`; a bare --go-by name to the parent's go-by minus its one trailing label, a bracketed --go-by to the whole line) and a mismatch is refused rc 2
+# before anything is written. The note then carries the parent's go-by line byte for byte and one extra line, `go-act: inherited`, after recorded-at. A parent value
+# with a control byte, a stray space or a bracket decoy is never copied (the child is refused, no byte of it printed). Ordering (OQ1): the compare runs right after
+# _pv_design_legs resolves the parent, so a bracketed --go-by is exempt from the bracket refusal; the sanitisers then run on the composed values.
+# _pv_ih_pick is the gate's own _ip_pick_parent (conformance/ceremony-binding.sh), copied because the gate cannot be sourced; the wired file pins the copy to the gate's
+# text (cell IH-PICK-PIN), and the compose asks it, as the last step, whether the gate would pick the parent this child names.
+PV_IH=0; PV_IH_DONE=0
+_pv_ih_gtype() {   # the gate's _record_gate_type, as far as the pick rule uses it: prints design or governance (rc 0), else rc 1
+  _ig_t="$(_pv_rec_field "$1" gate)"
+  case "$_ig_t" in
+    design|governance) printf '%s\n' "$_ig_t"; return 0 ;;
+  esac
+  return 1
+}
+_pv_ih_unq() {   # the gate's _cb_unquote: ONE matched pair of outer double quotes is removed
+  _uq="$1"
+  case "$_uq" in
+    \"*\") if [ "${#_uq}" -ge 2 ]; then _uq="${_uq#\"}"; _uq="${_uq%\"}"; fi ;;
+  esac
+  printf '%s' "$_uq"
+}
+_pv_ih_pick() {   # <P's whole note> -> prints the parent record (see the comment at its call); empty when the note holds no GO record
+  _pp_n="$(printf '%s\n' "$1" | kit_note_records n)"; _pp_i=0; _pp_first=""; _pp_hits=0; _pp_hit=""
+  _pp_cgb="$(printf '%s\n' "$_body" | sed -n 's/^go-by: //p' | head -1)"
+  _pp_ctk="$(_pv_ih_unq "$(printf '%s\n' "$_body" | sed -n 's/^approval-token: //p' | head -1)")"
+  while [ "$_pp_i" -lt "$_pp_n" ]; do
+    _pp_i=$((_pp_i + 1))
+    [ "$(printf '%s\n' "$1" | kit_note_records type "$_pp_i")" = record ] || continue
+    _pp_r="$(printf '%s\n' "$1" | kit_note_records body "$_pp_i")"
+    [ -n "$_pp_first" ] || _pp_first="$_pp_r"
+    [ "$(_pv_ih_gtype "$_pp_r" || true)" = design ] || continue
+    [ "$(printf '%s\n' "$_pp_r" | sed -n 's/^basis: //p' | head -1)" = "$_ip_path" ] || continue
+    [ "$(printf '%s\n' "$_pp_r" | sed -n 's/^go-by: //p' | head -1)" = "$_pp_cgb" ] || continue
+    _pp_ptk="$(_pv_ih_unq "$(printf '%s\n' "$_pp_r" | sed -n 's/^approval-token: //p' | head -1)")"
+    [ "$_pp_ctk" = "inherits $_ip_w: $_pp_ptk" ] || continue
+    _pp_hits=$((_pp_hits + 1)); _pp_hit="$_pp_r"
+  done
+  # More than one record qualifies: the quote does not say which GO it inherits, so nothing binds (the caller refuses on the sentinel).
+  if [ "$_pp_hits" -gt 1 ]; then printf '%s\n' AMBIGUOUS; return 0; fi
+  if [ "$_pp_hits" -eq 1 ]; then printf '%s\n' "$_pp_hit"; return 0; fi
+  printf '%s\n' "$_pp_first"
+}
+# _pv_ih_detect — right after the argument loop: PV_IH=1 only for a design GO whose basis is `<7-40 hex>:<path>` that is not the `<P>:sha256:` hash form, and that is not
+# land's (land composes its own token and go-by). Assigned unconditionally, so no environment value reaches it.
+_pv_ih_detect() {
+  PV_IH=0; PV_IH_DONE=0
+  [ "$PV_REC_LAND" != 1 ] || return 0
+  _hd_g="$(_pv_gate_ok "$gate" 2>/dev/null)" || return 0
+  [ "$_hd_g" = design ] || return 0
+  _pv_ih_form || return 0
+  PV_IH=1
+}
+# _pv_ih_form — the ONE rule for "the basis is the inherited <P>:<path> form": P is 7-40 hex and the rest does not start with sha256:. Pure (reads $basis, sets nothing);
+# _pv_ih_detect and _pv_gc_gate's typed-path exemption both call it.
+_pv_ih_form() {
+  printf '%s\n' "$basis" | grep -Eq '^[0-9a-fA-F]{7,40}:' || return 1
+  case "${basis#*:}" in
+    sha256:*) return 1 ;;
+  esac
+  return 0
+}
+_pv_ih_line() { printf '%s\n' "$1" | sed -n "s/^$2: //p" | head -1; }   # <record> <field> -> the field's first line, bytes as written (a CR or a trailing space stays)
+_pv_ih_safe() { printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]'; }
+# _pv_ih_goby_ok <the parent's go-by line> — rc 0 only for a non-empty line with no control byte (a CR included), no leading or trailing space, and either no bracket at all
+# or a name with no bracket plus exactly ONE trailing label, [self-asserted] or [authenticated: github-comment]. Anything else (a decoy, another label) is not copied.
+_pv_ih_goby_ok() {
+  [ -n "$1" ] || return 1
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]')" = "$1" ] || return 1
+  case "$1" in
+    [[:space:]]*|*[[:space:]]) return 1 ;;
+  esac
+  case "$1" in
+    *'['*|*']'*) ;;
+    *) return 0 ;;
+  esac
+  case "$1" in
+    *" [self-asserted]") _ig_n="${1% \[self-asserted\]}" ;;
+    *" [authenticated: github-comment]")
+      _ig_n="${1% \[authenticated: github-comment\]}"
+      # F-F: the comment label is genuine only on a comment-shape parent: go-act: comment AND a forge-comment:<1-20 digits> token. Without the record it is never accepted.
+      [ -n "${2:-}" ] || return 1
+      [ "$(_pv_ih_line "$2" go-act)" = comment ] || return 1
+      _ig_k="$(_pv_ih_unq "$(_pv_ih_line "$2" approval-token)")"
+      case "$_ig_k" in
+        forge-comment:*) ;;
+        *) return 1 ;;
+      esac
+      _ig_k="${_ig_k#forge-comment:}"
+      case "$_ig_k" in
+        ''|*[!0-9]*|0*) return 1 ;;
+      esac
+      [ "${#_ig_k}" -le 20 ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  case "$_ig_n" in
+    ''|*'['*|*']'*|*[[:space:]]) return 1 ;;
+  esac
+  return 0
+}
+# _pv_ih_tok_ok <the parent's raw approval-token line> — rc 0 only for one quoted value with no control byte, not empty or blank inside, and no trailing space inside the quotes
+# (record would have refused such a token; nothing but a hand-minted note carries one).
+_pv_ih_tok_ok() {
+  case "$1" in
+    \"*\") ;;
+    *) return 1 ;;
+  esac
+  [ "${#1}" -ge 2 ] || return 1
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]')" = "$1" ] || return 1
+  _it_w="$(_pv_ih_unq "$1")"
+  [ -n "$(printf '%s' "$_it_w" | tr -d ' \t')" ] || return 1
+  case "$_it_w" in
+    *[[:space:]]) return 1 ;;
+  esac
+  return 0
+}
+# _pv_ih_body <i> — the i-th record of the parent note (_dl_pn), as the pick rule reads it.
+_pv_ih_body() { printf '%s\n' "$_dl_pn" | kit_note_records body "$1"; }
+# _pv_ih_compose — after _pv_design_legs, for PV_IH=1. Reads the legs' _dl_ip (P as written), _dl_path, _dl_pn (P's whole note), _dl_inh. Sets token and goby_line, and PV_IH_DONE=1,
+# or refuses (rc 2, one refusal shape of I2, nothing written). The order: the parent candidates (a design record at P whose basis is the path, its go-by and token well-formed), the
+# token compare, the go-by compare, ambiguity, the sanitisers on the composed values, then the gate's own pick rule over the composed pair.
+_pv_ih_compose() {
+  [ "$_dl_inh" = 1 ] || return 0
+  _ih_nl='
+'
+  _ih_tg=0; if [ "$tok_arg" = 1 ] || [ "$tok_file" = 1 ]; then _ih_tg=1; fi
+  _ih_n="$(printf '%s\n' "$_dl_pn" | kit_note_records n)"; _ih_i=0; _ih_cand=""; _ih_badt=0; _ih_badg=0
+  while [ "$_ih_i" -lt "$_ih_n" ]; do
+    _ih_i=$((_ih_i + 1))
+    [ "$(printf '%s\n' "$_dl_pn" | kit_note_records type "$_ih_i")" = record ] || continue
+    _ih_r="$(_pv_ih_body "$_ih_i")"
+    [ "$(_pv_rec_field "$_ih_r" gate)" = design ] || continue
+    [ "$(_pv_ih_line "$_ih_r" basis)" = "$_dl_path" ] || continue
+    if ! _pv_ih_goby_ok "$(_pv_ih_line "$_ih_r" go-by)" "$_ih_r"; then _ih_badg=$((_ih_badg + 1)); continue; fi
+    if ! _pv_ih_tok_ok "$(_pv_ih_line "$_ih_r" approval-token)"; then _ih_badt=$((_ih_badt + 1)); continue; fi
+    _ih_cand="$_ih_cand $_ih_i"
+  done
+  if [ -z "$_ih_cand" ]; then
+    if [ "$_ih_badg" -gt 0 ]; then
+      _pv_gc_refuse inherit-goby "a parent design record at $_dl_ip carries a go-by with a control byte, a stray space or a bracket decoy; none of its bytes is copied"; return 2
+    fi
+    if [ "$_ih_badt" -gt 0 ]; then
+      _pv_gc_refuse inherit-token "a parent design record at $_dl_ip carries an approval-token with a control byte, a stray space or no words; none of its bytes is copied"; return 2
+    fi
+    if [ "$_ih_tg" = 1 ]; then   # a legacy (basis-less) parent: the typed flags stand, exactly as before, except F-G: a bracket in --go-by never stands
+      case "$goby" in
+        *'['*|*']'*) _pv_gc_refuse inherit-goby "--go-by must not contain '[' or ']' (the label is derived, never supplied) - rejected"; return 2 ;;
+      esac
+      return 0
+    fi
+    _pv_gc_refuse inherit-token "no design record at $_dl_ip names $_dl_path, so the token and go-by cannot be composed: give --token and --go-by"; return 2
+  fi
+  _ih_k1=""; _ih_exp=""
+  for _ih_i in $_ih_cand; do
+    _ih_r="$(_pv_ih_body "$_ih_i")"
+    _ih_ptk="$(_pv_ih_unq "$(_pv_ih_line "$_ih_r" approval-token)")"
+    _ih_ct="inherits $_dl_ip: $_ih_ptk"
+    _ih_exp="$_ih_exp${_ih_exp:+$_ih_nl}$_ih_ct"
+    if [ "$_ih_tg" = 1 ] && [ "$_ih_ct" != "$token" ]; then continue; fi   # MUT-IH-CMP
+    _ih_k1="$_ih_k1 $_ih_i"
+  done
+  if [ -z "$_ih_k1" ]; then
+    _pv_gc_refuse inherit-token "the given token is not exactly 'inherits <P as written in --basis>: <the parent's token>' (equality, not containment)" || :
+    printf '%s\n' "$_ih_exp" | sed 's/^/        expected: /' >&2
+    return 2
+  fi
+  _ih_k2=""; _ih_expg=""
+  for _ih_i in $_ih_k1; do
+    _ih_r="$(_pv_ih_body "$_ih_i")"
+    _ih_pgb="$(_pv_ih_line "$_ih_r" go-by)"
+    _ih_pname="${_ih_pgb%% \[*}"
+    _ih_expg="$_ih_expg${_ih_expg:+$_ih_nl}$_ih_pname"
+    if [ "$goby_given" = 1 ]; then
+      _ih_gm=0
+      case "$goby" in
+        *'['*|*']'*) if [ "$goby" = "$_ih_pgb" ]; then _ih_gm=1; fi ;;
+        *) if [ "$goby" = "$_ih_pname" ]; then _ih_gm=1; fi ;;
+      esac
+      if [ "$_ih_gm" != 1 ]; then continue; fi   # MUT-IH-GOBY
+    fi
+    _ih_k2="$_ih_k2 $_ih_i"
+  done
+  if [ -z "$_ih_k2" ]; then
+    _pv_gc_refuse inherit-goby "the given --go-by is not the parent's go-by: its name without the label, or the whole line byte for byte" || :
+    printf '%s\n' "$_ih_expg" | sed "s/^/        expected: --go-by /" >&2
+    return 2
+  fi
+  # shellcheck disable=SC2086 # deliberate word-split of a list of record numbers
+  set -- $_ih_k2
+  if [ "$#" -gt 1 ]; then
+    _pv_gc_refuse inherit-ambiguous "more than one design record at $_dl_ip names $_dl_path and fits the flags given: pass --token with the exact composed token of the parent you mean" || :
+    for _ih_i in "$@"; do
+      _ih_r="$(_pv_ih_body "$_ih_i")"
+      printf '        scope %s: %s\n' "$(_pv_ih_safe "$(_pv_ih_line "$_ih_r" scope)")" "$(_pv_ih_safe "inherits $_dl_ip: $(_pv_ih_unq "$(_pv_ih_line "$_ih_r" approval-token)")")" >&2
+    done
+    return 2
+  fi
+  _ih_r="$(_pv_ih_body "$1")"
+  _ih_pgb="$(_pv_ih_line "$_ih_r" go-by)"
+  _ih_ptk="$(_pv_ih_unq "$(_pv_ih_line "$_ih_r" approval-token)")"
+  token="inherits $_dl_ip: $_ih_ptk"   # MUT-IH-P40
+  goby_line="$_ih_pgb"
+  if _pv_placeholder_span "$token" >/dev/null || _pv_placeholder_span "$goby_line" >/dev/null; then
+    _pv_gc_refuse inherit-token "the parent's token or go-by reads as template text in angle brackets; it is not copied"; return 2
+  fi
+  _body="go-by: $goby_line
+approval-token: \"$token\""
+  _ip_path="$_dl_path"; _ip_w="$_dl_ip"
+  _ih_got="$(_pv_ih_pick "$_dl_pn")"
+  _body=""
+  if [ "$_ih_got" = AMBIGUOUS ]; then
+    _pv_gc_refuse inherit-ambiguous "the gate's pick rule finds more than one parent record for this token and go-by"; return 2
+  fi
+  if [ "$_ih_got" != "$_ih_r" ]; then
+    _pv_gc_refuse inherit-token "the gate's pick rule would not select the parent record this token and go-by name"; return 2
+  fi
+  PV_IH_DONE=1
+  return 0
+}
+
 do_record() {
   asha=""; aby=""; gate=""; rung=""; cls=""; scope=""; token=""; basis=""; nopush=0
+  PV_GC_ACT=""; PV_GC_PR=""; PV_GC_ACT_SET=0; PV_GC_PR_SET=0; PV_GC_ABY_SET=0
+  PV_GC_ID=""; PV_GC_ENTRY=""; PV_GC_WORDS=""; PV_GC_WSHA=""
   goby=""; goby_given=0; tok_arg=0; tok_file=0; tokpath=""; lbody=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1427,7 +2485,9 @@ do_record() {
       # command the operator ran and in the shell history, not settable by ambient state.
       --no-push)      nopush=1; shift ;;
       --approved-sha) asha="${2:-}"; shift 2 ;;
-      --approved-by)  aby="${2:-}";  shift 2 ;;
+      --approved-by)  aby="${2:-}"; PV_GC_ABY_SET=1; shift 2 ;;
+      --go-act)       PV_GC_ACT="${2:-}"; PV_GC_ACT_SET=1; shift 2 ;;
+      --pr)           PV_GC_PR="${2:-}"; PV_GC_PR_SET=1; shift 2 ;;
       # THE GO-GIVER, BY NAME (GO-IDENTITY-AND-LAND-SOD, owner ruling 2026-10-02). `--approved-by` is the
       # forge reviewer the kit can AUTHENTICATE; this is the human whose judgment the GO is, which it can
       # not. Recorded `[self-asserted]` as a FIXED literal. `goby_given` makes an explicitly BLANK value a
@@ -1452,12 +2512,21 @@ do_record() {
       *) echo "record: unknown arg '$1'" >&2; usage; return 2 ;;
     esac
   done
+  _pv_gc_flags || return 2   # SWAS-1355: first, before any token-file read
+  _pv_ih_detect   # SWAS-1355 T5: PV_IH=1 for the inherited <P>:<path> design GO, whose --token, --token-file and --go-by are optional
   if [ "$tok_arg" = 1 ] && [ "$tok_file" = 1 ]; then
     echo "record: give the token one way: --token or --token-file, not both." >&2; return 2
   fi
   if [ "$tok_file" = 1 ]; then pv_token_file_load "$tokpath" || return 2; fi
   for pair in "approved-sha=$asha" "approved-by=$aby" "gate=$gate" "rung=$rung" \
               "change-class=$cls" "scope=$scope" "approval-token=$token"; do
+    if [ "$PV_GC_ACT" = comment ]; then
+      case "${pair%%=*}" in
+        approved-by|approval-token) continue ;;   # SWAS-1355: set from the comment, not given
+      esac
+    fi
+    # SWAS-1355 T5: an inherited child may omit the token (composed from the parent after the design legs); a GIVEN token, even an empty one, is still checked here
+    if [ "$PV_IH" = 1 ] && [ "${pair%%=*}" = approval-token ] && [ "$tok_arg" = 0 ] && [ "$tok_file" = 0 ]; then continue; fi
     _v="${pair#*=}"
     if [ -z "$_v" ]; then echo "record: missing --${pair%%=*}" >&2; usage; return 2; fi
     # F4(a): `git notes add -F -` strips trailing whitespace, so a whitespace-only value would be stored
@@ -1534,8 +2603,12 @@ do_record() {
   # the only way to smuggle a label into the line (sync's V1 refuses any other label too).
   case "$goby" in
     *'['* | *']'*)
-      echo "record: --go-by must not contain '[' or ']' (the GO-giver is always recorded [self-asserted]) — rejected" >&2
-      return 2 ;;
+      # SWAS-1355 T5 (OQ1): an inherited child's bracketed --go-by (a comment-mode parent's `<login> [authenticated: github-comment]`) is judged by the compare against the
+      # parent, which runs right after the design legs; every other record keeps the refusal.
+      if [ "$PV_IH" = 1 ]; then :; else   # MUT-IH-AFTERBRACKET
+        echo "record: --go-by must not contain '[' or ']' (the GO-giver is always recorded [self-asserted]) — rejected" >&2
+        return 2
+      fi ;;
   esac
   # CHANGE-CLASS VOCABULARY (review M1 / security F2 — the two ends of one hardening; the other end is
   # do_actuate's allowlist). `change-class:` is now a DECIDING field: actuate proceeds only for
@@ -1555,7 +2628,13 @@ do_record() {
   # gets the design-basis check below and the design legs, and the note says what ceremony-binding reads.
   # BEFORE the basis check; `sync` does not call these (legacy notes keep reading as they are).
   _gf=""; _rf=""
-  _gf="$(_pv_gate_ok "$gate")" || { _pv_vocab_refuse record gate "$gate"; return 2; }
+  # SWAS-1331 P8: `ready` is a record-only gate of contributor mode (_pv_ready_admit); every other gate stays on _pv_gate_ok, which land shares.
+  if [ "$(printf '%s' "$gate" | LC_ALL=C tr 'A-Z' 'a-z')" = ready ]; then
+    _pv_ready_admit || return 2   # MUT-PV-READY-ADMIT
+    _gf=ready
+  else
+    _gf="$(_pv_gate_ok "$gate")" || { _pv_vocab_refuse record gate "$gate"; return 2; }
+  fi
   _rf="$(_pv_rung_ok "$rung")" || { _pv_vocab_refuse record rung "$rung"; return 2; }
   gate="$_gf"; rung="$_rf"
   # A DESIGN GO MUST NAME ITS ARTIFACT (SWAS-392, design 2.3a). The gate that reads a design GO
@@ -1579,6 +2658,8 @@ do_record() {
     return 2
   fi
   [ -n "$basis" ] || basis="(none recorded)"
+  _pv_gc_gate || return 2   # SWAS-1355: mode and dial refusals, before pv_km_enter, any fetch or write
+  _pv_id_notice             # SWAS-1355 I7: a notice only (rc unchanged)
   # SWAS-323, AFTER every older per-field refusal (each keeps its own message): `git notes add -F` strips trailing whitespace, so a
   # free-text value that ends in whitespace would be stored differently from the record `land` composed and read back as a misleading
   # "mismatched". Refuse it here, naming the field.
@@ -1645,6 +2726,11 @@ do_record() {
     *) echo "record: could not derive a 40-hex approved-tree from '$asha' (got '$atree') — refusing to write a record that cannot be traced" >&2
        return 2 ;;
   esac
+  # SWAS-1291 (S8a): a record that PUSHES is judged here, after the arguments and before the first write (the design legs' fetch, the note).
+  # --no-push writes only the local ledger and is kept. land judged its own clone at its entry (PV_REC_LAND=1); its push is re-checked below.
+  if [ "$nopush" = 0 ] && [ "$PV_REC_LAND" != 1 ]; then
+    pv_km_enter record "pushes refs/notes/$NOTES_REF" "record --no-push" || return $?   # MUT-PV-RECORD
+  fi
   # STEP 0 (security vet M1; MOVED UP by SWAS-944, for every gate). A SYMBOLIC ledger ref is a repointing — measured: a fetch and a plain
   # `update-ref` both write THROUGH a symref, while `--no-deref` clobbers the symref itself. Either way the operator's ledger is not
   # where they think it is, so the guard's bypass #8 becomes a loud FRONT-DOOR refusal here rather than a silent mis-write. It must
@@ -1656,6 +2742,9 @@ do_record() {
   fi
   # SWAS-944: a design GO's basis is checked before anything is derived or written (legs 0-6; every refusal is rc 2, no note, no forge call).
   if [ "$gate" = design ]; then _pv_design_legs || return 2; fi
+  # SWAS-1355 F-B: the forge read and the pick come AFTER the design legs, so a bad basis refuses before any forge call.
+  if [ "$PV_GC_ACT" = comment ]; then _pv_gc_read || return 2; _pv_gc_pick || return 2; fi
+  if [ "$PV_IH" = 1 ]; then _pv_ih_compose || return 2; fi   # SWAS-1355 T5: the inherited child's token and go-by, composed or compared; nothing is written before this
   # SWAS-1093: a merge GO is checked against origin's default branch (is the approved sha already merged?). Public `record` only: land
   # (PV_REC_LAND=1) records before its own merge. PV_ORD_LINE is composed below, after recorded-at; the order test never refuses.
   PV_ORD_LINE=""; PV_ORD_AFTER=0
@@ -1663,20 +2752,25 @@ do_record() {
   # The assurance label is DERIVED (below), never accepted from input. Brackets in --approved-by were
   # rejected above, so the id is the caller string verbatim — input can't manufacture assurance.
   aby_id="$aby"
-  assurance="$(derive_assurance "$asha" "$aby_id")"
+  # SWAS-1355 T3b: under --go-act comment the label is the fixed literal _pv_gc_note sets (below); neither derivation runs, so no forge or commit read can label it.
+  if [ "$PV_GC_ACT" != comment ]; then assurance="$(derive_assurance "$asha" "$aby_id")"; fi
   # FORGE-REVIEW UPGRADE — STRICTLY AFTER every rc-2 sanitizer arm above, and that ordering is
   # load-bearing, not incidental: it runs on an ALREADY-VALIDATED $aby_id (no brackets, no control
   # characters, a resolvable approved-sha), so nothing it compares can itself be an injection. Moving
   # it above any of those arms would hand unvalidated bytes to the comparison. It can only upgrade the
   # label; it never changes aby_id, never blocks, never fails the record.
-  assurance="$(forge_review_upgrade "$scope" "$asha" "$aby_id" "$assurance")"
+  # SWAS-1331 P8: a ready GO is a local, attested record; no forge read is made for it (the label stays the derived one).
+  if [ "$PV_GC_ACT" != comment ] && [ "$gate" != ready ]; then assurance="$(forge_review_upgrade "$scope" "$asha" "$aby_id" "$assurance")"; fi   # MUT-PV-READY-UPGRADE
   # SWAS-727: `land` alone sets PV_REC_GOACT (review | separate) for a one-act or a held-then-typed note; here it adds the go-act
   # line (and go-words, go-words-sha256) after recorded-at. Empty for every other note, which stays byte-identical to before.
   _rec_extra=""
   if [ -n "$PV_REC_GOACT" ]; then pv_record_goact || return 2; fi
+  if [ "$PV_GC_ACT" = comment ]; then _pv_gc_note || return 2; fi   # SWAS-1355 T3b: after _pv_design_legs and every sanitiser; sets aby_id, assurance, token, goby_line, _rec_extra
+  if [ "$PV_IH_DONE" = 1 ]; then _rec_extra="go-act: inherited"; fi   # SWAS-1355 T5: the one line a composed or compared inherited child carries after recorded-at
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
   # Bind the structured record to the approved commit as a note (tree-invariant). `-f` writes the whole note back (SWAS-323: the
-  # note is a list of records and only the same (scope, gate) key is superseded) — honest: notes are mutable (see ceiling).
+  # note is a list of records and only the same (scope, gate, role) key is superseded; role is design or errata:<file> for a design-gate
+  # record, plain (scope, gate) otherwise: SWAS-1473) — honest: notes are mutable (see ceiling).
   # KIT_PROMOTION_FRONT_DOOR=1 is the FRONT-DOOR SENTINEL, scoped to this ONE command [B2 sec H1].
   # guard-core.sh's Δ4(i)′ arm denies raw `git notes` writes to the ledger; under `kit-guard
   # install-shims` every git invocation is routed through that arm, so without this the arm blocked
@@ -1735,8 +2829,8 @@ _pv_record_txn() {
     # _pre is captured AFTER every sync-in (security vet T1): unwinding to a value captured before
     # the fetch would move the ref BACKWARDS past records the fetch legitimately brought in.
     _pre="$(git rev-parse -q --verify "refs/notes/$NOTES_REF" 2>/dev/null || true)"
-    # SWAS-323: READ-MODIFY-WRITE on the freshly synced tip. The note holds a list of records; the one with this (scope, gate) key
-    # is replaced, every other record stays, and the whole note is written with the same `add -f`. Read AFTER the sync-in, so a
+    # SWAS-323: READ-MODIFY-WRITE on the freshly synced tip. The note holds a list of records; the one with this (scope, gate, role)
+    # key (role: design or errata:<file> for a design-gate record, none otherwise; SWAS-1473) is replaced, every other record stays, and the whole note is written with the same `add -f`. Read AFTER the sync-in, so a
     # record another lane published a moment ago is kept, not erased. A one-record note is byte-identical to before.
     # FAIL CLOSED (SWAS-323): a note that exists but cannot be read is never treated as an empty note, or its records would be erased.
     if git notes --ref="$NOTES_REF" list "$asha" >/dev/null 2>&1; then
@@ -1767,6 +2861,13 @@ _pv_record_txn() {
     if [ "$nopush" = 1 ]; then
       echo "OK: recorded approval for $scope (approved-sha $asha) -> note refs/notes/$NOTES_REF [$assurance] — UNPUBLISHED (--no-push)$_pv_ordsfx"
       return 0
+    fi
+    # SWAS-1291 (S8a): the re-check, immediately before the push: steps 0-2 again, locally, and the push URL still the tested one. A refusal
+    # unwinds the note this attempt wrote (nothing dangles), prints the sentence and returns 12.
+    _pv_kmrc=0; pv_km_recheck || _pv_kmrc=$?   # MUT-PV-RECHECK-RECORD
+    if [ "$_pv_kmrc" != 0 ]; then
+      _pv_unwind "$_pre" "$_post" || echo "record: the ledger moved under this record — refs/notes/$NOTES_REF is NOT unwound (inspect with promotion-verify.sh log --unpushed)." >&2
+      return "$_pv_kmrc"
     fi
     if pout="$(git push origin "refs/notes/$NOTES_REF" 2>&1)"; then
       echo "OK: recorded approval for $scope (approved-sha $asha) -> note refs/notes/$NOTES_REF [$assurance] — published$_pv_ordsfx"
@@ -1833,8 +2934,13 @@ _pv_record_txn() {
 # inherits the GO record's assurance exactly and no more (notes BIND, they do not AUTHENTICATE;
 # D-240805-3). A forged note is as forgeable here as anywhere else in this file.
 #
+# SWAS-1151: a BEHIND-DISJOINT land (LAND_BEHIND=disjoint) squashes onto a tip the approved head never held, so its tree matches no approved tree. On a tree miss a single-parent commit C
+# is matched by PATCH: rawsha(C^1, C) must equal the approved patch, recomputed here from git objects (see _tr_patch_bind). It fetches NOTHING: an approved head that is not in this
+# checkout reads as unresolvable, never as bound. GIT_NO_LAZY_FETCH=1 is exported below, so in a partial clone no read here lazy-fetches a missing object either (git >= 2.45; an older git ignores it).
+#
 # READ-ONLY: writes nothing, moves no ref.
 do_trace() {
+  export GIT_NO_LAZY_FETCH=1
   ref=""; recent=""; from=""
   # ⚠️ `[ $# -ge 2 ]` BEFORE EVERY `shift 2` (review L-3). Without it, a trailing `--ref` with no
   # value takes the `${2:-}` empty default and then `shift 2` on a one-element list — which in dash
@@ -1886,6 +2992,7 @@ do_trace() {
   # instead of being reported as a recordless merge — a different fault with a different remedy.
   _tr_idx="$(git notes --ref="$NOTES_REF" list 2>/dev/null)" || _tr_idx=""
   _tr_map=""
+  _tr_bd=""
   _tr_unres=""
   for _tr_a in $(printf '%s\n' "$_tr_idx" | awk '{print $2}'); do
     _tr_note="$(git notes --ref="$NOTES_REF" show "$_tr_a" 2>/dev/null)" || _tr_note=""
@@ -1900,6 +3007,14 @@ do_trace() {
       _tr_li=$((_tr_li + 1))
       [ "$(printf '%s\n' "$_tr_note" | kit_note_records type "$_tr_li")" = land ] || continue
       _tr_lb="$(printf '%s\n' "$_tr_note" | kit_note_records body "$_tr_li")"
+      # SWAS-1151: a BEHIND-DISJOINT land record is also a candidate for the recomputing bind (design 4.4), indexed by its approved-patch; it is only a lookup hint, and trace_one
+      # re-proves every leg from git objects before it binds. Its go-record-sha256 must bind a live GO record (by hash alone: its landed-tree is a prediction, never the approved tree).
+      _tr_bp="$(_pv_rec_field "$_tr_lb" approved-patch)"; _tr_bm="$(_pv_rec_field "$_tr_lb" merge-base)"
+      if [ "$(_pv_rec_field "$_tr_lb" land-mode)" = behind-disjoint ] && printf '%s\n' "$_tr_bp" | grep -Eq '^[0-9a-f]{64}$' \
+         && printf '%s\n' "$_tr_bm" | grep -Eq '^[0-9a-f]{40,64}$' && _pv_land_go_hashed "$_tr_note" "$_tr_lb" >/dev/null; then
+        _tr_bd="$_tr_bd$_tr_bp $_tr_a $_tr_li $_tr_bm
+"
+      fi
       _pv_land_go "$_tr_note" "$_tr_lb" >/dev/null || continue
       _tr_map="$_tr_map$(_pv_rec_field "$_tr_lb" landed-tree) $_tr_a $_tr_li
 "
@@ -1939,6 +3054,48 @@ do_trace() {
   # exists to catch, wearing the costume of the merge before it. Within a `--recent` window we can
   # refuse it: each annotated sha may be claimed ONCE, and a second claimant reds by name.
   _tr_claimed=""; _tr_aft=0
+  # _tr_patch_bind <commit> — SWAS-1151, design 4.4: on a tree miss, bind a single-parent commit C to a BEHIND-DISJOINT land record by RECOMPUTED patch. rc 0 sets _ta (the annotated object),
+  # _tk (the record's index) and _tbd=1. rc 1 binds nothing; _tr_pbk then says why when a candidate matched C's patch (defective | nohead | nopr), else it is empty and C reads as it always did.
+  # EVERY candidate whose approved-patch equals rawsha(C^1, C) is tried (a decoy cannot shadow a real record); a candidate binds only on all five legs, each read from objects ALREADY PRESENT:
+  # the GO's scope is a PR id; H (the GO's approved-sha) is found by object id; H's tree is the GO's approved-tree; `merge-base --all H C^1` is exactly the record's merge-base; and
+  # rawsha(MB, H), recomputed here, equals rawsha(C^1, C). The record's own words are never trusted. TRACE FETCHES NOTHING: an object it does not have is an honest "cannot bind".
+  _tr_patch_bind() {
+    _tr_pbk=""; _pb_dfct=0; _pb_nohd=0; _pb_nopr=0
+    [ -n "$_tr_bd" ] || return 1
+    _pb_l="$(git --no-replace-objects rev-list --parents -n 1 "$1" 2>/dev/null)" || return 1
+    if [ "$(printf '%s\n' "$_pb_l" | awk '{print NF - 1}')" != 1 ]; then return 1; fi
+    _pb_p="$(printf '%s\n' "$_pb_l" | awk '{print $2}')"
+    _pb_k="$(pv_rawsha "$_pb_p" "$1")" || return 1
+    _pb_list="$(printf '%s' "$_tr_bd" | grep "^$_pb_k ")" || _pb_list=""   # MUT-1151-TRACEFIRST MUT-1151-TRACE
+    while IFS= read -r _pb_e; do
+      [ -n "$_pb_e" ] || continue
+      _pb_a="$(printf '%s' "$_pb_e" | awk '{print $2}')"; _pb_i="$(printf '%s' "$_pb_e" | awk '{print $3}')"; _pb_mb="$(printf '%s' "$_pb_e" | awk '{print $4}')"
+      _pb_nw="$(git notes --ref="$NOTES_REF" show "$_pb_a" 2>/dev/null)" || continue
+      _pb_lb="$(printf '%s\n' "$_pb_nw" | kit_note_records body "$_pb_i")"
+      _pb_go="$(_pv_land_go_hashed "$_pb_nw" "$_pb_lb")" || continue
+      pv_ev_pr_number "$(_pv_rec_field "$_pb_go" scope)" >/dev/null || { _pb_nopr=1; continue; }   # MUT-1151-TRACENOPR
+      _pb_h="$(_pv_rec_field "$_pb_go" approved-sha)"
+      case "$_pb_h" in
+        ''|*[!0123456789abcdef]*) _pb_nohd=1; continue ;;
+      esac
+      git --no-replace-objects cat-file -e "$_pb_h^{commit}" 2>/dev/null || { _pb_nohd=1; continue; }   # MUT-1151-TRACENOH MUT-1151-TRACEFETCH
+      _pb_t="$(git --no-replace-objects rev-parse -q --verify "$_pb_h^{tree}" 2>/dev/null)" || continue
+      if [ -z "$_pb_t" ] || [ "$_pb_t" != "$(_pv_rec_field "$_pb_go" approved-tree)" ]; then continue; fi
+      if [ "$(git --no-replace-objects merge-base --all "$_pb_h" "$_pb_p" 2>/dev/null || true)" != "$_pb_mb" ]; then continue; fi
+      _pb_w="$(pv_rawsha "$_pb_mb" "$_pb_h")" || continue
+      if [ "$_pb_w" != "$_pb_k" ]; then _pb_dfct=1; continue; fi   # MUT-1151-TRACERC
+      _ta="$_pb_a"; _tk="$_pb_i"; _tbd=1
+      return 0
+    done <<EOF
+\
+$_pb_list
+EOF
+    if [ "$_pb_dfct" = 1 ]; then _tr_pbk=defective
+    elif [ "$_pb_nohd" = 1 ]; then _tr_pbk=nohead
+    elif [ "$_pb_nopr" = 1 ]; then _tr_pbk=nopr
+    fi
+    return 1
+  }
   # trace_one <commit> — print the recovered record, or rc 1 with a reason naming the commit.
   trace_one() {
     _tc="$(git rev-parse -q --verify "$1^{commit}" 2>/dev/null)" || {
@@ -1947,7 +3104,23 @@ do_trace() {
     # The map entry is `<tree> <annotated object> <record index>`: the object is what is claimed, the index is the record whose tree matched.
     _tak="$(printf '%s' "$_tr_map" | awk -v t="$_tt" '$1 == t {print $2 " " $3; exit}')"
     _ta="${_tak%% *}"; _tk="${_tak##* }"
+    # SWAS-1151: a tree miss tries the behind-disjoint candidates by recomputed patch (design 4.4); a serial land never reaches it (no candidate is indexed).
+    _tbd=0; _tr_pbk=""
+    if [ -z "$_ta" ]; then _tr_patch_bind "$_tc" || :; fi
     if [ -z "$_ta" ]; then
+      case "$_tr_pbk" in
+        defective)
+          echo "trace: $_tc DEFECTIVE behind-disjoint land record: a record names this commit's patch, but the approved head's patch, recomputed here from git objects, is not that patch." >&2
+          echo "       The record is not trusted on its word and binds nothing; this is not a recordless merge but a land record that does not describe it." >&2
+          return 1 ;;
+        nohead)
+          echo "trace: $_tc unresolvable (approved commit object not reachable from this checkout — fetch refs/pull/*/head)." >&2
+          echo "       a behind-disjoint land record names this commit's patch, but its approved head is absent here, so the patch cannot be recomputed; trace fetches nothing." >&2
+          return 1 ;;
+        nopr)
+          echo "trace: $_tc unresolvable (a behind-disjoint land record names this commit's patch, but its GO record's scope is not a pull request id, so the approved head cannot be located)." >&2
+          return 1 ;;
+      esac
       # TWO DIFFERENT FAULTS, AND CONFLATING THEM SENDS THE READER TO THE WRONG REMEDY. A genuine
       # recordless merge means nobody recorded a GO. An unresolvable legacy note means a GO WAS
       # recorded but its approved commit object is not reachable from this checkout, so its tree
@@ -1978,7 +3151,9 @@ do_trace() {
     # A commit bound through a land record prints the GO record that land record binds, and names the land (SWAS-323b).
     _tland=""
     if [ "$(printf '%s\n' "$_tnw" | kit_note_records type "$_tk")" = land ]; then
-      _tland="$_tn"; _tn="$(_pv_land_go "$_tnw" "$_tland")" || _tn=""
+      # A behind-disjoint bind prints the GO record the land record binds by hash (its landed-tree is a prediction, so _pv_land_go would not name it).
+      _tland="$_tn"
+      if [ "$_tbd" = 1 ]; then _tn="$(_pv_land_go_hashed "$_tnw" "$_tland")" || _tn=""; else _tn="$(_pv_land_go "$_tnw" "$_tland")" || _tn=""; fi
     fi
     _trow="$(printf '%s\n' "$_tn" | sed -n 's/^kit-row: //p' | head -1)"
     # A note written BEFORE the projection existed carries no kit-row line. Say that, rather than
@@ -2010,6 +3185,16 @@ do_trace() {
       _tgid="$(printf '%s\n' "$_tn" | sed -n 's/^approval-token: "forge-review:\([0-9]*\)"$/\1/p' | head -1)"
       _tglogin="$(printf '%s' "${_taby%% \[*}" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-80)"
       if [ -n "$_tgid" ] && [ "${#_tgid}" -le 20 ]; then _tgx="  GO = forge review $_tgid by $_tglogin"; fi
+    fi
+    # A COMMENT NOTE (SWAS-1355, `go-act: comment`): the comment id (token `forge-comment:<1-20 digits>`), the GO-giver and the PR
+    # (`go-pr:`). The login is read RAW from approved-by (before any control strip) and printed only when it is a GitHub login
+    # (`[A-Za-z0-9-]{1,39}`, no control byte); anything else prints `?` (threat model section 4). Appended at the END.
+    if [ "$(printf '%s\n' "$_tn" | sed -n 's/^go-act: //p' | head -1)" = comment ]; then
+      _tgid="$(printf '%s\n' "$_tn" | sed -n 's/^approval-token: "forge-comment:\([0-9]*\)"$/\1/p' | head -1)"
+      _tgpr="$(printf '%s\n' "$_tn" | sed -n 's/^go-pr: \([0-9]\{1,20\}\)$/\1/p' | head -1)"
+      _tgraw="$(printf '%s\n' "$_tn" | sed -n 's/^approved-by: //p' | head -1)"; _tgraw="${_tgraw%% \[*}"
+      if printf '%s' "$_tgraw" | LC_ALL=C grep -Eq '^[A-Za-z0-9-]{1,39}$'; then _tglogin="$_tgraw"; else _tglogin="?"; fi
+      if [ -n "$_tgid" ] && [ "${#_tgid}" -le 20 ] && [ -n "$_tgpr" ]; then _tgx="  GO = forge comment $_tgid by $_tglogin on PR #$_tgpr"; fi
     fi
     if [ -n "$_tland" ]; then
       _tlb="$(printf '%s' "$(_pv_rec_field "$_tland" batch)" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-80)"
@@ -2380,7 +3565,7 @@ do_check() {
 # ONE line `land`/`actuate` print LAST (a stated contract in usage; every line is listed there). rc stays 0:
 # the merge is done and verified.
 pv_tracker_backend() {  # -> the tracker backend name on stdout, or nothing (md / empty / unrecognised / seam rc 2)
-  _pvlib="$ROOT/conformance/backlog-lib.sh"
+  _pvlib="$KIT_ROOT/conformance/backlog-lib.sh"   # kit code: the kit this script belongs to (P4a-2 I1); SEAM_ROOT below stays the repo
   [ -f "$_pvlib" ] && [ -r "$_pvlib" ] || return 0
   # sourced in a subshell: this helper must not leak the seam's globals into the verb that called it
   # shellcheck disable=SC1090  # dynamic source path (the kit's own backlog-lib.sh); existence/readability checked above
@@ -2446,17 +3631,19 @@ pv_release_claim_ref() {
   # SWAS-192: in a checkout that opted in, the release needs the holder's lease token (stripped at dispatch, kept in _pv_ltok)
   set -- release "$_pvkr" --stale
   [ -z "${_pv_ltok:-}" ] || set -- "$@" --lease-token "$_pv_ltok"
-  if sh "$_pvbc" "$@"; then
+  _pvrc=0; sh "$_pvbc" "$@" || _pvrc=$?
+  if [ "$_pvrc" = 0 ]; then
     echo "$_pvverb: board claim on '$_pvkr' released (refs/claims/$_pvkr deleted on origin)."
     return 0
   fi
+  if [ "$_pvrc" = 12 ]; then PV_KM_NESTED=12; fi   # SWAS-1291 (S8a): a contributor-mode refusal in the nested verb; land prints the partial state
   echo "$_pvverb: WARN — could not release the board claim on '$_pvkr' (refs/claims/$_pvkr may still exist)." >&2
   echo "        The merge SUCCEEDED and is verified; release by hand:" >&2
   echo "        sh scripts/board-claim.sh release $_pvkr --stale" >&2
   return 1
 }
 
-# pv_close_card_jira: `board.sh release <row> --stale` (card -> Done). Sets PV_BOARD_TAIL on success; a failure is a WARN.
+# pv_close_card_jira: `board.sh release <row> --stale` (card -> Done, or Ready when kept open under land.keep_open=on). Sets PV_BOARD_TAIL on success; a failure is a WARN.
 pv_close_card_jira() {
   if [ ! -f "$_pvbd" ]; then
     echo "$_pvverb: WARN — board.sh not found beside this script; the card on '$_pvkr' was NOT closed." >&2
@@ -2466,9 +3653,16 @@ pv_close_card_jira() {
   fi
   set -- release "$_pvkr" --stale
   [ -z "${_pv_ltok:-}" ] || set -- "$@" --lease-token "$_pv_ltok"
-  if _pvout=$(sh "$_pvbd" "$@"); then
+  _pvrc=0; _pvout=$(sh "$_pvbd" "$@") || _pvrc=$?
+  if [ "$_pvrc" = 12 ]; then PV_KM_NESTED=12; fi   # SWAS-1291 (S8a): a contributor-mode refusal in the nested verb; land prints the partial state
+  if [ "$_pvrc" = 0 ]; then
     [ -z "$_pvout" ] || printf '%s\n' "$_pvout"
+    # SWAS-1409 (land.keep_open=on): an OPEN line is tested FIRST - a kept-open card with no claim also says 'no claim to release'
     case "$_pvout" in
+      *'board release: OPEN'*)
+        echo "$_pvverb: board card on '$_pvkr' kept open (unticked checklist items, the kit-keep-open label, or an unreadable checklist); claim released or none held."
+        PV_BOARD_TAIL='board: kept open — see the line above'   # MUT-PVKEPT
+        return 0 ;;
       *'no claim to release'*) echo "$_pvverb: board card on '$_pvkr' Done (no claim ref; merge proof not checked)." ;;
       *) echo "$_pvverb: board card on '$_pvkr' closed (Done, proven by post-read; claim released)." ;;
     esac
@@ -2592,6 +3786,27 @@ pv_docs_only() {
   return "$_ddrc"
 }
 
+# pv_fetch_commit <verb> <sha> [<noun>] -> always 0 (SWAS-1280). Bring a commit that is not in this clone from origin, so
+# the reads that follow find it. OBJECTS ONLY: no ref, no FETCH_HEAD, no tags, no maintenance, no commit-graph (the
+# SWAS-1217 class: a shared FETCH_HEAD is never touched). It never refuses: a failed fetch leaves the commit absent and the
+# caller's own refusal speaks (PV_FETCH_TRIED=1 lets pv_sod_author_check add that the fetch was tried). Only a full
+# 40-lowercase-hex sha can be fetched by name; anything else gets no network call. printf, not echo (dash expands backslashes).
+pv_fetch_commit() {
+  _pfv="$1"; _pfsha="$2"; _pfnoun="${3:-the approved commit}"
+  PV_FETCH_TRIED=""
+  if git -C "$ROOT" cat-file -e "${_pfsha}^{commit}" 2>/dev/null; then return 0; fi # MUT-1280-ALWAYS
+  case "$_pfsha" in
+    *[!0123456789abcdef]*) return 0 ;;
+  esac
+  [ "${#_pfsha}" -eq 40 ] || return 0   # MUT-1280-HEX
+  PV_FETCH_TRIED=1
+  GIT_TERMINAL_PROMPT=0 git -C "$ROOT" fetch -q --no-write-fetch-head --no-tags --no-prune --no-recurse-submodules --no-auto-maintenance --no-write-commit-graph --refmap= origin "$_pfsha" >/dev/null 2>&1 || true # MUT-1280-FETCH
+  if git -C "$ROOT" cat-file -e "${_pfsha}^{commit}" 2>/dev/null; then
+    printf '%s: fetched %s %s from origin\n' "$_pfv" "$_pfnoun" "$(printf '%s' "$_pfsha" | cut -c1-12)"
+  fi
+  return 0
+}
+
 # pv_sod_author_check <verb> <approved-sha> <approver-normalized> -> 0 SoD holds | 1 REFUSED (already printed).
 # builder != ratifier for BOTH `actuate` (step 3) and `land` (step 0b). FAIL-CLOSED: an author that cannot be
 # read is never a pass (an empty operand makes `approver != author` vacuously true — the same refusal the
@@ -2607,6 +3822,10 @@ pv_sod_author_check() {
   if [ -z "$_said" ]; then
     echo "$_saVERB REFUSED: the approved commit $_sasha is not in this clone — SoD cannot compare the approver to its author." >&2
     echo "        Fetch it and re-run (do not change the approver): git fetch origin $_sasha  (or fetch the PR head)." >&2
+    # SWAS-1280: say so when land already tried that fetch (set only by pv_fetch_commit).
+    if [ "${PV_FETCH_TRIED:-}" = 1 ]; then
+      printf '        (%s tried: git fetch origin %s; it did not bring the commit)\n' "$(printf '%s' "$_sav" | LC_ALL=C tr 'A-Z' 'a-z')" "$_sasha" >&2
+    fi
     return 1
   fi
   _sa_norm() { printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//'; }
@@ -3061,11 +4280,17 @@ pv_actuate_pick() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# THE MERGE RELATIONSHIP (SWAS-207b; D-241014-1). `solo` or `team`, DECLARED by the repo and read from ORIGIN'S DEFAULT BRANCH.
+# THE MERGE RELATIONSHIP (SWAS-207b; D-241014-1; SWAS-1084). `one-account` or `team`, DECLARED by the repo and read from ORIGIN'S DEFAULT BRANCH.
 #   team (the default, and what every unreadable or undeclared case reads): an authenticated non-author forge approval plus
 #        the owner's recorded GO — the bar both verbs always had.
-#   solo (an explicit `MERGE_RELATIONSHIP=solo` in .kit/dials.conf): one forge account, so the owner's recorded GO, bound to
-#        the head sha (pv_solo_go_ok), is the merge control for every class.
+#   one-account (`MERGE_RELATIONSHIP=one-account` plus one well-formed `AGENT_LOGIN=<login>`; the OLD spelling `solo` is accepted for
+#        one release, and a bare `solo` with no AGENT_LOGIN keeps the fallback for that grace): one forge account, so the owner's
+#        recorded GO, bound to the head sha (pv_solo_go_ok), is the merge control for every class. The internal state keeps the
+#        name: PV_REL=solo means "the fallback holds". `AGENT_LOGIN` must be the repository owner (a User): pv_rel_owner_apply
+#        turns PV_REL to team otherwise, once the owner is known (V1).
+# KEEP IN STEP (the scripts cannot source each other): pv_rel_from_tip and its login helpers are one of FOUR readers of this
+# grammar. The others are doctor.sh `_fg_rel_read`, conformance/branch-protection.sh `read_merge_relationship` and
+# scripts/branch-protection-apply.sh `ba_rel_from_text`. The login keys are NEVER read with the dial idiom (rule 8 of the plan).
 # INVERTED KEY: every failure to read reads the STRICTER value. There is no environment variable. The declaration is NOT read
 # from the approved tree (a PR that flips team to solo would be judged by the bar it introduces); a flip takes effect only
 # after it has merged under the current relationship's bar.
@@ -3120,7 +4345,16 @@ pv_rel_team() {
 # the top of the script, so no environment variable of these names reaches a verb.
 PV_REL=team
 PV_REL_TIP=""; PV_REL_DIALRC=1; PV_REL_DIALTXT=""
+# SWAS-1084: the identities the dial names, kept for pv_rel_owner_apply and the D6 notice. PV_REL_AGENT is the gated AGENT_LOGIN ("" when
+# undeclared or malformed); PV_REL_AGENTST is undeclared|ok|malformed; PV_REL_APPROVERS is the folded, lower-case, space-separated set
+# ("" when none or malformed); PV_REL_APPST is undeclared|ok|malformed;
+# PV_REL_BR is the branch name the dial was read from.
+PV_REL_AGENT=""; PV_REL_AGENTST=undeclared; PV_REL_APPROVERS=""; PV_REL_APPST=undeclared; PV_REL_BR=""
 PV_GO_ACT=absent; PV_GO_GIVERS=""
+# SWAS-1151: 1 when LAND_BEHIND=disjoint is read from origin's default-branch tip (pv_land_behind); a plain assignment here, so no environment variable pre-sets it.
+PV_LAND_DIAL=0
+# SWAS-1280: 1 when pv_fetch_commit tried a network fetch (pv_sod_author_check reads it); a plain assignment here, so no environment variable pre-sets it.
+PV_FETCH_TRIED=""
 # SWAS-901: the handover line. The declaring merge is a person's act; from it on the agent merges on the owner's recorded GO. Printed by `actuate` and `land`
 # after the relationship line and before the success line, in a SOLO reading only (never team or undeclared); `doctor` prints the same words (a cell locks the two).
 PV_HANDOVER_LINE="From here the agent merges on your recorded GO; the owner's per-PR act is the GO only."
@@ -3130,6 +4364,7 @@ pv_handover() {  # <verb>
 }
 pv_merge_relationship() {
   _mrv="$1"; PV_REL=team; PV_REL_TIP=""; PV_REL_DIALRC=1; PV_REL_DIALTXT=""
+  PV_REL_AGENT=""; PV_REL_AGENTST=undeclared; PV_REL_APPROVERS=""; PV_REL_APPST=undeclared; PV_REL_BR=""
   _mrhd="$(GIT_TERMINAL_PROMPT=0 git -C "$ROOT" ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" && $3 == "HEAD" { print $2; exit }' || true)"
   case "$_mrhd" in
     refs/heads/?*) ;;
@@ -3143,6 +4378,10 @@ pv_merge_relationship() {
   if [ -z "$_mrtip" ]; then
     pv_rel_team "$_mrv" "cannot read origin's $_mrbr, so the declaration is unreadable and reads team"; return 0
   fi
+  # SWAS-1280 (errata E1): land brings origin's tip into this clone first (objects only), so this read and the dial reads after it see origin's real dials.
+  if [ "$_mrv" = land ]; then   # MUT-1280-VERB
+    pv_fetch_commit land "$_mrtip" "origin's $_mrbr tip"   # MUT-1280-BASE
+  fi
   if ! git -C "$ROOT" cat-file -e "${_mrtip}^{commit}" 2>/dev/null; then
     pv_rel_team "$_mrv" "origin/$_mrbr tip not fetched, so the declaration is unreadable and reads team until: git fetch origin"; return 0
   fi
@@ -3150,11 +4389,106 @@ pv_merge_relationship() {
   return 0
 }
 
+# pv_rel_login_ok <value> -> rc 0 iff it is a well-formed declared login (SWAS-1084, E4 C2): a core of 1 to 39 bytes of [A-Za-z0-9-], plus an
+# optional literal `[bot]` suffix, stripped ONCE. Anything else is malformed: an empty value or core, any other byte (a carriage return, a
+# space, a quote, a `#` included), a core of 40 bytes or more, `[BOT]` in another case, or a doubled suffix. A shape check only: it proves a
+# value cannot carry injected text, not that the account exists. The same rule gates doctor's printed logins (`_fg_gate_login`) and both
+# `valid_login` copies; V1's SESSION check is the one departure and keeps refusing `[bot]`.
+pv_rel_login_ok() {
+  _lov="$1"
+  case "$_lov" in
+    *\[bot\]) _lov="${_lov%\[bot\]}" ;;   # MUT-BOTSUFFIX-PV
+  esac
+  case "$_lov" in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;   # MUT-LOGINGATE
+  esac
+  [ "${#_lov}" -le 39 ]
+}
+
+# pv_rel_agent_read <dial text> -> sets PV_REL_AGENT (the gated login, or "") and PV_REL_AGENTST (undeclared|ok|malformed). NEVER the dial
+# idiom (E4 C2, L1): lines are matched by `^[[:space:]]*AGENT_LOGIN[[:space:]]*=` and COUNTED (zero is undeclared; more than one, whatever
+# the values, is malformed); the value is everything after `=` with spaces and tabs trimmed from BOTH ENDS only, and the login rule then
+# refuses a space, a tab, a `#` or a quote left inside it, so a trailing comment or a quoted value is malformed. Malformed reads "not declared".
+pv_rel_agent_read() {
+  PV_REL_AGENT=""; PV_REL_AGENTST=undeclared
+  _arl="$(printf '%s\n' "$1" | grep -E '^[[:space:]]*AGENT_LOGIN[[:space:]]*=' || true)"
+  [ -n "$_arl" ] || return 0
+  PV_REL_AGENTST=malformed
+  [ "$(printf '%s\n' "$_arl" | wc -l | tr -d ' ')" = 1 ] || return 0
+  _arv="$(printf '%s' "$_arl" | sed -E 's/^[[:space:]]*AGENT_LOGIN[[:space:]]*=[[:blank:]]*//; s/[[:blank:]]*$//')"   # MUT-DIALIDIOM-PV
+  pv_rel_login_ok "$_arv" || return 0
+  PV_REL_AGENT="$_arv"; PV_REL_AGENTST=ok
+}
+
+# pv_rel_approvers_read <dial text> -> sets PV_REL_APPROVERS (folded, lower-case, space-separated) and PV_REL_APPST (undeclared|ok|malformed).
+# Zero or more `APPROVER=` lines, each read as AGENT_LOGIN is. ONE malformed line voids the WHOLE set (it reads as not declared, never a
+# partial list); duplicates fold into one, compared case-insensitively. An APPROVER equal to the declared agent is malformed too (design :151).
+pv_rel_approvers_read() {
+  PV_REL_APPROVERS=""; PV_REL_APPST=undeclared
+  _apl="$(printf '%s\n' "$1" | grep -E '^[[:space:]]*APPROVER[[:space:]]*=' || true)"
+  [ -n "$_apl" ] || return 0
+  _apset=""
+  while IFS= read -r _apr; do
+    _apv="$(printf '%s' "$_apr" | sed -E 's/^[[:space:]]*APPROVER[[:space:]]*=[[:blank:]]*//; s/[[:blank:]]*$//')"
+    if ! pv_rel_login_ok "$_apv"; then PV_REL_APPST=malformed; return 0; fi
+    _apv="$(printf '%s' "$_apv" | LC_ALL=C tr 'A-Z' 'a-z')"
+    case " $_apset " in
+      *" $_apv "*) ;;
+      *) _apset="${_apset:+$_apset }$_apv" ;;
+    esac
+  done <<EOF
+\
+$_apl
+EOF
+  if [ -n "$PV_REL_AGENT" ]; then
+    case " $_apset " in
+      *" $(printf '%s' "$PV_REL_AGENT" | LC_ALL=C tr 'A-Z' 'a-z') "*) PV_REL_APPST=malformed; return 0 ;;
+    esac
+  fi
+  PV_REL_APPROVERS="$_apset"; PV_REL_APPST=ok
+}
+
+# pv_rel_owner_apply <verb> <owner login> <owner type> -> applies the OWNER rows of the grammar once the repository's owner is known (read
+# from the forge API or the event's data, never the URL; the one exception is record's one-account design-GO check, record's design-GO gate
+# (`_pv_gc_gate`), typed and comment, which takes the owner from origin's URL and passes type User, because an agent login cannot be an
+# organisation, origin-URL redirection is already residual R7 of the SWAS-1355 threat model, and record has no event data). Only a fallback reading with a declared AGENT_LOGIN is judged: it holds iff the agent
+# equals the owner (logins compare case-insensitively) AND the owner's type is exactly `User` (case included). Otherwise PV_REL=team and ONE
+# team line says why. A bare `solo` (no AGENT_LOGIN) keeps the grace. The rule of the plan (section 2, rule 7): any consumer of PV_REL=solo
+# runs after this helper or is print-only.
+pv_rel_owner_apply() {
+  [ "$PV_REL" = solo ] || return 0
+  [ -n "$PV_REL_AGENT" ] || return 0
+  _oaa="$(printf '%s' "$PV_REL_AGENT" | LC_ALL=C tr 'A-Z' 'a-z')"; _oao="$(printf '%s' "$2" | LC_ALL=C tr 'A-Z' 'a-z')"   # MUT-OWNERFOLD
+  if [ "$3" = User ] && [ -n "$_oao" ] && [ "$_oaa" = "$_oao" ]; then return 0; fi
+  PV_REL=team
+  pv_rel_team "$1" "AGENT_LOGIN '$PV_REL_AGENT' on origin/$PV_REL_BR is not the repository's owner, so the one-account fallback reads team"
+}
+
+# pv_d6_notice <verb> <approving login> -> the D6 notice (SWAS-1084; design D6): on a TEAM reading with one or more well-formed APPROVER lines,
+# when the approving login is not one of them (compared case-insensitively), print ONE line on stderr. A notice, never a refusal: it always
+# returns 0, whatever it prints. No notice when no APPROVER is declared, when the set is malformed, or in the fallback. The printed login passes
+# the login gate first (`?` when it fails).
+pv_d6_notice() {
+  [ "$PV_REL" = team ] || return 0
+  [ "$PV_REL_APPST" = ok ] && [ -n "$PV_REL_APPROVERS" ] || return 0
+  _d6l="$(printf '%s' "$2" | LC_ALL=C tr 'A-Z' 'a-z')"   # MUT-D6CMP
+  case " $PV_REL_APPROVERS " in
+    *" $_d6l "*) return 0 ;;
+  esac
+  if pv_rel_login_ok "$2"; then _d6g="$2"; else _d6g='?'; fi
+  _d6n="$(printf '%s\n' "$PV_REL_APPROVERS" | wc -w | tr -d ' ')"
+  printf "%s: NOTICE - the approving login '%s' is not an APPROVER in .kit/dials.conf on origin's default branch (%s declared); this is a notice, and the merge goes on.\n" "$1" "$_d6g" "$_d6n" >&2
+  return 0   # MUT-D6REFUSE
+}
+
 # pv_rel_from_tip <verb> <tip-sha> <branch-name> -> the merge relationship read from the commit <tip-sha> (the dial and CLAUDE.md
 # AT that commit), set and said exactly as pv_merge_relationship does (SWAS-901: factored out so `go-bound` reads the default branch's tip
-# (refs/kit/solo-go-default) with the SAME grammar and no ls-remote). Sets PV_REL, PV_REL_TIP, PV_REL_DIALRC and PV_REL_DIALTXT; prints ONE line.
+# (refs/kit/solo-go-default) with the SAME grammar and no ls-remote). Sets PV_REL, PV_REL_TIP, PV_REL_DIALRC and PV_REL_DIALTXT, and (SWAS-1084)
+# PV_REL_AGENT, PV_REL_AGENTST, PV_REL_APPROVERS, PV_REL_APPST and PV_REL_BR; prints ONE line. It decides from git alone: the rows
+# that need the repository's owner are pv_rel_owner_apply's.
 pv_rel_from_tip() {
   _mrv="$1"; _mrtip="$2"; _mrbr="$3"; PV_REL=team; PV_REL_TIP=""; PV_REL_DIALRC=1; PV_REL_DIALTXT=""
+  PV_REL_AGENT=""; PV_REL_AGENTST=undeclared; PV_REL_APPROVERS=""; PV_REL_APPST=undeclared; PV_REL_BR="$_mrbr"
   _mrrc=0; _mrdial="$(pv_rel_blob "$_mrtip" .kit/dials.conf)" || _mrrc=$?
   PV_REL_TIP="$_mrtip"; PV_REL_DIALRC="$_mrrc"; PV_REL_DIALTXT="$_mrdial"
   if [ "$_mrrc" = 2 ]; then
@@ -3167,10 +4501,11 @@ pv_rel_from_tip() {
       _mrval="$(printf '%s' "$_mrline" | sed -E "s/^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*//; s/#.*$//; s/[\"']//g; s/[[:space:]].*$//")"
     fi
   fi
+  if [ "$_mrrc" = 0 ]; then pv_rel_agent_read "$_mrdial"; pv_rel_approvers_read "$_mrdial"; fi
   case "$_mrval" in
-    solo|team) ;;
+    solo|team|one-account) ;;   # MUT-ONEACCT-PV
     '') _mrval=undeclared ;;
-    *) pv_rel_team "$_mrv" "MERGE_RELATIONSHIP='$_mrval' in .kit/dials.conf on origin/$_mrbr is not a recognised value (solo|team), so it reads team"; return 0 ;;
+    *) pv_rel_team "$_mrv" "MERGE_RELATIONSHIP='$_mrval' in .kit/dials.conf on origin/$_mrbr is not a recognised value (one-account|team), so it reads team"; return 0 ;;
   esac
   _mrgrc=0; _mrgtxt="$(pv_rel_blob "$_mrtip" CLAUDE.md)" || _mrgrc=$?
   _mrgov=undeclared
@@ -3187,11 +4522,24 @@ pv_rel_from_tip() {
     fi
     return 0
   fi
-  if [ "$_mrgov" = team ]; then
-    pv_rel_team "$_mrv" "CLAUDE.md Governance: team overrides MERGE_RELATIONSHIP=solo"; return 0
+  if [ "$_mrgov" = team ]; then   # MUT-GOVONEACCT-PV
+    pv_rel_team "$_mrv" "CLAUDE.md Governance: team overrides MERGE_RELATIONSHIP=$_mrval"; return 0
+  fi
+  # The fallback rows that need no owner (the table of the plan, section 3). A malformed AGENT_LOGIN reads team for both spellings; an absent
+  # one reads team for `one-account` and keeps the fallback for the old `solo` spelling (the grace). The owner rows are pv_rel_owner_apply's.
+  if [ "$PV_REL_AGENTST" = malformed ]; then
+    pv_rel_team "$_mrv" "AGENT_LOGIN in .kit/dials.conf on origin/$_mrbr is malformed (one login of 1 to 39 letters, digits or hyphens, with an optional [bot] suffix, on one line), so the one-account fallback reads team"; return 0
+  fi
+  if [ "$_mrval" = one-account ] && [ "$PV_REL_AGENTST" != ok ]; then   # MUT-SOLOGRANT-PV
+    pv_rel_team "$_mrv" "MERGE_RELATIONSHIP=one-account on origin/$_mrbr names no AGENT_LOGIN, so it reads team"; return 0
   fi
   PV_REL=solo
-  printf '%s: merge relationship: solo (origin/%s %s) — the recorded GO is the control\n' "$_mrv" "$_mrbr" "$(printf '%s' "$_mrtip" | cut -c1-8)"
+  _mrsha="$(printf '%s' "$_mrtip" | cut -c1-8)"
+  if [ "$_mrval" = solo ]; then
+    printf '%s: merge relationship: one account (below the minimum), old spelling solo (origin/%s %s) — the recorded GO is self-asserted\n' "$_mrv" "$_mrbr" "$_mrsha"
+  else
+    printf '%s: merge relationship: one account (below the minimum) (origin/%s %s) — the recorded GO is self-asserted\n' "$_mrv" "$_mrbr" "$_mrsha"
+  fi
   return 0
 }
 
@@ -3258,6 +4606,22 @@ pv_go_dials() {
   case "$PV_GO_ACT" in
     review)   printf '%s: merge GO: review (an APPROVED forge review on the exact head by one of %s GO_GIVERS login(s) is the GO; land only)\n' "$_gdv" "$(printf '%s\n' "$PV_GO_GIVERS" | wc -w | tr -d ' ')" ;;
     separate) printf '%s: merge GO: separate (two acts; the GO-giver must differ from the reviewer)%s\n' "$_gdv" "$_gdforced" ;;
+  esac
+  return 0
+}
+# pv_land_behind <verb> -> sets PV_LAND_DIAL (1 only for `LAND_BEHIND=disjoint`) from the dial text pv_merge_relationship kept: origin's default-branch tip, under BOTH
+# relationships (unlike pv_go_dials, which is team-only), never the approved tree and never an environment variable (SWAS-1151, design 4.1). PR 1 knows `disjoint` only:
+# any other value, `trial` included, and an absent, unrecognised or unreadable dial read as off, which is today's behaviour, byte for byte. Call it right after
+# pv_merge_relationship (and V1). With the dial on it says so in ONE line.
+pv_land_behind() {
+  PV_LAND_DIAL=0
+  _lb_txt="$PV_REL_DIALTXT"; _lb_rc="$PV_REL_DIALRC"   # MUT-1151-DIAL
+  [ "$_lb_rc" = 0 ] || return 0   # MUT-1151-SOLO
+  _lb_v="$(pv_dial_rest "$_lb_txt" LAND_BEHIND | sed 's/[[:space:]].*$//')"
+  case "$_lb_v" in
+    disjoint)
+      PV_LAND_DIAL=1
+      printf '%s: LAND_BEHIND=disjoint on origin/%s: a behind head whose files do not overlap the files changed on main lands, under the land lease\n' "$1" "${_mrbr:-main}" ;;
   esac
   return 0
 }
@@ -3417,7 +4781,7 @@ pv_ev_read_in() {
     *)     return 0 ;;
   esac
   case "$_pe_live" in
-    ''|*[!0-9a-f]*) return 0 ;;
+    ''|*[!0123456789abcdef]*) return 0 ;;
   esac
   { [ "${#_pe_live}" -eq 40 ] && [ -n "$_pe_br" ] && [ -n "$_pe_repo" ]; } || return 0
   # A head in a FORK (or a deleted fork, whose repo reads empty) is not this repository's head: its CI is not the base's evidence.
@@ -3428,7 +4792,7 @@ pv_ev_read_in() {
   fi
   # The live head must BE the approved head: a prefix match, and only for a hex sha of 7 or more characters.
   case "$_pe_a" in
-    ''|*[!0-9a-f]*) _pv_ev_verdict=refused; _pv_ev_reason='stale-head'; return 0 ;;
+    ''|*[!0123456789abcdef]*) _pv_ev_verdict=refused; _pv_ev_reason='stale-head'; return 0 ;;
   esac
   if [ "${#_pe_a}" -lt 7 ]; then _pv_ev_verdict=refused; _pv_ev_reason='stale-head'; return 0; fi
   case "$_pe_live" in
@@ -3625,7 +4989,7 @@ pv_sg_gate() {
           case " $_sgrr " in
             *" $_sgi "*) continue ;;
           esac
-          if ! gh api -X POST "repos/{owner}/{repo}/actions/runs/$_sgi/rerun-failed-jobs" >/dev/null 2>&1; then
+          if ! pv_gh_rerun "$_sgi"; then
             rm -rf "$_sgd"
             pv_sg_refuse "$_sgv" "solo-go-bound run $_sgi is red and the forge refused its re-run, so the check cannot turn green by itself"; return 1
           fi
@@ -3660,7 +5024,7 @@ do_evidence() {
     ''|*[!0-9]*) echo "evidence: --pr takes a PR number (digits only)" >&2; return 2 ;;
   esac
   case "$_ev_sha" in
-    ''|*[!0-9a-f]*) echo "evidence: --approved-sha takes a lowercase hex commit id" >&2; return 2 ;;
+    ''|*[!0123456789abcdef]*) echo "evidence: --approved-sha takes a lowercase hex commit id" >&2; return 2 ;;
   esac
   _ev_full="$(git -C "$ROOT" rev-parse -q --verify "${_ev_sha}^{commit}" 2>/dev/null || true)"
   pv_ci_evidence evidence "$_ev_pr" "${_ev_full:-$_ev_sha}" 1 || return 1
@@ -3703,31 +5067,43 @@ pv_gb_declared() {   # rc 0 = declared | 1 = not declared (absent included) | 2 
   printf '%s\n' "$_gd_t" | awk '/^```/ { if (done) next; if (inb) { done = 1; inb = 0 } else inb = 1; next } inb { l = $0; sub(/^[ \t]+/, "", l); sub(/[ \t]+$/, "", l); if (l == "solo-go-bound") f = 1 } END { exit f ? 0 : 1 }'
 }
 
+# _gb_owner_ok <owner login> <owner type> -> rc 0 iff the login passes the shared login rule and the type is exactly User or Organization.
+_gb_owner_ok() {
+  pv_rel_login_ok "$1" || return 1
+  case "$2" in
+    User|Organization) return 0 ;;
+  esac
+  return 1
+}
+
 # FOR CI: the solo-go-bound workflow fetches refs/kit/solo-go-default itself. Run locally, the verb reads whatever that ref holds in YOUR clone.
 # do_go_bound — SWAS-901: the READ-ONLY check behind the solo-go-bound workflow (profiles/solo-go.yml), run from the checked-out BASE branch.
-# `go-bound --approved-sha <40-hex> --pr <digits> --base-ref <name> --default-branch <name>` prints exactly ONE line on stdout,
+# `go-bound --approved-sha <40-hex> --pr <digits> --base-ref <name> --default-branch <name> [--repo-owner <login> --repo-owner-type <User|Organization>]`
+# (SWAS-1084: the two owner values are the event's data; judged only under a fallback reading with an AGENT_LOGIN, otherwise unused) prints exactly ONE line on stdout,
 # `go-bound: na|ok|missing|error [reason]`, rc 0 for na, ok and missing and rc 2 for error. It reads the merge relationship from the DEFAULT branch's tip, which the
 # workflow fetched as objects into refs/kit/solo-go-default (never the PR head, never the PR's own base, which a PR can retarget), and the GO note from the LOCAL notes ref (the workflow fetched it; this verb never fetches, so it needs no
 # credential), judges it with pv_solo_go_ok, and writes no ref, no note and no file. na = the base reads team; ok = one merge-gate GO record
 # scoped to this PR binds exactly this head; missing = it does not; error = it could not be judged (red).
 do_go_bound() {
-  _gb_sha=""; _gb_pr=""; _gb_base=""; _gb_def=""
+  _gb_sha=""; _gb_pr=""; _gb_base=""; _gb_def=""; _gb_own=""; _gb_ownt=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --approved-sha|--pr|--base-ref|--default-branch)
+      --approved-sha|--pr|--base-ref|--default-branch|--repo-owner|--repo-owner-type)
         [ $# -ge 2 ] || { _gb_say error "usage: $1 needs a value"; return 2; }
         case "$1" in
           --approved-sha)   _gb_sha="$2" ;;
           --pr)             _gb_pr="$2" ;;
           --base-ref)       _gb_base="$2" ;;
           --default-branch) _gb_def="$2" ;;
+          --repo-owner)     _gb_own="$2" ;;
+          --repo-owner-type) _gb_ownt="$2" ;;
         esac
         shift 2 ;;
       *) _gb_say error "usage: unknown arg '$1'"; return 2 ;;
     esac
   done
   case "$_gb_sha" in
-    ''|*[!0-9a-f]*) _gb_say error "usage: --approved-sha takes a lowercase hex commit id (40 characters)"; return 2 ;;
+    ''|*[!0123456789abcdef]*) _gb_say error "usage: --approved-sha takes a lowercase hex commit id (40 characters)"; return 2 ;;
   esac
   if [ "${#_gb_sha}" != 40 ]; then _gb_say error "usage: --approved-sha takes a lowercase hex commit id (40 characters)"; return 2; fi
   case "$_gb_pr" in
@@ -3741,6 +5117,13 @@ do_go_bound() {
   _gb_tip="$(git -C "$ROOT" rev-parse -q --verify "refs/kit/solo-go-default^{commit}" 2>/dev/null || true)"
   if [ -z "$_gb_tip" ]; then _gb_say error "the default branch tip is not fetched (refs/kit/solo-go-default)"; return 2; fi
   pv_rel_from_tip go-bound "$_gb_tip" "$_gb_def" >/dev/null
+  # SWAS-1084 A5 (E4 C4): the owner rows of the grammar, from the event's data the workflow passes (this verb holds no forge credential). Judged
+  # ONLY under a fallback reading with an AGENT_LOGIN; there a missing or malformed owner is an error whether or not solo-go-bound is declared (L2).
+  # Placed BEFORE the E6 S-1 arm below, so a demoted fallback reaches it as team: error where solo-go-bound is declared, na where it is not.
+  if [ "$PV_REL" = solo ] && [ -n "$PV_REL_AGENT" ]; then
+    _gb_owner_ok "$_gb_own" "$_gb_ownt" || { _gb_say error "--repo-owner and --repo-owner-type must be a login and User or Organization: the fallback names an AGENT_LOGIN that needs the owner"; return 2; }   # MUT-GBOWNERMISSINGTEAM
+  fi
+  pv_rel_owner_apply go-bound "$_gb_own" "$_gb_ownt" >/dev/null   # MUT-GBOWNER MUT-GBAFTERSA MUT-GBHELPEROUT
   _gb_dr=1; if [ "$PV_REL" != solo ]; then _gb_dr=0; pv_gb_declared "$_gb_tip" || _gb_dr=$?; fi
   if [ "$_gb_dr" != 1 ]; then _gb_say error "the default branch declares solo-go-bound (or its declaration is unreadable) but no longer reads solo; leaving solo needs --replace --team in the same step"; return 2; fi   # E6 S-1
   if [ "$PV_REL" != solo ]; then _gb_say na; return 0; fi
@@ -3759,6 +5142,296 @@ do_go_bound() {
     echo "go-bound: ok"; return 0
   fi
   _gb_say missing "$(printf '%s\n' "$_gb_err" | head -n 1)"
+  return 0
+}
+
+# do_identity_owner — SWAS-1084 PR 5b (errata E7 Q2; design P1, errata E1 section 3 and section 5 O3): the READ-ONLY, OFFLINE judge behind the identity-owner
+# workflow (profiles/adopter-identity-owner.yml), run from a checkout of the DEFAULT branch. It reads only the files in --from-dir (written by the workflow's
+# token-holding read step, which runs no repository code) and this checkout's git; it never calls gh or curl and holds no credential. It writes no file.
+# ARGV (all six are required; a missing value, an unknown flag or a malformed value is `error`):
+#   identity-owner --from-dir <dir> --event-head <40 lowercase hex> --pr <digits> --repo-owner <login> --repo-owner-type <User|Organization> --default-branch <name>
+#     --from-dir          the directory of the read step's files (below)
+#     --event-head        github.event.pull_request.head.sha, the head THIS run was started for
+#     --pr                github.event.pull_request.number
+#     --repo-owner        github.event.repository.owner.login      --repo-owner-type  github.event.repository.owner.type (exactly User or Organization)
+#     --default-branch    github.event.repository.default_branch (a name only: it is printed and labels the dial read; the tip read is this checkout's HEAD)
+# FILES in --from-dir (plain text, the first line of each is read, control bytes stripped; an absent or unreadable file reads as a FAILED read, never a pass):
+#   pull.rc          exit code of the pulls/{n} read; 0 = read
+#   api-head         that read's .head.sha: the PR's CURRENT head, 40 lowercase hex
+#   author           that read's .user.login
+#   reviews.rc       exit code of the pulls/{n}/reviews read (paginated); 0 = read
+#   reviews.txt      one line per review, in the API's order (oldest first), four space-separated words: <login> <user.type> <state> <commit_id>
+#                    (jq: .[] | "\(.user.login // "none") \(.user.type // "none") \(.state) \(.commit_id // "none")"); an empty file is no reviews
+#   perm.<login>     that read's .permission, one file per distinct reviewer that is a User and passes the login rule; <login> is in LOWER CASE
+#   perm.<login>.rc  exit code of that read; 0 = read
+# STDOUT: exactly ONE line, `identity-owner: na|green|red|error <reason>` (control bytes stripped, 160 characters at most); rc 0 for na and green, rc 1 for red and error.
+# Order: arguments; a failed pull read is red; API head differs from --event-head is red (superseded); an Organisation owner, or an owner who is not the author
+# (any case), is green; the dial is read from this checkout's HEAD (the default branch's tip, never the PR's head or base) with pv_rel_from_tip, then
+# pv_rel_owner_apply (E4's rule: any consumer of PV_REL=solo runs after it); a fallback reading is na; a failed reviews read is red; a qualifying approval is
+# green; none is red, and its words say to re-run this check after one (E7 Q3). A qualifying approval: the reviewer is a User, is neither the author, the
+# owner nor the declared AGENT_LOGIN (any case), reviewed the API head, has that review as their LATEST state-changing one (a COMMENTED or PENDING review is a note
+# and is ignored, as the forge-review reader above does), in state APPROVED, and holds admin, maintain or write.
+# An unknown agent reads red before the review walk (SWAS-1498): a malformed AGENT_LOGIN, an unreadable dials file or an unreadable tip tree.
+_io_say() {   # <word> [<reason>] -> THE one `identity-owner:` line, as _gb_say prints go-bound's
+  if [ -n "${2:-}" ]; then printf 'identity-owner: %s %s\n' "$1" "$(printf '%s' "$2" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-160)"
+  else printf 'identity-owner: %s\n' "$1"; fi
+}
+_io_lc() { printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z'; }
+_io_hex40() {   # <value> -> rc 0 iff 40 lowercase hex characters
+  case "$1" in
+    ''|*[!0123456789abcdef]*) return 1 ;;
+  esac
+  [ "${#1}" = 40 ]
+}
+_io_val() {   # <file name in --from-dir> -> the file's first line, control bytes stripped; empty when it is absent or not a regular file
+  [ -f "$_io_dir/$1" ] || return 0
+  head -n 1 "$_io_dir/$1" 2>/dev/null | LC_ALL=C tr -d '[:cntrl:]' || true
+}
+_io_parse() {
+  _io_dir=""; _io_ev=""; _io_pr=""; _io_own=""; _io_ownt=""; _io_def=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from-dir|--event-head|--pr|--repo-owner|--repo-owner-type|--default-branch)
+        [ $# -ge 2 ] || { _io_say error "usage: $1 needs a value"; return 1; }
+        case "$1" in
+          --from-dir)        _io_dir="$2" ;;
+          --event-head)      _io_ev="$2" ;;
+          --pr)              _io_pr="$2" ;;
+          --repo-owner)      _io_own="$2" ;;
+          --repo-owner-type) _io_ownt="$2" ;;
+          --default-branch)  _io_def="$2" ;;
+        esac
+        shift 2 ;;
+      *) _io_say error "usage: unknown arg '$1'"; return 1 ;;
+    esac
+  done
+}
+_io_args_ok() {
+  [ -d "$_io_dir" ] || { _io_say error "usage: --from-dir takes the directory the read step wrote"; return 1; }
+  _io_hex40 "$_io_ev" || { _io_say error "usage: --event-head takes a lowercase hex commit id (40 characters)"; return 1; }
+  case "$_io_pr" in
+    ''|*[!0-9]*) _io_say error "usage: --pr takes a PR number (digits only)"; return 1 ;;
+  esac
+  _gb_owner_ok "$_io_own" "$_io_ownt" || { _io_say error "usage: --repo-owner and --repo-owner-type must be a login and User or Organization"; return 1; }
+  case "$_io_def" in
+    ''|-*|*[!A-Za-z0-9._/-]*) _io_say error "usage: --default-branch takes a branch name (allowed chars: A-Za-z0-9._/-)"; return 1 ;;
+  esac
+  return 0
+}
+_io_read_pull() {   # sets _io_api and _io_author; a failed or malformed read is red, never green
+  if [ "$(_io_val pull.rc)" != 0 ]; then _io_say red "the pull request read failed, so no approval can be judged"; return 1; fi
+  _io_api="$(_io_val api-head)"   # MUT-P1PAYLOADHEAD
+  _io_author="$(_io_val author)"
+  if ! _io_hex40 "$_io_api" || ! pv_rel_login_ok "$_io_author"; then
+    _io_say red "the pull request read gave no well-formed head or author, so no approval can be judged"; return 1
+  fi
+  return 0
+}
+_io_latest() {   # one line per reviewer (logins folded to lower case): that reviewer's LATEST review, in the order the API gave them
+  awk 'NF >= 4 && ($3 == "APPROVED" || $3 == "CHANGES_REQUESTED" || $3 == "DISMISSED") { l = tolower($1); if (!(l in seen)) { seen[l] = 1; order[++n] = l } last[l] = $0 } END { for (i = 1; i <= n; i++) print last[order[i]] }' "$_io_dir/reviews.txt"   # MUT-P1LATEST
+}
+_io_perm() {   # <lower-case login> -> rc 0 holds admin, maintain or write | 1 does not | 2 the read failed
+  [ "$(_io_val "perm.$1.rc")" = 0 ] || return 2   # MUT-P1PERMOPEN
+  case "$(_io_val "perm.$1")" in
+    admin|maintain|write) return 0 ;;
+  esac
+  return 1
+}
+_io_qual() {   # <login> <type> <state> <commit> -> rc 0 a qualifying approval | 1 not one | 2 it would qualify but the permission read failed
+  [ "$2" = User ] || return 1   # MUT-P1BOT
+  pv_rel_login_ok "$1" || return 1
+  _iq_l="$(_io_lc "$1")"
+  [ "$_iq_l" != "$_io_alc" ] && [ "$_iq_l" != "$_io_olc" ] || return 1   # MUT-P1SELF
+  [ -z "$PV_REL_AGENT" ] || [ "$_iq_l" != "$(_io_lc "$PV_REL_AGENT")" ] || return 1   # MUT-P1AGENT
+  [ "$4" = "$_io_api" ] || return 1   # MUT-P1STALE
+  [ "$3" = APPROVED ] || return 1
+  _io_perm "$_iq_l"
+}
+_io_judge() {   # the approval walk: prints the one line; rc 0 green, 1 red
+  if [ "$(_io_val reviews.rc)" != 0 ] || [ ! -f "$_io_dir/reviews.txt" ]; then
+    _io_say red "the reviews read failed, so no approval can be shown"; return 1
+  fi
+  _io_found=0; _io_permfail=0
+  _io_lines="$(_io_latest)" || _io_lines=""
+  while read -r _ij_l _ij_t _ij_s _ij_c _ij_x; do
+    _ij_q=0; _io_qual "$_ij_l" "$_ij_t" "$_ij_s" "$_ij_c" || _ij_q=$?
+    case "$_ij_q" in
+      0) _io_found=1 ;;
+      2) _io_permfail=1 ;;
+    esac
+  done <<EOF
+\
+$_io_lines
+EOF
+  if [ "$_io_found" = 1 ]; then _io_say green "a qualifying approval on the current head"; return 0; fi
+  if [ "$_io_permfail" = 1 ]; then _io_say red "a reviewer's permission read failed, so no approval can be shown to qualify; re-run this check"; return 1; fi
+  _io_say red "no qualifying approval (a second human with write access, on the current head): re-run this check after one"
+  return 1
+}
+do_identity_owner() {
+  _io_parse "$@" || return 1
+  _io_args_ok || return 1
+  _io_read_pull || return 1
+  if [ "$_io_api" != "$_io_ev" ]; then _io_say red "superseded: a newer head exists; the run for that head decides"; return 1; fi
+  _io_olc="$(_io_lc "$_io_own")"; _io_alc="$(_io_lc "$_io_author")"   # MUT-P1CASE
+  if [ "$_io_ownt" = Organization ] || [ "$_io_olc" != "$_io_alc" ]; then   # MUT-P1CMP
+    _io_say green "the owner is an organisation, or is not the author: nothing here to judge"; return 0
+  fi
+  _io_tip="$(git -C "$ROOT" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || true)"
+  [ -n "$_io_tip" ] || { _io_say red "the default branch tip cannot be read, so the declaration is unreadable"; return 1; }   # MUT-P1TIPOPEN
+  git -C "$ROOT" cat-file -e "$_io_tip^{tree}" 2>/dev/null || { _io_say red "the default branch tip's tree cannot be read, so the declaration is unreadable"; return 1; }   # MUT-IOAGENT-TREE
+  pv_rel_from_tip identity-owner "$_io_tip" "$_io_def" >/dev/null   # MUT-P1BASE MUT-P1HEAD
+  pv_rel_owner_apply identity-owner "$_io_own" "$_io_ownt" >/dev/null   # MUT-P1A5CALL
+  if [ "$PV_REL" = solo ]; then _io_say na "fallback declared on $_io_def: below the minimum"; return 0; fi
+  if [ "$PV_REL_DIALRC" != 0 ] && [ "$PV_REL_DIALRC" != 1 ]; then   # MUT-IOAGENT-RC (rc 2: not a regular file; any other, e.g. 128: git's blob read failed)
+    _io_say red "the dials file on $_io_def cannot be read, so the declared agent is unknown and no approval can be shown to qualify"; return 1
+  fi
+  if [ "$PV_REL_AGENTST" = malformed ]; then   # MUT-IOAGENT-MAL
+    _io_say red "AGENT_LOGIN in .kit/dials.conf on $_io_def is malformed (one plain login, on one line), so no approval can be shown to qualify; fix the line and re-run this check"; return 1
+  fi
+  _io_judge
+}
+
+# do_agent_login — SWAS-1257 (design 6.1): the READ-ONLY, offline answer to "who is the declared agent at this tip".
+# `agent-login --tip <40-hex>` prints EXACTLY one line, `agent-login: ok <login>` | `undeclared <why>` | `malformed <why>` | `error <why>`,
+# rc 0 on any reading and rc 2 on a usage error (the line still prints). No gh call, no environment variable, no ref write. In a PARTIAL
+# clone (--filter), git may fetch a missing tree or blob from the promisor remote and store it: that is a network read and an object write,
+# and a failed fetch reads `error` (fail-closed). The verb never asks for it; a full clone makes neither.
+# INVERTED POLARITY: for the other readers an absent dials file is the strict value (team); here `undeclared` OPENS loop-state's fallback,
+# so pv_rel_blob's "absent" is NOT trusted (its ls-tree runs through `2>/dev/null | head -1 || true`, so a failed read also reads absent).
+# Steps 1 and 2 decide absence themselves, with every git exit checked and every listing in a temp file (never a pipe); only the two
+# routes in step 2 reach `undeclared ... no .kit`. Once step 2 has seen the entry, any later non-zero read is `error`, never absent.
+_al_say() { printf 'agent-login: %s %s\n' "$1" "$(printf '%s' "$2" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-200)"; }   # <word> <why>
+do_agent_login() {
+  _al_tip=""
+  if [ $# = 2 ] && [ "$1" = --tip ]; then _al_tip="$2"; fi
+  case "$_al_tip" in
+    ''|*[!0123456789abcdef]*) _al_say error usage; return 2 ;;
+  esac
+  [ "${#_al_tip}" = 40 ] || { _al_say error usage; return 2; }   # MUT-ALLEN
+  _al_t="$(mktemp 2>/dev/null)" || { _al_say error "no temporary file for the tree reads"; return 0; }
+  trap 'rm -f "$_al_t"' EXIT
+  trap 'rm -f "$_al_t"; exit 130' INT
+  trap 'rm -f "$_al_t"; exit 143' TERM
+  _al_rc=0; _al_body "$_al_t" || _al_rc=$?
+  rm -f "$_al_t"; trap - EXIT INT TERM
+  return "$_al_rc"
+}
+_al_body() {   # <temp file> — the steps of do_agent_login; the caller removes the file
+  # step 1: the tip and its tree are readable here
+  if ! git -C "$ROOT" cat-file -e "${_al_tip}^{commit}" 2>/dev/null || ! git -C "$ROOT" cat-file -e "${_al_tip}^{tree}" 2>/dev/null; then   # MUT-ALTIP
+    _al_say error "the tip or its tree is not readable here"; return 0
+  fi
+  # step 2: the dials entry, with the exit checked; an empty answer is not yet an absence
+  if ! git -C "$ROOT" ls-tree --full-tree "$_al_tip" -- .kit/dials.conf > "$1" 2>/dev/null; then   # MUT-ALLSTREE
+    _al_say error "the tree of the tip could not be listed here"; return 0
+  fi
+  if [ ! -s "$1" ]; then
+    if ! git -C "$ROOT" ls-tree --full-tree "$_al_tip" -- .kit > "$1" 2>/dev/null; then
+      _al_say error "the tree of the tip could not be listed here"; return 0
+    fi
+    if [ ! -s "$1" ]; then _al_say undeclared "no .kit at the default tip"; return 0; fi
+    _al_ent="$(head -1 "$1")"
+    case "${_al_ent%% *}" in   # MUT-ALKITENT
+      040000)
+        if ! git -C "$ROOT" cat-file -e "${_al_tip}:.kit" 2>/dev/null; then   # MUT-ALSUBTREE
+          _al_say error "the .kit subtree is not readable here"; return 0
+        fi
+        _al_say undeclared "no .kit/dials.conf at the default tip"; return 0 ;;
+      *) _al_say malformed ".kit is not a directory"; return 0 ;;
+    esac
+  fi
+  # step 3: the entry is present, so only a regular, readable blob goes on
+  _al_brc=0; _al_txt="$(pv_rel_blob "$_al_tip" .kit/dials.conf)" || _al_brc=$?
+  case "$_al_brc" in   # MUT-ALBLOBRC
+    0) ;;
+    2) _al_say malformed ".kit/dials.conf is not a regular file"; return 0 ;;
+    *) _al_say error ".kit/dials.conf was listed but could not be read"; return 0 ;;
+  esac
+  # step 4: the one grammar for AGENT_LOGIN (no fifth reader)
+  pv_rel_agent_read "$_al_txt"
+  case "$PV_REL_AGENTST" in
+    ok) printf 'agent-login: ok %s\n' "$PV_REL_AGENT" ;;
+    malformed) _al_say malformed "AGENT_LOGIN is declared more than once or is not a plain login" ;;
+    undeclared) _al_say undeclared "no AGENT_LOGIN line in .kit/dials.conf" ;;   # MUT-ALUNDECL
+    *) _al_say error "the AGENT_LOGIN reader gave an unknown state" ;;   # inverted polarity: unknown is never undeclared
+  esac
+  return 0
+}
+
+# do_rel_read — SWAS-1084 PR 4 (E5 G1): the READ-ONLY declaration reader behind the trunk trace's identity legs.
+# `rel-read --tip <40-hex> --branch <name> --repo-owner <login> --repo-owner-type <User|Organization>` prints EXACTLY five stdout lines, in this
+# order, and nothing else (every line has a fixed prefix, so none can start with `::`):
+#   rel-read: v1 / rel: fallback|team|error <usage|tip-absent|owner-missing> / agent: ok <login>|undeclared|malformed
+#   / approvers: ok <login>[ <login>...]|undeclared|malformed|malformed-agent / owner: held|demoted|not-judged
+# rc 0 on a reading, rc 2 on any error (the error still prints five lines). It calls PR 3's helpers and changes none of them, in the order
+# of the verb rule: pv_rel_from_tip, then pv_rel_owner_apply, and print-only after it. No gh call, no credential, no write. Every printed login
+# is PV_REL_AGENT or a member of PV_REL_APPROVERS, both already through pv_rel_login_ok; no dial text is printed.
+_rlr_say() { printf 'rel-read: v1\nrel: %s\nagent: %s\napprovers: %s\nowner: %s\n' "$1" "$2" "$3" "$4"; }   # <rel> <agent> <approvers> <owner>
+_rlr_err() { _rlr_say "error $1" undeclared undeclared not-judged; }   # <reason>
+_rlr_args_ok() {   # the tip is 40 lowercase hex; the branch is [A-Za-z0-9._/-] and does not start with a dash
+  case "$_rlr_tip" in
+    ''|*[!0123456789abcdef]*) return 1 ;;
+  esac
+  [ "${#_rlr_tip}" = 40 ] || return 1
+  case "$_rlr_br" in
+    ''|-*|*[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
+  return 0
+}
+_rlr_agent_line() {   # the agent field, from the gated PV_REL_AGENT only
+  case "$PV_REL_AGENTST" in
+    ok) printf 'ok %s' "$PV_REL_AGENT" ;;   # MUT-RRRAW
+    malformed) printf 'malformed' ;;
+    *) printf 'undeclared' ;;
+  esac
+}
+_rlr_apps_line() {   # <1 when the set reads ok once the agent is taken out> -> the approvers field
+  case "$PV_REL_APPST" in
+    ok) printf 'ok %s' "$PV_REL_APPROVERS" ;;
+    malformed) if [ "$1" = 1 ]; then printf 'malformed-agent'; else printf 'malformed'; fi ;;
+    *) printf 'undeclared' ;;
+  esac
+}
+_rlr_agent_free() {   # prints 1 when a malformed set reads ok with the agent emptied (the set named the agent), else 0; every helper value is put back
+  if [ "$PV_REL_APPST" != malformed ] || [ "$PV_REL_AGENTST" != ok ]; then printf '0'; return 0; fi
+  _rlr_sa="$PV_REL_AGENT"; _rlr_sp="$PV_REL_APPROVERS"; _rlr_ss="$PV_REL_APPST"
+  PV_REL_AGENT=""; pv_rel_approvers_read "$PV_REL_DIALTXT"
+  _rlr_fr=0; if [ "$PV_REL_APPST" = ok ]; then _rlr_fr=1; fi
+  PV_REL_AGENT="$_rlr_sa"; PV_REL_APPROVERS="$_rlr_sp"; PV_REL_APPST="$_rlr_ss"
+  printf '%s' "$_rlr_fr"
+}
+do_rel_read() {
+  _rlr_tip=""; _rlr_br=""; _rlr_own=""; _rlr_ownt=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tip|--branch|--repo-owner|--repo-owner-type)
+        [ $# -ge 2 ] || { _rlr_err usage; return 2; }
+        case "$1" in
+          --tip)             _rlr_tip="$2" ;;
+          --branch)          _rlr_br="$2" ;;
+          --repo-owner)      _rlr_own="$2" ;;
+          --repo-owner-type) _rlr_ownt="$2" ;;
+        esac
+        shift 2 ;;
+      *) _rlr_err usage; return 2 ;;
+    esac
+  done
+  _rlr_args_ok || { _rlr_err usage; return 2; }
+  git -C "$ROOT" cat-file -e "${_rlr_tip}^{commit}" 2>/dev/null || { _rlr_err tip-absent; return 2; }   # MUT-RRTIPABSENT
+  pv_rel_from_tip rel-read "$_rlr_tip" "$_rlr_br" >/dev/null   # MUT-RRLEAK
+  _rlr_judged=0; if [ "$PV_REL" = solo ] && [ -n "$PV_REL_AGENT" ]; then _rlr_judged=1; fi
+  if [ "$_rlr_judged" = 1 ]; then
+    _gb_owner_ok "$_rlr_own" "$_rlr_ownt" || { _rlr_err owner-missing; return 2; }
+  fi
+  pv_rel_owner_apply rel-read "$_rlr_own" "$_rlr_ownt" >/dev/null   # MUT-RRNOAPPLY
+  _rlr_owner=not-judged
+  if [ "$_rlr_judged" = 1 ]; then
+    if [ "$PV_REL" = solo ]; then _rlr_owner=held; else _rlr_owner=demoted; fi
+  fi
+  if [ "$PV_REL" = solo ]; then _rlr_rel=fallback; else _rlr_rel=team; fi
+  _rlr_free="$(_rlr_agent_free)"
+  _rlr_say "$_rlr_rel" "$(_rlr_agent_line)" "$(_rlr_apps_line "$_rlr_free")" "$_rlr_owner"
   return 0
 }
 
@@ -3796,7 +5469,7 @@ _pv_owner_session_chk() {   # <verb> <stderr file> — the body of pv_owner_sess
   fi
   if [ "$_ov_inst" = 0 ]; then
     case "$_ov_sess" in
-      ''|null|*[!A-Za-z0-9-]*) echo "$_ov_up REFUSED: the session's login is not a single plain login (gh api user answered something else), so it cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1 ;;
+      ''|null|*[!A-Za-z0-9-]*) echo "$_ov_up REFUSED: the session's login is not a single plain login (gh api user answered something else), so it cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1 ;;   # MUT-V1SESSBOT
     esac
     [ "${#_ov_sess}" -le 39 ] || { echo "$_ov_up REFUSED: the session's login is longer than a forge login can be, so it cannot be compared with the repository's owner. Nothing was recorded or merged." >&2; return 1; }
   fi
@@ -3806,10 +5479,12 @@ _pv_owner_session_chk() {   # <verb> <stderr file> — the body of pv_owner_sess
   case "$_ov_ol" in
     *[!A-Za-z0-9-]*) echo "$_ov_up REFUSED: the repository's owner is not a plain login (gh api answered something else), so it cannot be compared with the session's login. Nothing was recorded or merged." >&2; return 1 ;;
   esac
+  [ "${#_ov_ol}" -le 39 ] || { echo "$_ov_up REFUSED: the repository's owner is longer than a forge login can be (gh api answered something else), so it cannot be compared with the session's login. Nothing was recorded or merged." >&2; return 1; }
   case "$_ov_ot" in
     User|Organization) ;;
     *) echo "$_ov_up REFUSED: the repository's owner type is neither User nor Organization (gh api answered something else), so it cannot be judged. Nothing was recorded or merged." >&2; return 1 ;;   # MUT-V1TYPE
   esac
+  pv_rel_owner_apply "$1" "$_ov_ol" "$_ov_ot"   # MUT-A5VERB (SWAS-1084 A5: a fallback whose AGENT_LOGIN is not the owner, or whose owner is not a User, reads team BEFORE the exemption below)
   if [ "$_ov_inst" = 1 ]; then echo "$1: NOTICE — the session is an App installation token (gh api user: HTTP 403, Resource not accessible by integration), so its login cannot be compared with the repository's owner." >&2; return 0; fi
   [ "$_ov_ot" = User ] || return 0
   [ "$(printf '%s' "$_ov_ol" | LC_ALL=C tr 'A-Z' 'a-z')" = "$(printf '%s' "$_ov_sess" | LC_ALL=C tr 'A-Z' 'a-z')" ] || return 0
@@ -3819,6 +5494,34 @@ _pv_owner_session_chk() {   # <verb> <stderr file> — the body of pv_owner_sess
   return 1
 }
 
+# pv_actuate_uptodate <full approved sha> — SWAS-1151 (design 4.6): `actuate`'s own ancestry refusal, ALWAYS ON (dial or not). rc 0 only when origin's default-branch tip (read afresh from origin, after the
+# land lease is held, so a main push that landed while the lease was awaited is seen) is an ancestor of the approved head; otherwise rc 1 with the refusal on stderr, nothing merged. An unreadable or absent tip
+# refuses too (fail closed), and its text names the remedy (fetch origin's branch). The ancestry read runs with replace objects off (--no-replace-objects right after `git`), so a local refs/replace graft cannot
+# make a non-ancestor look like an ancestor. It sets nothing and writes nothing; the lease is returned by the EXIT trap.
+pv_actuate_uptodate() {
+  _au_ref="${_mrhd:-refs/heads/main}"; _au_br="${_au_ref#refs/heads/}"
+  _au_tip="$(pv_remote_ref_sha "$_au_ref" || true)"
+  _au_ok=0
+  if _pv_hl_hex "$_au_tip"; then
+    if git --no-replace-objects -C "$ROOT" merge-base --is-ancestor "$_au_tip" "$1" >/dev/null 2>&1; then _au_ok=1; fi   # MUT-1151-ACTREPL
+  fi
+  if [ "$_au_ok" = 1 ]; then return 0; fi   # MUT-1151-ACT
+  if ! _pv_hl_hex "$_au_tip"; then
+    echo "ACTUATE REFUSED: origin's $_au_br tip could not be read, so the head cannot be shown to be up to date; actuate merges only an up-to-date head (it writes no land record). Fetch origin's $_au_br (git fetch origin $_au_br), catch up, or use land. Nothing was merged." >&2
+    return 1
+  fi
+  echo "ACTUATE REFUSED: origin's $_au_br tip $(printf '%s' "$_au_tip" | cut -c1-12) is not an ancestor of the approved head $(printf '%s' "$1" | cut -c1-12); actuate merges only an up-to-date head (it writes no land record). Catch up, or use land. Nothing was merged." >&2
+  if ! git --no-replace-objects -C "$ROOT" cat-file -e "${_au_tip}^{commit}" 2>/dev/null; then
+    echo "                 (origin's $_au_br tip is not in this clone, so fetch origin's $_au_br first: git fetch origin $_au_br)" >&2
+  fi
+  return 1
+}
+
+# do_actuate --ref <ref> --approved-sha <sha> [--merge-cmd <cmd>] — merge the approved head on a recorded GO.
+# SWAS-1151: the head must be UP TO DATE with origin's default branch. After the land lease is taken (and before the merge) `actuate` refuses a head that origin's tip is not an ancestor of,
+# with LAND_BEHIND=disjoint set or not (today the forge refuses such a merge under strict; the verb now says so itself): the relief for a behind head is `land`, never `actuate`. The
+# ancestry test is read with replace objects off, and an unreadable tip refuses too. Under LAND_BEHIND=disjoint `actuate` also takes the land lease MANDATORILY, exactly as `land` does:
+# no checkout lease token is rc 5 with the cure, never the warn-and-run of a dial-absent repo.
 do_actuate() {
   ref=""; asha=""; merge_cmd=""
   while [ $# -gt 0 ]; do
@@ -3936,8 +5639,10 @@ do_actuate() {
 
   # 1c. THE MERGE RELATIONSHIP (D-241014-1), read from origin's default branch and said in ONE line before anything merges.
   pv_merge_relationship actuate
-  pv_handover actuate   # MUT-HO-REL
   pv_owner_session_ok actuate || return 1   # V1 (SWAS-1084): before any note or merge   # MUT-V1ACTCALL
+  #     SWAS-1084 (plan section 7): the handover line prints AFTER V1, so a fallback V1 turned to team never announces it.
+  pv_handover actuate   # MUT-HO-REL
+  pv_land_behind actuate   # SWAS-1151: LAND_BEHIND=disjoint makes the land lease mandatory for actuate too (pv_land_lease_take)
   #     SWAS-727: the merge GO's act. In REVIEW mode `actuate` merges NOTHING: it trusts a label `record` wrote earlier and never re-reads
   #     the forge, so only `land` (which reads it live) can honour a later Request changes as the NO-GO. A design or plan gate stays typed
   #     in every mode, so it is judged as before. SEPARATE adds G1 and G2 below, in the team arm, once the approver id is known.
@@ -3997,6 +5702,8 @@ do_actuate() {
   pv_sod_author_check actuate "$asha" "$aby_id" || return 1
   #    GO_ACT=separate (SWAS-727): G2 (the note records a GO-giver) and G1 (the giver is not the approver), judged on the note.
   if [ "$_act_mode" = separate ]; then pv_separate_ok actuate "$(pv_note_goby_name "$note")" "$aby_id" || return 1; fi
+  #    SWAS-1084 D6: a NOTICE, never a refusal, when APPROVER lines are declared and the approving login is not one of them.
+  pv_d6_notice actuate "$aby_id" || return 1
   fi   # closes the team arm (steps 2-3); the metering gate below runs in BOTH relationships
 
   # 3b. THE PER-SLICE METERING GATE (RUNAWAY-METERING-LANDING-GATE): after SoD, BEFORE the merge, so a
@@ -4024,14 +5731,23 @@ do_actuate() {
   _act_pr="$(pv_ev_pr_number "$(printf '%s\n' "$note" | sed -n 's/^scope: //p' | head -1)")" || _act_pr=""
   pv_ci_evidence actuate "$_act_pr" "$asha" 0 "$ref" || return 1
   #     SWAS-901: solo only (a no-op elsewhere): the head's solo-go-bound runs, before the lease so a long wait never holds it.
+  #     SWAS-1291 (S8b): the gh target (the merge below, the re-run above) is judged once, before the first gh write; contributor mode refuses with status 12.
+  pv_gh_enter actuate "performs the merge (gh pr merge --squash)" "the team merges" || return $?   # MUT-PV-GHCALL-ACT
   pv_sg_gate actuate "$_act_pr" "$asha" "${_mrhd#refs/heads/}" "$ref" || return 1
   #     E6 R2-4: in solo the DEFAULT merge goes by the bound PR's own number, so a second PR from the same head branch cannot be the one merged (--match-head-commit still pins the sha).
   if [ "$PV_REL" = solo ] && [ "$_act_caller" = 0 ] && pv_sg_installed; then merge_cmd="gh pr merge \"$_act_pr\" --squash --match-head-commit \"$asha\""; fi   # MUT-SG-MERGE
 
   # 3d. THE LAND LEASE (SWAS-192 slice B, B7), as `land` takes it: only in a checkout that opted in; HELD is rc 5 before any merge.
-  pv_land_lease_take actuate || return $?
+  pv_land_lease_take actuate || return $?   # MUT-1151-ACTLEASE
+
+  # 3e. THE HEAD MUST BE UP TO DATE (SWAS-1151, design 4.6): after the lease, so a main push that landed while the lease was awaited is seen, and before the merge. Always on (the dial or not): see pv_actuate_uptodate.
+  #     rc 1, the lease returned by the EXIT trap.
+  pv_actuate_uptodate "$asha" || return 1   # MUT-1151-ACTORDER
 
   # 4. Execute the (swappable) NORMAL merge. Non-zero -> loud failure, propagate the code.
+  #    SWAS-1291 (S8b): the DEFAULT merge is bound to the judged target (the vet and the pin above saw the command without it); a caller's command is never edited
+  #    and gets KIT_BOUND_REPO (exported by pv_gh_enter) instead.
+  if [ -n "$PV_GH_BOUND" ] && [ "$_act_caller" = 0 ]; then merge_cmd="$merge_cmd -R \"$PV_GH_BOUND\""; fi   # MUT-PV-GHBIND-ACT
   if eval "$merge_cmd"; then mrc=0; else mrc=$?; fi
   if [ "$mrc" -ne 0 ]; then
     echo "ACTUATE FAILED: merge command exited $mrc" >&2; return "$mrc"
@@ -4088,6 +5804,383 @@ pv_sha256() {
   else openssl dgst -sha256 2>/dev/null | sed 's/^.*= //'
   fi
 }
+# ---------------------------------------------------------------------------------------------------------------------
+# THE OVERLAP TEST (SWAS-1151, design 4.3). One function, pv_overlap <H> <B>, for the `overlap` verb below (and, in later tasks, step 0f and step 4d of `land`).
+# rc 0 = disjoint, or up to date (B is an ancestor of H, decided before every other rule) · 1 = overlap or any other refusal · 2 = unreadable.
+# Every refusal prints its own cause line ("overlap: <clause>") and sets PV_OV_WHY; PV_OV_MB, PV_OV_T (merge-tree's tree) and PV_OV_PATCH (rawsha(MB, H)) are
+# set for the record. A refusal never falls back to "probably disjoint". Every git call that reads history or trees runs with replace objects off (--no-replace-objects
+# right after `git`), so a local refs/replace graft cannot change what the test sees. A NUL never sits in a shell variable: a listing goes to a file, is
+# hashed from it, and its paths are read through tr/awk.
+# ---------------------------------------------------------------------------------------------------------------------
+# pv_ov_list <X> <Y> <outfile> -> L(X, Y), the raw -z listing of design 4.3, in <outfile>; rc 0 when git read it.
+pv_ov_list() {
+  git --no-replace-objects -C "$ROOT" -c core.quotePath=false -c diff.ignoreSubmodules=none -c diff.renames=false diff --raw -z --no-renames --no-relative --no-color --full-index --no-abbrev --no-ext-diff --no-textconv --ignore-submodules=none -O/dev/null "$1" "$2" -- > "$3" 2>/dev/null   # MUT-1151-RENAMES MUT-1151-RELATIVE MUT-1151-SUBIGN MUT-1151-OLDSIDE
+}
+# pv_rawsha <X> <Y> -> the hex sha256 of L(X, Y), on stdout; rc 2 (nothing printed) when the listing or a sha256 tool is unavailable.
+pv_rawsha() {
+  _rw_f="$(mktemp 2>/dev/null)" || return 2
+  _rw_rc=0; _rw_h=""
+  if pv_ov_list "$1" "$2" "$_rw_f"; then _rw_h="$(pv_sha256 < "$_rw_f")" || _rw_h=""; else _rw_rc=2; fi
+  rm -f "$_rw_f"
+  if [ "$_rw_rc" != 0 ] || [ "${#_rw_h}" != 64 ]; then return 2; fi
+  printf '%s\n' "$_rw_h"
+}
+# _pv_ov_say <clause> -> prints the cause line and keeps the clause in PV_OV_WHY (always rc 0; the caller returns the verdict).
+_pv_ov_say() { PV_OV_WHY="$1"; printf 'overlap: %s\n' "$1"; }
+# _pv_ov_show <file of paths, one per line> -> the paths with each control byte replaced by '?' (C0, DEL and the UTF-8 C1 pair C2 80..C2 9F; replaced, never deleted, so the bytes either side cannot join into a new C1 pair), at most 20, comma-separated, then ", and <n> more".
+_pv_ov_show() {
+  _os_n="$(wc -l < "$1" | tr -d ' ')"
+  _os_c1="$(printf '\302[\200-\237]')"
+  LC_ALL=C sed "s/[[:cntrl:]]/?/g; s/$_os_c1/?/g" "$1" | head -n 20 | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }'
+  if [ "$_os_n" -gt 20 ]; then printf ', and %s more' "$((_os_n - 20))"; fi
+}
+# _pv_ov_paths <z-listing> <outfile> -> the changed paths of a -z --raw listing (no renames: one path per record, the even fields), folded to lower case under
+# LC_ALL=C, sorted and unique. Folding can only add overlaps.
+_pv_ov_paths() {
+  LC_ALL=C tr '\000' '\n' < "$1" | LC_ALL=C awk 'NR % 2 == 0' | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sort -u > "$2"   # MUT-1151-FOLDLIVE MUT-1151-FOLD
+}
+# _pv_ov_grep <ere> <in> <out> -> the matching lines in <out>; rc 0 (none matching included), rc 1 on a grep error.
+_pv_ov_grep() { LC_ALL=C grep -E -e "$1" "$2" > "$3" || [ "$?" = 1 ]; }
+# _pv_ov_base <H> <B> -> sets _xo_h, _xo_b (full ids) and PV_OV_MB; rc 0 = one merge base, 1 = none or several, 2 = unreadable.
+_pv_ov_base() {
+  case "$1$2" in
+    ''|*[!0123456789abcdef]*) _pv_ov_say "unreadable: the head or origin's tip is not a plain commit id"; return 2 ;;
+  esac
+  _xo_h="$(git --no-replace-objects -C "$ROOT" rev-parse -q --verify "$1^{commit}" 2>/dev/null)" || _xo_h=""
+  _xo_b="$(git --no-replace-objects -C "$ROOT" rev-parse -q --verify "$2^{commit}" 2>/dev/null)" || _xo_b=""
+  if [ -z "$_xo_h" ] || [ -z "$_xo_b" ]; then
+    _pv_ov_say "unreadable: the head or origin's tip is not a commit in this clone (fetch it, then run again)"; return 2
+  fi
+  _xo_mbrc=0
+  _xo_mbs="$(git --no-replace-objects -C "$ROOT" merge-base --all "$_xo_h" "$_xo_b" 2>/dev/null)" || _xo_mbrc=$?   # MUT-1151-OVREPL
+  case "$_xo_mbrc" in
+    0) : ;;
+    1)
+      # an older git (before 2.45) reads a missing parent as no parent, so merge-base answers "none" for a history it could not read
+      if ! git --no-replace-objects -C "$ROOT" rev-list "$_xo_h" "$_xo_b" >/dev/null 2>&1; then
+        _pv_ov_say "unreadable: the merge base could not be read"
+        return 2
+      fi
+      _pv_ov_say "no merge base: the head and origin's tip share no history"
+      return 1
+      ;;
+    *) _pv_ov_say "unreadable: the merge base could not be read"; return 2 ;;   # MUT-1151-UNREAD
+  esac
+  _xo_nl='
+'
+  case "$_xo_mbs" in
+    '') _pv_ov_say "unreadable: git named no merge base"; return 2 ;;
+    *"$_xo_nl"*) _pv_ov_say "several merge bases (a criss-cross history): the overlap test needs exactly one"; return 1 ;;   # MUT-1151-XCROSS
+  esac
+  PV_OV_MB="$_xo_mbs"
+}
+# _pv_ov_o1 <dir> -> O1, path disjointness, over <dir>/prp and <dir>/mnp (the folded path sets). rc 0 = pass, 1 = a refusal (its line printed), 2 = unreadable.
+_pv_ov_o1() {
+  _o1_d="$1"; _o1_mb12="$(printf '%s' "$PV_OV_MB" | cut -c1-12)"
+  LC_ALL=C comm -12 "$_o1_d/prp" "$_o1_d/mnp" > "$_o1_d/both" || { _pv_ov_say "unreadable: the two path sets could not be compared"; return 2; }
+  if [ -s "$_o1_d/both" ]; then _pv_ov_say "overlaps it: $(_pv_ov_show "$_o1_d/both") changed on both sides since $_o1_mb12"; return 1; fi   # MUT-1151-O1
+  _o1_a="$(LC_ALL=C tr -d '\000-\177' < "$_o1_d/prp" | wc -c | tr -d ' ')"; _o1_b="$(LC_ALL=C tr -d '\000-\177' < "$_o1_d/mnp" | wc -c | tr -d ' ')"
+  if [ "$_o1_a" != 0 ] && [ "$_o1_b" != 0 ]; then   # MUT-1151-NONASCII
+    cat "$_o1_d/prp" "$_o1_d/mnp" | LC_ALL=C grep -v '^[ -~]*$' | LC_ALL=C sort -u > "$_o1_d/na" || true
+    _pv_ov_say "a non-ASCII path changed on both sides ($(_pv_ov_show "$_o1_d/na")): NFC and NFD spellings are two git paths but one file on some file systems, so the pair counts as an overlap"; return 1
+  fi
+  _o1_live='^(\.claude/|hooks/|\.kit/|\.github/workflows/|\.github/actions/)|^scripts/(promotion-verify|gh-tls|checkout-lease|tracker-read)\.sh$|^conformance/backlog-lib\.sh$'   # MUT-1151-LIVESRC MUT-1151-LIVEACT
+  _pv_ov_grep "$_o1_live" "$_o1_d/prp" "$_o1_d/lp" && _pv_ov_grep "$_o1_live" "$_o1_d/mnp" "$_o1_d/lm" || { _pv_ov_say "unreadable: the live-set test could not read a path set"; return 2; }   # MUT-1151-FOLDLIVE
+  if [ -s "$_o1_d/lp" ] && [ -s "$_o1_d/lm" ]; then   # MUT-1151-LIVESET MUT-1151-LIVEONE
+    _pv_ov_say "the live set changed on both sides (PR: $(_pv_ov_show "$_o1_d/lp"); main: $(_pv_ov_show "$_o1_d/lm")): .claude/**, hooks/**, .kit/**, .github/workflows/**, .github/actions/**, scripts/promotion-verify.sh, scripts/gh-tls.sh, scripts/checkout-lease.sh, scripts/tracker-read.sh and conformance/backlog-lib.sh run before main's CI finishes, so one such path on each side counts as an overlap"; return 1
+  fi
+  _o1_attr='(^|/)\.gitattributes$|^\.gitmodules$|^\.lfsconfig$'
+  _pv_ov_grep "$_o1_attr" "$_o1_d/prp" "$_o1_d/ap" && _pv_ov_grep "$_o1_attr" "$_o1_d/mnp" "$_o1_d/am" || { _pv_ov_say "unreadable: the attributes test could not read a path set"; return 2; }   # MUT-1151-FOLDLIVE
+  if [ -s "$_o1_d/ap" ] || [ -s "$_o1_d/am" ]; then   # MUT-1151-ATTR
+    cat "$_o1_d/ap" "$_o1_d/am" | LC_ALL=C sort -u > "$_o1_d/ab"
+    _pv_ov_say "an attributes file changed on one side ($(_pv_ov_show "$_o1_d/ab")): the other side's approved bytes would check out or export under attributes nobody approved them under"; return 1
+  fi
+  return 0
+}
+# _pv_ov_o2 <H> <B> -> O2, the predicted patch: the merge of H into B must change exactly what the PR changed (rawsha(B, T) == PV_OV_PATCH). rc 0, 1, 2 as above.
+_pv_ov_o2() {
+  _o2_rc=0
+  _o2_out="$(git --no-replace-objects -C "$ROOT" -c merge.renames=true -c merge.directoryRenames=conflict -c merge.renormalize=false merge-tree --write-tree "$2" "$1" 2>/dev/null)" || _o2_rc=$?
+  if [ "$_o2_rc" != 0 ]; then
+    _pv_ov_say "the merge cannot be predicted: merge-tree --write-tree exited $_o2_rc (a conflict, a directory-rename conflict, or a git older than 2.38, which has no --write-tree)"; return 1
+  fi
+  _o2_t="$(printf '%s\n' "$_o2_out" | sed -n 1p)"
+  case "$_o2_t" in
+    ''|*[!0123456789abcdef]*) _pv_ov_say "unreadable: merge-tree printed no tree"; return 2 ;;
+  esac
+  PV_OV_T="$_o2_t"
+  _o2_h="$(pv_rawsha "$2" "$_o2_t")" || { _pv_ov_say "unreadable: the predicted patch could not be listed or hashed"; return 2; }
+  if [ "$_o2_h" != "$PV_OV_PATCH" ]; then   # MUT-1151-O2
+    _pv_ov_say "the forge's merge would not apply exactly the approved patch (main already holds part of it, or the merge adds or changes something the PR did not): predicted patch $(printf '%s' "$_o2_h" | cut -c1-12), approved patch $(printf '%s' "$PV_OV_PATCH" | cut -c1-12)"; return 1
+  fi
+  return 0
+}
+# _pv_ov_run <H> <B> <dir> -> the whole test, with <dir> a scratch directory the caller removes.
+_pv_ov_run() {
+  _pv_ov_base "$1" "$2" || return $?
+  if [ "$PV_OV_MB" = "$_xo_b" ]; then _pv_ov_say "up to date: origin's tip is an ancestor of the head, so main changed nothing since the merge base"; return 0; fi   # MUT-1151-UPTODATE
+  _xo_d="$3"
+  if ! pv_ov_list "$PV_OV_MB" "$_xo_h" "$_xo_d/pr.z" || ! pv_ov_list "$PV_OV_MB" "$_xo_b" "$_xo_d/mn.z"; then
+    _pv_ov_say "unreadable: a diff listing could not be read"; return 2
+  fi
+  if [ "$(cat "$_xo_d/pr.z" "$_xo_d/mn.z" | LC_ALL=C tr -cd '\n' | wc -c | tr -d ' ')" != 0 ]; then
+    _pv_ov_say "a changed path holds a newline, which the path sets cannot hold safely, so the relief is refused"; return 1
+  fi
+  if [ ! -s "$_xo_d/pr.z" ]; then _pv_ov_say "the head changes nothing since the merge base, so there is no patch to land"; return 1; fi
+  _pv_ov_paths "$_xo_d/pr.z" "$_xo_d/prp" && _pv_ov_paths "$_xo_d/mn.z" "$_xo_d/mnp" || { _pv_ov_say "unreadable: the path sets could not be built"; return 2; }
+  PV_OV_PATCH="$(pv_sha256 < "$_xo_d/pr.z")" || PV_OV_PATCH=""
+  if [ "${#PV_OV_PATCH}" != 64 ]; then PV_OV_PATCH=""; _pv_ov_say "unreadable: no sha256 tool"; return 2; fi
+  _pv_ov_o1 "$_xo_d" || return $?
+  _pv_ov_o2 "$_xo_h" "$_xo_b" || return $?
+  _pv_ov_say "disjoint: no path changed on both sides since $(printf '%s' "$PV_OV_MB" | cut -c1-12), and the merge applies exactly the approved patch ($(printf '%s' "$PV_OV_PATCH" | cut -c1-12))"
+  return 0
+}
+# pv_overlap <H> <B> -> 0 disjoint or up to date · 1 overlap (cause printed) · 2 unreadable (cause printed). Sets PV_OV_MB, PV_OV_T, PV_OV_PATCH, PV_OV_WHY.
+pv_overlap() {
+  PV_OV_MB=""; PV_OV_T=""; PV_OV_PATCH=""; PV_OV_WHY=""
+  _xo_s="$(mktemp -d 2>/dev/null)" || { _pv_ov_say "unreadable: no temporary directory for the listings"; return 2; }
+  _xo_rc=0; _pv_ov_run "$1" "$2" "$_xo_s" || _xo_rc=$?
+  rm -rf "$_xo_s"
+  return "$_xo_rc"
+}
+# do_overlap --pr <n> --head <sha> --base <sha> -> the READ-ONLY verb over pv_overlap: exit 0 disjoint or up to date, 1 overlap (the cause is printed), 2 unreadable or a usage error.
+# It is dial-blind, reads no forge and writes nothing; --pr is validated and named for the caller's log (the test reads git objects only).
+do_overlap() {
+  _vo_pr=""; _vo_head=""; _vo_base=""
+  while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || { echo "overlap: $1 needs a value" >&2; usage; return 2; }
+    case "$1" in
+      --pr)   _vo_pr="$2" ;;
+      --head) _vo_head="$2" ;;
+      --base) _vo_base="$2" ;;
+      *) echo "overlap: unknown arg '$1'" >&2; usage; return 2 ;;
+    esac
+    shift 2
+  done
+  case "$_vo_pr" in
+    ''|*[!0-9]*) echo "overlap: --pr must be a pull request number (digits only)" >&2; usage; return 2 ;;
+  esac
+  case "$_vo_head" in
+    ''|*[!0123456789abcdef]*) _vo_head="" ;;
+  esac
+  if [ "${#_vo_head}" != 40 ]; then echo "overlap: --head must be a full 40-hex lower-case sha" >&2; usage; return 2; fi
+  case "$_vo_base" in
+    ''|*[!0123456789abcdef]*) _vo_base="" ;;
+  esac
+  if [ "${#_vo_base}" != 40 ]; then echo "overlap: --base must be a full 40-hex lower-case sha" >&2; usage; return 2; fi
+  _vo_rc=0; pv_overlap "$_vo_head" "$_vo_base" || _vo_rc=$?
+  case "$_vo_rc" in
+    0|1) return "$_vo_rc" ;;
+    *) return 2 ;;   # MUT-1151-LOUM
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# RED MAIN (SWAS-1151, design 4.8 item 4) and THE BEHIND-DISJOINT RELIEF (design 4.2), used by `land` step 0f (and, in a later task, step 4d).
+# ---------------------------------------------------------------------------------------------------------------------
+# _pv_rm_unread <VERB> <detail> -> the fail-closed refusal line (ERRATUM FOLDED Q4): the runs could not be read as ci.yml push runs, so nothing shows main is green.
+_pv_rm_unread() {
+  echo "$1 REFUSED: main's CI runs could not be read as ci.yml push runs ($2), so the relief cannot show that main's latest graded run is green (fail closed); while that holds only an up-to-date head lands." >&2
+}
+# _pv_rm_state <commit> <branch> <scratch dir> -> sets _rm_st for that commit's ci.yml runs on <branch>: `none` (no push run at all) · `pending` (push runs, none completed) ·
+# `done <run id> <conclusion>` (the completed push run with the highest id) · `unread` (the read failed, or the answer is not a run list). Only event=push rows count: a
+# workflow_dispatch or schedule run of the same commit is ignored, as is a run on another branch. Read-only `gh api` GET; the same list-and-slurp form pv_ev_read_in uses.
+_pv_rm_state() {
+  _rm_st="unread"
+  gh api "repos/{owner}/{repo}/actions/workflows/ci.yml/runs?event=push&branch=$2&head_sha=$1&per_page=30" --paginate --jq '.workflow_runs[]' >"$3/nd" 2>/dev/null || return 0
+  _rm_o="$(jq -rs --arg sha "$1" --arg br "$2" '[.[] | select(.event == "push" and .head_sha == $sha and .head_branch == $br)] as $r
+      | ([$r[] | select(.status == "completed")] | max_by(.id)) as $d
+      | if $d != null then "done \($d.id) \($d.conclusion // "unknown")" elif ($r | length) > 0 then "pending" else "none" end' "$3/nd" 2>/dev/null)" || return 0
+  case "$_rm_o" in
+    none|pending) _rm_st="$_rm_o"; return 0 ;;
+    "done "*) ;;
+    *) return 0 ;;
+  esac
+  _rm_x="${_rm_o#done }"; _rm_xi="${_rm_x%% *}"; _rm_xc="${_rm_x#* }"
+  case "$_rm_xi" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  case "$_rm_xc" in
+    ''|*[!a-z_]*) return 0 ;;
+  esac
+  _rm_st="done $_rm_xi $_rm_xc"
+}
+# pv_red_main <verb> <B> <branch> -> 0 when main's LATEST GRADED ci.yml push run is `success`; 1 when refused (the line is printed on stderr). "Latest graded" is decided by COMMIT
+# ORDER, never completion time: walk B's first-parent history, at most 20 commits; the first commit with a COMPLETED push run decides (success passes, every other conclusion refuses);
+# a commit whose push runs are all in progress or queued is walked past; a commit with NO push run refuses naming it (under squash-only every main commit gets one, so a missing
+# run is a deleted run or a skipped trigger); nothing completed in the window, or any unreadable or partial read, refuses (fail closed). Each decision is on its own line, tagged
+# MUT-1151-RED<name>, so a mutant can address it.
+pv_red_main() {
+  _rm_V="$(printf '%s' "$1" | LC_ALL=C tr 'a-z' 'A-Z')"; _rm_b="$2"; _rm_br="$3"
+  _rm_tail="while main is red only an up-to-date head lands (catch up, or land the revert)."
+  if ! command -v gh >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then _pv_rm_unread "$_rm_V" "gh or jq is not available"; return 1; fi
+  _rm_list="$(git --no-replace-objects -C "$ROOT" rev-list --first-parent -n 20 "$_rm_b" 2>/dev/null)" || _rm_list=""
+  if [ -z "$_rm_list" ]; then _pv_rm_unread "$_rm_V" "origin's tip has no readable first-parent history here"; return 1; fi
+  _rm_d="$(mktemp -d 2>/dev/null)" || { _pv_rm_unread "$_rm_V" "no temporary directory"; return 1; }
+  _rm_dec=""; _rm_dc=""; _rm_n=0
+  while IFS= read -r _rm_c; do
+    [ -n "$_rm_c" ] || continue
+    _rm_n=$((_rm_n + 1))
+    _pv_rm_state "$_rm_c" "$_rm_br" "$_rm_d"
+    case "$_rm_st" in
+      none) rm -rf "$_rm_d"; echo "$_rm_V REFUSED: main's latest graded CI run (none, on $(printf '%s' "$_rm_c" | cut -c1-12)) is missing: no ci.yml push run exists for that first-parent commit (a run still in progress is walked past, an absent one is not); $_rm_tail" >&2; return 1 ;;   # MUT-1151-REDNORUN
+      pending) : ;;
+      "done "*) _rm_dec="${_rm_st#done }"; _rm_dc="$_rm_c"; break ;;   # MUT-1151-REDORDER
+      *) rm -rf "$_rm_d"; _pv_rm_unread "$_rm_V" "the runs of $(printf '%s' "$_rm_c" | cut -c1-12) could not be fetched or parsed"; return 1 ;;
+    esac
+  done <<EOF
+\
+$_rm_list
+EOF
+  rm -rf "$_rm_d"
+  if [ -z "$_rm_dec" ]; then
+    echo "$_rm_V REFUSED: main's latest graded CI run (none, on $(printf '%s' "$_rm_b" | cut -c1-12)) is unknown: no ci.yml push run had completed in the $_rm_n first-parent commit(s) read; $_rm_tail" >&2
+    return 1
+  fi
+  _rm_id="${_rm_dec%% *}"; _rm_cc="${_rm_dec#* }"
+  if [ "$_rm_cc" = success ]; then return 0; fi
+  echo "$_rm_V REFUSED: main's latest graded CI run ($_rm_id, on $(printf '%s' "$_rm_dc" | cut -c1-12)) is $_rm_cc; $_rm_tail" >&2
+  return 1
+}
+# pv_land_relief <branch> <B0> <H> -> 0 when a behind head may land as a behind-disjoint land: PV_LAND_BEHIND=1 and PV_LAND_MB / PV_LAND_PATCH / PV_LAND_T set for the land record. 1 when
+# refused, with the frame on stderr and nothing written. The red-main leg runs first, then pv_overlap against B0. pv_overlap prints its own cause line on stdout (the `overlap`
+# verb's output); here its stdout is dropped and PV_OV_WHY is carried inside this frame, so no cause line is printed twice. A refusal never falls back to "probably disjoint".
+pv_land_relief() {
+  _lr_br="$1"; _lr_b="$2"; _lr_h="$3"
+  if ! pv_red_main land "$_lr_b" "$_lr_br"; then echo "              Nothing was recorded or merged." >&2; return 1; fi   # MUT-1151-REDMAIN
+  _lr_rc=0
+  pv_overlap "$_lr_h" "$_lr_b" >/dev/null || _lr_rc=$?
+  _lr_why="$PV_OV_WHY"
+  if [ "$_lr_rc" = 0 ] && { [ "${#PV_OV_PATCH}" != 64 ] || [ -z "$PV_OV_T" ] || [ -z "$PV_OV_MB" ]; }; then
+    _lr_rc=2; _lr_why="unreadable: the overlap test passed without naming the approved patch or the predicted tree"
+  fi
+  if [ "$_lr_rc" -ne 0 ]; then
+    case "$_lr_rc" in
+      1) _lr_s="and $_lr_why" ;;
+      *) _lr_s="and the overlap test could not run ($_lr_why)" ;;
+    esac
+    printf '%s\n' "LAND REFUSED: the head is behind origin's $_lr_br $_lr_s. Nothing was recorded or merged. Cure: catch up in your clone: fetch, merge origin's $_lr_br into the PR branch, add one commit on top whose message ends with the head's Kit-* trailer block, run the fast gates, push once; wait for CI on the new head, then land again; land binds the approval to the exact head, so the new head needs a fresh approval." >&2
+    return 1
+  fi
+  PV_LAND_BEHIND=1; PV_LAND_MB="$PV_OV_MB"; PV_LAND_PATCH="$PV_OV_PATCH"; PV_LAND_T="$PV_OV_T"
+  printf '%s\n' "land: the head is behind origin's $_lr_br, and LAND_BEHIND=disjoint lets it land: $_lr_why"
+  return 0
+}
+# pv_land_reread <branch> <full ref> <B0> <H> -> step 4d (design 3.1 item 3), run under the land lease on a BEHIND-DISJOINT land: 0 when the head still lands against origin's tip as it stands now;
+# PV_LAND_B1 = that tip (B1). 1 when refused (the cause on stderr; the GO note and the land record stay, harmless: no trunk commit binds them). B1 = B0: only the red-main leg runs again (main's
+# latest run can turn red while the tip stays put). B1 != B0: B1 is fetched, `git merge-base --all H B1` must print exactly the record's merge base (a force-pushed main or a new criss-cross refuses:
+# "main's history changed under the land"), then the red-main leg and the overlap test run against B1. A tip that cannot be read or fetched refuses (fail closed). The overlap test's own stdout is
+# dropped; its cause (PV_OV_WHY) is carried in the frame, as pv_land_relief does.
+pv_land_reread() {
+  _l4d_br="$1"; _l4d_ref="$2"; _l4d_b0="$3"; _l4d_h="$4"; PV_LAND_B1=""
+  _l4d_tail="The GO note IS recorded and the land record is harmless (no trunk commit binds it; a later land supersedes it); nothing was merged."
+  _l4d_b1="$(pv_remote_ref_sha "$_l4d_ref" || true)"
+  if ! _pv_hl_hex "$_l4d_b1"; then
+    echo "LAND REFUSED: origin's $_l4d_br tip could not be read again under the land lease, so the head cannot be shown to still land (fail closed). $_l4d_tail" >&2
+    return 1
+  fi
+  _l4d_mv=0
+  if [ "$_l4d_b1" != "$_l4d_b0" ]; then
+    _l4d_mv=1
+    _l4d_f=""
+    if git -C "$ROOT" fetch --refmap= --no-tags origin "$_l4d_ref" >/dev/null 2>&1 \
+       && git --no-replace-objects -C "$ROOT" cat-file -e "${_l4d_b1}^{commit}" 2>/dev/null; then _l4d_f="$_l4d_b1"; fi   # MUT-1217-REREAD
+    if [ "$_l4d_f" != "$_l4d_b1" ]; then
+      echo "LAND REFUSED: origin's $_l4d_br moved from $(printf '%s' "$_l4d_b0" | cut -c1-12) to $(printf '%s' "$_l4d_b1" | cut -c1-12) under the land lease, and the new tip could not be fetched (or moved again), so the head cannot be shown to still land (fail closed). $_l4d_tail" >&2
+      return 1
+    fi
+    _l4d_mb="$(git --no-replace-objects -C "$ROOT" merge-base --all "$_l4d_h" "$_l4d_b1" 2>/dev/null || true)"
+    if [ "$_l4d_mb" != "$PV_LAND_MB" ]; then   # MUT-1151-MBEQ
+      echo "LAND REFUSED: origin's $_l4d_br moved from $(printf '%s' "$_l4d_b0" | cut -c1-12) to $(printf '%s' "$_l4d_b1" | cut -c1-12) under the land lease, and main's history changed under the land: the merge base of the head and the new tip is no longer $(printf '%s' "$PV_LAND_MB" | cut -c1-12) (a force-pushed main or a new criss-cross). $_l4d_tail" >&2
+      return 1
+    fi
+  fi
+  pv_red_main land "$_l4d_b1" "$_l4d_br" || { echo "              $_l4d_tail" >&2; return 1; }   # MUT-1151-REDMAIN4D
+  if [ "$_l4d_mv" = 1 ]; then
+    _l4d_rc=0
+    pv_overlap "$_l4d_h" "$_l4d_b1" >/dev/null || _l4d_rc=$?
+    _l4d_w="$PV_OV_WHY"
+    if [ "$_l4d_rc" -ne 0 ]; then
+      case "$_l4d_rc" in
+        1) _l4d_s="and $_l4d_w" ;;
+        *) _l4d_s="and the overlap test could not run ($_l4d_w)" ;;
+      esac
+      printf '%s\n' "LAND REFUSED: origin's $_l4d_br moved from $(printf '%s' "$_l4d_b0" | cut -c1-12) to $(printf '%s' "$_l4d_b1" | cut -c1-12) under the land lease, and the head is behind the new tip $_l4d_s. $_l4d_tail Cure: catch up in your clone: fetch, merge origin's $_l4d_br into the PR branch, add one commit on top whose message ends with the head's Kit-* trailer block, run the fast gates, push once; wait for CI on the new head, then land again; land binds the approval to the exact head, so the new head needs a fresh approval." >&2
+      return 1
+    fi
+    echo "land: origin's $_l4d_br moved from $(printf '%s' "$_l4d_b0" | cut -c1-12) to $(printf '%s' "$_l4d_b1" | cut -c1-12) under the land lease; the merge base, the red-main leg and the overlap test were run again against the new tip and hold."
+  fi
+  PV_LAND_B1="$_l4d_b1"
+  return 0
+}
+# pv_land_post_raw <X> <Y> -> rawsha(X, Y) on stdout (rc 2 and nothing printed when it cannot be computed): step 5b's own spelling of the listing hash, so a mutant can address it. Both sides of
+# 5b's compare go through it, so the approved patch is recomputed here from git objects and never read from the land record.
+pv_land_post_raw() { pv_rawsha "$1" "$2"; }   # MUT-1151-POSTOLD
+# pv_land_post_one <C> <H> <rawsha(MB, H)> -> 0 when C is the approved squash: one parent, `git merge-base --all H C^1` prints exactly the record's merge base, and rawsha(C^1, C) equals the
+# approved patch (both computed here). Sets PV_LP_PAR to C's parent.
+pv_land_post_one() {
+  PV_LP_PAR=""
+  _po_l="$(git --no-replace-objects -C "$ROOT" rev-list --parents -n 1 "$1" 2>/dev/null)" || return 1
+  _po_n="$(printf '%s\n' "$_po_l" | awk '{print NF - 1}')"
+  if [ "$_po_n" != 1 ]; then return 1; fi
+  _po_p="$(printf '%s\n' "$_po_l" | awk '{print $2}')"
+  _po_mb="$(git --no-replace-objects -C "$ROOT" merge-base --all "$2" "$_po_p" 2>/dev/null)" || return 1
+  if [ "$_po_mb" != "$PV_LAND_MB" ]; then return 1; fi
+  _po_got="$(pv_land_post_raw "$_po_p" "$1")" || return 1
+  PV_LP_PAR="$_po_p"
+  [ "$_po_got" = "$3" ]   # MUT-1151-POST
+}
+# pv_land_post_patch <full ref> <B1> <H> <origin's tip now> -> step 5b's PATCH form for a behind-disjoint land (design 4.5): 0 when the squash was found and carries exactly the approved patch, or when the
+# result is not visible yet (UNVERIFIED, said, never a pass); 3 when the merge happened and the patch is wrong, or could not be verified. Sets _land_hl=1 once the tip's objects are local. The reference
+# is B1 (the tip step 4d read): a tip equal to it prints UNVERIFIED; otherwise the new tip is fetched and its first-parent history is walked back to B1, at most 20 commits [E], because another merge can
+# land right after the squash. A walk that reaches B1 with no commit passing is SHIPPED != APPROVED; B1 out of reach is "could not verify", not a mismatch, and keeps rc 3 so the conductor still stops.
+pv_land_post_patch() {
+  _pp_ref="$1"; _pp_br="${1#refs/heads/}"; _pp_b1="$2"; _pp_h="$3"; _pp_tip="$4"
+  if [ -z "$_pp_tip" ] || [ "$_pp_tip" = "$_pp_b1" ]; then
+    echo "land: origin's $_pp_br (assumed to be the PR's base) has not moved since the re-read, so the post-merge patch check is UNVERIFIED here (a merge queue or auto-merge lands later; trace --recent checks the trunk commit by recomputed patch once it lands)."
+    return 0
+  fi
+  _pp_f=""
+  if _pv_hl_hex "$_pp_tip" && git -C "$ROOT" fetch --refmap= --no-tags origin "$_pp_ref" >/dev/null 2>&1 \
+     && git --no-replace-objects -C "$ROOT" cat-file -e "${_pp_tip}^{commit}" 2>/dev/null; then _pp_f="$_pp_tip"; fi   # MUT-1217-POSTPATCH
+  if [ -z "$_pp_f" ]; then
+    echo "land: the new tip of origin's $_pp_br could not be fetched, so the post-merge patch is UNVERIFIED here (trace --recent checks it by recomputed patch)."
+    return 0
+  fi
+  _land_hl=1   # the post-merge tip's objects are local now: the guard-paths line may diff them
+  _pp_want="$(pv_land_post_raw "$PV_LAND_MB" "$_pp_h")" || _pp_want=""
+  if [ "${#_pp_want}" != 64 ]; then
+    echo "UNVERIFIED: the approved patch could not be recomputed here, so the landed squash could not be checked; trace checks it on its next run." >&2
+    echo "land: the merge HAPPENED (exit 3 = merged, patch not verified; it is NOT 'refused, nothing merged')." >&2
+    return 3
+  fi
+  _pp_list="$(git --no-replace-objects -C "$ROOT" rev-list --first-parent -n 21 "$_pp_f" 2>/dev/null)" || _pp_list=""   # MUT-1151-POSTWALK
+  _pp_found=""; _pp_par=""; _pp_reached=0
+  while IFS= read -r _pp_c; do
+    [ -n "$_pp_c" ] || continue
+    if [ "$_pp_c" = "$_pp_b1" ]; then _pp_reached=1; break; fi
+    if pv_land_post_one "$_pp_c" "$_pp_h" "$_pp_want"; then _pp_found="$_pp_c"; _pp_par="$PV_LP_PAR"; break; fi
+  done <<EOF
+\
+$_pp_list
+EOF
+  if [ -n "$_pp_found" ]; then
+    echo "land: the landed squash $(printf '%s' "$_pp_found" | cut -c1-12) carries exactly the approved patch (patch identity; the merged tree is not one any run tested, main's CI grades it)."
+    if [ "$_pp_par" != "$_pp_b1" ]; then
+      echo "land: main moved between the re-read and the merge; the landed tree was not predicted here and main CI grades it"
+    fi
+    return 0
+  fi
+  if [ "$_pp_reached" = 1 ]; then
+    echo "SHIPPED != APPROVED: the landed squash's patch is not the approved patch (an extra hunk, path, mode, link, gitlink or base entry the GO did not approve)" >&2
+    echo "land: the merge HAPPENED (exit 3 = merged, patch mismatch; it is NOT 'refused, nothing merged')." >&2
+    return 3
+  fi
+  echo "UNVERIFIED: B1 $(printf '%s' "$_pp_b1" | cut -c1-12) is not within 20 first-parent commits of origin's new tip, so the landed squash could not be found; trace checks it on its next run" >&2
+  echo "land: the merge HAPPENED (exit 3 = merged, patch not verified; it is NOT 'refused, nothing merged')." >&2
+  return 3
+}
+
 # pv_words_safe <raw body> -> the words, made safe, on one line: every control character (C0, DEL and the C1 pair C2 80..C2 9F)
 # becomes a space, whitespace runs collapse to one space, the ends are trimmed, a backslash is doubled (\\) and then a double quote escaped (\"), so the form is unambiguous, and the result is
 # capped at 1000 bytes ON A UTF-8 BOUNDARY, with "…[truncated]" (14 bytes) counted inside the 1000. The raw body is hashed by the
@@ -4112,7 +6205,9 @@ pv_words_safe() {
 # pv_land_held_why -> the clause(s) saying why the approval is held: its own comment, and/or a later comment by a GO_GIVERS login.
 pv_land_held_why() {
   _hw=""
-  if [ "$PV_FR_OWN" = 1 ]; then _hw=" but carries a comment"; fi
+  if [ "$PV_FR_OWN" = 1 ] && [ "$PV_FR_OWNERR" = 1 ]; then _hw=" but carries a comment, and its line comments could not be read, so it holds"
+  elif [ "$PV_FR_OWNERR" = 1 ]; then _hw=" but its line comments could not be read, so it holds"
+  elif [ "$PV_FR_OWN" = 1 ]; then _hw=" but carries a comment"; fi
   if [ -n "$PV_FR_LATER" ]; then _hw="$_hw, and a later comment holds it (review $PV_FR_LATER)"; fi
   _hw_ids=""
   for _hw_t in $PV_FR_LATERERR; do   # ids whose read failed; bad = an id that is not digits; scan = the scan itself failed
@@ -4125,6 +6220,18 @@ pv_land_held_why() {
   done
   if [ -n "$_hw_ids" ]; then _hw="$_hw, and a later review ($_hw_ids): its comment could not be read, so it holds"; fi
   printf '%s' "$_hw"
+}
+# pv_land_held_kind -> sets _hk_rf (1 when a forge read failed: the approval's own line comments, or a later row's, by digits-only id)
+# and _hk_oth (1 when a later-row hold is bad, dup or scan: data a re-run reproduces, so no re-run cure).
+pv_land_held_kind() {
+  _hk_rf=0; _hk_oth=0
+  if [ "$PV_FR_OWNERR" = 1 ]; then _hk_rf=1; fi
+  for _hk_t in $PV_FR_LATERERR; do
+    case "$_hk_t" in
+      bad|dup|scan) _hk_oth=1 ;;
+      *) _hk_rf=1 ;;
+    esac
+  done
 }
 # pv_land_review_derive — review mode's step 0d(ii), in place of the team label derivation. Sets _land_pre (the label) and
 # _land_rkind (`oneact` | `held`), and refuses (rc 1, or rc 2 for the cases the design names) BEFORE any note is written. Needs
@@ -4150,8 +6257,19 @@ pv_land_review_derive() {
   fi
   if [ "$PV_FR_HELD" = 1 ]; then
     _lr_w="$(pv_words_safe "$PV_FR_BODY")"
-    echo "LAND HELD: review $PV_FR_ID by '$(printf '%s' "$land_aby" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-80)' approves ${asha}$(pv_land_held_why), and a comment may hold a condition no check can enforce, so the click alone does not merge it." >&2
-    printf '%s\n' "           the owner's words (made safe): $_lr_w" >&2   # printf, never echo: dash's echo would expand a \c or \0NNN in the words
+    pv_land_held_kind
+    _lr_tail=", and a comment may hold a condition no check can enforce, so the click alone does not merge it."
+    # SWAS-1253: the unread tail and the re-run line share one condition: only a read failure, so a re-run could land it.
+    _lr_rr=0
+    if [ "$_hk_rf" = 1 ] && [ "$_hk_oth" = 0 ] && [ "$PV_FR_OWN" != 1 ] && [ -z "$PV_FR_LATER" ]; then _lr_rr=1; fi
+    if [ "$_lr_rr" = 1 ]; then _lr_tail=", and an unread comment is never read as none, so the click alone does not merge it."; fi
+    _lr_pw="$_lr_w"
+    if [ -z "$_lr_pw" ]; then _lr_pw="(empty)"; fi
+    echo "LAND HELD: review $PV_FR_ID by '$(printf '%s' "$land_aby" | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-80)' approves ${asha}$(pv_land_held_why)${_lr_tail}" >&2
+    printf '%s\n' "           the owner's words (made safe): $_lr_pw" >&2   # printf, never echo: dash's echo would expand a \c or \0NNN in the words
+    if [ "$_lr_rr" = 1 ]; then
+      echo "           A forge read failed: re-run land once the forge is reachable; if no comment is there, the plain approval lands." >&2
+    fi
     if [ "$land_tok_given" != 1 ] || [ -z "$land_goby" ]; then
       echo "           Give the typed GO to release it: land ... --token \"<the owner's words>\" --go-by <the GO-giver> (both). Nothing was written or merged." >&2
       return 2
@@ -4179,18 +6297,6 @@ pv_land_class_refuse() {
   echo "              which carries the forge-review label bar and the SoD for those classes. Use" >&2
   echo "              \`actuate\` for this class (land never had their label bar; the CP/direct path" >&2
   echo "              does not)." >&2
-}
-# pv_land_update_behind <pr number> <full head sha> — SWAS-1031 (design 4.4): ask the forge to update the PR branch, pinned to the head
-# the approval is on. It records nothing and merges nothing; rc 6 = "update requested (202), not merged", rc 1 = the forge refused the update.
-pv_land_update_behind() {
-  if ! gh api -X PUT "repos/{owner}/{repo}/pulls/$1/update-branch" -f expected_head_sha="$2" >/dev/null 2>&1; then   # MUT-1031-EXPECT
-    echo "LAND REFUSED: --update-behind: the forge did not update PR $1 (it refuses when the branch moved since $(printf '%s' "$2" | cut -c1-12), or has a conflict)." >&2
-    echo "              Update the branch by hand, then record and land again. Nothing was recorded or merged." >&2
-    return 1
-  fi
-  echo "land: the forge was asked to update PR $1 (pinned to $(printf '%s' "$2" | cut -c1-12)): UPDATE REQUESTED (202), NOT MERGED (rc 6). Nothing was recorded." >&2
-  echo "      Wait for CI on the new head, then land again; a re-approval is owed only if the update changed the PR's diff." >&2
-  return 6
 }
 # pv_land_belt <head sha> <origin's default-branch tip> — SWAS-1031 (design 3.3): the belt. A head that is a MERGE must be a plain update
 # from main, judged on B1-B3 only; a head that is not a merge is not judged. It runs no classify and no per-path test (those are the held
@@ -4227,8 +6333,8 @@ pv_land_belt() {
   # MUT-1031-BELTLANE: a classify / B5 / B6 call (the held lane's predicate) would be added HERE; the belt has none.
   if [ -z "$_pb_why" ]; then return 0; fi
   echo "LAND REFUSED: the head is a merge that is not a plain update from main ($_pb_why). Nothing was recorded or merged." >&2
-  echo "              A re-approval does not release this: the head itself is not a plain update. Update the branch afresh (\`land ... --update-behind\`)" >&2
-  echo "              or rebase it onto origin's default branch, resolving conflicts in ordinary commits, then wait for CI and an approval on the new head." >&2
+  echo "              A re-approval does not release this: the head itself is not a plain update. Cure: catch up in your clone: fetch, merge origin's default branch into the PR branch, add one commit on top whose message ends with the head's Kit-* trailer block, run the fast gates, push once; wait for CI on the new head, then land again; land binds the approval to the exact head, so the new head needs a fresh approval" >&2
+  echo "              (or rebase it onto origin's default branch, resolving conflicts in ordinary commits, then wait for CI and an approval on the new head)." >&2
   return 1
 }
 
@@ -4273,6 +6379,15 @@ pv_land_belt() {
 # self-asserted by name and there is no server-side kill-switch; only after-the-fact review catches a fabricated
 # one. An UNDECLARED one-account repo still reads team, so `land` refuses it by construction: the agent records
 # the GO (`record`) and the HUMAN merges (an admin merge is the human's act; the guard denies the agent --admin).
+#
+# SWAS-1151, LAND_BEHIND=disjoint (opt-in: .kit/dials.conf on origin's default branch; absent, anything else or unreadable is today's behaviour byte for byte). Under the dial a head
+# that origin's tip is not an ancestor of may land WITHOUT a catch-up, when: main's latest graded ci.yml push run is green (the red-main leg), and the overlap test passes (no path changed
+# on both sides, neither side touched the live set or an attributes file, and merge-tree predicts exactly the approved patch). Then, in order: the GO and a behind-disjoint land record
+# (land-mode, merge-base, approved-patch) are written at step 1; the MANDATORY LEASE (step 4c) is taken, and a checkout with no lease token is rc 5 with the cure (the warn-and-run of a
+# dial-absent repo is gone); STEP 4d re-reads origin's tip under the lease and, when it moved, re-checks the merge base, the red-main leg and the overlap test against the new tip (any
+# failure: rc 1, nothing merged); the merge runs; and STEP 5b's PATCH FORM walks first-parent history back to the re-read tip for the landed squash and requires one parent, the record's
+# merge base and rawsha(C^1, C) equal to the approved patch, both recomputed here (a mismatch is rc 3, the merge HAPPENED). `trace` binds the squash by the same recomputed patch. A
+# serial land (an up-to-date head) is unchanged. `land --update-behind` is retired (SWAS-1250) and never enables the relief. The read-only `overlap` verb runs the same test, dial-blind.
 do_land() {
   ref=""; merge_cmd=""; asha=""; land_cls=""; land_aby=""; land_goby=""; land_goby_given=0; land_scope=""
   # SWAS-727: land_gate and land_tok_given are PEEKED, never consumed (the pass-through arm still moves them on to record), so the
@@ -4385,6 +6500,11 @@ do_land() {
   case "$asha" in
     *[!A-Za-z0-9._/-]*) echo "land: invalid --approved-sha '$asha' (allowed chars: A-Za-z0-9._/-)" >&2; return 2 ;;
   esac
+  # SWAS-1291 (S8a): land always pushes the note and releases the claim, so it is judged once, after its arguments and before its first write
+  # (the commit fetch of step 0, the note, the merge). Its note push is re-checked inside do_record, and again before the claim release below.
+  pv_km_enter land "always pushes notes and releases claims" "the team merges" || return $?   # MUT-PV-LAND
+  # SWAS-1291 (S8b): the gh target of the merge (and of the solo-go re-run) is judged here too, before the first write; contributor mode refuses with status 12.
+  pv_gh_enter land "merges the pull request (gh pr merge --squash)" "the team merges" || return $?   # MUT-PV-GHCALL-LAND
 
   # 0. CP-PATH VERB (F3-2, owner-adjudicated 2026-09-10). `land` is the direct/control-plane verb the
   #    design describes; ordinary and sensitive promotions actuate through `actuate`, which carries the
@@ -4416,8 +6536,10 @@ do_land() {
   #     both relationships: --go-by, scope == ref, the whole-note match, --no-push refused, the origin confirm, the vet and the
   #     pin. TEAM (the default, and every undeclared or unreadable case) is exactly what it always was.
   pv_merge_relationship land
-  pv_handover land   # MUT-HO-REL
   pv_owner_session_ok land || return 1   # V1 (SWAS-1084): before any note or merge
+  #     SWAS-1084 (plan section 7): the handover line prints AFTER V1, so a fallback V1 turned to team never announces it.
+  pv_handover land   # MUT-HO-REL
+  pv_land_behind land   # SWAS-1151: LAND_BEHIND=disjoint (origin's tip, both relationships): step 0f's relief and the mandatory land lease
   #     SWAS-727: the merge GO's act (GO_ACT / GO_GIVERS), from the same origin tip; absent under solo and for a design or plan gate
   #     (those stay typed in every mode). `_land_mode` is the mode THIS land runs under.
   pv_go_dials land
@@ -4427,6 +6549,10 @@ do_land() {
     pv_land_class_refuse "$land_cls"
     return 2
   fi
+
+  # SWAS-1280: bring the approved commit from origin if this clone lacks it (objects only), so the reads below (0b's SoD, 0d's forge-review, 0e) find it.
+  #     OUTSIDE the `PV_REL != solo` arm, so a solo land gets it too. Never refuses; 0b's refusal speaks if the commit is still absent.
+  pv_fetch_commit land "$asha"   # MUT-1280-TEAMONLY
 
   # 0b. SoD (builder != ratifier) — RUN BEFORE do_record (N2). Team only (the arm is not re-indented, to keep its diff empty). It sits beside the class gate, which
   #     already runs pre-record with $asha/$land_aby in hand, so a self-approval NEVER publishes a GO
@@ -4520,6 +6646,7 @@ do_land() {
     # rc 3 is RESERVED for "merged, tree mismatch" (SWAS-323b): a refusal here is 1 or 2, whatever the helper returned.
     _lrd=0; pv_land_review_derive || _lrd=$?
     if [ "$_lrd" -ne 0 ]; then if [ "$_lrd" -eq 3 ]; then _lrd=1; fi; return "$_lrd"; fi
+    pv_d6_notice land "$land_aby" || return 1   # SWAS-1084 D6 (review mode): a notice, never a refusal
     if [ "$_land_rkind" = oneact ]; then
       set -- "$@" --token "forge-review:$PV_FR_ID" --go-by "$land_aby"
       land_goby="$land_aby"
@@ -4533,14 +6660,16 @@ do_land() {
     echo "              '$_land_abyp' derives [$_land_pre] (the reason is on the line above)." >&2
     echo "              --approved-by is the forge LOGIN of a non-author reviewer whose APPROVED review is on" >&2
     echo "              $asha; the GO-giver (the owner) goes in --go-by." >&2
-    echo "              SOLO (one forge account, no second approver)? Declare it: MERGE_RELATIONSHIP=solo in .kit/dials.conf on the" >&2
-    echo "              default branch, merged once by hand after you record your GO on that PR (docs/adoption/vc-hosts.md). Until" >&2
-    echo "              then, record the GO with \`promotion-verify.sh record\` (it takes --go-by too) and the HUMAN merges: an" >&2
-    echo "              admin squash-merge is the human's act, never the agent's (the guard denies the agent --admin). No note was" >&2
-    echo "              written and nothing was merged. This is a drift control at the note's own tier (the label is derived over" >&2
-    echo "              the local gh credential); server-side branch protection + required review is what binds." >&2
+    echo "              SOLO (one forge account, no second approver)? Declare it: MERGE_RELATIONSHIP=one-account and AGENT_LOGIN=<the owner's login> (solo is the old spelling, read for one release) in .kit/dials.conf on the" >&2
+    echo "              default branch, merged once by hand after you record your GO on that PR with --gate merge --rung integration" >&2
+    echo "              (docs/adoption/vc-hosts.md). Until then, record each merge GO the same way with \`promotion-verify.sh record\`" >&2
+    echo "              (it takes --go-by too) and the HUMAN merges: an admin squash-merge is the human's act, never the agent's (the" >&2
+    echo "              guard denies the agent --admin). No note was written and nothing was merged. This is a drift control at the note's" >&2
+    echo "              own tier (the label is derived over the local gh credential); server-side branch protection + required review is what binds." >&2
     return 1
   fi
+  #     SWAS-1084 D6: a NOTICE, never a refusal (the approver is the login the forge derivation just accepted).
+  pv_d6_notice land "$land_aby" || return 1
   fi   # closes the team arm of 0d(ii)
 
   # 0e. EXACT-HEAD CI EVIDENCE (SWAS-537, S3-SEC-2): a completed run of the CI workflow on the exact approved head must have
@@ -4556,20 +6685,35 @@ do_land() {
   #     base-sha too.
   _land_bref="${_mrhd:-refs/heads/main}"
   _land_base="$(pv_remote_ref_sha "$_land_bref" || true)"
+  #     SWAS-1280: bring origin's tip into this clone when it is not here (objects only), so the merge-base below, and the relief's red-main and overlap reads, can see it.
+  if [ -n "$_land_base" ]; then
+    pv_fetch_commit land "$_land_base" "origin's ${_land_bref#refs/heads/} tip"   # MUT-1280-BASE
+  fi
   _land_brc=0
   if [ -n "$_land_base" ]; then git -C "$ROOT" merge-base --is-ancestor "$_land_base" "${_land_full:-$asha}" >/dev/null 2>&1 || _land_brc=$?; fi
+  #     SWAS-1151 (design 4.2): under LAND_BEHIND=disjoint a BEHIND head, a readable tip and a full head sha, without --update-behind (retired: it gets its own refusal below, never the relief), first faces the red-main
+  #     leg and then the overlap test against this tip. A refusal writes nothing (rc 1); a pass sets PV_LAND_BEHIND=1 and goes on as an up-to-date head does (the belt, the record),
+  #     with the behind fields in its land record. With the dial absent this block is skipped and the refusal below is today's, byte for byte.
+  PV_LAND_BEHIND=""
+  if [ "$PV_LAND_DIAL" = 1 ] && [ "$land_upd" != 1 ] && [ -n "$_land_base" ] && [ "$_land_brc" -ne 0 ] && [ -n "$_land_full" ]; then
+    _lrr=0; pv_land_relief "${_land_bref#refs/heads/}" "$_land_base" "$_land_full" || _lrr=$?
+    if [ "$_lrr" -ne 0 ]; then return "$_lrr"; fi
+    _land_brc=0
+  fi
   if [ -z "$_land_base" ] || [ "$_land_brc" -ne 0 ]; then
-    #     SWAS-1031 (design 4.4): with --update-behind, a readable tip and a full head sha to pin to, the forge updates the branch instead of
-    #     the refusal below: rc 6 ("update requested (202), not merged"), no record, no merge. The helper prints its own lines.
+    #     SWAS-1250: --update-behind is retired. It is still parsed (an old command line does not fail on an unknown flag), but on a behind head land makes no forge
+    #     update call, writes nothing and refuses (rc 1) with the one route: the catch-up in the clone.
     if [ "$land_upd" = 1 ] && [ -n "$_land_base" ] && [ -n "$_land_full" ]; then
-      _lub=0; pv_land_update_behind "$_land_sn" "$_land_full" || _lub=$?
-      return "$_lub"
+      echo "LAND REFUSED: --update-behind is retired (SWAS-1250): land no longer asks the forge to update the branch, because the forge's merge carries no Kit-* trailers. Without the flag, land applies its normal behind-head rules." >&2
+      echo "              Cure: catch up in your clone: fetch, merge origin's ${_land_bref#refs/heads/} into the PR branch, add one commit on top whose message ends with the head's Kit-* trailer block, run the fast gates, push once; wait for CI on the new head, then land again; land binds the approval to the exact head, so the new head needs a fresh approval." >&2
+      echo "              Nothing was recorded or merged." >&2
+      return 1   # MUT-1250-RETIRED
     fi
     echo "LAND REFUSED: serial land needs an up-to-date head; the train computes prefixes." >&2
     if [ -z "$_land_base" ]; then
       echo "              Origin's ${_land_bref#refs/heads/} tip could not be read, so the head cannot be shown to be up to date. Nothing was recorded or merged." >&2
     else
-      echo "              Origin's ${_land_bref#refs/heads/} tip $(printf '%s' "$_land_base" | cut -c1-12) is not an ancestor of the approved head $(printf '%s' "${_land_full:-$asha}" | cut -c1-12) (or is not in this clone): run \`git fetch origin ${_land_bref#refs/heads/}\` first, then \`land ... --update-behind\` asks the forge to update the branch; wait for CI on the new head, then land again; a re-approval is owed only if the update changed the PR's diff. Nothing was recorded or merged." >&2
+      echo "              Origin's ${_land_bref#refs/heads/} tip $(printf '%s' "$_land_base" | cut -c1-12) is not an ancestor of the approved head $(printf '%s' "${_land_full:-$asha}" | cut -c1-12) (or is not in this clone): run \`git fetch origin ${_land_bref#refs/heads/}\` first, then catch up in your clone: fetch, merge origin's ${_land_bref#refs/heads/} into the PR branch, add one commit on top whose message ends with the head's Kit-* trailer block, run the fast gates, push once; wait for CI on the new head, then land again; land binds the approval to the exact head, so the new head needs a fresh approval. Nothing was recorded or merged." >&2   # MUT-1250-WORD
     fi
     echo "              (land assumes the PR targets origin's default branch, ${_land_bref#refs/heads/}; it does not read the PR's own base.)" >&2
     return 1
@@ -4716,7 +6860,7 @@ do_land() {
   # leaks in, and neither is left set (nor exported) on exit unintentionally.
   unset SEAM_RECORD SEAM_HEAD
   _land_row="$(git log -1 --no-show-signature --format='%(trailers:key=Kit-Row,valueonly)' "$asha" 2>/dev/null | head -1)"
-  _land_a9_lib="$ROOT/conformance/backlog-lib.sh"
+  _land_a9_lib="$KIT_ROOT/conformance/backlog-lib.sh"   # kit code from KIT_ROOT (P4a-2 I1, O4); .kit/tracker.conf and SEAM_ROOT stay on ROOT
   if [ -n "$_land_row" ] && [ -f "$_land_a9_lib" ] && [ -r "$_land_a9_lib" ]; then
     # shellcheck disable=SC1090  # dynamic source path; readability checked above
     . "$_land_a9_lib"
@@ -4746,7 +6890,7 @@ do_land() {
                 _land_rdrc=$?
               fi
             else
-              if _land_rdout=$(sh "$ROOT/scripts/tracker-read.sh" "$_land_tconf" "$_land_torigin" \
+              if _land_rdout=$(sh "$KIT_ROOT/scripts/tracker-read.sh" "$_land_tconf" "$_land_torigin" \
                   "$_land_trecord" "$_land_row" "$asha" ready in-progress in-review 2>&1); then
                 _land_rdrc=0
               else
@@ -4825,8 +6969,21 @@ do_land() {
   #     HELD is rc 5, before anything is merged; the GO note IS recorded and `land` can be re-run.
   pv_land_lease_take land || return $?
 
+  # 4d. MAIN IS RE-READ UNDER THE LEASE (SWAS-1151, design 3.1 item 3), a BEHIND-DISJOINT land only (a serial land has no step 4d). The tip step 0f judged (B0) may have moved while this land
+  #     waited for the lease: pv_land_reread reads it again (B1), and on a moved tip requires the same single merge base and re-runs the overlap test against B1; on any tip it re-runs the
+  #     red-main leg. A refusal is rc 1 with nothing merged; the GO note and the land record stay on origin (harmless: no trunk commit binds them, and a later land supersedes them).
+  #     _land_b1 is step 5b's reference for "has main moved": B1, never B0.
+  _land_b1="$_land_base"
+  if [ "$PV_LAND_BEHIND" = 1 ]; then   # MUT-1151-REREAD
+    _l4d_rc=0; pv_land_reread "${_land_bref#refs/heads/}" "$_land_bref" "$_land_base" "${_land_full:-$asha}" || _l4d_rc=$?
+    if [ "$_l4d_rc" -ne 0 ]; then return "$_l4d_rc"; fi
+    _land_b1="$PV_LAND_B1"
+  fi
+
   # 5. MERGE. Non-zero -> loud failure and propagate; the GO note IS already recorded and recoverable,
   #    so only the merge did not complete.
+  #    SWAS-1291 (S8b): the DEFAULT merge is bound to the judged target; a caller's command is never edited and gets KIT_BOUND_REPO instead.
+  if [ -n "$PV_GH_BOUND" ] && [ "$_land_caller" = 0 ]; then merge_cmd="$merge_cmd -R \"$PV_GH_BOUND\""; fi   # MUT-PV-GHBIND-LAND
   if eval "$merge_cmd"; then _mrc=0; else _mrc=$?; fi
   if [ "$_mrc" -ne 0 ]; then
     echo "LAND FAILED: merge command exited $_mrc (the GO note IS recorded and recoverable; only the" >&2
@@ -4836,13 +6993,19 @@ do_land() {
   fi
 
   # 5b. THE POST-MERGE TREE (SWAS-323b, design 4): the new tip of origin's default branch must carry the land record's landed-tree. A mismatch
-  #     is the loud SHIPPED != APPROVED line and rc 1, as `actuate`'s post-check prints it, and it never skips step 6 (the merge HAS happened).
+  #     is the loud SHIPPED != APPROVED line and rc 3 (rc 3 is RESERVED for "merged, tree mismatch"; `_land_post` is returned at the end), and it never skips step 6 (the merge HAS happened).
   #     When origin's default branch has not moved, the merge result is not visible yet (a forge that merges later, or a stubbed merge command):
   #     that is said as UNVERIFIED, never as a pass, and `trace --recent` checks the trunk commit by tree once it lands.
+  #     SWAS-1151 (design 4.5): a BEHIND-DISJOINT land has no approved tree to compare (its squash is a different tree by construction), so its 5b is the PATCH form
+  #     (pv_land_post_patch): the reference for "has main moved" is B1, the tip step 4d read, and the squash C is found by walking first-parent history back to B1.
   _land_post=0; _land_hl=0
   _land_ntip="$(pv_remote_ref_sha "$_land_bref" || true)"
-  if [ -n "$_land_ntip" ] && [ "$_land_ntip" != "$_land_base" ]; then
-    if git fetch --refmap= --no-tags origin "$_land_bref" >/dev/null 2>&1 && _land_ntree="$(git rev-parse -q --verify 'FETCH_HEAD^{tree}' 2>/dev/null)"; then
+  if [ "$PV_LAND_BEHIND" = 1 ]; then
+    pv_land_post_patch "$_land_bref" "$_land_b1" "${_land_full:-$asha}" "$_land_ntip" || _land_post=$?   # MUT-1151-POSTBASE
+  elif [ -n "$_land_ntip" ] && [ "$_land_ntip" != "$_land_base" ]; then
+    if _pv_hl_hex "$_land_ntip" && git fetch --refmap= --no-tags origin "$_land_bref" >/dev/null 2>&1 \
+       && git --no-replace-objects cat-file -e "${_land_ntip}^{commit}" 2>/dev/null \
+       && _land_ntree="$(git --no-replace-objects rev-parse -q --verify "${_land_ntip}^{tree}" 2>/dev/null)"; then   # MUT-1217-FH
       _land_hl=1   # the post-merge tip's objects are local now: the guard-paths line below may diff them
       if [ "$_land_ntree" != "$atree" ]; then
         echo "SHIPPED != APPROVED: origin's ${_land_bref#refs/heads/} tree after the merge ($_land_ntree) is not the land record's landed-tree ($atree) — the merge carried something the GO did not approve." >&2
@@ -4861,8 +7024,17 @@ do_land() {
   #    runs AFTER the merge and can only WARN. The note text is read back from the ref `record` just
   #    wrote and confirmed on origin, so the `kit-row:` projection is the note's own, never a flag.
   _land_note="$(git notes --ref="$NOTES_REF" show "$asha" 2>/dev/null || true)"
-  pv_release_claim "$_land_note" land
+  # SWAS-1291 (S8a): the claim release is a push of its own (board-claim.sh). Re-check first; a re-check refusal, or a nested refusal (status 12 from
+  # board-claim.sh / board.sh), is the partial state: merged, note pushed, claim not released, with the one rerun line. The merge stands.
+  _land_kmrc=0; PV_KM_NESTED=""
+  pv_km_recheck || _land_kmrc=$?   # MUT-PV-RECHECK-LAND
+  if [ "$_land_kmrc" = 0 ]; then
+    pv_release_claim "$_land_note" land
+    if [ "$PV_KM_NESTED" = 12 ]; then _land_kmrc=12; fi
+  fi
+  if [ "$_land_kmrc" != 0 ]; then pv_km_partial land "$_land_note"; fi
   pv_land_lease_return   # the land lease goes back after the claim release (the trap returns it on any other way out)
+  pv_land_checkout_sync   # SWAS-1280: after the land lease is back, move an opted-in checkout to origin's new tip; relays only, never changes this verb's rc
 
   # Honest success line, VERB-SCOPED: the record was written BEFORE the merge, so THIS merge is
   # recoverable by this verb — not that recordless merges are impossible (they are detected later by
@@ -4894,18 +7066,20 @@ do_land() {
     _land_b=${_land_bref#refs/heads/}; _land_hrc=0; _land_hlo=""
     GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 git --no-pager -C "$ROOT" diff --quiet --no-ext-diff --no-textconv --no-renames "$_land_base" "$_land_ntip" -- .claude/hooks hooks/pre-push >/dev/null 2>&1 || _land_hrc=$?   # MUT-LANDDIFF
     if [ "$_land_hrc" -eq 1 ]; then
-      if [ -f "$ROOT/scripts/preflight.sh" ]; then   # MUT-LANDFILE
-        _land_hlo=$(cd "$ROOT" && sh scripts/preflight.sh --hooks-lag-only --against "$_land_ntip" | sed -n '/^  warn hooks: /{p;q;}') || true   # MUT-LANDHL, MUT-LANDAGAINST
+      if [ -f "$KIT_ROOT/scripts/preflight.sh" ]; then   # MUT-LANDFILE
+        _land_hlo=$(cd "$ROOT" && sh "$KIT_ROOT/scripts/preflight.sh" --hooks-lag-only --against "$_land_ntip" | sed -n '/^  warn hooks: /{p;q;}') || true   # MUT-LANDHL, MUT-LANDAGAINST
       fi
       if [ -n "$_land_hlo" ]; then printf '%s\n' "$_land_hlo"
       else printf '%s\n' "  warn hooks: origin/$_land_b moved from $(printf '%.12s' "$_land_base") to $(printf '%.12s' "$_land_ntip"), and the change touches .claude/hooks or hooks/pre-push; a checkout of $_land_b that has not pulled past it runs the old guard (a hooks/pre-push change also needs a re-install); this checkout's own lag was not reported here"; fi   # MUT-LANDGEN
     fi
   fi
+  # SWAS-1291 (S8a): status 12 after a partial state (the merge happened); rc 3 (merged, tree mismatch) keeps its own meaning and wins.
+  if [ "$_land_post" = 0 ] && [ "$_land_kmrc" != 0 ]; then return 12; fi
   return "$_land_post"
 }
 _pv_hl_hex() {  # <value> -> 0 iff a 40- or 64-character lowercase hex id (the only values that reach the diff and preflight's --against)
   case "$1" in
-    ''|*[!0-9a-f]*) return 1 ;;
+    ''|*[!0123456789abcdef]*) return 1 ;;
   esac
   case "${#1}" in
     40|64) return 0 ;;
@@ -4947,6 +7121,14 @@ _pv_llt=""
 # pv_land_lease_take <verb> -> rc 0 (held, or nothing to take) · 5 refused (sentences printed; nothing merged)
 pv_land_lease_take() {
   _pv_llt=""
+  # SWAS-1151 (design 3.1 item 1): under LAND_BEHIND=disjoint the lease is MANDATORY, for land and actuate: no token, or no lease script to take it with, is rc 5 before any
+  # merge, in place of the warn-and-run branch below. With a token it is taken as always (and refused rc 5 when held), so two agent merges serialize.
+  if [ "${PV_LAND_DIAL:-0}" = 1 ] && { [ -z "${_pv_ltok:-}" ] || [ ! -f "${_pv_lsh:-/nonexistent}" ]; }; then   # MUT-1151-LEASE
+    _pv_lwhy="this checkout holds no checkout lease token"
+    if [ ! -f "${_pv_lsh:-/nonexistent}" ]; then _pv_lwhy="scripts/checkout-lease.sh is missing here, so no lease can be taken"; fi
+    echo "$1: REFUSED — LAND_BEHIND=disjoint is set on origin's ${_mrbr:-main}, so $1 merges only under the land lease, and $_pv_lwhy. The GO note IS recorded; nothing was merged. Cure: a person opts the checkout in (git config kit.checkoutLease true), the lane takes the checkout lease (sh scripts/checkout-lease.sh acquire --holder <seat> --purpose <p> --pid <pid>) and re-runs $1 with --lease-token <token>." >&2
+    return 5
+  fi
   if [ -z "${_pv_ltok:-}" ]; then
     # one ls-remote, and only the line that ends in a tab and exactly this ref counts (a pattern also matches `<prefix>/refs/leases/land`)
     if [ -f "${_pv_lsh:-/nonexistent}" ] && git ls-remote origin refs/leases/land 2>/dev/null | awk -F '\t' '$2 == "refs/leases/land" { f = 1 } END { exit !f }'; then
@@ -4955,6 +7137,11 @@ pv_land_lease_take() {
     return 0
   fi
   _pv_lrc=0; _pv_lout=$(sh "$_pv_lsh" acquire --lease land --purpose "$1" --pid "$$" --lease-token "$_pv_ltok" 2>&1) || _pv_lrc=$?   # MUT-LGATE
+  if [ "$_pv_lrc" -eq 12 ]; then   # SWAS-1291 (S8a): a nested refusal (contributor mode); the note is pushed, nothing is merged
+    printf '%s\n' "$_pv_lout" | LC_ALL=C tr -cd '[:print:]\n' >&2
+    echo "$1: the GO note IS recorded and nothing was merged; rerun $1 when online." >&2
+    return 12
+  fi
   if [ "$_pv_lrc" -ne 0 ]; then
     printf '%s\n' "$_pv_lout" | LC_ALL=C tr -cd '[:print:]\n' >&2
     echo "$1: REFUSED — the land lease is held or could not be taken (above). The GO note IS recorded; nothing was merged. Re-run $1 once the land lease is released." >&2
@@ -4970,6 +7157,37 @@ pv_land_lease_return() {
   sh "$_pv_lsh" release --lease land --lease-token "$_pv_lt" >/dev/null 2>&1 || echo "WARN — the land lease was not returned (refs/leases/land on origin may still be held, and the next land or actuate is refused (rc 5) until a person runs 'sh scripts/checkout-lease.sh break --lease land --reason <why>', outside any kit-guard shims; SWAS-842)." >&2
   return 0
 }
+# pv_land_checkout_sync -> always 0 (SWAS-1280). After a clean land step 6, move a checkout that opted in to the checkout lease to origin's new tip
+# (`checkout-lease.sh sync`, the lane's own verb, token-checked), so the lane's next act is `release`. Runs only with a token and a lease script, never on a
+# tree mismatch (_land_post 3: a human decides whether local main moves to an unapproved tip), only when origin's tip moved (_land_ntip is not B1), and only after a merge whose new tip was verified here (_land_hl 1).
+# It relays the sync's own words and WARNs on failure; land's exit code is never changed. Relayed lines lose control bytes, as the lease-take code does.
+pv_land_checkout_sync() {
+  _pcs_rc=0
+  [ -n "${_pv_ltok:-}" ] && [ -f "${_pv_lsh:-/nonexistent}" ] || return 0
+  if [ "${_land_post:-0}" = 3 ]; then   # MUT-1280-RC3
+    echo "land: the checkout lease's sync was skipped: the merge was not verified as the approved change (exit 3), so a human decides whether local main moves to it."
+    return 0
+  fi
+  [ -n "${_land_ntip:-}" ] && [ "$_land_ntip" != "${_land_b1:-}" ] || return 0   # MUT-1280-SKIP
+  if [ "${_land_hl:-0}" != 1 ]; then   # MUT-1280-UNVER
+    echo "land: the checkout lease's sync was skipped: origin's new tip was not verified here as the approved change, so a human decides whether local main moves to it."
+    return 0
+  fi
+  _pcs_out="$(sh "$_pv_lsh" sync --lease-token "$_pv_ltok" 2>&1)" || _pcs_rc=$?   # MUT-1280-SYNC
+  _pcs_out="$(printf '%s\n' "$_pcs_out" | LC_ALL=C tr -cd '[:print:]\n')"   # MUT-1280-STRIP
+  if [ "$_pcs_rc" -eq 0 ]; then
+    [ -z "$_pcs_out" ] || printf '%s\n' "$_pcs_out"
+    return 0
+  fi
+  [ -z "$_pcs_out" ] || printf '%s\n' "$_pcs_out" >&2
+  case "$_pcs_rc:$_pcs_out" in
+    5:*"The lease was released"*)
+      echo "WARN — land merged; the checkout lease was released by sync (local main diverged). A human repairs main, then acquires again." >&2 ;;
+    *)
+      echo "WARN — land merged, but the checkout lease's sync did not complete (above); run 'sh scripts/checkout-lease.sh sync --lease-token <token>' before release." >&2 ;;
+  esac
+  return 0   # MUT-1280-SYNCRC
+}
 trap '_pv_drop_scratch; _pv_drop_syncref; pv_land_lease_return || :' EXIT   # MUT-LTRAP
 trap '_pv_sig=130; [ "$_pv_crit" = 1 ] || _pv_die 130' INT
 trap '_pv_sig=143; [ "$_pv_crit" = 1 ] || _pv_die 143' TERM
@@ -4977,7 +7195,7 @@ trap '_pv_sig=129; [ "$_pv_crit" = 1 ] || _pv_die 129' HUP
 
 _pv_sync_clean() { LC_ALL=C tr -d '\000-\011\013-\037\177'; }
 _pv_sync_hex40() { case "$1" in
-    *[!0-9a-f]*|'') return 1 ;;
+    *[!0123456789abcdef]*|'') return 1 ;;
   esac; [ "${#1}" = 40 ]; }
 # ECHO SWEEP (whole-branch fix round 1, A5/B2): dash's builtin `echo` EXPANDS `\0NNN`, so an `echo` of any
 # variable that holds note text, a git-derived string or a remote string can emit a terminal escape on
@@ -5025,7 +7243,7 @@ _pv_sync_field() { printf '%s\n' "$1" | sed -n "s/^$2: //p" | head -1; }
 # _pv_sync_resolve <hex> — the commit a (possibly abbreviated) sha names, or failure.
 _pv_sync_resolve() {
   case "$1" in
-    *[!0-9a-f]*|'') return 1 ;;
+    *[!0123456789abcdef]*|'') return 1 ;;
   esac
   git rev-parse -q --verify "$1^{commit}" 2>/dev/null
 }
@@ -5295,14 +7513,15 @@ _pv_vc_fail() { # <field> <why>
 # <40-hex>[ (change present)]` (_vc_fmt=15, but FOURTEEN lines: _vc_want is the expected line count, equal to _vc_fmt for every other
 # shape). The shape is read from the lines themselves (see _pv_vc_grammar), never guessed from a count alone.
 _pv_vc_key() {
-  if [ "$_vc_fmt" = 13 ] || [ "$_vc_fmt" = 14 ] || [ "$_vc_fmt" = 15 ] || [ "$_vc_fmt" = 16 ]; then
+  if [ "$_vc_fmt" = 13 ] || [ "$_vc_fmt" = 14 ] || [ "$_vc_fmt" = 15 ] || [ "$_vc_fmt" = 16 ] || [ "$_vc_fmt" = 17 ] || [ "$_vc_fmt" = 18 ] || [ "$_vc_fmt" = 19 ]; then
     case "$1" in
       2) echo approved-sha ;; 3) echo approved-tree ;; 4) echo approved-by ;; 5) echo go-by ;;
       6) echo gate ;; 7) echo rung ;; 8) echo change-class ;; 9) echo kit-row ;; 10) echo scope ;;
       11) echo approval-token ;; 12) echo basis ;; 13) echo recorded-at ;;
       14) if [ "$_vc_fmt" = 15 ]; then echo order; elif [ "$_vc_fmt" != 13 ]; then echo go-act; fi ;;
-      15) if [ "$_vc_fmt" = 16 ]; then echo go-words; fi ;;
-      16) if [ "$_vc_fmt" = 16 ]; then echo go-words-sha256; fi ;;
+      15) if [ "$_vc_fmt" = 16 ]; then echo go-words; elif [ "$_vc_fmt" = 17 ] || [ "$_vc_fmt" = 18 ]; then echo go-pr; fi ;;
+      16) if [ "$_vc_fmt" = 16 ]; then echo go-words-sha256; elif [ "$_vc_fmt" = 18 ]; then echo go-words; fi ;;
+      17) if [ "$_vc_fmt" = 18 ]; then echo go-words-sha256; fi ;;
     esac
     return 0
   fi
@@ -5333,13 +7552,26 @@ _pv_vc_grammar() {
     case "$(printf '%s\n' "$_vc_body" | sed -n '14p')" in
       "go-act: review") _vc_fmt=14 ;;
       "go-act: separate") _vc_fmt=16 ;;
-      "go-act: "*) _pv_vc_fail grammar "go-act is neither 'review' nor 'separate'"; return 1 ;;
+      # SWAS-1355 T6: the owner's comment (17: go-act, go-pr; 18: and go-words, go-words-sha256) and the inherited child (19: go-act only).
+      "go-act: comment")
+        _vc_fmt=17
+        case "$(printf '%s\n' "$_vc_body" | sed -n '16p')" in
+          "go-words: "*) _vc_fmt=18 ;;
+        esac ;;
+      "go-act: inherited") _vc_fmt=19 ;;
+      "go-act: "*) _pv_vc_fail grammar "go-act is neither 'review' nor 'separate' (nor 'comment' or 'inherited')"; return 1 ;;
       "order: recorded-after-merge "*) _vc_fmt=15 ;;
     esac
   fi
-  # SWAS-1093: the expected line count. Every shape's id is its line count except shape 15 (13 lines plus the order line = 14).
-  _vc_want="$_vc_fmt"; if [ "$_vc_fmt" = 15 ]; then _vc_want=14; fi
-  _vc_ord=""
+  # SWAS-1093: the expected line count. Every shape's id is its line count except shape 15 (13 lines plus the order line = 14), 17 (15), 18 (17) and 19 (14).
+  _vc_want="$_vc_fmt"
+  case "$_vc_fmt" in
+    15) _vc_want=14 ;;
+    17) _vc_want=15 ;;
+    18) _vc_want=17 ;;
+    19) _vc_want=14 ;;
+  esac
+  _vc_ord=""; _vc_gopr=""
   _vc_goby="(none recorded)"
   _vc_n=0
   # The heredoc's lone `\` first line is dropped by the shell (unquoted heredoc); semgrep's bash grammar needs it to parse this loop whole.
@@ -5367,7 +7599,7 @@ _pv_vc_grammar() {
       change-class) _vc_cls="$_vc_v" ;; kit-row) _vc_row="$_vc_v" ;; scope) _vc_scope="$_vc_v" ;;
       approval-token) _vc_tok="$_vc_v" ;; basis) _vc_basis="$_vc_v" ;; recorded-at) _vc_ts="$_vc_v" ;;
       go-act) _vc_goact="$_vc_v" ;; go-words) _vc_gow="$_vc_v" ;; go-words-sha256) _vc_gosha="$_vc_v" ;;
-      order) _vc_ord="$_vc_v" ;;
+      order) _vc_ord="$_vc_v" ;; go-pr) _vc_gopr="$_vc_v" ;;
     esac
   done <<EOF
 \
@@ -5380,6 +7612,8 @@ EOF
   _pv_vc_goby || return 1
   _pv_vc_goact || return 1
   _pv_vc_order || return 1
+  _pv_vc_comment || return 1   # SWAS-1355 T6: the comment shapes (17, 18)
+  _pv_vc_inherit || return 1   # SWAS-1355 T6: the inherited child (19)
   # F4(c): recorded-at is what `record` composes: `date -u +%Y-%m-%dT%H:%M:%SZ`, or the literal `unknown`.
   case "$_vc_ts" in
     unknown|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
@@ -5395,7 +7629,9 @@ EOF
 # [authenticated: github-review], [committer], [signed: gpg]) is not one `record` could have written NOW.
 # Checked inside V1 (pure string checks, no API call), so it runs before V7's forge derivation.
 _pv_vc_goby() {
-  [ "$_vc_fmt" != 14 ] || return 0   # a one-act note's go-by carries the authenticated label: _pv_vc_goact judges it
+  case "$_vc_fmt" in
+    14|17|18|19) return 0 ;;   # a one-act note's go-by carries the authenticated label (_pv_vc_goact judges it); a comment note's, _pv_vc_comment; an inherited child's is its parent's byte for byte (_pv_vc_inherit)
+  esac
   [ "$_vc_goby" != "(none recorded)" ] || return 0
   case "$_vc_goby" in
     *' [self-asserted]') ;;
@@ -5444,7 +7680,7 @@ _pv_vc_goact() {
   [ "$_vc_goact" = separate ] || { _pv_vc_fail go-act "not 'separate' in a held-then-typed note"; return 1; }
   [ "$_vc_goby" != "(none recorded)" ] || { _pv_vc_fail go-by "a held-then-typed note names its GO-giver"; return 1; }
   case "$_vc_gosha" in
-    *[!0-9a-f]*|'') _pv_vc_fail go-words-sha256 "not 64 lowercase hex characters"; return 1 ;;
+    *[!0123456789abcdef]*|'') _pv_vc_fail go-words-sha256 "not 64 lowercase hex characters"; return 1 ;;
   esac
   [ "${#_vc_gosha}" = 64 ] || { _pv_vc_fail go-words-sha256 "not 64 lowercase hex characters"; return 1; }
   case "$_vc_gow" in
@@ -5461,6 +7697,90 @@ _pv_vc_order() {
   _vc_ov="${_vc_ord#recorded-after-merge }"
   _vc_ov="${_vc_ov%' (change present)'}"
   _pv_ord_hex40 "$_vc_ov" || { _pv_vc_fail order "not 'recorded-after-merge <40 hex>' (optionally followed by ' (change present)')"; return 1; }
+  return 0
+}
+# V1e — the comment shapes (SWAS-1355 T6; shape 17 = 13 lines + go-act + go-pr, shape 18 adds go-words and go-words-sha256). A note that carries the comment label is accepted
+# only whole: go-by and approved-by the SAME GO_GIVERS-charset login with the fixed `[authenticated: github-comment]` label, the token exactly "forge-comment:<1-20 digits>", go-pr
+# 1-20 digits, and (shape 18) go-words one quoted line of at most 1000 bytes beside 64 lowercase hex. The label is a fixed literal sync never re-derives (a note binds, it does not authenticate).
+_pv_vc_comment() {
+  [ "$_vc_fmt" = 17 ] || [ "$_vc_fmt" = 18 ] || return 0   # MUT-SY-SKIPCMP
+  [ "$_vc_goact" = comment ] || { _pv_vc_fail go-act "not 'comment' in a comment note"; return 1; }
+  [ "$_vc_gate" = design ] || { _pv_vc_fail gate "a comment note is a design GO (the comment label is the design gate's alone)"; return 1; }   # F-E
+  case "$_vc_goby" in
+    *' [authenticated: github-comment]') ;;
+    *) _pv_vc_fail go-by "a comment note's go-by must carry the fixed [authenticated: github-comment] label"; return 1 ;;
+  esac
+  _vc_gid="${_vc_goby%' [authenticated: github-comment]'}"
+  case "$_vc_gid" in
+    ''|*[!A-Za-z0-9-]*) _pv_vc_fail go-by "the GO-giver is not a GO_GIVERS login (letters, digits and hyphens)"; return 1 ;;
+  esac
+  [ "${#_vc_gid}" -le 39 ] || { _pv_vc_fail go-by "the GO-giver login is longer than 39 characters"; return 1; }
+  [ "$_vc_by" = "$_vc_gid [authenticated: github-comment]" ] || { _pv_vc_fail go-by "a comment note's go-by must equal its approved-by (one authenticated identity in two fields)"; return 1; }
+  case "$_vc_tok" in
+    '"forge-comment:'*'"') ;;
+    *) _pv_vc_fail approval-token "a comment note's token is exactly \"forge-comment:<digits>\""; return 1 ;;
+  esac
+  _vc_tid="${_vc_tok#'"forge-comment:'}"; _vc_tid="${_vc_tid%'"'}"
+  case "$_vc_tid" in
+    ''|*[!0-9]*) _pv_vc_fail approval-token "the comment id is not digits"; return 1 ;;
+  esac
+  [ "${#_vc_tid}" -le 20 ] || { _pv_vc_fail approval-token "the comment id is longer than 20 digits"; return 1; }
+  case "$_vc_gopr" in
+    ''|*[!0-9]*|0*) _pv_vc_fail go-pr "not a pull request number (digits, no leading zero)"; return 1 ;;
+  esac
+  [ "${#_vc_gopr}" -le 20 ] || { _pv_vc_fail go-pr "longer than 20 digits"; return 1; }   # F-I: record's bound
+  [ "$_vc_fmt" = 18 ] || return 0
+  case "$_vc_gosha" in
+    *[!0123456789abcdef]*|'') _pv_vc_fail go-words-sha256 "not 64 lowercase hex characters"; return 1 ;;
+  esac
+  [ "${#_vc_gosha}" = 64 ] || { _pv_vc_fail go-words-sha256 "not 64 lowercase hex characters"; return 1; }
+  case "$_vc_gow" in
+    '"'*'"') ;;
+    *) _pv_vc_fail go-words "not a quoted line"; return 1 ;;
+  esac
+  [ "$(printf '%s' "$_vc_gow" | wc -c | tr -d ' ')" -le 1002 ] || { _pv_vc_fail go-words "more than 1000 bytes"; return 1; }
+  return 0
+}
+# V1f — the inherited child (SWAS-1355 T6; shape 19 = 13 lines + `go-act: inherited`). The child is accepted only beside a parent the gate would pick: a design record on the note at P
+# (origin's ledger first, then the local one) whose basis is the child's path, whose go-by equals the child's byte for byte and whose token makes the child's `inherits <P as written>: <token>`.
+# _pv_ih_pick is record's own copy of the gate's pick rule; its fallback (the first record) is not a parent, so the picked record is judged again here. More than one qualifying
+# record is ambiguous and refuses. A parent that cannot be read refuses (nothing is guessed).
+_pv_vc_inherit() {
+  [ "$_vc_fmt" = 19 ] || return 0
+  [ "$_vc_goact" = inherited ] || { _pv_vc_fail go-act "not 'inherited' in an inherited child"; return 1; }
+  [ "$_vc_gate" = design ] || { _pv_vc_fail gate "an inherited child is a design GO"; return 1; }
+  _ip_w="${_vc_basis%%:*}"; _ip_path="${_vc_basis#*:}"
+  case "$_vc_basis" in
+    ?*:?*) ;;
+    *) _pv_vc_fail basis "an inherited child's basis is <P>:<path>"; return 1 ;;
+  esac
+  case "$_ip_w" in
+    *[!0-9a-fA-F]*) _pv_vc_fail basis "P is not hex"; return 1 ;;
+  esac
+  { [ "${#_ip_w}" -ge 7 ] && [ "${#_ip_w}" -le 40 ]; } || { _pv_vc_fail basis "P is not 7 to 40 hex characters"; return 1; }
+  _vi_p="$(git rev-parse -q --verify "$_ip_w^{commit}" 2>/dev/null)" || _vi_p=""
+  [ -n "$_vi_p" ] || { _pv_vc_fail basis "the parent commit P is not present locally"; return 1; }
+  _vi_b="$(_pv_sync_blob "${_cl_ot:-}" "$_vi_p")"
+  [ -n "$_vi_b" ] || _vi_b="$(_pv_sync_blob "${_cl_lo:-}" "$_vi_p")"
+  [ -n "$_vi_b" ] || { _pv_vc_fail basis "no parent note at P in either ledger"; return 1; }
+  _vi_pn="$(git cat-file blob "$_vi_b" 2>/dev/null)" || { _pv_vc_fail basis "cannot read the parent note"; return 1; }
+  _body="$_vc_body"
+  _vi_hit="$(_pv_ih_pick "$_vi_pn")"
+  if [ "$_vi_hit" = AMBIGUOUS ]; then _pv_vc_fail approval-token "more than one design record at P fits this child: the quote does not say which GO it inherits"; return 1; fi   # MUT-SY-FIRST
+  _vi_ok=0
+  if [ "$(_pv_rec_field "$_vi_hit" gate)" = design ] \
+     && [ "$(_pv_ih_line "$_vi_hit" basis)" = "$_ip_path" ] \
+     && [ "$(_pv_ih_line "$_vi_hit" go-by)" = "$_vc_goby" ] \
+     && [ "inherits $_ip_w: $(_pv_ih_unq "$(_pv_ih_line "$_vi_hit" approval-token)")" = "$(_pv_ih_unq "$_vc_tok")" ]; then _vi_ok=1; fi
+  if [ "$_vi_ok" != 1 ]; then
+    if [ "$(_pv_ih_line "$_vi_hit" go-by)" != "$_vc_goby" ] && [ "$(_pv_rec_field "$_vi_hit" gate)" = design ] && [ "$(_pv_ih_line "$_vi_hit" basis)" = "$_ip_path" ]; then
+      _pv_vc_fail go-by "an inherited child's go-by is not its parent's, byte for byte"; return 1
+    fi
+    _pv_vc_fail basis "no design record at P names this path with the token the child quotes"; return 1
+  fi
+  # F-F: the parent's go-by and token must be the shapes compose copies (the comment label only beside a comment-shape parent).
+  _pv_ih_goby_ok "$_vc_goby" "$_vi_hit" || { _pv_vc_fail go-by "an inherited child's go-by is not one compose copies from a well-formed parent (a comment label needs a comment-shape parent)"; return 1; }
+  _pv_ih_tok_ok "$(_pv_ih_line "$_vi_hit" approval-token)" || { _pv_vc_fail approval-token "the parent's approval-token is not one compose copies"; return 1; }
   return 0
 }
 # V6b — template text in angle brackets (SWAS-902). `record` refuses it in eight fields, so a LOCAL-ONLY note holding it is not one
@@ -5495,6 +7815,15 @@ _pv_vc_by() {
   case "$_vc_id$_vc_lab" in
     *'['*|*']'*) _pv_vc_fail approved-by "a bracket inside the id or the label"; return 1 ;;
   esac
+  # SWAS-1355 T6: the comment label is a fixed literal. A comment note (shapes 17, 18; _pv_vc_comment judged its whole shape) carries it and nothing is re-derived (a note binds, it does not
+  # authenticate); any other note that carries it is not one `record` could write, whatever else it says.
+  if [ "$_vc_fmt" = 17 ] || [ "$_vc_fmt" = 18 ]; then
+    [ "$_vc_lab" = "authenticated: github-comment" ] || { _pv_vc_fail approved-by "a comment note's label is the fixed [authenticated: github-comment]"; return 1; }
+    return 0
+  fi
+  if [ "$_vc_lab" = "authenticated: github-comment" ]; then
+    _pv_vc_fail approved-by "the comment label without the comment shape (go-act: comment, go-pr)"; return 1
+  fi
   _vc_e1="$(derive_assurance "$_vc_sha" "$_vc_id")"
   [ "$_vc_lab" != "$_vc_e1" ] || return 0
   # B6: relay the forge derivation's fallback notice (a FIXED enumeration; no API byte) instead of hiding it.
@@ -5608,6 +7937,17 @@ _pv_sync_publish() {
   # are ignored when a refspec is given on the command line; `push.followTags` (would add annotated tags),
   # `push.recurseSubmodules` and `push.gpgSign` are not, so they are pinned OFF. No `--no-verify`: the
   # kit's pre-push hook still runs.
+  # SWAS-1291 (S8a): the re-check, immediately before the push. A refusal puts the ledger back (the same unwind a rejected push gets),
+  # drops this run's backup, prints the sentence and returns 12 (do_sync's loop returns it as the verb's status; only 3 retries).
+  _pp_kmrc=0; pv_km_recheck || _pp_kmrc=$?   # MUT-PV-RECHECK-SYNC
+  if [ "$_pp_kmrc" != 0 ]; then
+    if ! _pv_unwind "$_sy_lt" "$_sy_target"; then
+      echo "sync: the ledger moved under this sync — refs/notes/$NOTES_REF is NOT unwound. The pre-sync backup, if any, is kept: ${_sy_bk:-none}." >&2
+      return "$_pp_kmrc"
+    fi
+    _pv_sync_unbackup
+    return "$_pp_kmrc"
+  fi
   if _pp_out="$(git push --no-follow-tags --no-recurse-submodules --no-signed origin "refs/notes/$NOTES_REF" 2>&1)"; then return 0; fi
   case "$_pp_out" in
     *non-fast-forward*|*'fetch first'*) _pp_nonff=1 ;;
@@ -5725,6 +8065,8 @@ _pv_sync_attempt() {
 
 do_sync() {
   _pv_sync_args "$@" || return 2
+  # SWAS-1291 (S8a): sync (dry-run included: its scratch fetch writes refs) is judged once, after its arguments and before its first write.
+  pv_km_enter sync "pushes refs/notes/$NOTES_REF" "none needed" || return $?   # MUT-PV-SYNC
   # 1. FRONT DOOR: a symbolic ledger ref is a repointing (same arm as `record`); an unreadable origin is blind.
   _sy_sr=0; git symbolic-ref -q "refs/notes/$NOTES_REF" >/dev/null 2>&1 || _sy_sr=$?
   case "$_sy_sr" in
@@ -5802,8 +8144,15 @@ case "$cmd" in
   actuate) if do_actuate "$@"; then rc=0; else rc=$?; fi ;;
   land)    if do_land    "$@"; then rc=0; else rc=$?; fi ;;
   evidence) if do_evidence "$@"; then rc=0; else rc=$?; fi ;;
+  overlap) if do_overlap "$@"; then rc=0; else rc=$?; fi ;;
   # KIT-MODE: go-bound
   go-bound) if do_go_bound "$@"; then rc=0; else rc=$?; fi ;;
+  # KIT-MODE: identity-owner
+  identity-owner) if do_identity_owner "$@"; then rc=0; else rc=$?; fi ;;
+  # KIT-MODE: rel-read
+  rel-read) if do_rel_read "$@"; then rc=0; else rc=$?; fi ;;
+  # KIT-MODE: agent-login
+  agent-login) if do_agent_login "$@"; then rc=0; else rc=$?; fi ;;
   -h|--help) usage; rc=2 ;;
   *) usage; rc=2 ;;
 esac

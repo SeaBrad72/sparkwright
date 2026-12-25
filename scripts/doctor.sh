@@ -23,6 +23,11 @@
 #   exit 0  — PASS or WARN (git advisory warnings do not cause exit 1)
 #
 # Usage: sh scripts/doctor.sh [--require] [--full] [--quick] | --as agent | --boundary | --selftest
+#        sh scripts/doctor.sh --target <abs path to a team clone's top level> [--quick]   (SWAS-1292 P4a-2)
+#   --target    a contributor-mode report on a team's clone: a `mode:` line under POSTURE; the git row (branch, dirty tree) reads that clone, behind the same fail-closed plants gate run from inside it;
+#               kit-update and the live-guard lag stay on the kit root; conformance and claims read UNVERIFIED and tags, forge identity, branch protection, merge relationship and the tracker read
+#               "not run (contributor mode)". Refused with --require, --full, --as agent and --boundary (rc 2: conformance is not graded on a target repo); an adopted target is refused (rc 2). One bounded
+#               mode probe of the team's write remote is the only new network read (scripts/kit-mode-lib.sh's budget). Without --target nothing here runs and the output is unchanged.
 #   --boundary: the agent-boundary STATIC leg (SWAS-355): hands over to scripts/doctor-boundary.sh, which reads settings only and writes nothing.
 #   --quick     skip conformance and claims (both read UNVERIFIED, never a pass; Overall is WARN, or FAIL under --require/CI); refused with --full and --as agent.
 #   Progress: stderr only ("doctor [k/N] ...", "row i/T ...", an upfront estimate); stdout is unchanged. See docs/operations/doctor.md.
@@ -38,6 +43,7 @@
 # Forge identity (SWAS-124): a default run makes two `gh api` reads (user, then the repository's permissions) and `--as agent` a third
 # (`-i user`, for the token-expiry header), to github.com only (host-gated on origin's literal host, so an SSH host alias reports no
 # adapter), sending gh's credential. Doctor stops each after 10 s (SWAS-1100); gh's own network timeouts also apply.
+# Under --target (SWAS-1292 P4a-2) the forge, merge-relationship, branch-protection and tracker reads are not made at all; the one new read is a single kit_mode probe of the team's write remote (P3a's 8 s budget).
 # Merge relationship and branch protection (SWAS-207b): two more INFO-only reads. The default run reads `.kit/dials.conf` and `CLAUDE.md`
 # from origin's default branch with git (`ls-remote` against origin, run from `/` so this checkout's git config does not apply to it, and not at all while the checkout-git row has a finding; no forge call and no credential beyond git's own) to print the
 # `merge relationship:` lines, and makes two more `gh api` reads (the default branch, then its protection) for the `branch protection:`
@@ -55,6 +61,22 @@ _dr_ghtls=scripts/gh-tls.sh
 # shellcheck source=scripts/gh-tls.sh
 if [ -f "$_dr_ghtls" ]; then . "$_dr_ghtls"; fi
 
+# SWAS-1488 n-1: the work-tree guard fault row. The user-level launcher writes its faults to <passwd home>/.sparkwright/trust/<key>/launcher-fault.log
+# (<key> = the sha256 of the physical top, kit-trust.sh's kt_key). A non-empty log prints its LAST line (control bytes dropped); an absent or empty
+# one prints nothing. Arguments: <home> <top>; the home is the passwd entry's (never the environment's), passed in so a cell can use a fixture.
+# Run from the tree root (this script's cwd); kit-trust.sh is read in a subshell, so none of its settings reach this shell. Always returns 0.
+_wtg_fault_row() {
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ -f scripts/kit-trust.sh ] || return 0
+  _wtg_k=$( { . ./scripts/kit-trust.sh && kt_key "$2"; } 2>/dev/null ) || return 0
+  [ -n "$_wtg_k" ] || return 0
+  _wtg_f=$1/.sparkwright/trust/$_wtg_k/launcher-fault.log
+  [ -s "$_wtg_f" ] || return 0
+  _wtg_l=$(tail -n 1 "$_wtg_f" 2>/dev/null | LC_ALL=C tr -d '\000-\037\177') || return 0
+  [ -n "$_wtg_l" ] || return 0
+  printf 'work-tree guard fault: %s (the accepted guard is judging; a person switches back to an accepted branch)\n' "$_wtg_l"
+  return 0
+}
+
 if [ "${1:-}" = "--selftest" ]; then
   # Verify the render contract using LIGHTWEIGHT STUBS — no real conformance/
   # claims scripts are invoked. 'true' always exits 0 (PASS); 'false' always
@@ -63,6 +85,26 @@ if [ "${1:-}" = "--selftest" ]; then
   sfail=0
   # Hermetic: an exported kill-switch in the developer's shell must not move any cell (the cells that need it set it themselves).
   unset KIT_GUARD_SELFEDIT
+
+  # — SWAS-1488 n-1: the work-tree guard fault row (the launcher's fault log under a fixture home; the function takes the home as an argument) ——
+  if [ -f scripts/kit-trust.sh ]; then
+    _wt_d=$(mktemp -d); _wt_top=$_wt_d/top; mkdir -p "$_wt_top" "$_wt_d/home"
+    _wt_top=$(cd "$_wt_top" && pwd -P)
+    _wt_k=$( . ./scripts/kit-trust.sh && kt_key "$_wt_top" )
+    _wt_t=$_wt_d/home/.sparkwright/trust/$_wt_k; mkdir -p "$_wt_t"
+    _wt_o=$(_wtg_fault_row "$_wt_d/home" "$_wt_top")
+    [ -z "$_wt_o" ] || { echo "doctor --selftest: FAIL (a fault row printed with no launcher-fault.log)"; sfail=1; }
+    : > "$_wt_t/launcher-fault.log"
+    _wt_o=$(_wtg_fault_row "$_wt_d/home" "$_wt_top")
+    [ -z "$_wt_o" ] || { echo "doctor --selftest: FAIL (a fault row printed for an empty launcher-fault.log)"; sfail=1; }
+    printf '1 PreToolUse first fault\n2 PreToolUse the guard exited 1\n' > "$_wt_t/launcher-fault.log"
+    _wt_o=$(_wtg_fault_row "$_wt_d/home" "$_wt_top")
+    [ "$_wt_o" = 'work-tree guard fault: 2 PreToolUse the guard exited 1 (the accepted guard is judging; a person switches back to an accepted branch)' ] \
+      || { echo "doctor --selftest: FAIL (the fault row is not the log's last line in the contract wording: $_wt_o)"; sfail=1; }
+    _wt_o=$(_wtg_fault_row "$_wt_d/home" "$_wt_d")
+    [ -z "$_wt_o" ] || { echo "doctor --selftest: FAIL (the fault row read another repository's log)"; sfail=1; }
+    rm -rf "$_wt_d"
+  fi
 
   # — render contract (6 required sections/labels) ——————————————————————————
   out=$(DOCTOR_VERIFY_CMD=true DOCTOR_CLAIMS_CMD=true sh "$0" --selftest-e2e 2>&1) || true
@@ -692,6 +734,7 @@ case "$1 $2" in
     case "$mode" in
       ci) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
       unauth) echo "You are not logged into any GitHub hosts. To log in, run: gh auth login" >&2; exit 4 ;;
+      badlogin) printf 'bad login!\nUser\n' ;;
       *) printf 'agent-fixture\nUser\n' ;;
     esac ;;
   "api -i")
@@ -724,7 +767,9 @@ case "$1 $2" in
       *) echo '{"admin":false,"maintain":false,"push":true,"triage":true,"pull":true}' ;;
     esac
     # SWAS-1084 A1: the owner login and type the widened read asks for, as two more lines when the file `fowner` holds them
-    [ ! -s "$d/fowner" ] || cat "$d/fowner" ;;
+    [ ! -s "$d/fowner" ] || cat "$d/fowner"
+    # SWAS-1084 A5 (E4 C3, L4): a repository read that prints its owner lines and then fails (frfail holds a byte)
+    [ ! -s "$d/frfail" ] || exit 1 ;;
 esac
 exit 0
 FSTUB
@@ -744,7 +789,7 @@ FSTUB
       DOCTOR_FORGE_PUSHURL="${_fg_pu:-}" DOCTOR_FORGE_HELPER="${_fg_hp:-}" DOCTOR_FORGE_SEATCONF="${_fg_sc:-$_fgd/seat.conf}" \
       DOCTOR_FORGE_DIALS="${_fg_dl:-}" DOCTOR_FORGE_GOV="${_fg_gv:-}" \
       GH_TOKEN='' GITHUB_TOKEN='' GITHUB_PERSONAL_ACCESS_TOKEN='' \
-      sh "$0" --selftest-e2e ${3:-} 2>&1) || _frc=$?
+      sh "${_fg_script:-$0}" --selftest-e2e ${3:-} 2>&1) || _frc=$?
   }
   _gh_o='https://github.com/acme/widgets.git'
   # default mode: the exact lines
@@ -931,12 +976,13 @@ FSTUB
     [ -z "${5:-}" ] || ! printf '%s\n' "$_o" | grep -qF "$5" \
       || { echo "doctor --selftest: FAIL ($1: a line that must NOT appear did: $5)"; sfail=1; }
   }
-  _rel_expect rel-solo "$_fgd/dial-solo" '' 'merge relationship: solo — the owner'"'"'s recorded GO, bound to the head sha, is the merge control for every class'
+  # SWAS-1084 PR 3: the words follow design C11 (one account, the old spelling named); the cells below pin the new text
+  _rel_expect rel-solo "$_fgd/dial-solo" '' 'merge relationship: one account (below the minimum), old spelling solo — the recorded GO is self-asserted'
   _rel_expect rel-team "$_fgd/dial-team" '' 'merge relationship: team — a non-author forge approval plus the owner'"'"'s recorded GO'
-  _rel_expect rel-undeclared "$_fgd/dial-none" '' 'merge relationship: undeclared — reads team; one forge account? declare MERGE_RELATIONSHIP=solo in .kit/dials.conf, record your GO on that PR (promotion-verify.sh record), then merge it yourself (docs/adoption/vc-hosts.md)'
-  _rel_expect rel-disagree "$_fgd/dial-solo" "$_fgd/gov-team" 'merge relationship: CLAUDE.md says Governance: team, .kit/dials.conf says solo — reads team' 'merge relationship: solo'
+  _rel_expect rel-undeclared "$_fgd/dial-none" '' 'merge relationship: undeclared — reads team; one forge account? declare MERGE_RELATIONSHIP=one-account and AGENT_LOGIN=<your login> in .kit/dials.conf, record your merge GO on that PR (promotion-verify.sh record --gate merge --rung integration), then merge it yourself (docs/adoption/vc-hosts.md)'
+  _rel_expect rel-disagree "$_fgd/dial-solo" "$_fgd/gov-team" 'merge relationship: CLAUDE.md says Governance: team, .kit/dials.conf says solo (old spelling of one-account) — reads team' 'merge relationship: one account'
   # a Governance `solo` alone grants nothing and is NOT a disagreement (incept stamps it by default): undeclared, no disagreement line
-  _rel_expect rel-gov-solo-alone "$_fgd/dial-none" "$_fgd/gov-solo" 'merge relationship: undeclared — reads team; one forge account? declare MERGE_RELATIONSHIP=solo in .kit/dials.conf, record your GO on that PR (promotion-verify.sh record), then merge it yourself (docs/adoption/vc-hosts.md)' 'CLAUDE.md says'
+  _rel_expect rel-gov-solo-alone "$_fgd/dial-none" "$_fgd/gov-solo" 'merge relationship: undeclared — reads team; one forge account? declare MERGE_RELATIONSHIP=one-account and AGENT_LOGIN=<your login> in .kit/dials.conf, record your merge GO on that PR (promotion-verify.sh record --gate merge --rung integration), then merge it yourself (docs/adoption/vc-hosts.md)' 'CLAUDE.md says'
   # an unreadable declaration says so (the seam names nothing) and reads team in the verbs
   _fg_run push "$_gh_o"
   printf '%s\n' "$_o" | grep -qF 'merge relationship: unknown' \
@@ -1018,8 +1064,8 @@ FSTUB
   printf '#!/bin/sh\n[ "$1" = -G ] && exit 1\nshift\nPATH="$(git --exec-path):$PATH"; export PATH\nexec sh -c "$*"\n' > "$_rdh/ssh-shim.sh"; chmod 755 "$_rdh/ssh-shim.sh"
   git -C "$_rd" remote set-url origin "ssh://fixture$_rdo"; cp scripts/preflight.sh "$_rd/scripts/preflight.sh"
   _o=$(HOME="$_rdh" GIT_SSH_COMMAND="$_rdh/ssh-shim.sh" sh "$_rd/scripts/doctor.sh" 2>&1) || true
-  printf '%s\n' "$_o" | grep -qxF 'merge relationship: solo — the owner'"'"'s recorded GO, bound to the head sha, is the merge control for every class' \
-    || { echo "doctor --selftest: FAIL (rel-real: a real run did not read origin's default branch and render the solo line)"; sfail=1; }
+  printf '%s\n' "$_o" | grep -qxF 'merge relationship: one account (below the minimum), old spelling solo — the recorded GO is self-asserted' \
+    || { echo "doctor --selftest: FAIL (rel-real: a real run did not read origin's default branch and render the one-account line)"; sfail=1; }
   # ...and a dials.conf that is a SYMLINK entry (mode 120000; its blob text is the link target, here a solo line) is NOT read: the
   # verbs read team for it, so doctor must never print solo. Red against a plain `git show` read, which prints the target text.
   _rd_b2=$(printf 'MERGE_RELATIONSHIP=solo' | git -C "$_rd" hash-object -w --stdin)
@@ -1028,8 +1074,8 @@ FSTUB
   _rd_c2=$(git -C "$_rd" commit-tree "$_rd_t2" -m linkbase)
   GIT_SSH_COMMAND="$_rdh/ssh-shim.sh" git -C "$_rd" push -q -f origin "$_rd_c2:refs/heads/main" 2>/dev/null || true
   _o=$(HOME="$_rdh" GIT_SSH_COMMAND="$_rdh/ssh-shim.sh" sh "$_rd/scripts/doctor.sh" 2>&1) || true
-  printf '%s\n' "$_o" | grep -qF 'merge relationship: solo' \
-    && { echo "doctor --selftest: FAIL (rel-real-symlink: a symlinked dials.conf on origin printed solo; the verbs read team for it)"; sfail=1; } || true
+  printf '%s\n' "$_o" | grep -qF 'merge relationship: one account' \
+    && { echo "doctor --selftest: FAIL (rel-real-symlink: a symlinked dials.conf on origin printed the one-account line; the verbs read team for it)"; sfail=1; } || true
   printf '%s\n' "$_o" | grep -qF "merge relationship: unknown - could not read .kit/dials.conf at origin's tip here" \
     || { echo "doctor --selftest: FAIL (rel-real-symlink: a symlinked dials.conf did not read as unknown for the tip/file cause)"; sfail=1; }
   rm -rf "$_rd" "$_rdo" "$_rdh" 2>/dev/null || true
@@ -1087,6 +1133,258 @@ FSTUB
   _ho_cell D4 _ho_d4 "the handover line differs between doctor and the merge verbs"
   _ho_mut D4m _ho_d4 's/the owner'"'"'s per-PR act is the GO only/the owner'"'"'s per-PR act is the GO alone/' "a changed word in doctor's copy is not caught"
   rm -f "$_fgd"/ho-*.dials "$_fgd/ho-team.gov" 2>/dev/null || true
+
+  # — SWAS-1084 PR 3: A2 (the declared agent), A4 (the approvers), A5 (fallback consistency), the login rule, the identities line, C11.
+  #   Each dial fixture is a printf format, so its \n, \r and \033 build the bytes at run time (no literal control byte in this file). The
+  #   session login is agent-fixture; the owner the repository read answers is the `fowner` file; `frfail` makes that read exit non-zero.
+  _tkn='token-kind=held (not checked: SWAS-1210)'
+  _idr_o=''
+  _idr() {  # <dial format> [owner login] [owner type] [flags] [mode] [CLAUDE.md fixture]: one seam run; output in _o, rc in _frc
+    # shellcheck disable=SC2059  # the dial text is a printf format on purpose
+    printf "$1" > "$_fgd/idial"
+    if [ -n "${2:-}" ]; then printf '%s\n%s\n' "$2" "${3:-User}" > "$_fgd/fowner"; else rm -f "$_fgd/fowner"; fi
+    _fg_dl="$_fgd/idial"; _fg_gv="${6:-}"
+    _fg_run "${5:-push}" "${_idr_o:-$_gh_o}" "${4:-}"
+    _fg_dl=''; _fg_gv=''; rm -f "$_fgd/fowner"
+  }
+  _idhas() { printf '%s\n' "$_o" | grep -qxF -- "$1"; }
+  _idin() { printf '%s\n' "$_o" | grep -qF -- "$1"; }
+  _idc() { if "$2"; then :; else echo "doctor --selftest: FAIL ($1: $3)"; sfail=1; fi; }
+  _c39=$(printf '%039d' 0 | tr 0 a); _c40=$(printf '%040d' 0 | tr 0 a)
+  _od='MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner\n'
+  _nofb='one account (below the minimum)'
+  # A2
+  _ca_match() { _idr 'AGENT_LOGIN=agent-fixture\n' '' '' '--as agent'; [ "$_frc" = 0 ] && _idhas 'declared agent: PASS - this session is the declared agent agent-fixture'; }
+  _ca_mismatch() { _idr 'AGENT_LOGIN=other-login\n' '' '' '--as agent'; [ "$_frc" = 1 ] && _idhas 'declared agent: FAIL - this session (agent-fixture) is not the declared agent (other-login)'; }
+  _ca_case() { _idr 'AGENT_LOGIN=AGENT-Fixture\n' '' '' '--as agent'; [ "$_frc" = 0 ] && _idhas 'declared agent: PASS - this session is the declared agent AGENT-Fixture'; }
+  _ca_undecl() { _idr 'KIT_PUSH_DECL=enforce\n' '' '' '--as agent'; [ "$_frc" = 0 ] && _idhas "declared agent: N/A - no well-formed AGENT_LOGIN on origin's default branch"; }
+  _ca_malf() { _idr 'AGENT_LOGIN=a b\n' '' '' '--as agent'; [ "$_frc" = 0 ] && _idhas "declared agent: N/A - no well-formed AGENT_LOGIN on origin's default branch" && _idin 'agent=malformed (n/a)'; }
+  _idc forge-declared-agent-match _ca_match "a session equal to the declared agent did not read PASS with rc 0"
+  _idc forge-declared-agent-mismatch _ca_mismatch "a session that is not the declared agent did not exit 1 with the FAIL line (design C2)"
+  _idc forge-declared-agent-case _ca_case "the declared agent in another case did not match"
+  _idc forge-declared-agent-undeclared _ca_undecl "an undeclared agent did not read N/A with rc 0"
+  _idc forge-declared-agent-malformed _ca_malf "a malformed AGENT_LOGIN did not read N/A with agent=malformed and rc 0"
+  # A4
+  _cp_none() { _idr 'AGENT_LOGIN=agent-fixture\n' '' '' '--as agent'; _idhas 'approvers: none declared: land will take any non-author Approve'; }
+  _cp_count() { _idr 'APPROVER=apvr-one\nAPPROVER=APVR-ONE\nAPPROVER=apvr-two\n' '' '' '--as agent'; _idhas 'approvers: 2 declared' && ! _idin 'apvr-'; }
+  _cp_agent() {
+    _idr 'AGENT_LOGIN=agent-fixture\nAPPROVER=owner-login\nAPPROVER=AGENT-fixture\n' '' '' '--as agent'
+    [ "$_frc" = 1 ] && _idhas 'approvers: FAIL - an APPROVER line names the declared agent; the agent never approves' || return 1
+    _idr 'AGENT_LOGIN=agent-fixture\nAPPROVER=AGENT-fixture\n'
+    _idhas 'SELFTEST forge warn counted: 1' && [ "$_frc" = "$_push_rc" ]
+  }
+  _cp_malf() {
+    _idr 'AGENT_LOGIN=agent-fixture\nAPPROVER=a b\nAPPROVER=ok-one\n' '' '' '--as agent'
+    _idhas 'approvers: malformed - read as not declared' || return 1
+    _idr 'AGENT_LOGIN=agent-fixture\nAPPROVER=a b\nAPPROVER=ok-one\n'
+    _idin 'approvers=malformed; '
+  }
+  _idc forge-approvers-none-advisory _cp_none "no APPROVER line did not read the advisory"
+  _idc forge-approvers-count _cp_count "folded approvers did not read '2 declared' with no login printed"
+  _idc forge-approver-is-agent-fail _cp_agent "an approver equal to the agent did not exit 1 under --as agent, or did not count one warn in the default run"
+  _idc forge-approver-malformed _cp_malf "a malformed APPROVER line did not void the whole set"
+  # A5
+  _cf_ok() { _idr "$_od" acme-owner User; _idin 'fallback=consistent; ' && _idhas "merge relationship: $_nofb — the recorded GO is self-asserted"; }
+  _cf_notowner() { _idr 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login\n' acme-owner User; _idin 'fallback=reads team: agent login is not the owner; ' && ! _idin "$_nofb"; }
+  _cf_noagent() { _idr 'MERGE_RELATIONSHIP=one-account\n' acme-owner User; _idin 'fallback=reads team: no agent login; ' && ! _idin "$_nofb"; }
+  _cf_unread() { _idr "$_od"; _idin 'fallback=unverified (owner unread); ' && ! _idin "$_nofb" && _idhas 'SELFTEST forge warn counted: 0'; }
+  _cf_url() {
+    _idr_o='https://github.com/acme-agent/widgets.git'
+    _idr 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-agent\n' acme-owner User
+    _idr_o=''
+    _idin 'fallback=reads team: agent login is not the owner; ' && ! _idin "$_nofb"
+  }
+  _cf_rcfail() {
+    printf x > "$_fgd/frfail"; _idr "$_od" acme-owner User; rm -f "$_fgd/frfail"
+    _idin 'fallback=unverified (owner unread); ' && ! _idin "$_nofb" || return 1
+    # _dr_bounded drops the stdout of a read that fails, so the stub path alone never shows the rc flag: drive _fg_rel_a5 directly with an
+    # owner present and FG_AROK=0 (an owner line seen next to a non-zero rc must never read consistent; E4 C3, L4)
+    sed -n '/^_fg_lc() /p;/^_fg_rel_a5() {$/,/^}$/p' "${_fg_script:-$0}" > "$_fgd/a5.sh"
+    _ra5=$(FG_REL_SPELL=one-account; FG_REL_ASTATE=ok; FG_REL_AGENTV=acme-owner; FG_STATE=unreadable; FG_AROK=0; FG_AOWNER=acme-owner; FG_ATYPE=User; FG_REL_DIAL=solo
+      . "$_fgd/a5.sh"; _fg_rel_a5; printf '%s' "$FG_REL_A5")
+    rm -f "$_fgd/a5.sh"
+    [ "$_ra5" = unverified ]
+  }
+  _idc forge-fallback-consistent _cf_ok "an agent equal to the API owner (a User) did not read consistent with the C11 line"
+  _idc forge-fallback-agent-not-owner _cf_notowner "an agent that is not the owner did not read team"
+  _idc forge-fallback-no-agent _cf_noagent "one-account with no AGENT_LOGIN did not read team"
+  _idc forge-fallback-owner-unread _cf_unread "an unread owner did not read unverified, or counted a warn"
+  _idc forge-fallback-url-owner-differs _cf_url "the URL's owner (the agent) was used instead of the API's owner"
+  _idc forge-fallback-repo-read-failed _cf_rcfail "a repository read that printed an owner and then failed read consistent (E4 C3, L4)"
+  # the login gate
+  _cl_rule() {
+    for _cl_c in "ok:$_c39" "bad:$_c40" 'ok:x[bot]' "ok:${_c39}[bot]" 'bad:[bot]' 'bad:x[bot][bot]' 'bad:x[BOT]'; do
+      _cl_v=${_cl_c#*:}
+      _idr "AGENT_LOGIN=$_cl_v\n"
+      if [ "${_cl_c%%:*}" = ok ]; then _idin "agent=$_cl_v (" || return 1; else _idin 'agent=malformed (n/a)' || return 1; fi
+    done
+  }
+  _cq_never() {
+    _idr 'AGENT_LOGIN=agent-fixture\n' '' '' '' badlogin
+    _idin 'agent=agent-fixture (session unread)' || return 1
+    _idr 'AGENT_LOGIN=a b\n' '' '' '' badlogin
+    _idin 'agent=malformed (n/a)' || return 1
+    _idr "$_od" 'bad owner!' User
+    _idin 'fallback=unverified (owner unread); ' && ! _idin "$_nofb"
+  }
+  _idc doctor-login-rule-cases _cl_rule "the login rule (a 39-byte core, a 40-byte core, [bot] once) did not hold"
+  _idc login-gate-question-never-equal _cq_never "a gated ? compared equal, or read a session, an agent or an owner"
+  # the identities line
+  _ci_exact() {
+    _idr 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=agent-fixture\nAPPROVER=owner-login\nAPPROVER=OWNER-login\nAPPROVER=other-login\n' agent-fixture User
+    _idhas "identities: agent=agent-fixture (this session); approvers=2 declared; fallback=consistent; $_tkn"
+  }
+  _ci_unread() { _fg_run push "$_gh_o"; _idhas "identities: agent=unread (n/a); approvers=unread; fallback=unread; $_tkn"; }
+  _ci_token() {
+    for _ct_d in 'AGENT_LOGIN=agent-fixture\n' 'KIT_PUSH_DECL=enforce\n' 'AGENT_LOGIN=a b\n' "$_od"; do
+      _idr "$_ct_d" acme-owner User
+      _ct_l=$(printf '%s\n' "$_o" | grep -E '^identities: agent=')
+      case "$_ct_l" in *"; $_tkn") ;; *) return 1 ;; esac
+      case "$_ct_l" in *PASS*) return 1 ;; esac
+    done
+    _fg_run push "$_gh_o"
+    _ct_l=$(printf '%s\n' "$_o" | grep -E '^identities: agent=')
+    case "$_ct_l" in *"; $_tkn") ;; *) return 1 ;; esac
+    _idr 'KIT_PUSH_DECL=enforce\n'
+    _idhas "identities: notice - no AGENT_LOGIN or APPROVER line in .kit/dials.conf on origin's default branch; see docs/adoption/vc-hosts.md"
+  }
+  _idc identities-line-exact _ci_exact "the identities line is not the exact bytes of plan section 6"
+  _idc identities-line-unread _ci_unread "an unread dial did not print the unread identities line"
+  _idc identities-token-kind-held _ci_token "the token-kind literal moved, a state printed PASS, or the notice is missing"
+  # C11
+  _cc_line() {
+    _idr "$_od" acme-owner User
+    _idhas "merge relationship: $_nofb — the recorded GO is self-asserted" && _idhas "$_ho" || return 1
+    _idr 'MERGE_RELATIONSHIP=solo\n'
+    _idhas "merge relationship: $_nofb, old spelling solo — the recorded GO is self-asserted" && _idhas "$_ho"
+  }
+  _cc_warn() {
+    _idr "$_od" acme-owner User
+    _idhas 'SELFTEST forge warn counted: 1' && [ "$_frc" = "$_push_rc" ] || return 1
+    _idr 'MERGE_RELATIONSHIP=solo\n'
+    _idhas 'SELFTEST forge warn counted: 1' || return 1
+    _idr 'MERGE_RELATIONSHIP=team\n'
+    _idhas 'SELFTEST forge warn counted: 0'
+  }
+  _idc forge-rel-one-account-line _cc_line "the fallback did not print design C11's exact line (or the alias wording) beside the handover line"
+  _idc forge-rel-fallback-warn-counted _cc_warn "the fallback line did not count exactly one warn (and no exit change), or a team line counted one"
+  # C4b
+  _cg_gated() {
+    _esc=$(printf '\033')
+    _idr 'AGENT_LOGIN=::set-output name=x::y\nAPPROVER=::notice::z\n'
+    _idin 'agent=malformed (n/a); approvers=malformed; ' && ! _idin '::set-output' && ! _idin '::notice' || return 1
+    _idr 'AGENT_LOGIN=a\033[31mb\n'
+    _idin 'agent=malformed (n/a)' && ! _idin "$_esc"
+  }
+  _idc dials-value-gated _cg_gated "a declared value with a control byte or :: text reached the output raw"
+  # the parity table F1-F26 (plan section 4): a dial text, a CLAUDE.md fixture and an owner, with the reading the line prints
+  _drp_row() {  # <fallback|team> <dial format> [CLAUDE.md fixture] [owner login] [owner type]
+    _idr "$2" "${4:-acme-owner}" "${5:-User}" '' push "${3:-}"
+    if _idin "$_nofb"; then _dr_got=fallback; else _dr_got=team; fi
+    [ "$_dr_got" = "$1" ]
+  }
+  _drp() {
+    _drp_row fallback 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner\n' || return 1   # F1
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\n' || return 1   # F2
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login\n' || return 1   # F3
+    _drp_row fallback 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=ACME-Owner\n' || return 1   # F4
+    for _dp_v in 'acme owner' '"acme-owner"' "$_c40" ''; do   # F5
+      _drp_row team "MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=$_dp_v\n" || return 1
+    done
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner\nAGENT_LOGIN=other-login\n' || return 1   # F6
+    _drp_row fallback 'MERGE_RELATIONSHIP=solo\n' || return 1   # F7
+    _drp_row team 'MERGE_RELATIONSHIP=solo\nAGENT_LOGIN=other-login\n' || return 1   # F8, F16
+    _drp_row team 'MERGE_RELATIONSHIP=solo\nAGENT_LOGIN=a b\n' || return 1   # F9
+    _drp_row team "$_od" "$_fgd/gov-team" || return 1   # F10, F17
+    _drp_row team "$_od" '' acme-owner Organization || return 1   # F11
+    _drp_row team 'MERGE_RELATIONSHIP=One-Account\nAGENT_LOGIN=acme-owner\n' || return 1   # F12
+    _drp_row team 'MERGE_RELATIONSHIP=team\nAGENT_LOGIN=acme-owner\n' || return 1   # F13
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner[bot]\n' || return 1   # F14
+    _drp_row fallback "MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=$_c39\n" '' "$_c39" User || return 1   # F15
+    _drp_row team "MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=$_c40\n" '' "$_c40" User || return 1   # F15
+    _drp_row team 'MERGE_RELATIONSHIP=solo\nAGENT_LOGIN=acme-owner\n' "$_fgd/gov-team" || return 1   # F18
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner\nAGENT_LOGIN=acme-owner\n' || return 1   # F19
+    _drp_row fallback 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=  acme-owner  \n' || return 1   # F20
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner extra\n' || return 1   # F21
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner # note\n' || return 1   # F22
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN="acme-owner"\n' || return 1   # F23
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner\r\n' || return 1   # F24
+    _drp_row fallback 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=acme-owner\nAPPROVER=a b\n' || return 1   # F25
+    _idin 'approvers=malformed; ' || return 1
+    _drp_row team 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=\n' || return 1   # F26
+  }
+  _idc doctor-rel-parity _drp "a row of the parity table F1-F26 read the wrong way"
+  # forge-as-agent-dial-read-gated: a seam run never consults the plants gate (it reads fixtures), so the cell drives _fg_plants_gate directly:
+  # the function is cut out of the script under test and run in a scratch tree whose preflight.sh prints a finding, then a clean report.
+  _cgate() {
+    _gt=$(mktemp -d); mkdir -p "$_gt/scripts"
+    sed -n '/^_fg_plants_gate() {$/,/^}$/p' "${_fg_script:-$0}" > "$_gt/gate.sh"
+    printf '#!/bin/sh\nprintf "  warn git-plants: a finding\\n"\n' > "$_gt/scripts/preflight.sh"
+    _gs1=$(cd "$_gt" && _git_skip='' && . ./gate.sh && _fg_plants_gate && printf '%s' "$_git_skip")
+    printf '#!/bin/sh\nprintf "  ok   git-plants: clean\\n"\n' > "$_gt/scripts/preflight.sh"
+    _gs0=$(cd "$_gt" && _git_skip='' && . ./gate.sh && _fg_plants_gate && printf '%s' "$_git_skip")
+    rm -rf "$_gt"
+    [ "$_gs1" = 1 ] && [ "$_gs0" = 0 ]
+  }
+  _idc forge-as-agent-dial-read-gated _cgate "the --as agent plants gate did not leave _git_skip 1 on a finding and 0 on a clean report"
+  # as-agent-calls-plants-gate: a structural pin (a seam run never reaches the call): in _fg_agent the line that calls the gate comes before the
+  # line that reads the dial and carries no _git_skip test
+  _cpin() {
+    sed -n '/^_fg_agent() {$/,/^}$/p' "${_fg_script:-$0}" > "$_fgd/ag.sh"
+    _pn_g=$(grep -n '^[^#]*_fg_plants_gate' "$_fgd/ag.sh" | sed -n '1s/:.*//p')
+    _pn_r=$(grep -n '^[^#]*_fg_rel_read' "$_fgd/ag.sh" | sed -n '1s/:.*//p')
+    _pn_l=$(grep '^[^#]*_fg_plants_gate' "$_fgd/ag.sh" | sed -n 1p)
+    rm -f "$_fgd/ag.sh"
+    [ -n "$_pn_g" ] && [ -n "$_pn_r" ] && [ "$_pn_g" -lt "$_pn_r" ] || return 1
+    case "$_pn_l" in *_git_skip*) return 1 ;; esac
+    return 0
+  }
+  _idc as-agent-calls-plants-gate _cpin "_fg_agent does not call _fg_plants_gate before _fg_rel_read, or the call carries a _git_skip test"
+  # identities-gov-team-off (reviewer M2): a Governance team line turns the fallback off, so the identities field reads off, never consistent
+  _cgv() {
+    _idr "$_od" acme-owner User '' push "$_fgd/gov-team"
+    _idin 'fallback=off; ' && ! _idin "$_nofb" || return 1
+    _idr 'MERGE_RELATIONSHIP=solo\nAGENT_LOGIN=acme-owner\n' acme-owner User '' push "$_fgd/gov-team"
+    _idin 'fallback=off; ' && ! _idin "$_nofb"
+  }
+  _idc identities-gov-team-off _cgv "a Governance team line left the identities fallback field at consistent (F17, F18)"
+  # the mutants: each is a sed COPY of this script, and the cell named must go red against it
+  _idm() {  # <name> <sed> <cell function> <why>
+    # a cell argument that is not a defined function would "fail" and be counted as a kill: it is a FAIL of the selftest itself
+    case "$(command -v "$3" 2>/dev/null || true)" in
+      "$3") ;;
+      *) echo "doctor --selftest: FAIL (mutant $1: no cell function '$3')"; sfail=1; return 0 ;;
+    esac
+    if _mut_make "$1" "$2" && sh -n "$_mut_dir/scripts/doctor.sh"; then
+      _fg_script="$_mut_dir/scripts/doctor.sh"
+      if "$3"; then echo "doctor --selftest: FAIL (mutant $1 survived: $4)"; sfail=1; fi
+      _fg_script=''
+    else
+      [ ! -f "${_mut_dir:-/nonexistent}/scripts/doctor.sh" ] || { echo "doctor --selftest: FAIL (mutant $1 does not parse)"; sfail=1; }
+    fi
+    rm -rf "${_mut_dir:-/nonexistent}" 2>/dev/null || true
+  }
+  # shellcheck disable=SC2016  # sed scripts, literal on purpose
+  _id_mutants() {
+    _idm agentcmp '/# MUT-AGENTCMP$/s/"\$(_fg_lc "\$FG_REL_AGENTV")"/"$FG_REL_AGENTV"/' _ca_case "a declared agent folded on one side only still matches"
+    _idm agentread '/# MUT-AGENTREAD$/s/.*/  :/' _ca_mismatch "without the dial read --as agent never sees a mismatch"
+    _idm approveragent '/# MUT-APPROVERAGENT$/s/FG_REL_PAGENT=1/:/' _cp_agent "without the compare an approver that is the agent passes"
+    _idm a5url '/# MUT-A5URL$/s/FG_AOWNER/FG_OWNER/' _cf_url "A5 compared the URL's owner, not the API's"
+    _idm oneacctwords '/# MUT-ONEACCTWORDS$/s/one account (below the minimum)/solo/' _cc_line "the old solo words came back"
+    _idm fallbackwarn '/# MUT-FALLBACKWARN$/s/FG_REL_WARN=1/FG_REL_WARN=0/' _cc_warn "the fallback line counted no warn"
+    _idm valueprint '/# MUT-VALUEPRINT$/s/_il_a=\$FG_REL_ASTATE/_il_a=$FG_REL_AGENTRAW/' _cg_gated "a malformed declared value was printed raw"
+    _idm sologrant-doc '/# MUT-SOLOGRANT-DOC$/s/.*/  return 0/' _drp "AGENT_LOGIN was ignored (F2, F3)"
+    _idm a5rc '/# MUT-A5RC$/d' _cf_rcfail "A5 ignored the repository read's rc"
+    _idm govoneacct-doc '/# MUT-GOVONEACCT-DOC$/s/FG_REL_GOV=team/[ "$FG_REL_SPELL" = one-account ] || FG_REL_GOV=team/' _drp "the Governance override skipped the one-account spelling (F10, F17)"
+    _idm dialidiom-doc '/# MUT-DIALIDIOM-DOC$/s@.*@  printf "%s\\n" "$_fv_t" | sed -E "s/#.*$//; s/[[:space:]].*$//"@' _drp "the dial idiom was used for AGENT_LOGIN (F21, F22)"
+    _idm botsuffix-doc '/# MUT-BOTSUFFIX-DOC$/s/=.*#/=$1 #/' _cl_rule "the [bot] suffix was dropped from the login rule"
+    _idm agentplants '/# MUT-AGENTPLANTS$/s/.*/  _git_skip=0/' _cgate "the --as agent gate opened the dial read on a git-plants finding"
+    _idm a5gov '/# MUT-A5GOV$/s/.*/  :/' _cgv "the identities field read consistent under a Governance team line"
+    _idm agentgatecall '/# MUT-AGENTGATECALL$/d' _cpin "the --as agent path no longer calls the plants gate"
+    _idm login64 '/# MUT-LOGIN64$/s/.*/  [ "${#1}" -le 64 ]/' _cl_rule "the 64-byte whole-value limit came back"
+  }
+  _id_mutants
+  rm -f "$_fgd/idial" "$_fgd/frfail" "$_fgd/fowner" 2>/dev/null || true
 
   # --as agent: the gate
   _fg_run admin "$_gh_o" '--as agent'
@@ -1380,6 +1678,7 @@ checkout-git: N/A - scripts/preflight.sh is not present, so git plants in this c
   permissions    N/A   [the sanctioned enumeration (sanctioned-commands.tsv) is not present]
 forge identity: N/A — no origin remote
 merge relationship: N/A — no origin remote
+identities: N/A - no origin remote
 branch protection: N/A — no origin remote
 secrets-in-tree: OK - no secret-named file in the working tree
 lease: N/A (scripts/checkout-lease.sh is not present in this tree)
@@ -1623,12 +1922,12 @@ GOLD
   _o6_g remote add origin https://127.0.0.1:1/k.git; _o6_g config "url.ssh://fixture$_o6_x/.insteadOf" https://127.0.0.1:1/   # a decoy reached over the same ssh shim as the liveness cell, so no file-transport belt needs cutting
   if [ -n "$( cd "$_o6_t" && env -i PATH="$PATH" HOME="$_o6_t" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_SSH_COMMAND="$_o6_x/ssh-shim.sh" git ls-remote origin HEAD 2>/dev/null )" ]; then
     _pq_pfx="$_pq_nci GIT_SSH_COMMAND=$_o6_x/ssh-shim.sh"; _pq_run "$_o6_t"
-    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' && _pq_fail "O680[decoy]: doctor printed solo from the decoy the checkout's rule named" || true
+    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' && _pq_fail "O680[decoy]: doctor printed solo from the decoy the checkout's rule named" || true
     sed -e '/# MUT-RELSKIP$/s/^.*$/    :/' "$0" > "$_o6_t/scripts/doctor.sh"; _pq_run "$_o6_t"
-    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' && _pq_fail "O680[decoy]: with the skip removed the outside read still followed the decoy" || true
+    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' && _pq_fail "O680[decoy]: with the skip removed the outside read still followed the decoy" || true
     printf '%s\n' "$_pq_out" | grep -qF "merge relationship: unknown - could not read origin's default branch" || _pq_fail "O680[decoy]: with the skip removed the read was not reached"
     sed -e '/# MUT-RELSKIP$/s/^.*$/    :/' -e '/# MUT-RELOUT$/s# git -C / # git #' "$0" > "$_o6_t/scripts/doctor.sh"; _pq_run "$_o6_t"
-    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' || _pq_fail "O680[decoy]: with both removed doctor did not follow the decoy (the decoy is not live)"
+    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' || _pq_fail "O680[decoy]: with both removed doctor did not follow the decoy (the decoy is not live)"
     _pq_pfx=$_pq_nci
   else _pq_fail "O680[decoy]: plain git did not follow the rule (the cell proves nothing)"; fi
   # LIVENESS: a read that always fails prints unknown and leaves every cell above green. A clean tree, origin ssh://fixture/<bare> over a GIT_SSH_COMMAND shim, dials.conf declaring solo: the line must read solo.
@@ -1638,23 +1937,23 @@ GOLD
   _o6_g remote add origin "ssh://fixture$_o6_x/b.git"
   _pq_pfx="$_pq_nci GIT_SSH_COMMAND=$_o6_x/ssh-shim.sh"; _pq_run "$_o6_t"; _pq_pfx=$_pq_nci
   printf '%s\n' "$_pq_out" | grep -q '^checkout-git: OK' || _pq_fail "O680[live]: the clean fixture did not read checkout-git: OK (the skip would hide the read)"
-  printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' || _pq_fail "O680[live]: a working read did not print solo (a read that always fails would pass every other cell)"
+  printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' || _pq_fail "O680[live]: a working read did not print solo (a read that always fails would pass every other cell)"
   sed -e '/# MUT-RELOUT$/s# git -C / # git -C /nonexistent-dir #' "$0" > "$_o6_t/scripts/doctor.sh"
   if cmp -s "$0" "$_o6_t/scripts/doctor.sh"; then _pq_fail "O680[live]: the failing-read mutant did not apply"
   else
     _pq_pfx="$_pq_nci GIT_SSH_COMMAND=$_o6_x/ssh-shim.sh"; _pq_run "$_o6_t"; _pq_pfx=$_pq_nci
-    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' && _pq_fail "O680[live]: an always-failing read still printed solo (the liveness cell is vacuous)" || true
+    printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' && _pq_fail "O680[live]: an always-failing read still printed solo (the liveness cell is vacuous)" || true
   fi
   cp "$0" "$_o6_t/scripts/doctor.sh"
   # the environment still applies: the sandbox's route (a GIT_CONFIG_COUNT rule) sends the closed-port origin to the shim's bare repository
   _o6_g remote set-url origin http://127.0.0.1:1/x
   _pq_pfx="$_pq_nci GIT_SSH_COMMAND=$_o6_x/ssh-shim.sh GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.ssh://fixture$_o6_x/b.git.insteadOf GIT_CONFIG_VALUE_0=http://127.0.0.1:1/x"; _pq_run "$_o6_t"; _pq_pfx=$_pq_nci
-  printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' || _pq_fail "O680[env]: a GIT_CONFIG_COUNT rule and GIT_SSH_COMMAND no longer applied to the read"
+  printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' || _pq_fail "O680[env]: a GIT_CONFIG_COUNT rule and GIT_SSH_COMMAND no longer applied to the read"
   # git's url list: an empty value resets it. url=decoy, url=, url=real: git 2.48.1 uses real (other gits can differ, errata E3), so doctor must too (a first-value read would ask the decoy and print unknown).
   _o6_g config --unset-all remote.origin.url >/dev/null 2>&1 || true
   _o6_g config --add remote.origin.url "ssh://fixture$_o6_x/decoy-nonexistent.git"; _o6_g config --add remote.origin.url ""; _o6_g config --add remote.origin.url "ssh://fixture$_o6_x/b.git"
   _pq_pfx="$_pq_nci GIT_SSH_COMMAND=$_o6_x/ssh-shim.sh"; _pq_run "$_o6_t"; _pq_pfx=$_pq_nci
-  printf '%s\n' "$_pq_out" | grep -q '^merge relationship: solo' || _pq_fail "O680[reset]: after an empty remote.origin.url reset doctor did not read the url git uses"
+  printf '%s\n' "$_pq_out" | grep -q '^merge relationship: one account' || _pq_fail "O680[reset]: after an empty remote.origin.url reset doctor did not read the url git uses"
   _o6_g config --unset-all remote.origin.url >/dev/null 2>&1 || true; _o6_g config --add remote.origin.url "ssh://fixture$_o6_x/b.git"
   # an origin shaped like an option never reaches git; a local path is not read; the rows name the cause
   _o6_g config remote.origin.url "--upload-pack=$_o6_t/plant.sh"; rm -f "$_o6_t/CANARY"; _pq_run "$_o6_t"
@@ -2537,6 +2836,151 @@ _NX_STUB_EOF
     rm -rf "$_hb_t" 2>/dev/null || true
   fi
 
+  # — DR2: --target (SWAS-1292 P4a-2, plan I6) ——————————————————————————————
+  # Every run is a temp copy of this script beside kit-mode-lib.sh: the mode answer comes from the copy's own stub answer line (kit_mode_stub_lib), never from the environment.
+  # The kit copy is a clean committed repo, so a git row that read the kit root instead of the team's clone would read clean/dirty the wrong way round.
+  # Killed by name: the adopted refusal removed (DR2-3), the mode line dropped (DR2-4), conformance or claims run under --target (DR2-5), the git row left on the kit root (DR2-6),
+  # a forge/gh call under --target (DR2-8), a flag combination accepted (DR2-9), a mode taken from the environment (DR2-10), a script the target carries run (DR2-11). For the conductor's hand mutation: the doctor cd used for a target read.
+  _d2_t=$(mktemp -d "${TMPDIR:-/tmp}/doctor-dr2.XXXXXX" 2>/dev/null) || _d2_t=""
+  if [ -z "$_d2_t" ]; then
+    echo "doctor --selftest: FAIL (DR2: no scratch directory)"; sfail=1
+  else
+    _d2_sd=$(dirname "$0")
+    _d2_red() { echo "doctor --selftest: FAIL ($1)"; sfail=1; }
+    _d2_g() { env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$_d2_t" git -c user.name=dr2 -c user.email=dr2@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main "$@"; }
+    _d2_kit() {  # <dir> <real|adopted|contributor-definite>: a committed copy of the scripts with the stub (or the real) library
+      mkdir -p "$1/scripts"
+      cp "$_d2_sd"/*.sh "$1/scripts/" 2>/dev/null || :
+      case "$2" in
+        real) : ;;
+        *) ( . "$_d2_sd/kit-mode-lib.sh" && kit_mode_stub_lib "$_d2_sd/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.sh" "$2" ) ;;
+      esac
+      _d2_g -C "$1" init -q .; _d2_g -C "$1" add -A; _d2_g -C "$1" commit -q -m kit
+    }
+    _d2_team() {  # <dir> <url|none> [kit]: a committed team clone, with a remote named origin unless the url is none
+      mkdir -p "$1"; _d2_g -C "$1" init -q .
+      printf 'x\n' > "$1/f.txt"
+      if [ "${3:-}" = kit ]; then mkdir -p "$1/.claude/hooks"; : > "$1/.claude/hooks/guard-core.sh"; : > "$1/REQUIRED-CHECKS.md"; fi
+      _d2_g -C "$1" add -A; _d2_g -C "$1" commit -q -m base
+      if [ "$2" != none ]; then _d2_g -C "$1" remote add origin "$2"; fi
+    }
+    _d2_env=""
+    _d2_rc=0
+    _d2_run() {  # <kit copy> <args...>: stdout in $_d2_t/out, stderr in $_d2_t/err, status in _d2_rc; $_d2_env holds NAME=value words (no spaces)
+      _d2_k=$1; shift
+      _d2_rc=0
+      # shellcheck disable=SC2086  # deliberate word-split of the env assignments
+      ( cd "$_d2_k" && env -i PATH="$PATH" HOME="$_d2_t" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null $_d2_env sh scripts/doctor.sh --selftest-e2e "$@" </dev/null >"$_d2_t/out" 2>"$_d2_t/err" ) || _d2_rc=$?
+    }
+    _d2_c="$_d2_t/kc"; _d2_a="$_d2_t/ka"; _d2_r="$_d2_t/kr"
+    _d2_url=https://example.invalid/t/r.git
+    _d2_kit "$_d2_c" contributor-definite
+    _d2_kit "$_d2_a" adopted
+    _d2_kit "$_d2_r" real
+    _d2_team "$_d2_t/team" "$_d2_url"
+    _d2_team "$_d2_t/teamkit" https://example.invalid/t/k.git kit
+    _d2_team "$_d2_t/teamd" "$_d2_url"
+    _d2_team "$_d2_t/bare" none
+    mkdir -p "$_d2_t/plain" "$_d2_t/team/sub"
+    ln -s "$_d2_t/team/sub" "$_d2_t/lnk"
+    _d2_mode="mode: contributor (remote origin $_d2_url)"
+
+    # DR2-1: without --target nothing is added (the mode line, the not-run rows and the target usage line stay out of the report)
+    _d2_env=""; _d2_run "$_d2_r" --quick
+    if grep -q '^mode:' "$_d2_t/out"; then _d2_red "DR2-1: a run without --target printed a mode line"; fi
+    if grep -q 'not run (contributor mode' "$_d2_t/out"; then _d2_red "DR2-1: a run without --target printed a not-run row"; fi
+    grep -q '^POSTURE$' "$_d2_t/out" || _d2_red "DR2-1: the run without --target printed no POSTURE"
+
+    # DR2-2: a path that is not a repository's own top level is refused with rc 2 and no report; a missing or doubled value is a usage error
+    for _d2_p in team "$_d2_t/plain" "$_d2_t/team/sub" "$_d2_t/lnk"; do
+      _d2_run "$_d2_c" --target "$_d2_p" --quick
+      [ "$_d2_rc" -eq 2 ] || _d2_red "DR2-2: --target with a path that is not a top level exited $_d2_rc, want 2"
+      if grep -q '^POSTURE$' "$_d2_t/out"; then _d2_red "DR2-2: a refused target still printed a report"; fi
+    done
+    _d2_run "$_d2_c" --target
+    [ "$_d2_rc" -eq 2 ] || _d2_red "DR2-2: --target without a value exited $_d2_rc, want 2"
+    _d2_run "$_d2_c" --target "$_d2_t/team" --target "$_d2_t/team"
+    [ "$_d2_rc" -eq 2 ] || _d2_red "DR2-2: --target given twice exited $_d2_rc, want 2"
+
+    # DR2-3: an adopted answer for a target that is not the kit root: rc 2, P4a-1's two messages, and no path of the target anywhere
+    _d2_run "$_d2_a" --target "$_d2_t/team" --quick
+    [ "$_d2_rc" -eq 2 ] || _d2_red "DR2-3: an adopted target exited $_d2_rc, want 2"
+    grep -qxF 'detection says adopted, but this clone carries no kit: check the write remote (T6).' "$_d2_t/err" || _d2_red "DR2-3: the no-kit adopted message is missing"
+    if cat "$_d2_t/out" "$_d2_t/err" | grep -qF "$_d2_t"; then _d2_red "DR2-3: the refusal names a path"; fi
+    _d2_run "$_d2_a" --target "$_d2_t/teamkit" --quick
+    [ "$_d2_rc" -eq 2 ] || _d2_red "DR2-3: an adopted target that carries the kit exited $_d2_rc, want 2"
+    grep -qxF "adopted target: run the target's own gates." "$_d2_t/err" || _d2_red "DR2-3: the adopted-with-kit message is missing"
+    if cat "$_d2_t/out" "$_d2_t/err" | grep -qF "$_d2_t"; then _d2_red "DR2-3: the adopted-with-kit refusal names a path"; fi
+
+    # DR2-4: contributor: the exact mode line, right under POSTURE's rule
+    _d2_run "$_d2_c" --target "$_d2_t/team" --quick
+    grep -A2 '^POSTURE$' "$_d2_t/out" | grep -qxF "$_d2_mode" || _d2_red "DR2-4: the mode line is missing or not under POSTURE"
+
+    # DR2-5: conformance and claims read UNVERIFIED and the two seam commands never ran
+    for _d2_s in v c; do printf '#!/bin/sh\n: > "%s/mark-%s"\nexit 0\n' "$_d2_t" "$_d2_s" > "$_d2_t/$_d2_s.sh"; chmod 755 "$_d2_t/$_d2_s.sh"; done
+    _d2_env="DOCTOR_VERIFY_CMD=$_d2_t/v.sh DOCTOR_CLAIMS_CMD=$_d2_t/c.sh"
+    _d2_run "$_d2_c" --target "$_d2_t/team"
+    grep -qE '^  conformance +UNVERIFIED +not run \(contributor mode' "$_d2_t/out" || _d2_red "DR2-5: the conformance row does not read UNVERIFIED not run (contributor mode)"
+    grep -qE '^  claims +UNVERIFIED +not run \(contributor mode' "$_d2_t/out" || _d2_red "DR2-5: the claims row does not read UNVERIFIED not run (contributor mode)"
+    [ ! -e "$_d2_t/mark-v" ] || _d2_red "DR2-5: the conformance seam command ran under --target"
+    [ ! -e "$_d2_t/mark-c" ] || _d2_red "DR2-5: the claims seam command ran under --target"
+    if grep -qE '^  (conformance|claims) +PASS' "$_d2_t/out"; then _d2_red "DR2-5: a not-run row reads PASS"; fi
+    _d2_env=""
+
+    # DR2-6: the git row is the TEAM's clone's: a dirty target reads dirty with the kit copy clean, a clean target reads clean with the kit copy dirty
+    printf 'y\n' > "$_d2_t/teamd/untracked.txt"
+    _d2_run "$_d2_c" --target "$_d2_t/teamd" --quick
+    grep -qE '^  git +WARN +\[.*dirty working tree' "$_d2_t/out" || _d2_red "DR2-6: a dirty target does not read a dirty working tree on the git row"
+    grep -qF "tags: not run (contributor mode: the team's tags are theirs)" "$_d2_t/out" || _d2_red "DR2-6: the tag alignment is not marked not run"
+    printf 'z\n' > "$_d2_c/dirty-kit.txt"
+    _d2_run "$_d2_c" --target "$_d2_t/team" --quick
+    grep -qE '^  git +OK +\[.*clean' "$_d2_t/out" || _d2_red "DR2-6: a clean target does not read clean on the git row while the kit copy is dirty"
+    rm -f "$_d2_c/dirty-kit.txt"
+
+    # DR2-7: union with no write remote: the mode line says none twice and the library's recovery line follows it
+    _d2_run "$_d2_r" --target "$_d2_t/bare" --quick
+    grep -qxF 'mode: union (remote none none)' "$_d2_t/out" || _d2_red "DR2-7: the union mode line is missing"
+    [ "$(grep -A1 '^mode: union' "$_d2_t/out" | tail -n 1)" = 'kit_remote: no git remote is named here; add the team remote by name: git remote add origin <url>' ] || _d2_red "DR2-7: the recovery line does not follow the mode line"
+
+    # DR2-8: no forge, ls-remote or tracker read: the forge stand-in is never called and every team-side row says not run
+    printf '#!/bin/sh\n: >> "%s/forge-calls"\nexit 1\n' "$_d2_t" > "$_d2_t/f.sh"; chmod 755 "$_d2_t/f.sh"
+    _d2_env="DOCTOR_FORGE_CMD=$_d2_t/f.sh DOCTOR_FORGE_ORIGIN=https://github.com/o/r.git"
+    _d2_run "$_d2_c" --target "$_d2_t/team" --quick
+    [ ! -s "$_d2_t/forge-calls" ] && [ ! -e "$_d2_t/forge-calls" ] || _d2_red "DR2-8: the forge command was called under --target"
+    for _d2_l in 'forge identity' 'merge relationship' 'branch protection' 'tracker credential'; do
+      grep -qxF "$_d2_l: not run (contributor mode)" "$_d2_t/out" || _d2_red "DR2-8: the $_d2_l line does not say not run"
+    done
+    _d2_env=""
+
+    # DR2-9: the flags that ask for a graded or role verdict are refused with the reason, never a bare usage error
+    for _d2_f in --require --full "--as agent" --boundary; do
+      # shellcheck disable=SC2086  # "--as agent" is two words on purpose
+      _d2_run "$_d2_c" --target "$_d2_t/team" $_d2_f
+      [ "$_d2_rc" -eq 2 ] || _d2_red "DR2-9: --target with $_d2_f exited $_d2_rc, want 2"
+      grep -qF 'conformance is not graded on a target repo' "$_d2_t/err" || _d2_red "DR2-9: --target with $_d2_f was refused without the reason"
+    done
+
+    # DR2-10: a variable named like a seam changes nothing: the mode, the remote and the URL still come from the library's own calls
+    _d2_env="KIT_MODE_FN=false KIT_REMOTE_FN=false KIT_REMOTE_URL_FN=false"
+    _d2_run "$_d2_c" --target "$_d2_t/team" --quick
+    grep -A2 '^POSTURE$' "$_d2_t/out" | grep -qxF "$_d2_mode" || _d2_red "DR2-10: an environment variable named like a seam moved the mode line"
+    _d2_env=""
+
+    # DR2-11 (SWAS-1292 F5): nothing the team's clone carries is ever run. The target holds decoy marker-writing scripts/preflight.sh and scripts/kit-mode-lib.sh and a .kit-run/ directory
+    # (committed, so the git row still reads clean); the plants gate and the mode gate are the KIT ROOT's own files, entered with the clone as cwd, so no marker may appear.
+    _d2_team "$_d2_t/teamx" "$_d2_url"
+    mkdir -p "$_d2_t/teamx/scripts" "$_d2_t/teamx/.kit-run"
+    for _d2_x in scripts/preflight.sh scripts/kit-mode-lib.sh .kit-run/preflight.sh .kit-run/run.sh; do
+      printf '#!/bin/sh\n: >> "%s/mark-dr11"\nexit 0\n' "$_d2_t" > "$_d2_t/teamx/$_d2_x"
+    done
+    _d2_g -C "$_d2_t/teamx" add -A; _d2_g -C "$_d2_t/teamx" commit -q -m decoys
+    _d2_run "$_d2_c" --target "$_d2_t/teamx" --quick
+    grep -A2 '^POSTURE$' "$_d2_t/out" | grep -qxF "$_d2_mode" || _d2_red "DR2-11: a target holding decoy scripts did not print the mode line (vacuous run)"
+    grep -qE '^  git +OK +\[.*clean' "$_d2_t/out" || _d2_red "DR2-11: the decoy target's git row did not read clean (the plants gate did not run from the kit root's preflight)"
+    [ ! -e "$_d2_t/mark-dr11" ] || _d2_red "DR2-11: a script the target carries ran under --target"
+    rm -rf "$_d2_t" 2>/dev/null || true
+  fi
+
   [ "$sfail" -eq 0 ] && { echo "doctor --selftest: OK"; exit 0; } || exit 1
 fi
 
@@ -2550,11 +2994,16 @@ BOUNDARY_OFFLINE=0   # typed flag only (--boundary-offline, with --boundary); th
 REQUIRE_TYPED=0   # S25: only a typed --require is handed to the boundary leg; CI there is judged by doctor-boundary itself (CI AND no TTY)
 AS_ROLE=""
 AS_SET=0
+TARGET_SET=0   # SWAS-1292 P4a-2: --target <abs>, at most once
+TARGET_ARG=""
+TGT_ON=0       # 1 only when --target names a contributor or union clone: the target's reads replace the kit root's (set by _tg_entry, never by the environment)
+TGT=""
 _doctor_usage() {
   echo "usage: sparkwright doctor [--require] [--full] [--quick] | --as agent | --boundary [--boundary-offline]" >&2
   echo "  --boundary  the agent-boundary static leg (settings only, writes nothing): one verdict from preflight's scope reader, guard-wired's grader and the opt-out declaration; refused with --full, --quick and --as" >&2
   echo "  --quick     skip the conformance battery and the claims registry (UNVERIFIED, never a pass); --quick is refused with --full and with --as agent" >&2
   echo "  --as agent  check ONLY the forge identity: exit 1 if this session's login holds admin or maintain (or cannot be read), 0 on push, 2 if unverifiable" >&2
+  echo "  --target    <abs path> a team clone's top level (alone or with --quick): the git row reads that clone; conformance, claims, tags, forge, merge relationship and tracker read 'not run (contributor mode)'; refused with --require, --full, --as agent and --boundary" >&2
   exit 2
 }
 # A real parser (SWAS-124): an unknown argument is a usage error (rc 2), not silently ignored, because `--as agent` is a
@@ -2574,10 +3023,21 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || _doctor_usage
       AS_SET=1; AS_ROLE=$2; shift ;;
     --as=*) AS_SET=1; AS_ROLE=${1#--as=} ;;
+    --target)
+      [ "$#" -ge 2 ] || _doctor_usage
+      [ "$TARGET_SET" -eq 0 ] || _doctor_usage
+      TARGET_SET=1; TARGET_ARG=$2; shift ;;
     *) _doctor_usage ;;
   esac
   shift
 done
+# SWAS-1292 P4a-2 (O6): --target never grades conformance, so the flags that ask for a graded or role verdict are refused WITH THE REASON (rc 2), not as a bare usage error.
+if [ "$TARGET_SET" -eq 1 ]; then
+  if [ "$REQUIRE_TYPED" -eq 1 ] || [ "$FULL" -eq 1 ] || [ "$AS_SET" -eq 1 ] || [ "$BOUNDARY" -eq 1 ] || [ "$BOUNDARY_OFFLINE" -eq 1 ]; then
+    echo "doctor: --target is refused with --require, --full, --as agent and --boundary: conformance is not graded on a target repo." >&2
+    exit 2
+  fi
+fi
 [ "$BOUNDARY_OFFLINE" -eq 0 ] || [ "$BOUNDARY" -eq 1 ] || _doctor_usage   # --boundary-offline means nothing without --boundary
 if [ "$AS_SET" -eq 1 ]; then
   [ "$AS_ROLE" = agent ] || _doctor_usage
@@ -2599,6 +3059,48 @@ if [ "$BOUNDARY" -eq 1 ]; then
   exec sh scripts/doctor-boundary.sh $_db_args
 fi
 
+# ---- THE TARGET ENTRY (SWAS-1292, P4a-2, plan I6). Nothing in this block runs without --target, so a run without it is byte-identical to before.
+# The kit root stays the cwd (the cd at the top is kept: kit-update, the live-guard lag, permissions, secrets and the lease are the kit root's, ruling O6); every read of the
+# team's clone is `git -C "$TGT"`, or a subshell that enters it for the one checkout-git read. The mode comes from the library's own gate, once; no environment variable supplies it.
+KIT_ROOT=$(pwd -P)
+_tg_mode=""; _tg_remote=""; _tg_url=""; _tg_rec=""
+_tg_say() { printf '%s' "$1" | LC_ALL=C tr -c '[:print:]' '?'; }   # printable ASCII only: a remote name, a URL and a recovery line are echoed to a terminal
+_tg_entry() {
+  _tg_lib="$KIT_ROOT/scripts/kit-mode-lib.sh"
+  # shellcheck source=scripts/kit-mode-lib.sh
+  if [ -r "$_tg_lib" ]; then . "$_tg_lib"; fi
+  if ! command -v kit_target_ok >/dev/null 2>&1 || ! command -v kit_gate_mode >/dev/null 2>&1 || ! command -v kit_gate_remote >/dev/null 2>&1; then
+    echo "doctor: scripts/kit-mode-lib.sh could not be loaded, so --target cannot be checked (rc 2)." >&2
+    exit 2
+  fi
+  TGT=$(kit_target_ok "$TARGET_ARG") || exit 2
+  # a refused or missing write remote reads union, and the library's recovery line is kept for the mode line
+  _tg_rc=0; _tg_both=$(kit_gate_remote "$TGT" 2>&1) || _tg_rc=$?
+  if [ "$_tg_rc" -eq 0 ]; then _tg_remote=$_tg_both; else _tg_remote=""; _tg_rec=$_tg_both; fi
+  _tg_mode=$(kit_gate_mode "$TGT" "$_tg_remote")
+  if [ "$_tg_mode" = adopted ] && [ "$TGT" != "$KIT_ROOT" ]; then
+    # P4a-1's two messages, naming no path of the target
+    if kit_target_has_kit "$TGT"; then
+      echo "adopted target: run the target's own gates." >&2
+    else
+      echo "detection says adopted, but this clone carries no kit: check the write remote (T6)." >&2
+    fi
+    exit 2
+  fi
+  if [ -n "$_tg_remote" ] && command -v "${KIT_REMOTE_URL_FN-kit_remote_url}" >/dev/null 2>&1; then
+    _tg_url=$("${KIT_REMOTE_URL_FN-kit_remote_url}" "$TGT" "$_tg_remote" 2>/dev/null) || _tg_url=""
+  fi
+  # adopted with the target equal to the kit root is today's report plus the mode line; only a contributor or union clone swaps the reads
+  [ "$_tg_mode" = adopted ] || TGT_ON=1
+  return 0
+}
+[ "$TARGET_SET" -eq 0 ] || _tg_entry
+# _tg_mode_lines — the advisory mode line, and the library's recovery line right under it when the mode is union without a write remote
+_tg_mode_lines() {
+  printf 'mode: %s (remote %s %s)\n' "$_tg_mode" "$(_tg_say "${_tg_remote:-none}")" "$(_tg_say "${_tg_url:-none}")"
+  if [ "$_tg_mode" = union ] && [ -n "$_tg_rec" ]; then printf '%s\n' "$(_tg_say "$_tg_rec")"; fi
+  return 0
+}
 # Variable-indirected gating + metrics commands — override in tests/selftest to inject pass/fail without
 # touching the real scripts. FLAG-NOT-ENV: the seams are honored ONLY when the internal --selftest-e2e
 # flag authorized them (SEAMS=1). In a real adopter run (SEAMS=0) every seam is forced empty, so the
@@ -2854,10 +3356,16 @@ _fg_parse() {
 }
 # _fg_gate <value> <charset-ok-pattern-name>: a byte doctor did not check is never printed (the Jira line's rule, S-6).
 _fg_gate_login() {
-  _gl_core=${1%'[bot]'}   # a GitHub App login ends in [bot]; the rest is [A-Za-z0-9-]
-  case "$_gl_core" in ''|*[!A-Za-z0-9-]*) printf '?'; return 0 ;; esac
-  if [ "${#1}" -le 64 ]; then printf '%s' "$1"; else printf '?'; fi
+  if _fg_login_ok "$1"; then printf '%s' "$1"; else printf '?'; fi
 }
+# _fg_login_ok <value>: 0 when the value is a well-formed login: a core of 1 to 39 bytes of [A-Za-z0-9-] and an optional literal [bot]
+# suffix, stripped once (SWAS-1084 E4 C2). A gated ? is never a login: it fails here, so two ? values never compare equal.
+_fg_login_ok() {
+  _lo_core=${1%'[bot]'}   # MUT-BOTSUFFIX-DOC
+  case "$_lo_core" in ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;; esac
+  [ "${#_lo_core}" -le 39 ]   # MUT-LOGIN64
+}
+_fg_lc() { printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z'; }
 _fg_gate_type() {
   case "$1" in User|Bot|Organization|Mannequin) printf '%s' "$1" ;; *) printf '?' ;; esac
 }
@@ -2867,7 +3375,7 @@ _fg_gate_type() {
 #   nogh        gh is not installed                   ci       gh api user answered 403 (CI's GITHUB_TOKEN cannot read its identity)
 #   unauth      gh api user failed another way        unreadable  the login is known but its permission on the repo is not
 _fg_identity() {
-  FG_STATE=''; FG_LOGIN=''; FG_TYPE=''; FG_LEVEL=''; FG_HOST=''; FG_OWNER=''; FG_REPO=''; FG_SSH=0; FG_HTTPS=0; FG_AOWNER=''; FG_ATYPE=''
+  FG_STATE=''; FG_LOGIN=''; FG_TYPE=''; FG_LEVEL=''; FG_HOST=''; FG_OWNER=''; FG_REPO=''; FG_SSH=0; FG_HTTPS=0; FG_AOWNER=''; FG_ATYPE=''; FG_AROK=0
   _fi_url=$(_fg_origin)
   if [ -z "$_fi_url" ]; then FG_STATE=noorigin; return 0; fi
   if ! _fg_parse "$_fi_url"; then FG_STATE=nohost; FG_HOST='an unrecognised origin'; return 0; fi
@@ -2909,6 +3417,8 @@ _FG_PUSH_EOF
   # permissions (compact), line 2 the owner's login, line 3 its type. tojson keeps the permissions to one line whatever gh prints.
   _fi_rc=0; _fi_perm=$(_fg_gh api "repos/$FG_OWNER/$FG_REPO" --jq '(.permissions|tojson),.owner.login,.owner.type' 2>/dev/null) || _fi_rc=$?
   rm -rf "$_fi_d"
+  # A5 (E4 C3, L4): FG_AOWNER is set below before this read's rc is looked at, so the rc is kept: only rc 0 lets A5 read the owner
+  if [ "$_fi_rc" -eq 0 ]; then FG_AROK=1; fi
   _fi_ol=$(printf '%s\n' "$_fi_perm" | sed -n '2p'); _fi_ot=$(printf '%s\n' "$_fi_perm" | sed -n '3p')
   if [ -n "$_fi_ol" ]; then FG_AOWNER=$(_fg_gate_login "$_fi_ol"); FG_ATYPE=$(_fg_gate_type "$_fi_ot"); fi
   _fi_p=$(printf '%s\n' "$_fi_perm" | sed -n '1p' | tr -d ' \n\r')
@@ -3015,6 +3525,9 @@ _fg_expiry() {
 # is in argv while the read runs (visible to ps); and if `/` is itself a git repository, `git -C /` reads its config (not guarded). Under the seam
 # (DOCTOR_FORGE_DIALS / DOCTOR_FORGE_GOV) a fixture file stands in for each. The grammar is the verbs' (pv_merge_relationship,
 # pv_rel_governance in scripts/promotion-verify.sh) and conformance/branch-protection.sh read_governance; KEEP THEM IN STEP.
+# KEEP IN STEP (SWAS-1084 E4 C1): four readers hold the one grammar for MERGE_RELATIONSHIP, AGENT_LOGIN and APPROVER: this file's
+# _fg_rel_read, pv_rel_from_tip in scripts/promotion-verify.sh, read_merge_relationship in conformance/branch-protection.sh and
+# ba_rel_from_text in scripts/branch-protection-apply.sh. The parity cells (F1-F26) hold them together.
 _fg_rel_blob() {  # <tip> <path>: the blob (regular files only); rc 0 printed | 1 absent | 2 present but not a regular file
   _fb_ent=$(GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 git ls-tree --full-tree "$1" -- "$2" 2>/dev/null | head -1 || true)
   if [ -z "$_fb_ent" ]; then
@@ -3053,8 +3566,88 @@ _fg_rel_skipwhy() {  # sets FG_REL_WHY: the cause of the skip, for the one row t
   else FG_REL_WHY=gitfile
   fi
 }
+# _fg_rel_vals <dial text> <KEY>: each declared value of KEY (AGENT_LOGIN or APPROVER), one per line. NEVER the dial idiom (E4 C2, L1): the
+# value is everything after the = with spaces and tabs trimmed from both ends only, so a trailing comment, a quote or a space inside it
+# stays in the value and fails the login rule (malformed).
+_fg_rel_vals() {
+  _fv_t=$(printf '%s\n' "$1" | grep -E "^[[:space:]]*$2[[:space:]]*=" | sed -E "s/^[[:space:]]*$2[[:space:]]*=[[:blank:]]*//; s/[[:blank:]]*\$//") || true
+  printf '%s\n' "$_fv_t"   # MUT-DIALIDIOM-DOC
+}
+# _fg_rel_agent <dial text>: AGENT_LOGIN. Sets FG_REL_ASTATE (undeclared | malformed | ok), FG_REL_AGENTV (the login when ok) and
+# FG_REL_AGENTRAW (the one trimmed value; read only through the login gate). More than one line is malformed, whatever the values.
+_fg_rel_agent() {
+  FG_REL_ASTATE=undeclared; FG_REL_AGENTV=''; FG_REL_AGENTRAW=''
+  _ra_n=$(printf '%s\n' "$1" | grep -cE '^[[:space:]]*AGENT_LOGIN[[:space:]]*=' || true)
+  [ "${_ra_n:-0}" -ge 1 ] || return 0
+  FG_REL_ASTATE=malformed
+  [ "$_ra_n" -eq 1 ] || return 0
+  FG_REL_AGENTRAW=$(_fg_rel_vals "$1" AGENT_LOGIN)
+  _fg_login_ok "$FG_REL_AGENTRAW" || return 0
+  FG_REL_ASTATE=ok; FG_REL_AGENTV=$FG_REL_AGENTRAW
+}
+# _fg_rel_apps <dial text>: APPROVER lines. Sets FG_REL_PSTATE (undeclared | malformed | ok), FG_REL_PN (the folded count: duplicates fold,
+# case-insensitively) and FG_REL_PAGENT (1 when an approver equals the declared agent). One malformed line voids the whole set.
+_fg_rel_apps() {
+  FG_REL_PSTATE=undeclared; FG_REL_PN=0; FG_REL_PAGENT=0
+  _rp_n=$(printf '%s\n' "$1" | grep -cE '^[[:space:]]*APPROVER[[:space:]]*=' || true)
+  [ "${_rp_n:-0}" -ge 1 ] || return 0
+  _rp_all=$(_fg_rel_vals "$1" APPROVER)
+  _rp_seen=''; _rp_k=0
+  while IFS= read -r _rp_l || [ -n "$_rp_l" ]; do
+    if ! _fg_login_ok "$_rp_l"; then FG_REL_PSTATE=malformed; FG_REL_PN=0; FG_REL_PAGENT=0; return 0; fi
+    _rp_c=$(_fg_lc "$_rp_l")
+    case "
+$_rp_seen
+" in *"
+$_rp_c
+"*) continue ;; esac
+    _rp_seen="$_rp_seen
+$_rp_c"
+    _rp_k=$((_rp_k + 1))
+    if [ "$FG_REL_ASTATE" = ok ] && [ "$_rp_c" = "$(_fg_lc "$FG_REL_AGENTV")" ]; then FG_REL_PAGENT=1; fi   # MUT-APPROVERAGENT
+  done <<_FG_APPS_EOF
+$_rp_all
+_FG_APPS_EOF
+  FG_REL_PSTATE=ok; FG_REL_PN=$_rp_k
+}
+# _fg_rel_a5: fallback consistency (E4 C3). Only a fallback spelling (one-account, or the alias solo) reads it. Sets FG_REL_A5 (off | consistent |
+# noagent | notowner | notuser | unverified) and, when the fallback does not hold, FG_REL_DIAL=team and FG_REL_WHYTEAM. The owner is the API
+# owner A1 reads (FG_AOWNER, FG_ATYPE), never the URL's FG_OWNER; the type must be exactly User; the repository read's rc must have been 0.
+_fg_rel_a5() {
+  FG_REL_A5=off; FG_REL_WHYTEAM=''
+  [ -n "$FG_REL_SPELL" ] || return 0   # MUT-SOLOGRANT-DOC
+  if [ "$FG_REL_ASTATE" != ok ]; then
+    # a bare solo keeps the one-release grace; a malformed AGENT_LOGIN under either spelling reads team (E4 Q5)
+    if [ "$FG_REL_SPELL" = solo ] && [ "$FG_REL_ASTATE" = undeclared ]; then FG_REL_A5=consistent; return 0; fi
+    FG_REL_DIAL=team; FG_REL_A5=noagent; FG_REL_WHYTEAM='no agent login'; return 0
+  fi
+  _a5_ok=1
+  case "${FG_STATE:-}" in ok|unreadable) ;; *) _a5_ok=0 ;; esac
+  [ "${FG_AROK:-0}" = 1 ] || _a5_ok=0   # MUT-A5RC
+  case "${FG_AOWNER:-}" in ''|'?') _a5_ok=0 ;; esac
+  if [ "$_a5_ok" -eq 0 ]; then FG_REL_DIAL=team; FG_REL_A5=unverified; FG_REL_WHYTEAM='owner unread'; return 0; fi
+  _a5_ow=$(_fg_lc "$FG_AOWNER")   # MUT-A5URL
+  if [ "$(_fg_lc "$FG_REL_AGENTV")" != "$_a5_ow" ]; then
+    FG_REL_DIAL=team; FG_REL_A5=notowner; FG_REL_WHYTEAM='agent login is not the owner'
+  elif [ "${FG_ATYPE:-}" != User ]; then
+    FG_REL_DIAL=team; FG_REL_A5=notuser; FG_REL_WHYTEAM='owner is not a user'
+  else
+    FG_REL_A5=consistent
+  fi
+}
+# _fg_rel_a2: the declared agent against this session's login (case-insensitive). Sets FG_REL_A2 (na | match | mismatch | unread).
+_fg_rel_a2() {
+  FG_REL_A2=na
+  [ "$FG_REL_ASTATE" = ok ] || return 0
+  case "${FG_LOGIN:-}" in
+    ''|'?') FG_REL_A2=unread ;;
+    *) if [ "$(_fg_lc "$FG_REL_AGENTV")" = "$(_fg_lc "$FG_LOGIN")" ]; then FG_REL_A2=match; else FG_REL_A2=mismatch; fi ;;   # MUT-AGENTCMP
+  esac
+}
 _fg_rel_read() {
   FG_REL_READ=0; FG_REL_WHY=net; FG_REL_DIAL=undeclared; FG_REL_GOV=undeclared; _rr_govbad=0
+  FG_REL_SPELL=''; FG_REL_ASTATE=undeclared; FG_REL_AGENTV=''; FG_REL_AGENTRAW=''; FG_REL_PSTATE=undeclared; FG_REL_PN=0; FG_REL_PAGENT=0
+  FG_REL_A5=off; FG_REL_WHYTEAM=''; FG_REL_A2=na
   if [ "$SEAMS" -eq 1 ] && [ -z "$DOCTOR_FORGE_LSR_CMD" ]; then
     [ -n "$DOCTOR_FORGE_DIALS$DOCTOR_FORGE_GOV" ] || return 0
     _rr_dial=''; _rr_gov=''
@@ -3098,18 +3691,26 @@ _fg_rel_read() {
   fi
   FG_REL_READ=1
   _rr_v=$(printf '%s\n' "$_rr_dial" | grep -E '^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=' | tail -n1 | sed -E "s/^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*//; s/#.*$//; s/[\"']//g; s/[[:space:]].*$//" || true)
+  # SWAS-1084: one-account is the spelling; solo is the alias for one release. FG_REL_DIAL keeps the internal word solo for "the fallback holds".
   case "$_rr_v" in
-    solo|team) FG_REL_DIAL=$_rr_v ;;
+    team) FG_REL_DIAL=team ;;
+    one-account|solo) FG_REL_DIAL=solo; FG_REL_SPELL=$_rr_v ;;
   esac
+  _fg_rel_agent "$_rr_dial"
+  _fg_rel_apps "$_rr_dial"
+  _fg_rel_a5
+  _fg_rel_a2
   _rr_gn=$(printf '%s\n' "$_rr_gov" | grep -c -e '^[-*+[:space:]]*\*\*Governance\*\* (§ solo/team):' || true)
   if [ "${_rr_gn:-0}" -ge 1 ]; then
     _rr_gv=$(printf '%s\n' "$_rr_gov" | sed -n 's#^[-*+[:space:]]*\*\*Governance\*\* (§ solo/team): \([^[:space:]]*\).*$#\1#p')
     if printf '%s\n' "$_rr_gv" | grep -qx team; then
-      FG_REL_GOV=team
+      FG_REL_GOV=team   # MUT-GOVONEACCT-DOC
     elif [ "$_rr_gn" = 1 ] && [ "$_rr_gv" = solo ]; then
       FG_REL_GOV=solo
     fi
   fi
+  # a Governance team line turns the fallback off (the merge line reads team), so A5's field must not read consistent (reviewer M2)
+  if [ "$FG_REL_GOV" = team ] && [ "$FG_REL_A5" = consistent ]; then FG_REL_A5=off; fi   # MUT-A5GOV
   _fg_go_read "$_rr_dial" "$_rr_gov" "$_rr_govbad"
 }
 # _fg_go_read <dial text> <CLAUDE.md text>: SWAS-727. Sets FG_GO_ACT (absent | separate | review) and FG_GO_N (the GO_GIVERS login count),
@@ -3156,7 +3757,17 @@ _fg_rel_why_line() {  # the one INFO row for a read that did not happen (FG_REL_
     *) printf "merge relationship: unknown - could not read origin's default branch (offline, no access, or a network setting kept only in this checkout, which this read does not use). The verbs read it themselves, and read team when they can't\n" ;;
   esac
 }
+# _fg_rel_team_line <spelling words>: the merge line for a fallback spelling that A5 turned to team, with the reason (never the fallback).
+_fg_rel_team_line() {
+  case "$FG_REL_A5" in
+    noagent) printf 'merge relationship: team - .kit/dials.conf says %s but declares no well-formed AGENT_LOGIN, so the fallback reads team (declare AGENT_LOGIN=<your login>)%s\n' "$1" "$FG_GO_TAIL" ;;
+    notowner) printf "merge relationship: team - .kit/dials.conf says %s but AGENT_LOGIN is not the repository's owner, so the fallback reads team%s\\n" "$1" "$FG_GO_TAIL" ;;
+    notuser) printf "merge relationship: team - .kit/dials.conf says %s but the repository's owner is not a user account, so the fallback reads team%s\\n" "$1" "$FG_GO_TAIL" ;;
+    *) printf "merge relationship: UNVERIFIED - .kit/dials.conf says %s, but the repository's owner was not read here, so doctor does not claim the fallback (the verbs read the owner themselves)%s\\n" "$1" "$FG_GO_TAIL" ;;
+  esac
+}
 _fg_rel_lines() {
+  FG_REL_WARN=0
   if [ "$FG_STATE" = noorigin ]; then printf 'merge relationship: N/A — no origin remote\n'; return 0; fi
   _fg_rel_read
   if [ "$FG_REL_READ" -ne 1 ]; then
@@ -3164,20 +3775,62 @@ _fg_rel_lines() {
     return 0
   fi
   _fg_go_tail
+  _fl_sp=one-account; [ "$FG_REL_SPELL" != solo ] || _fl_sp='solo (old spelling of one-account)'
+  if [ -n "$FG_REL_WHYTEAM" ]; then _fg_rel_team_line "$_fl_sp"; return 0; fi
   case "$FG_REL_DIAL:$FG_REL_GOV" in
     solo:team)
-      printf 'merge relationship: CLAUDE.md says Governance: team, .kit/dials.conf says solo — reads team%s\n' "$FG_GO_TAIL" ;;
+      printf 'merge relationship: CLAUDE.md says Governance: team, .kit/dials.conf says %s — reads team%s\n' "$_fl_sp" "$FG_GO_TAIL" ;;
     team:solo)
-      printf 'merge relationship: CLAUDE.md says Governance: solo, .kit/dials.conf says team — reads team%s\n' "$FG_GO_TAIL" ;;
+      printf 'merge relationship: CLAUDE.md says Governance: solo (one account), .kit/dials.conf says team — reads team%s\n' "$FG_GO_TAIL" ;;
     solo:*)
-      printf "merge relationship: solo — the owner's recorded GO, bound to the head sha, is the merge control for every class\n"
+      FG_REL_WARN=1   # MUT-FALLBACKWARN
+      _fl_old=''; [ "$FG_REL_SPELL" != solo ] || _fl_old=', old spelling solo'
+      printf 'merge relationship: one account (below the minimum)%s — the recorded GO is self-asserted\n' "$_fl_old"   # MUT-ONEACCTWORDS
       printf '%s\n' "From here the agent merges on your recorded GO; the owner's per-PR act is the GO only."   # MUT-HANDOVER
       ;;
     team:*)
       printf "merge relationship: team — a non-author forge approval plus the owner's recorded GO%s\n" "$FG_GO_TAIL" ;;
     *)
-      printf 'merge relationship: undeclared — reads team; one forge account? declare MERGE_RELATIONSHIP=solo in .kit/dials.conf, record your GO on that PR (promotion-verify.sh record), then merge it yourself (docs/adoption/vc-hosts.md)%s\n' "$FG_GO_TAIL" ;;
+      printf 'merge relationship: undeclared — reads team; one forge account? declare MERGE_RELATIONSHIP=one-account and AGENT_LOGIN=<your login> in .kit/dials.conf, record your merge GO on that PR (promotion-verify.sh record --gate merge --rung integration), then merge it yourself (docs/adoption/vc-hosts.md)%s\n' "$FG_GO_TAIL" ;;
   esac
+}
+# _fg_identities_line: the one identities: line (SWAS-1084 plan section 6). Fixed field order, one line, never PASS. The token-kind field is a
+# fixed literal in every state (E3: A3 is held for SWAS-1210). Counts one warn (FG_ID_WARN) only for an APPROVER that names the agent.
+_fg_identities_line() {
+  FG_ID_WARN=0
+  if [ "${FG_STATE:-}" = noorigin ]; then printf 'identities: N/A - no origin remote\n'; return 0; fi
+  _il_tk='held (not checked: SWAS-1210)'
+  if [ "${FG_REL_READ:-0}" -ne 1 ]; then
+    printf 'identities: agent=unread (n/a); approvers=unread; fallback=unread; token-kind=%s\n' "$_il_tk"
+    return 0
+  fi
+  case "$FG_REL_ASTATE" in
+    ok) _il_a=$(_fg_gate_login "$FG_REL_AGENTV") ;;
+    *) _il_a=$FG_REL_ASTATE ;;   # MUT-VALUEPRINT
+  esac
+  case "$FG_REL_A2" in
+    match) _il_s='this session' ;;
+    mismatch) _il_s='not this session' ;;
+    unread) _il_s='session unread' ;;
+    *) _il_s='n/a' ;;
+  esac
+  case "$FG_REL_PSTATE" in
+    undeclared) _il_p=undeclared ;;
+    malformed) _il_p=malformed ;;
+    *) if [ "$FG_REL_PAGENT" = 1 ]; then _il_p='lists the agent'; FG_ID_WARN=1; else _il_p="$FG_REL_PN declared"; fi ;;
+  esac
+  case "$FG_REL_A5" in
+    consistent) _il_f=consistent ;;
+    noagent) _il_f='reads team: no agent login' ;;
+    notowner) _il_f='reads team: agent login is not the owner' ;;
+    notuser) _il_f='reads team: owner is not a user' ;;
+    unverified) _il_f='unverified (owner unread)' ;;
+    *) _il_f=off ;;
+  esac
+  printf 'identities: agent=%s (%s); approvers=%s; fallback=%s; token-kind=%s\n' "$_il_a" "$_il_s" "$_il_p" "$_il_f" "$_il_tk"
+  if [ "$FG_REL_ASTATE" = undeclared ] && [ "$FG_REL_PSTATE" = undeclared ]; then
+    printf "identities: notice - no AGENT_LOGIN or APPROVER line in .kit/dials.conf on origin's default branch; see docs/adoption/vc-hosts.md\n"
+  fi
 }
 # _fg_prot_line: `branch protection: enforced on <branch>` or `unprotected: convention tier — <reason>`. The reason is matched on GitHub's
 # own RESPONSE TEXT, never on the rc alone (the K8 rule, scripts/branch-protection-apply.sh): a 403 that is not the plan-upgrade
@@ -3235,6 +3888,17 @@ _fg_prot_line() {
   fi
   rm -rf "$_fp_d"
 }
+# _fg_plants_gate: re-states section 3's git-plants gate (the _gp_fresh / _gp_ex / _gp_bad / _git_skip lines under "git ground-truth") for
+# --as agent, which exits before section 3. Sets _git_skip: 0 only on a positive clean report, else 1; sets _gp_fresh for _fg_rel_skipwhy.
+# KEEP IN STEP with section 3's gate (doctor.sh, the lines that set _gp_fresh, _gp_ex, _gp_bad and _git_skip).
+_fg_plants_gate() {
+  _gp_fresh=""; _gpg_frc=0
+  if [ -f scripts/preflight.sh ]; then _gp_fresh=$(sh scripts/preflight.sh --git-plants-only 2>&1) || _gpg_frc=$?; fi
+  _git_skip=1
+  _gpg_ex='warn git-plants: core\.hooksPath in \./\.git/|unverified git-plants: a nested \.git file names a worktree entry'
+  _gpg_bad=$(printf '%s\n' "$_gp_fresh" | grep -E '^  (warn|unverified) git-plants:' | grep -vE "^  ($_gpg_ex)" || true)
+  if [ "$_gpg_frc" -eq 0 ] && [ -z "$_gpg_bad" ] && printf '%s\n' "$_gp_fresh" | grep -qE "^  (ok   git-plants:|$_gpg_ex)"; then _git_skip=0; fi   # MUT-AGENTPLANTS
+}
 # --as agent: the identity check ONLY. 1 admin/maintain/lacks push/unreadable/unauthenticated/gh missing (fail-closed); 0 push;
 # 2 UNVERIFIED, never 1: no forge adapter for the host, no origin, a push URL naming another repository, or a token that cannot
 # read its own identity (403: an App installation or CI token, whose permissions are on the App's settings page).
@@ -3250,6 +3914,46 @@ _fg_agent() {
   _fg_identity
   _fg_line agent
   _fg_advisory
+  # SWAS-1084 A2 and A4: the dial's declared agent and approvers, read the way the default run reads them. A mismatch or an approver that
+  # names the agent exits 1 (FAIL); every other state leaves the exit to the identity verdict below.
+  # --as agent exits before section 3, so the same fresh git-plants gate runs here, always, in a real run: the gate's own result decides,
+  # never a value the environment carried in (a seam run reads fixtures and skips it)
+  [ "$SEAMS" -eq 1 ] || [ "$FG_STATE" = noorigin ] || _fg_plants_gate   # MUT-AGENTGATECALL
+  [ "$FG_STATE" = noorigin ] || _fg_rel_read   # MUT-AGENTREAD
+  _fg_identities_line
+  _fa_fail=0; _fg_a2a4_lines || _fa_fail=1
+  _fa_rc=0; _fg_agent_verdict || _fa_rc=$?
+  [ "$_fa_fail" -eq 0 ] || return 1
+  return "$_fa_rc"
+}
+# _fg_a2a4_lines: the declared-agent and approvers lines under --as agent. Returns 1 on a FAIL (A2 mismatch, or an approver that names the agent).
+_fg_a2a4_lines() {
+  if [ "${FG_REL_READ:-0}" -ne 1 ]; then
+    printf '%s\n' "declared agent: UNVERIFIED - the dial on origin's default branch was not read"
+    printf '%s\n' "approvers: unread"
+    return 0
+  fi
+  _aa_rc=0
+  case "${FG_REL_A2:-na}" in
+    match) printf 'declared agent: PASS - this session is the declared agent %s\n' "$(_fg_gate_login "$FG_REL_AGENTV")" ;;
+    mismatch) printf 'declared agent: FAIL - this session (%s) is not the declared agent (%s)\n' "$FG_LOGIN" "$(_fg_gate_login "$FG_REL_AGENTV")"; _aa_rc=1 ;;
+    unread) printf '%s\n' "declared agent: UNVERIFIED - this session's login was not read" ;;
+    *) printf '%s\n' "declared agent: N/A - no well-formed AGENT_LOGIN on origin's default branch" ;;
+  esac
+  case "${FG_REL_PSTATE:-undeclared}" in
+    malformed) printf '%s\n' "approvers: malformed - read as not declared" ;;
+    ok)
+      if [ "${FG_REL_PAGENT:-0}" = 1 ]; then
+        printf '%s\n' "approvers: FAIL - an APPROVER line names the declared agent; the agent never approves"; _aa_rc=1
+      else
+        printf 'approvers: %s declared\n' "$FG_REL_PN"
+      fi ;;
+    *) printf '%s\n' "approvers: none declared: land will take any non-author Approve" ;;
+  esac
+  return "$_aa_rc"
+}
+# _fg_agent_verdict: the identity verdict of --as agent (1 admin/maintain/lacks push/unreadable/unauthenticated/gh missing; 0 push; 2 UNVERIFIED).
+_fg_agent_verdict() {
   case "$FG_STATE" in
     noorigin) echo "agent identity: UNVERIFIED — there is no origin remote to name a forge adapter for"; return 2 ;;
     nohost) echo "agent identity: UNVERIFIED — the kit has no forge adapter for $FG_HOST; map the rule by role (docs/adoption/vc-hosts.md, docs/operations/separation-of-duties.md §Forge identity)"; return 2 ;;
@@ -3365,12 +4069,16 @@ _pg_count() {  # N: git, kit-update and permissions always run; conformance and 
   ! _fg_enabled || PG_N=$((PG_N + 1))
   [ "$FULL" -eq 0 ] || PG_N=$((PG_N + 3))
   PG_N=$((PG_N + 2))  # secrets-in-tree and secrets-in-env always run in a real run (SWAS-357)
+  # SWAS-1292 P4a-2: on a target clone only git, kit-update, permissions and the two secrets lines run; the rest read "not run (contributor mode)" and are not steps
+  [ "${TGT_ON:-0}" -eq 0 ] || PG_N=5
 }
 _pg_announce() {  # the upfront estimate: a dated sentence, never computed (doctor writes nothing, so it cannot remember a run)
   _pg_count
   [ "$PROGRESS" -eq 1 ] || return 0
   if [ "$QUICK" -eq 1 ]; then
     echo "doctor: --quick: $PG_N steps; estimate under 1 min when the network answers (every other network read is bounded: about 100 s in all if none answers, tracker reads included; macOS's gh TLS probe is not bounded yet); conformance and claims are NOT run." >&2
+  elif [ "${TGT_ON:-0}" -eq 1 ]; then
+    printf '%s\n' "doctor: --target: $PG_N steps; conformance, claims, tags, forge, merge relationship and tracker are not run on a team's clone; estimate under 1 min when the network answers (the kit-update read and the one mode probe are bounded)." >&2
   elif _pg_kit_tree; then
     echo "doctor: $PG_N steps; estimate 55-95 min on the kit's own tree (an estimate from the 2026-10-15 measurements: the guard battery alone measured 30 min and the claims registry runs it again). Use --quick for the advisory lines in seconds when the network answers. Under an agent's command timeout, run doctor with the harness's own background mode, which keeps the output (the progress lines are on stderr), and read that output when the run ends; a person in a terminal sends stdout and stderr to a new file made by mktemp outside the repository (make it first with mktemp \"\${TMPDIR:-/tmp}/doctor.XXXXXX\", then redirect to the path it printed) and reads that file. --quick is never a pass, so the full run is still owed." >&2
   else
@@ -3725,28 +4433,43 @@ _latest_tag=$(git tag --list 'v*' --sort=-version:refname 2>/dev/null | head -1 
 
 # SWAS-784: the first line names the tree this report is about. doctor resolves it from $0 (the cd at the top of this file), never from the caller's cwd; it refuses nothing.
 _tree_root=$(pwd -P)
+# SWAS-1292 P4a-2: under --target the report is about the team's clone (the kit root still answers kit-update and the live-guard lag); the case below strips it the same way
+if [ "$TGT_ON" -eq 1 ]; then
+  _tree_root=$TGT
+  _branch=$(git -C "$TGT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+  _sha=$(git -C "$TGT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+fi
 case "$_tree_root" in *[[:cntrl:]]*) _tree_root='<unprintable path>' ;; esac
 printf 'doctor: reporting on %s\n' "$_tree_root"   # MUT-DOCROOT
 echo "sparkwright doctor"
 echo "------------------"
 # SWAS-223: the release tag is the KIT's, so only the kit's own tree prints it; an adopter tree never has it.
+if [ "$TGT_ON" -eq 1 ]; then
+  # the VERSION and the release tag are the kit's, not the team's: a target clone prints neither
+  printf 'branch: %s  sha: %s\n' "$_branch" "$_sha"
+else
 if _pg_kit_tree; then   # MUT-DOCTAGGATE
   printf 'branch: %s  sha: %s  VERSION: %s  latest-tag: %s\n' \
     "$_branch" "$_sha" "$_version" "$_latest_tag"
 else
   printf 'branch: %s  sha: %s  VERSION: %s\n' "$_branch" "$_sha" "$_version"
 fi
+fi
 echo ""
 
 # — POSTURE ——————————————————————————————————————————————————————————————————
 echo "POSTURE"
 echo "-------"
+[ "$TARGET_SET" -eq 0 ] || _tg_mode_lines
 
 # SWAS-473 C1 (checkout-git): git's redirect files in this checkout, read and PRINTED HERE, before the battery runs any git of its own (the battery below DOES run git: a planted config fires from it).
 # Parse-only (preflight --git-plants-only runs no git in a nested directory, no index read after an exec-key finding, and no git at all after a ./.git gitfile, symlink or commondir finding); advisory: warns+1,
 # never gate_fail, under --require too. Doctor does NOT stop on a finding: it says so on the row, and the dirty check below is skipped. What this guarantees is the row, not doctor as a whole (errata E10).
 _gp_out=""; _gp_rc=0
-if [ -f scripts/preflight.sh ]; then _gp_out=$(sh scripts/preflight.sh --git-plants-only 2>&1) || _gp_rc=$?; fi
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2: the kit's own preflight, run from INSIDE the team's clone (a subshell: the cwd of this run is untouched), so its ./.git reads are the team's
+  if [ -f scripts/preflight.sh ]; then _gp_out=$(cd "$TGT" && sh "$KIT_ROOT/scripts/preflight.sh" --git-plants-only 2>&1) || _gp_rc=$?; fi
+elif [ -f scripts/preflight.sh ]; then _gp_out=$(sh scripts/preflight.sh --git-plants-only 2>&1) || _gp_rc=$?; fi
 _gp_row() {
   if [ ! -f scripts/preflight.sh ]; then
     echo "checkout-git: N/A - scripts/preflight.sh is not present, so git plants in this checkout were not checked"; return 0
@@ -3779,8 +4502,22 @@ _gp_row() {
 }
 _gp_row   # MUT-DOCEARLY
 
+# SWAS-1488 n-1: the launcher's fault log for this tree, read from the passwd home (kit-trust.sh's kt_home, in a subshell). Advisory: a warn, never a gate.
+_wtg_top=$(cd "$_tree_root" 2>/dev/null && pwd -P) || _wtg_top=''
+_wtg_home=$( { . ./scripts/kit-trust.sh && kt_home; } 2>/dev/null ) || _wtg_home=''
+_wtg_out=$(_wtg_fault_row "$_wtg_home" "$_wtg_top") || _wtg_out=''
+if [ -n "$_wtg_out" ]; then
+  warns=$((warns+1))
+  printf '%s\n' "$_wtg_out"
+fi
+
 # 1. conformance [GATING]
-if [ "$QUICK" = "1" ]; then
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2: verify.sh grades the KIT's tree, never the team's, so the row is UNVERIFIED (the --quick rule: a warn, and a gate_fail under --require/CI), never a pass; no seam command runs either
+  printf '  %-14s UNVERIFIED  not run (contributor mode: verify.sh grades the kit'"'"'s tree, not the team'"'"'s)\n' "conformance"
+  warns=$((warns+1))
+  [ "$REQUIRE" = "1" ] && _gate_fail conformance || true
+elif [ "$QUICK" = "1" ]; then
   # --quick (SWAS-201): the step is skipped, so the verdict is UNVERIFIED, never a pass. It reuses the UNVERIFIED path below:
   # a warn, and a gate_fail under --require/CI. A seam command is skipped too: --quick means the battery does not run.
   printf '  %-14s UNVERIFIED (skipped by --quick: run doctor without --quick for this verdict)\n' "conformance"
@@ -3835,7 +4572,12 @@ _claims_na_note() {
   [ -n "$_cn_n" ] || return 0
   [ "$_cn_n" -eq 0 ] && printf ' (0 N-A)' || printf ' (%s N-A: verified nothing here, see the registry output)' "$_cn_n"
 }
-if [ "$QUICK" = "1" ] && { [ -n "$DOCTOR_CLAIMS_CMD" ] || _pg_kit_tree; }; then
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2: the claims registry is the KIT's own headline claims; on a team's clone the row is UNVERIFIED (the --quick rule), never a pass, and no seam command runs
+  printf '  %-14s UNVERIFIED  not run (contributor mode: the claims registry is the kit'"'"'s)\n' "claims"
+  warns=$((warns+1))
+  [ "$REQUIRE" = "1" ] && _gate_fail claims || true
+elif [ "$QUICK" = "1" ] && { [ -n "$DOCTOR_CLAIMS_CMD" ] || _pg_kit_tree; }; then
   # --quick on the kit's tree: skipped, so UNVERIFIED. On an unmarked (adopter) tree the dimension stays N/A below, because it does
   # not apply there skip or not (SWAS-199 takes precedence).
   printf '  %-14s UNVERIFIED (skipped by --quick: run doctor without --quick for this verdict)\n' "claims"
@@ -3888,7 +4630,9 @@ _git_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 # TOCTOU, stated as a ceiling: the decision reads a FRESH report taken immediately before the status call (not the one read earlier for display), so the window is only the instant between that read and git's own start.
 # A same-user agent can always race that window; nothing here closes it. Status is pinned to ./.git with --git-dir and --work-tree, so a rejected ./.git cannot send it up to another repository.
 _gp_fresh=""; _gp_frc=0
-if [ -f scripts/preflight.sh ]; then _gp_fresh=$(sh scripts/preflight.sh --git-plants-only 2>&1) || _gp_frc=$?; fi
+if [ "$TGT_ON" -eq 1 ]; then
+  if [ -f scripts/preflight.sh ]; then _gp_fresh=$(cd "$TGT" && sh "$KIT_ROOT/scripts/preflight.sh" --git-plants-only 2>&1) || _gp_frc=$?; fi
+elif [ -f scripts/preflight.sh ]; then _gp_fresh=$(sh scripts/preflight.sh --git-plants-only 2>&1) || _gp_frc=$?; fi
 _git_skip=1
 # Two lines the gate lets through, each anchored: (1) core.hooksPath set in ./.git/config or ./.git/config.worktree (inside the checkout or under a temp directory): `status` runs with -c core.hooksPath=/dev/null, so the dirty check is neutralised for THAT finding only; (2) the worktree-shaped
 # nested gitfile's own `unverified` line (errata E14): `status` runs on ./.git with --work-tree=. and never enters the nested directory, so what that entry holds is not read (canary-proved in the DOCWT cells). Both are still printed, and the row is never OK. Any other warn or unverified line (a recursive submodule's, a nogit one) still turns the check off.
@@ -3896,7 +4640,13 @@ _gp_ex='warn git-plants: core\.hooksPath in \./\.git/|unverified git-plants: a n
 _gp_bad=$(printf '%s\n' "$_gp_fresh" | grep -E '^  (warn|unverified) git-plants:' | grep -vE "^  ($_gp_ex)" || true)   # MUT-DOCEXEMPT
 if [ "$_gp_frc" -eq 0 ] && [ -z "$_gp_bad" ] && printf '%s\n' "$_gp_fresh" | grep -qE "^  (ok   git-plants:|$_gp_ex)"; then _git_skip=0; fi   # MUT-DOCSKIP
 _git_dirty=""
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2: the team's clone, from here (the cwd stays the kit root): pinned to ITS ./.git and work tree by absolute path, behind the same fail-closed plants gate (read above from inside the clone)
+  _git_branch=$(git -C "$TGT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+  [ "$_git_skip" = 1 ] || _git_dirty=$(env GIT_NO_LAZY_FETCH=1 git --no-optional-locks --git-dir="$TGT/.git" --work-tree="$TGT" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c protocol.ext.allow=never status --porcelain 2>/dev/null) || _git_skip=2
+else
 [ "$_git_skip" = 1 ] || _git_dirty=$(env GIT_NO_LAZY_FETCH=1 git --no-optional-locks --git-dir=./.git --work-tree=. -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c protocol.ext.allow=never status --porcelain 2>/dev/null) || _git_skip=2   # MUT-DOCFSMON: a planted core.fsmonitor in the checkout must never run from here; a failed status reads UNVERIFIED, not clean
+fi
 _git_tag_for_ver=$(git tag --list "v$_version" 2>/dev/null || true)
 
 _git_warn=0
@@ -3930,8 +4680,17 @@ fi
 # SWAS-1042: a main checkout whose live guard (.claude/hooks, hooks/pre-push) lags origin's default branch is told so here, relative to the last `git fetch` (a land never moves the tracking ref).
 # It reads the one line `preflight --hooks-lag-only` prints (captured, never shown raw), only behind the git-plants gate; advisory, so it never moves the exit.
 _git_hl=""
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2 (O6): the live guard is the KIT ROOT's, so its lag is read here as ever, behind a plants read of the KIT ROOT (the target's report above says nothing about it)
+  _hl_kr=""; _hl_krc=0
+  if [ -f scripts/preflight.sh ]; then _hl_kr=$(sh scripts/preflight.sh --git-plants-only 2>&1) || _hl_krc=$?; fi
+  if [ "$_hl_krc" -eq 0 ] && printf '%s\n' "$_hl_kr" | grep -q '^  ok   git-plants:' && ! printf '%s\n' "$_hl_kr" | grep -qE '^  (warn|unverified) git-plants:'; then
+    _git_hl=$(sh scripts/preflight.sh --hooks-lag-only 2>/dev/null | grep -E '^  warn hooks: ' | head -n 1) || _git_hl=""
+  fi
+else
 if [ "$_git_skip" = 0 ] && [ -f scripts/preflight.sh ]; then   # MUT-DOCHLGATE
   _git_hl=$(sh scripts/preflight.sh --hooks-lag-only 2>/dev/null | grep -E '^  warn hooks: ' | head -n 1) || _git_hl=""   # MUT-DOCHL
+fi
 fi
 if [ -n "$_git_hl" ]; then
   _git_notes="${_git_notes}WARN: ${_git_hl#  warn hooks: }; "
@@ -3939,6 +4698,10 @@ if [ -n "$_git_hl" ]; then
 fi
 
 # SWAS-223: the tag is the kit's release tag, so an adopter tree (no kit marker) neither checks it nor ends the row on a dangling "; ".
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2 (O6): the release tag is the kit's, never the team's
+  _git_notes="${_git_notes}tags: not run (contributor mode: the team's tags are theirs)"
+else
 if ! _pg_kit_tree; then   # MUT-DOCTAGGATE2
   _git_notes=${_git_notes%; }
 elif [ -z "$_git_tag_for_ver" ]; then
@@ -3946,6 +4709,7 @@ elif [ -z "$_git_tag_for_ver" ]; then
   _git_warn=1
 else
   _git_notes="${_git_notes}tagged=v${_version}"
+fi
 fi
 
 if [ "$_git_warn" = "1" ]; then
@@ -4111,6 +4875,10 @@ _dt_unread() {
     fi
   done
 }
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2 (O6): the tracker is the team's, and this run holds no credential for it: no read, no Keychain lookup
+  printf 'tracker credential: not run (contributor mode)\n'
+else
 if _pg_tracker_enabled; then
   _pg_begin "tracker credential (up to two bounded tracker reads)"
   . ./scripts/tracker-cred.sh
@@ -4183,6 +4951,7 @@ if _pg_tracker_enabled; then
   printf 'tracker credential: %s%s\n' "$_tcl_text" "$_tcl_suffix"
   _pg_end
 fi
+fi
 
 # 7. forge identity [ADVISORY — one line, never a verdict, never sets gate_fail] (SWAS-124)
 # Who this session is on the forge and what it holds on origin's repo (the functions above). A login that holds admin or maintain
@@ -4192,6 +4961,12 @@ fi
 # advisory is skipped on every N/A state (CI always sets GITHUB_TOKEN; advising there would be wolf-crying). Under --selftest-e2e
 # it is silent unless the seam names a stand-in, and then also prints whether it counted a warn (the Overall line cannot say,
 # because the git dimension warns on a dirty tree).
+if [ "$TGT_ON" -eq 1 ]; then
+  # SWAS-1292 P4a-2 (O6): no gh call and no ls-remote against the team's remote, so none of the four lines below is read; each says so
+  printf 'forge identity: not run (contributor mode)\n'
+  printf 'merge relationship: not run (contributor mode)\n'
+  printf 'branch protection: not run (contributor mode)\n'
+else
 if _fg_enabled; then
   exec 9>&2
   _pg_begin "forge identity (read-only forge reads)"
@@ -4201,6 +4976,7 @@ if _fg_enabled; then
     ok|unreadable|unauth) _fg_advisory ;;
   esac
   _fg_rel_lines
+  _fg_identities_line
   _fg_prot_line
   _fg_w=0
   if [ "$FG_STATE" = ok ]; then
@@ -4208,11 +4984,13 @@ if _fg_enabled; then
       admin|maintain) ! _fg_seat_declared || _fg_w=1 ;;
     esac
   fi
-  _fg_w=$((_fg_w+FG_PROT_WARN))
+  # the fallback line counts one warn (Q7) and an APPROVER that names the agent counts one (E4 Q6); neither changes the exit code
+  _fg_w=$((_fg_w+FG_PROT_WARN+FG_REL_WARN+FG_ID_WARN))
   warns=$((warns+_fg_w))
   [ "$SEAMS" -eq 0 ] || echo "SELFTEST forge warn counted: $_fg_w"
   exec 9>&-
   _pg_end
+fi
 fi
 
 # 8. secrets-in-tree / secrets-in-env [ADVISORY by default; secrets-in-tree FAILs under --require] (SWAS-357, design

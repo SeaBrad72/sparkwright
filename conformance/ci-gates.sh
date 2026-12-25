@@ -396,8 +396,9 @@ _prc_val() {  # <key> (stdin: comment-stripped workflow) -> the trimmed value of
 # Every line it prints itself starts "PPC:"; the lines check_pr_concurrency forwards keep their own form, and the leg adds its own
 # "FAIL: PPC: <path>: concurrency block" line after them. WHAT IT PROVES: the text of the block, not that GitHub cancels anything.
 # A review event (pull_request_review) joins the pull request's group and can replace a queued pull_request run on the same head, and the
-# forge keeps the worst conclusion per required context, so these two PR-triggered files stay out of any group (D-240828-1):
-PPC_EXCLUDED='profiles/ratification.yml docs/operations/sod-gate.github.yml'
+# forge keeps the worst conclusion per required context, so the PR-triggered files in PPC_EXCLUDED stay out of any group (D-240828-1):
+# profiles/adopter-identity-owner.yml (SWAS-1084 PR 5b, erratum E7 Q1) is excluded too: it runs on pull_request_review as well, and a review run must not cancel the pull_request run of the same head.
+PPC_EXCLUDED='profiles/ratification.yml docs/operations/sod-gate.github.yml profiles/adopter-identity-owner.yml'
 _ppc_keys() {  # <file> -> the two-space keys under the top-level on: block, comments stripped, one per line (none for a flow, quoted or sequence form)
   sed 's/#.*//' "$1" | awk '
     /^on:[ \t]*$/ { on = 1; next }
@@ -1259,7 +1260,7 @@ ONBODY
 S1BODY
   _bm_chk "setup-node step" "$(_bm_step '      - name: Install Node 24')" <<'S2BODY' || return 1
       - name: Install Node 24 (the pinned sandbox runtime is fetched with npx)
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: '24'
 S2BODY
@@ -1453,8 +1454,21 @@ S7BODY
   # 4. PARITY: the full arm's cell set equals the Linux temp-root step's graded set (C42R excluded); every other arm is a subset of full
   _bm_gl=$(printf '%s\n' "$_bm_l" | awk '/--measure / && /leg[.]out" 2>&1/ { l = $0; sub(/^.*--measure /, "", l); sub(/[ \t].*$/, "", l); n = split(l, a, ","); for (i = 1; i <= n; i++) if (a[i] != "C42R") print a[i] }' | sort)
   _bm_gf=$(printf '%s\n' "$_bm_s4" | awk '/^            full\) cells=/ { l = $0; sub(/^.*cells=/, "", l); sub(/ ;;.*$/, "", l); n = split(l, a, ","); for (i = 1; i <= n; i++) if (a[i] != "C42R") print a[i] }' | sort)
-  if [ -z "$_bm_gf" ] || [ "$_bm_gf" != "$_bm_gl" ]; then
-    echo "FAIL: $_bm_f the full profile's cell set differs from the Linux temp-root step's graded set (parity; full [$(printf '%s' "$_bm_gf" | tr '\n' ' ')] vs Linux [$(printf '%s' "$_bm_gl" | tr '\n' ' ')]): a slice that extends the Linux list extends the full arm in the same edit" >&2; return 1
+  # SWAS-543: the macOS-only graded cells (KIT_MACOS_ONLY_CELLS) are in no Linux list. Parity compares the full arm WITHOUT them (_bm_gp); the subset rule below keeps reading the unfiltered set (_bm_gf), so a profile arm may carry them.
+  # Each one must still be in the full arm: this refusal runs first, because parity can no longer see a listed cell dropped from full.
+  _bm_mo=
+  for _bm_id in $KIT_MACOS_ONLY_CELLS; do
+    case " $(printf '%s' "$_bm_gf" | tr '\n' ' ') " in
+      *" $_bm_id "*) ;;
+      *) _bm_mo="$_bm_mo $_bm_id" ;;
+    esac
+  done
+  if [ -n "$_bm_mo" ]; then  # BRMK
+    echo "FAIL: $_bm_f a macOS-only graded cell is missing from the full profile (missing:$_bm_mo; the macOS-only set is $KIT_MACOS_ONLY_CELLS): parity drops these cells from the full side, so only this check holds them in the full arm" >&2; return 1
+  fi
+  _bm_gp=$(printf '%s\n' "$_bm_gf" | awk -v mo="$KIT_MACOS_ONLY_CELLS" 'BEGIN { n = split(mo, m, " "); for (i = 1; i <= n; i++) drop[m[i]] = 1 } !($0 in drop)')
+  if [ -z "$_bm_gp" ] || [ "$_bm_gp" != "$_bm_gl" ]; then
+    echo "FAIL: $_bm_f the full profile's cell set differs from the Linux temp-root step's graded set (parity; full [$(printf '%s' "$_bm_gp" | tr '\n' ' ')] vs Linux [$(printf '%s' "$_bm_gl" | tr '\n' ' ')], the macOS-only cells aside): a slice that extends the Linux list extends the full arm in the same edit" >&2; return 1
   fi
   _bm_sub=$(printf '%s\n' "$_bm_s4" | awk -v full="$(printf '%s' "$_bm_gf" | tr '\n' ' ')" 'BEGIN { n = split(full, f, " "); for (i = 1; i <= n; i++) ok[f[i]] = 1 } /^            [0-9a-z]+\) cells=/ { l = $0; sub(/^.*cells=/, "", l); sub(/ ;;.*$/, "", l); m = split(l, a, ","); for (i = 1; i <= m; i++) if (!(a[i] in ok)) print a[i] } END { print "." }')  # BRME
   if [ "$_bm_sub" != . ]; then  # BRMB
@@ -1604,8 +1618,8 @@ check_h2_legs() {  # <workflow-file> -> 0 ok; 1 each break named on stderr
   if [ -z "$_h2l_fc" ]; then _h2l_fail "there is no h2-face job in $1"; return 1; fi
   if [ -z "$_h2l_jc" ]; then _h2l_fail "there is no h2-hermetic job in $1"; return 1; fi
   # the leg: single lines, each exactly once
-  for _h2l_l in '    runs-on: ubuntu-24.04' '    needs: changes' "    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.push_graded != 'true'" '    strategy:' '      fail-fast: false'; do
-    [ "$(_h2l_cnt "$_h2l_fc" "$_h2l_l")" = 1 ] || _h2l_fail "the h2-face job must carry exactly one line [$_h2l_l]: the lane condition, the hosted floor and fail-fast false are pinned"
+  for _h2l_l in "    runs-on: $(_rs_expr_for h2-face)" '    needs: changes' "    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.push_graded != 'true'" '    strategy:' '      fail-fast: false'; do
+    [ "$(_h2l_cnt "$_h2l_fc" "$_h2l_l")" = 1 ] || _h2l_fail "the h2-face job must carry exactly one line [$_h2l_l]: the lane condition, the runner expression (SWAS-1423: moved by default) and fail-fast false are pinned"
   done
   printf '%s\n' "$_h2l_fb" | grep -E '^    if:' | grep -qF -- "$_sj_marker" || _h2l_fail "the h2-face job's if: lacks the marker '$_sj_marker' on the same line (the aggregator lock needs it: the leg is not a required check)"
   _h2l_mx=$(printf '%s\n' "$_h2l_fc" | awk '/^      matrix:[ \t]*$/ { m = 1; next } m && /^        / { print; next } m { exit }')
@@ -1625,7 +1639,7 @@ check_h2_legs() {  # <workflow-file> -> 0 ok; 1 each break named on stderr
   _h2l_nd=$(printf '%s\n' "$_h2l_jc" | awk '/^    needs:[ \t]*$/ { n = 1; next } n && /^      - / { v = $0; sub(/^      - /, "", v); sub(/[ \t]+$/, "", v); print v; next } n { exit }' | tr '\n' ' ')
   [ "$_h2l_nd" = 'changes h2-face ' ] || _h2l_fail "the h2-hermetic join's needs: must be a block list of exactly changes and h2-face (found [${_h2l_nd% }])"
   [ "$(_h2l_cnt "$_h2l_jc" "    if: \${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.push_graded != 'true' }}")" = 1 ] || _h2l_fail "the h2-hermetic join's if: must be exactly the lane clause behind !cancelled() and needs.changes.result == 'success' (a failed leg must red the join by name, a draft's skipped changes must skip it)"
-  [ "$(_h2l_cnt "$_h2l_jc" '    runs-on: ubuntu-24.04')" = 1 ] || _h2l_fail "the h2-hermetic join must run on the literal ubuntu-24.04"
+  [ "$(_h2l_cnt "$_h2l_jc" "    runs-on: $(_rs_expr_for h2-hermetic)")" = 1 ] || _h2l_fail "the h2-hermetic join must run on the runner expression KIT_RUNNER_EXPR filled with its own id (SWAS-1423: moved by default)"
   _h2l_ev=$(printf '%s\n' "$_h2l_jc" | awk '/^    env:[ \t]*$/ { e = 1; next } e && /^      / { print; next } e { exit }')
   [ "$_h2l_ev" = '      LEG_RESULTS: ${{ needs.h2-face.result }}' ] || _h2l_fail "the h2-hermetic job env must be exactly LEG_RESULTS: \${{ needs.h2-face.result }} (a job-level env, so no step of the join derives into the local pre-push lane)"
   printf '%s\n' "$_h2l_jc" | grep -Eq '^    (continue-on-error|defaults|permissions|strategy)[[:space:]]*:' && _h2l_fail "the h2-hermetic join must not set a job-level continue-on-error, defaults, permissions or strategy key (a job-level continue-on-error reports success whatever failed; defaults can change the shell of every step; the join holds the default read scope and is not a matrix)"
@@ -1868,6 +1882,12 @@ own_tree_run() {  # [<root>]  (default .)
 # header the lock cannot read is a red, not a skipped job; they do NOT prove the YAML is well formed or that a header the lock reads is really a job.
 # Also: the gate-lint step captures the wrapper's output WITHOUT a pipe (a pipe would hand the step tee's exit code) and requires the OFF line,
 # and the two data-flow lists in conformance/shellcheck.sh equal the literals below, so adding a file to either is a two-file edit a reviewer sees.
+# SWAS-1237: SWAS-1236 turned data-flow off for scripts/doctor.sh, so ci.yml's conformance-core runs ONE more step, `shellcheck -x -s sh -S warning scripts/doctor.sh` under
+# /usr/bin/time (the exact one-line run: literal lit_doc in _scp_scan). That line lints (islint), so the pin-order rule above covers it. ON A KIT TREE ONLY (.github/workflows/ci.yml
+# and docs/ROADMAP-KIT.md both exist, the SCP12 test; adopter exports prune the marker) the lock reds when the scan prints no `D ok` for ci.yml: the step deleted, given a
+# step-level if: or continue-on-error:, or its run: value drifted. A step moved above the installer reds through the pin-order rule (F), not through D.
+# The D rule reads only a step-level if: and continue-on-error: as conditional. NOT seen: a step-level `shell:` override, a step `env: PATH:` override (N6 below; it would also bring
+# back the image's unpinned shellcheck), or a job-level if: or continue-on-error: on conformance-core (its existing job-level if: is the docs-only skip, by design); each is a reviewed ci.yml edit.
 # NO EXEMPTION: conformance-selftests-4 runs only `--selftest` forms, none of which is a trigger, so a lint added there reds like any other unpinned lint.
 # HONEST CEILING: line-based awk, not a YAML parser. NOT seen: a lint reached through a COMPOSITE ACTION (`uses: ./.github/actions/...`), through a
 # `${{ matrix.cmd }}` (or any expression that builds the command), through a script this lock does not name, or by a one-line `run:` split over
@@ -1877,15 +1897,17 @@ own_tree_run() {  # [<root>]  (default .)
 #   N5: YAML anchors and aliases (`&`, `*`, `<<:`) are not resolved.
 #   N6: `working-directory:`, `cd conformance && sh ./verify.sh`, `conformance/./verify.sh`, or a step `env: PATH:` override.
 #   N7: an inline ` #` inside a quoted string is stripped as a comment.
-SCP_NOFLOW="conformance/agent-autonomy.sh scripts/tracker-read.sh scripts/preflight.sh"
+SCP_NOFLOW="conformance/agent-autonomy.sh scripts/tracker-read.sh scripts/preflight.sh conformance/ci-gates.sh scripts/doctor.sh"
 SCP_NOFOLLOW="conformance/agent-autonomy.sh"
-_scp_scan() {  # <workflow-file> -> `L <job>` per linting job, `F <job> <why>` per lint step before its pinned installer, `U <line>` per unreadable job-header line, `G ok|bad` per gate-lint step, `C <all> <seen>` lint-line counts
+_scp_scan() {  # <workflow-file> -> `L <job>` per linting job, `F <job> <why>` per lint step before its pinned installer, `U <line>` per unreadable job-header line, `G ok|bad` per gate-lint step, `D ok` per unconditional doctor.sh full-analysis step in job conformance-core (SWAS-1237), `C <all> <seen>` lint-line counts
   sed -e 's/^#.*//' -e 's/[[:space:]]#.*//' "$1" | LC_ALL=C awk '
     BEGIN {
       lit_inst = "sh scripts/install-shellcheck.sh \"$RUNNER_TEMP/sc\" && echo \"$RUNNER_TEMP/sc\" >> \"$GITHUB_PATH\""
       lit_chk = "sh scripts/install-shellcheck.sh --check"
+      lit_doc = "/usr/bin/time -f \047SWAS-1237 doctor.sh full data-flow lint, peak RSS %M KB\047 shellcheck -x -s sh -S warning scripts/doctor.sh"
     }
     function islint(l) {
+      if (index(l, "shellcheck -x -s sh -S warning scripts/doctor.sh")) return 1  # SWAS-1237: the doctor.sh full-analysis step lints, so it needs the pinned installer first
       if (index(l, "conformance/shellcheck.sh") && !index(l, "--selftest")) return 1
       if (index(l, "conformance/verify.sh") && !index(l, "conformance/verify.sh --merge") && !(index(l, "--selftest") && index(l, "--from-output"))) return 1
       if (index(l, "conformance/green-on-clone.sh --leg-rows")) return 1
@@ -1896,6 +1918,7 @@ _scp_scan() {  # <workflow-file> -> `L <job>` per linting job, `F <job> <why>` p
       if (!instep) return
       instep = 0
       if (s_id) print "G " ((s_cap && s_off && !s_pipe) ? "ok" : "bad")
+      if (job == "conformance-core" && s_doc && !s_cond) print "D ok"  # SWAS-1237: decided here, not at run:, because an if: can follow run:
       if (s_lint) {
         lintjob = 1
         if (!(inst && chk)) print "F " job " step " nstep " lints before the pinned installer and its --check have run"
@@ -1917,17 +1940,18 @@ _scp_scan() {  # <workflow-file> -> `L <job>` per linting job, `F <job> <why>` p
       if (first && !ura) print "U " NR                                      # rule (b): the first line after jobs: is not a header
       first = 0
     }
-    /^      - / { endstep(); instep = 1; nstep++; s_id = 0; s_cap = 0; s_off = 0; s_pipe = 0; s_lint = 0; s_inst = 0; s_chk = 0; s_cond = 0 }
+    /^      - / { endstep(); instep = 1; nstep++; s_id = 0; s_cap = 0; s_off = 0; s_pipe = 0; s_lint = 0; s_inst = 0; s_chk = 0; s_cond = 0; s_doc = 0 }
     instep {
       if ($0 ~ /^        id:[ \t]*gate-lint[ \t]*$/) s_id = 1
       if (islint($0)) { s_lint = 1; seenlint++ }
       if (index($0, "conformance/shellcheck.sh") && index($0, "|")) s_pipe = 1
       if (index($0, "if sh conformance/shellcheck.sh > \"$RUNNER_TEMP/sc.out\" 2>&1; then rc=0; else rc=$?; fi")) s_cap = 1
-      if (index($0, "grep -q \047^shellcheck: dataflow analysis OFF for 3 files\047 \"$RUNNER_TEMP/sc.out\"")) s_off = 1
+      if (index($0, "grep -q \047^shellcheck: dataflow analysis OFF for 5 files\047 \"$RUNNER_TEMP/sc.out\"")) s_off = 1
       if (match($0, /^(      - |        )run:[ \t]+/)) {  # the installer and its --check count only as a ONE-LINE run: key holding the EXACT literal, never text in a name:, an echo or an env value
         rest = substr($0, RLENGTH + 1); sub(/[ \t]+$/, "", rest)
         if (rest == lit_chk) s_chk = 1
         else if (rest == lit_inst) s_inst = 1
+        if (rest == lit_doc) s_doc = 1
       }
       if ($0 ~ /^(      - |        )(if|continue-on-error)[ \t]*:/) s_cond = 1
     }
@@ -1957,7 +1981,11 @@ check_shellcheck_pin_tree() {  # <root> -> 0 ok; 1 a linting job without its pin
       _sp_rc=1
     fi
     if printf '%s\n' "$_sp_o" | grep -q '^G bad$'; then
-      echo "FAIL: shellcheck-pin — $_sp_f: the gate-lint step must capture the wrapper without a pipe and require the 'dataflow analysis OFF for 3 files' line (SWAS-499)" >&2
+      echo "FAIL: shellcheck-pin — $_sp_f: the gate-lint step must capture the wrapper without a pipe and require the 'dataflow analysis OFF for 5 files' line (SWAS-499)" >&2
+      _sp_rc=1
+    fi
+    if [ "$_sp_f" = "$1/.github/workflows/ci.yml" ] && [ -f "$1/docs/ROADMAP-KIT.md" ] && ! printf '%s\n' "$_sp_o" | grep -q '^D ok$'; then  # SWAS-1237, kit tree only (the SCP12 test): adopter exports prune the marker
+      echo "FAIL: shellcheck-pin — .github/workflows/ci.yml: conformance-core must run 'shellcheck -x -s sh -S warning scripts/doctor.sh' as an unconditional step (SWAS-1237: doctor.sh keeps its data-flow lint)" >&2
       _sp_rc=1
     fi
   done
@@ -2015,7 +2043,11 @@ check_shellcheck_pin_tree() {  # <root> -> 0 ok; 1 a linting job without its pin
 # step-level `if:` needs a look; conformance-core's job-level lane condition is unchanged.
 # 27 -> 26 (SWAS-864): the Fixture-hermeticity lane step leaves for the h2-face matrix job (one face per leg, joined by h2-hermetic). THE LOOK THE PIN FORCES: a step went, none was
 # added here, so no step-level `if:` needs a look; conformance-core's job-level lane condition is unchanged. The two new jobs carry their own lane conditions, pinned by check_h2_legs.
-_AGG_CC_STEP_PIN=26
+# 26 -> 27 (SWAS-1237): the doctor.sh full data-flow lint step joins, after gate-lint. THE LOOK THE PIN FORCES: it carries no step-level `if:` (the shellcheck-pin lock's D rule
+# requires that); conformance-core's job-level lane condition governs it, which is right (a docs-only change-set cannot have touched doctor.sh).
+# 27 -> 28 (SWAS-1480): the workflow-size step joins, right after the checkout (errata E1: not the gate job, which runs the base decider). THE LOOK THE PIN FORCES: it carries no step-level
+# `if:`; conformance-core's job-level lane condition governs it, which is right (a docs-only change-set cannot have grown a workflow file).
+_AGG_CC_STEP_PIN=28
 _agg_marker='not a required check -> a job-level skip is safe'
 
 # _agg_job_step_count <yml> <job> -> the count of top-level (6-space `- `) step entries under
@@ -2156,6 +2188,41 @@ _aaundef_jobs_shape() {
   return "$_aj2_rc"
 }
 
+# _recordschecks_jobs_shape <ci-yml> -> rc 0 iff the records-checks job (SWAS-1421, the records-only lane) has the pinned shape, else a "FAIL: rc-jobs-shape" line each. Text, line-based, comments stripped.
+#   The job runs only when the changes job's classifier says every path of the PR sits in the three export-ignored record folders, and it holds the two docs-leg checks that read those folders, as byte-twins of the legs' own steps.
+#   The shape: the job-level keys are exactly needs, if, runs-on and steps (no env, permissions, defaults, continue-on-error or timeout); needs: changes; if: exactly records_only == 'true' (never != and never a second clause);
+#   runs-on the RunsOn expression with the records-checks label; no not-required marker (the aggregator grades the job); no secret or token spelling; and exactly four step entries' worth of lines: one checkout whose with: holds
+#   exactly fetch-depth: 0 and persist-credentials: false, then the whitespace-clean step and the owner-step-markers step, each a name and one run line, in that order. The C30 exemption in check_shard_join_shape holds only while this passes.
+_rc_if="    if: needs.changes.outputs.records_only == 'true'"
+_rc_runs_on="    runs-on: \${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.KIT_CI_RUNNER && format('runs-on={0}-{1}-records-checks/{2}', github.run_id, strategy.job-index, vars.KIT_CI_RUNNER) || 'ubuntu-24.04' }}"
+_recordschecks_jobs_shape() {
+  _rcs_rc=0
+  _rcs_blk=$(_a1_block "$1" records-checks)
+  if [ -z "$_rcs_blk" ]; then echo "FAIL: rc-jobs-shape — there is no records-checks job in $1"; return 1; fi
+  _rcs_code=$(printf '%s\n' "$_rcs_blk" | grep -v '^[[:space:]]*#' | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' | grep -v '^[[:space:]]*$' || :)
+  _rcs_keys=$(printf '%s\n' "$_rcs_code" | awk '/^    [^ ]/ { k = $0; sub(/^    /, "", k); sub(/:.*$/, "", k); printf "%s ", k }')
+  [ "$_rcs_keys" = "needs if runs-on steps " ] || { echo "FAIL: rc-jobs-shape — records-checks's job-level keys are not exactly needs, if, runs-on and steps (found: ${_rcs_keys:-none}): no env, permissions, defaults, continue-on-error, timeout or any other key"; _rcs_rc=1; }
+  printf '%s\n' "$_rcs_code" | grep -Fxq '    needs: changes' || { echo "FAIL: rc-jobs-shape — records-checks's needs: is not exactly 'needs: changes'"; _rcs_rc=1; }
+  printf '%s\n' "$_rcs_code" | grep -Fxq "$_rc_if" || { echo "FAIL: rc-jobs-shape — records-checks's job-level if: is not exactly \"needs.changes.outputs.records_only == 'true'\" (it runs only on a records-only PR: any other condition, or a second clause, changes which PRs skip the docs legs)"; _rcs_rc=1; }
+  printf '%s\n' "$_rcs_code" | grep -Fxq "$_rc_runs_on" || { echo "FAIL: rc-jobs-shape — records-checks's runs-on is not the pinned RunsOn expression with the records-checks label"; _rcs_rc=1; }
+  if printf '%s\n' "$_rcs_blk" | grep -qF "$_agg_marker"; then echo "FAIL: rc-jobs-shape — records-checks carries the not-required marker, but the aggregator grades it"; _rcs_rc=1; fi
+  if printf '%s\n' "$_rcs_code" | grep -qiE 'secrets|github[.]token|GH_TOKEN|_TOKEN'; then echo "FAIL: rc-jobs-shape — records-checks names a secret or token: it holds none"; _rcs_rc=1; fi
+  _rcs_stp=$(printf '%s\n' "$_rcs_code" | awk '/^    steps:[ \t]*$/ { on = 1; next } on')
+  _rcs_n=$(printf '%s\n' "$_rcs_stp" | grep -c . || :)
+  if [ "$_rcs_n" != 8 ]; then
+    echo "FAIL: rc-jobs-shape — records-checks's steps are not exactly the checkout (a uses: line and a three-line with:), the whitespace-clean step and the owner-step-markers step, each a name and one run: line (found $_rcs_n lines of steps, want 8)"; _rcs_rc=1
+  else
+    _rcs_want="$(printf '%s\n' '        with:' '          fetch-depth: 0' '          persist-credentials: false')"
+    [ "$(printf '%s\n' "$_rcs_stp" | sed -n 2,4p)" = "$_rcs_want" ] || { echo "FAIL: rc-jobs-shape — records-checks's checkout with: is not exactly fetch-depth: 0 and persist-credentials: false"; _rcs_rc=1; }
+    [ "$(printf '%s\n' "$_rcs_stp" | sed -n 1p)" = '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' ] || { echo "FAIL: rc-jobs-shape — records-checks's first step is not exactly the legs' pinned checkout (actions/checkout at the same sha)"; _rcs_rc=1; }
+    [ "$(printf '%s\n' "$_rcs_stp" | sed -n 5p)" = '      - name: whitespace-clean live check (K12 — tracked source ships zero git-whitespace errors)' ] || { echo "FAIL: rc-jobs-shape — records-checks's second step name is not byte for byte the docs legs' whitespace-clean step name"; _rcs_rc=1; }
+    [ "$(printf '%s\n' "$_rcs_stp" | sed -n 6p)" = '        run: sh conformance/whitespace-clean.sh' ] || { echo "FAIL: rc-jobs-shape — records-checks's second step does not run exactly: sh conformance/whitespace-clean.sh"; _rcs_rc=1; }
+    [ "$(printf '%s\n' "$_rcs_stp" | sed -n 7p)" = '      - name: Owner-step marker sweep (stale OWNER STEP OPEN / not-yet-bound-live markers red)' ] || { echo "FAIL: rc-jobs-shape — records-checks's third step name is not byte for byte the docs legs' owner-step-markers step name"; _rcs_rc=1; }
+    [ "$(printf '%s\n' "$_rcs_stp" | sed -n 8p)" = '        run: sh conformance/owner-step-markers.sh' ] || { echo "FAIL: rc-jobs-shape — records-checks's third step does not run exactly: sh conformance/owner-step-markers.sh"; _rcs_rc=1; }
+  fi
+  return "$_rcs_rc"
+}
+
 # aggregator_needs_lock <ci-yml> <ci-classify-changes.sh> -> rc0 iff both legs above hold.
 aggregator_needs_lock() {
   _al_yml="$1"; _al_cls="$2"; _al_pin="${3:-$_AGG_CC_STEP_PIN}"
@@ -2178,9 +2245,15 @@ aggregator_needs_lock() {
   _al_pg_raw=$(grep -E "^PG_NEEDED='" "$_al_cls" | sed "s/^PG_NEEDED='//; s/'\$//")
   [ -n "$_al_pg_raw" ] || { echo "FAIL: aggregator-needs-lock — could not read PG_NEEDED from $_al_cls"; return 1; }
   _al_pg_set=$(printf '%s\n' $_al_pg_raw | grep -v '^conformance$')
+  # SWAS-1421: records-checks is skipped on every ordinary PR, so it may never join PG_NEEDED (the all-shards evidence would never be met); it is an aggregator extra below, like conformance-docs.
+  if printf '%s\n' $_al_pg_raw | grep -qx 'records-checks'; then
+    echo "FAIL: aggregator-needs-lock — records-checks must never be in PG_NEEDED in $_al_cls (it is skipped on every PR that is not records-only, so the all-shards evidence would never be met; it is an aggregator extra, like conformance-docs)"
+    return 1
+  fi
   # SWAS-382 S3: plus `gate` and the six cheap jobs (CS_JOBS), which the aggregator grades in every mode (ci-gate-state.sh --aggregate) but PG_NEEDED does not carry:
   # the push-graded predicate keeps grading the shards, and `gate` and the cheap jobs re-run on every main push anyway.
-  _al_pg_set=$(printf '%s\nconformance-docs\ngate\n%s\n' "$_al_pg_set" "$(printf '%s\n' $CS_JOBS)" | grep -v '^$' | sort -u)
+  # SWAS-1421: plus `records-checks`, the records-only lane's job. It is skipped on every ordinary PR, so it can never join PG_NEEDED (the all-shards evidence would never be met); it is an extra here, like conformance-docs.
+  _al_pg_set=$(printf '%s\nconformance-docs\nrecords-checks\ngate\n%s\n' "$_al_pg_set" "$(printf '%s\n' $CS_JOBS)" | grep -v '^$' | sort -u)
 
   _al_bad=0
   if [ "$_al_pg_set" != "$_al_needs_set" ]; then
@@ -2235,6 +2308,7 @@ aggregator_needs_lock() {
     esac
     _plantproof_jobs_shape "$_al_yml" || _al_bad=1
     _aaundef_jobs_shape "$_al_yml" || _al_bad=1   # M170 (E17 HP-SCOPE-AA: the aa-undef-proof job shape, under the same latch)
+    _recordschecks_jobs_shape "$_al_yml" || _al_bad=1   # SWAS-1421 (the records-checks job shape, under the same latch; the C30 exemption in check_shard_join_shape rests on it)
     # AGG-S1B (SWAS-1050 S1b, E57's route): the two release-and-schedule proof jobs bind the merge the same way, under the same latch
     for _al_s1b in shape-c-proof aa-undef-proof; do
       case "$_al_needs_sp" in
@@ -2458,13 +2532,13 @@ count_legs_run() {  # <root> -> 0 ok; 1 a refusal (FAIL lines on stdout)
 #        it before every step, so it could `set +e`). Selftest legs 2-n carry a BYTE COPY of leg 1's install trio.
 #        Then every leg result must be `success`, and an IN-RUN NEGATIVE runs the same predicate on a synthesised `success skipped ...` and requires a RED.
 #   C30  docs: the legs hold exactly the pinned member count (steps minus the checkout and jq prologue), no member twice, none byte-equal to a step
-#        of a non-leg job, no leg without a member. CEILING: weaker than C29 — a step swapped at the same count, and an in-place edit of a member's
+#        of a non-leg job (ONE exemption, SWAS-1421 erratum E2: the job `records-checks`, only while _recordschecks_jobs_shape holds), no leg without a member. CEILING: weaker than C29 — a step swapped at the same count, and an in-place edit of a member's
 #        run text, pass; both rest on review.
 #   C32  (selftests) the join's `Battery complete (gate-test)` is its LAST step, after the shard-join and --legs steps, and no leg carries a
 #        gate-test id: reaching it attests every join check, which attest every leg (extends OT15 in the KIT section of the selftest).
 # HONEST CEILING: line-based awk at the indents the kit's workflows use (jobs at 2, steps at 6, step keys at 8), the same as the rest of this file; it
 # is not a YAML parser. extract_job_block is the one extractor (no second parser); _sj_blk only cuts its output at a job header that carries a comment.
-_SJ_DOCS_PIN=49   # T0 (SWAS-409 plan §2.6): the 61 docs steps minus the checkout and the jq probe; SWAS-627 removed one docs step (59 -> 58); SWAS-629 folded the ten per-profile incept steps into one loop (58 -> 49). Adding or removing a docs step reds until this moves, by a deliberate control-plane edit.
+_SJ_DOCS_PIN=50   # T0 (SWAS-409 plan §2.6): the 61 docs steps minus the checkout and the jq probe; SWAS-627 removed one docs step (59 -> 58); SWAS-629 folded the ten per-profile incept steps into one loop (58 -> 49). SWAS-1397 added the builder-tools real-path docs step (49 -> 50). Adding or removing a docs step reds until this moves, by a deliberate control-plane edit.
 _sj_marker='not a required check -> a job-level skip is safe'
 _sj_fail() { echo "FAIL: shard-join — $*"; _sj_bad=1; }
 _sj_blk() {  # <wf> <job> -> the job's lines, cut at the next 2-space job header even when that header carries a trailing comment
@@ -2542,10 +2616,10 @@ _sj_allow() {  # <label> <join|leg> <job block, raw> <wf> <job> -> a FAIL per li
   [ -z "$_sja_o" ] || { printf '%s\n' "$_sja_o"; _sj_bad=1; }
   return 0
 }
-_sj_join_steps() {  # <wf> <join> <shard-join line> <legs line|-> -> ok | bad: the join's steps are EXACTLY the checkout, the shard-join call, (selftests) the --legs call, (selftests) gate-test (R-I1)
+_sj_join_steps() {  # <wf> <join> <shard-join line> <legs line|-> -> ok | bad: the join's steps are EXACTLY the token-free checkout, the shard-join call, (selftests) the --legs call, (selftests) gate-test (R-I1)
   _sj_steps "$1" "$2" | cut -f3 | awk -F'~' -v c1="$3" -v c2="$4" '
     { n = NR }
-    NR == 1 { bad += !($0 ~ /^      - uses: actions\/checkout@/ && NF == 1); next }
+    NR == 1 { bad += !($1 ~ /^      - uses: actions\/checkout@/ && NF == 3 && $2 == "        with:" && $3 == "          persist-credentials: false"); next }   # SWAS-1423: the join is moved, so its checkout is token-free (R2)
     NR == 2 { bad += !(NF == 2 && $1 ~ /^      - name:/ && $2 == c1); next }
     NR == 3 && c2 != "-" { bad += !(NF == 2 && $1 ~ /^      - name:/ && $2 == c2); next }
     NR == 4 && c2 != "-" { bad += !(NF == 3 && $1 ~ /^      - name:/ && $2 == "        id: gate-test" && $3 ~ /^        run:/); next }
@@ -2654,7 +2728,7 @@ check_shard_join_shape() {  # <workflow> <join> [<docs-pin>] -> 0 sound; 1 with 
   fi
   # R-I1: the join's step list is EXACT (a masked or extra step would let the join green without attesting the legs), and the join gets the leg locks
   _sj_c2l=-; [ "$_sj_join" = conformance-selftests ] && _sj_c2l="        run: sh conformance/ci-selftest-coverage.sh --legs $_sj_join"
-  [ "$(_sj_join_steps "$_sj_wf" "$_sj_join" "$_sj_c1" "$_sj_c2l")" = ok ] || _sj_fail "the join's step list must be exactly: the checkout, the shard-join call$([ "$_sj_c2l" = - ] || echo ', the --legs call, gate-test (id gate-test)') and nothing else, each a single run or uses (no extra step, no with:/env:)"
+  [ "$(_sj_join_steps "$_sj_wf" "$_sj_join" "$_sj_c1" "$_sj_c2l")" = ok ] || _sj_fail "the join's step list must be exactly: the checkout (with: persist-credentials: false and nothing else), the shard-join call$([ "$_sj_c2l" = - ] || echo ', the --legs call, gate-test (id gate-test)') and nothing else, each a single run or uses (no extra step, no other with:/env:)"
   _sj_locks "join $_sj_join" "$_sj_jc"
   printf '%s\n' "$_sj_jc" | grep -Eq '^        env[[:space:]]*:' && _sj_fail "join $_sj_join carries a step-level env: (the join's inputs are its job-level env and nothing else)"
   if [ "$_sj_join" = conformance-selftests ]; then
@@ -2723,6 +2797,9 @@ check_shard_join_shape() {  # <workflow> <join> [<docs-pin>] -> 0 sound; 1 with 
     _sj_kf=$(mktemp)
     for _sj_o in $_sj_jobs; do
       case " $(printf '%s' "$_sj_ll" | tr '\n' ' ') $_sj_join " in *" $_sj_o "*) continue ;; esac
+      # SWAS-1421 (erratum E2, Architect ruling): the records-only lane's job `records-checks` holds byte-twins of two docs-leg members by design (it runs the same two checks when the legs skip). It is exempt here, and ONLY while its
+      # shape lock holds (needs changes, if: records_only == 'true', exactly the checkout and the two run steps): a third step, a changed if: or a changed step makes the lock red and the exemption lapses. No other job is exempt.
+      if [ "$_sj_o" = records-checks ] && _recordschecks_jobs_shape "$_sj_wf" >/dev/null 2>&1; then continue; fi
       _sj_steps "$_sj_wf" "$_sj_o" | cut -f3 | grep . > "$_sj_kf" || :
       [ -s "$_sj_kf" ] || continue
       _sj_hit=$(printf '%s\n' "$_sj_all" | grep . | cut -f3 | grep -x -F -f "$_sj_kf" | head -n 1 || :)
@@ -2866,18 +2943,20 @@ check_backlog_presence_base_board() {  # <workflow-file> -> 0 ok, 1 --base-board
 # decoy tag + a single-job rerun would otherwise derive narrow). One declared list per workflow; the TT4z
 # scan below ties each list to the YAML, so a new tag-bearing job cannot arrive without the step.
 TT_CI_JOBS="ceremony-binding loop-state review-lane backlog-presence threat-obligation uat-obligation a11y-obligation"
-TT_CI_EXCLUDED="conformance-core secret-scan conformance-docs-1 conformance-docs-2 h2-face"  # fetch-depth: 0 only; each reads full refs / shas, not a short name. SWAS-409: the docs job is now two legs (both depth 0, the same reason the job had) and a join that checks out at the default depth (it reads ci.yml only), so the join leaves the list. Security seat: this edit WIDENS the tripwire's exclusion by one name and narrows it by none that still holds tags. SWAS-864: h2-face (fetch-depth: 0, no fetch, HERMETIC_BASE a full ref) joins as a fifth depth-0 job that reads full refs only.
+TT_CI_EXCLUDED="conformance-core secret-scan conformance-docs-1 conformance-docs-2 h2-face records-checks"  # SWAS-1421: records-checks is a depth-0 job (whitespace-clean reads the history) that reads no ref by short name; fetch-depth: 0 only; each reads full refs / shas, not a short name. SWAS-409: the docs job is now two legs (both depth 0, the same reason the job had) and a join that checks out at the default depth (it reads ci.yml only), so the join leaves the list. Security seat: this edit WIDENS the tripwire's exclusion by one name and narrows it by none that still holds tags. SWAS-864: h2-face (fetch-depth: 0, no fetch, HERMETIC_BASE a full ref) joins as a fifth depth-0 job that reads full refs only.
 TT_AG_JOBS="ceremony-binding review-lane loop-state"
 TT_AG_EXCLUDED=""
+TT_TR_EXCLUDED="trunk-judge"  # fetch-depth: 0 only. SWAS-1084 PR 4: trunk-judge (fetch-depth: 0 for the BEFORE..AFTER range, no fetch) reads 40-hex shas only, never a short name; owner ruling pending. Only the depth-0 trigger is excused: fetch-tags or a tag-bearing git fetch in it still reds (TT7-x1, TT7-x2).
 # Revision 3: the remote read (TRUNK_TAG_REMOTE: "1") lives ONLY in the job that already held the checkout
 # credential for its notes fetch; every other job judges its own local tags and needs no credential.
 TT_REMOTE_JOB="ceremony-binding"
+# SWAS-1423: the three obligation jobs move to the RunsOn runner, so R2 drops their checkout credential (persisted -> false: a job loses a token, never gains one).
 # Revision 3 (TT6): every listed checkout keeps the persist-credentials value it has on main, so no job
 # gains a token. "<workflow> <job> <values in checkout order: persisted|false>" (persisted = the default).
 TT_PC_TABLE="ci backlog-presence persisted,false
-ci threat-obligation persisted
-ci uat-obligation persisted
-ci a11y-obligation persisted
+ci threat-obligation false
+ci uat-obligation false
+ci a11y-obligation false
 ci ceremony-binding persisted
 ci review-lane persisted
 ci loop-state persisted,false
@@ -2887,29 +2966,44 @@ ag loop-state false,false
 tt trunk-trace persisted"
 
 # ══ SWAS-280 — THE RUNNER-SWITCH LOCK (RS, R1-R7). KIT TREES ONLY (called from the kit block of own_tree_run; the twin-marker test). ══
-# The repository variable KIT_CI_RUNNER (a human act) points the MOVABLE jobs of ci.yml at RunsOn runners on same-repository pull requests, scheduled runs and dispatched runs; unset, every
-# job keeps ubuntu-24.04. Design: docs/architecture/2026-10-28-runner-switch-280-design.md (§2.1 the one expression, §2.2 the lists, §6 the rules); the schedule branch: its errata E7 and docs/architecture/2026-11-13-runner-switch-schedule-882-design.md.
-#   R1  every job's job-level runs-on is the literal KIT_HOSTED_RUNNER or exactly KIT_RUNNER_EXPR; a job carrying the expression is on KIT_RUNNER_MOVABLE
-#   R2  every actions/checkout step of a MOVABLE job carries persist-credentials: false
-#   R3  every job on KIT_RUNNER_HOSTED_FLOOR (the security and governance gates, the joins, the token holders) has the literal runs-on
-#   R4  every job is on exactly one of the two lists, and every listed name is a job of the file (a new job must be placed by a human)
-#   R5  no workflow but ci.yml (dot-named ones included) names KIT_CI_RUNNER (any case) or a RunsOn label fragment on a code line, and every
-#       runs-on value there is on the allow-list (the literal, or the KIT_TRACKER_RUNNER form)             (check_runner_switch_tree)
-#       SWAS-725: KIT_FIXTURE_WORKFLOW also may carry KIT_FIXTURE_EXPR, once, as its runs-on value, and it owes R7's token, permission and checkout checks (see the constants below)
+# The repository variable KIT_CI_RUNNER (a human act) points every MOVED job of every workflow at RunsOn runners on any event except a fork pull request; unset, every
+# job keeps ubuntu-24.04. Design: docs/architecture/2026-10-28-runner-switch-280-design.md (§2.1 the one expression, §6 the rules), docs/architecture/2026-11-13-runner-switch-schedule-882-design.md,
+# and SWAS-1423 (docs/architecture/2026-12-13-runson-default-1423-design.md): a job is MOVED unless it is a named exception on KIT_RUNNER_EXCEPTIONS.
+#   R1  a moved job's job-level runs-on is exactly KIT_RUNNER_EXPR with its @JOB@ slot filled by that job's own id (KIT_FIXTURE_EXPR in KIT_FIXTURE_WORKFLOW); a GitHub-hosted label is allowed only on a named exception
+#   R2  every actions/checkout step of a moved job carries persist-credentials: false
+#   R3  an exception's runs-on is the literal KIT_HOSTED_RUNNER, or its file's own form (the KIT_TRACKER_RUNNER form outside ci.yml; KIT_MACOS_RUNNER in KIT_MACOS_WORKFLOW)
+#   R4  every exception names a job of its workflow, with a reason code: E1 (a secret or a write scope), E2 (the persisted token for a remote git call or an API read),
+#       E3 (pull_request_target or a fork PR), MAC (the dispatch-only macOS job, KIT_MACOS_WORKFLOW only)
+#   R5  no workflow but ci.yml (dot-named ones included) names KIT_CI_RUNNER (any case) or a RunsOn label fragment on a code line outside an exact runs-on value
+#       of KIT_RUNNER_EXPR (or, once, KIT_FIXTURE_EXPR in KIT_FIXTURE_WORKFLOW), and every runs-on value at any indent is on the allow-list             (check_runner_switch_tree)
 #   R6  .github/runs-on.yml does not exist: the RunsOn App can write that one file and the kit uses none (check_runner_switch_tree)
-#   R7  a MOVABLE job names no secret and no job token (secrets.X, secrets[X], toJSON(secrets), secrets: inherit, github.token, any case; a comment counts:
-#       the lock reads the raw line), declares no permission beyond contents: read, and the workflow level (inherited by every job) holds permissions
+#   R8  no two moved jobs of one workflow share a runner label form (the format(...) literal): a shared form puts two jobs of one run on one RunsOn machine (SWAS-1423 errata E1)
+#   R7  a moved job names no secret and no job token (secrets.X, secrets[X], toJSON(secrets), secrets: inherit, github.token, any case; a comment counts:
+#       the lock reads the raw line), declares no permission beyond contents: read, and a workflow that holds a moved job has workflow-level permissions
 #       of exactly contents: read and no token in an env:. Structure: every jobs: line at indent 2 is a bare job header, no anchor, alias or merge key,
 #       one runs-on per job, and persist-credentials: false counts only under the checkout step's own with:.
+#       R7 is TEXTUAL (SWAS-1423 security S1-1): it refuses a NAMED token. The implicit read-only GITHUB_TOKEN (contents: read) still reaches the runner: checkout
+#       uses it for its fetch, and pinned actions whose token input defaults to it receive it. A moved job therefore holds a read-only token, never a write one or a secret.
 # SWAS-1050 E4: the moved set holds no secret, no token beyond contents: read and no persisted credential (R2, R7), so a dispatched run on the RunsOn runner adds no trust; E2 layer 1 reds a non-main dispatch at the gate. The lock rests on that enforced property, not on an ordering: the runs-on: expression names the event only, never the ref.
 # WHAT IT PROVES: the workflow TEXT. It cannot read the variable's value, and it cannot prove what GitHub resolves (the build PR's run, with the variable
 # unset, and the first run with it set, do). Comments are stripped before a structural read (the file's idiom), so a `#` inside a quoted value hides the rest.
-KIT_RUNNER_EXPR="\${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.KIT_CI_RUNNER && format('runs-on={0}-{1}/{2}', github.run_id, strategy.job-index, vars.KIT_CI_RUNNER) || 'ubuntu-24.04' }}"
-KIT_RUNNER_MOVABLE="conformance-docs-1 conformance-selftests-1 conformance-selftests-2 conformance-selftests-3 conformance-selftests-4 cf-verify-enforced-shard cf-goc-rows cf-goc-battery cf-export-claims cf-claims guard-battery-shard guard-delta non-vacuity artifact-gate-gitlab-shard artifact-gate-brownfield-shard aa-undef-proof shape-c-proof"   # SWAS-1050 E4 and E8: the two S1b moves. aa-undef-proof runs the undeferred guard battery (about 91 min locally [M, SWAS-1034]) with timeout-minutes: 120; shape-c-proof runs two wired selftests (about 62 min locally [inferred]) with timeout-minutes: 140; a hosted runner was once shut down at 49m55s (docs/reviews/2026-11-01-lean-release-numbers-640.md :105)
-KIT_RUNNER_HOSTED_FLOOR="secret-scan sast sbom artifact-gate artifact-gate-shard artifact-gate-gitlab artifact-gate-brownfield a1-premise a1-premise-full plant-proof boundary-redteam gate changes conformance conformance-core conformance-docs conformance-docs-2 conformance-selftests cf-doctor cf-export cf-verify-enforced cf-green-on-clone guard-battery ci-time-report bootstrap repo-ownership docs-links h2-face h2-hermetic nightly-report $TT_CI_JOBS"   # SWAS-864: the two H2 jobs run on the literal hosted runner (the measured basis, the owner's ruling); SWAS-869: nightly-report holds a token, so it stays hosted
+# SWAS-1423: the event guard is "not a fork pull request", read from the PAYLOAD, not from a list of event names: any event that carries a pull request (pull_request,
+# pull_request_target, pull_request_review, pull_request_review_comment) from another repository, or from a deleted one, stays hosted; every other event, push to main included (owner, Q1), may move.
+# SWAS-1423 errata E1: the label carries the job's OWN id in the @JOB@ slot (a literal, filled per job; github.job is empty when runs-on is read). Without it every non-matrix job of one
+# run shares runs-on=<run_id>-0, so RunsOn handed two jobs one machine (run 49191641356: three docker jobs on one host port). R1 compares each moved job against the template filled
+# with that job's id (_rs_expr_for), and R8 reds two moved jobs of one file that share a label form.
+KIT_RUNNER_EXPR="\${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && vars.KIT_CI_RUNNER && format('runs-on={0}-{1}-@JOB@/{2}', github.run_id, strategy.job-index, vars.KIT_CI_RUNNER) || 'ubuntu-24.04' }}"
+_rs_expr_for() {  # <job id> -> KIT_RUNNER_EXPR with the @JOB@ slot filled by that id
+  printf '%s' "${KIT_RUNNER_EXPR%%@JOB@*}$1${KIT_RUNNER_EXPR#*@JOB@}"
+}
+# SWAS-1423: the named exceptions, "<workflow file stem>/<job>:<reason>" (R3, R4). Every other job of every workflow is MOVED (R1, R2, R7). A new job is moved by default; keeping one
+# on GitHub needs an entry here with its reason. E2 covers both the remote git call and the read-only token for an API read (design Q2: lifting R7 for a token-reading job is its own question).
+KIT_RUNNER_EXCEPTIONS="ci/gate:E2 ci/changes:E2 ci/conformance-core:E2 ci/conformance-docs-2:E2 ci/ci-time-report:E2 ci/nightly-report:E1 ci/backlog-presence:E2 ci/ceremony-binding:E2 ci/review-lane:E2 ci/loop-state:E2 drift-watch/release-integrity:E2 drift-watch/publication-integrity:E2 branch-protection-live/branch-protection-live:E1 adopter-tracker-gates/tracker-board-gates:E3 adopter-tracker-gates/tracker-board-drift:E3 tracker-live/live-jira-roundtrip:E1 ratification/control-plane-ratification:E2 boundary-redteam-macos/boundary-redteam-macos:MAC"
 # SWAS-552: the on-demand macOS reading of the boundary cells lives in its own workflow file (not ci.yml), whose one job runs on the LITERAL KIT_MACOS_RUNNER and nothing else (never
 # the expression, never another label): a variable flip must not move it to a Linux box. R5 allows that one literal for that one file (KIT_MACOS_WORKFLOW) and for no other file.
 KIT_MACOS_RUNNER=macos-15
+# SWAS-543: the graded cells that only the macOS leg reads (no Linux list names them). check_boundary_macos_leg drops them from the full arm's side of the parity compare, keeps them in the subset rule's set, and refuses a full arm that lacks one.
+KIT_MACOS_ONLY_CELLS="C42k C42m C42z"
 KIT_MACOS_WORKFLOW=boundary-redteam-macos.yml
 # SWAS-725: the dispatch-only pre-release adopter fixture has its OWN runner expression (it picks the RunsOn runner on workflow_dispatch, because the hosted runner was once shut down at about 50 minutes). R5 allows
 # that exact text, as a runs-on value and past the variable-name scan, for that one file (KIT_FIXTURE_WORKFLOW) and for no other file; any edit to the expression, or the expression in another file, reds.
@@ -2969,84 +3063,120 @@ _rs_facts() {  # <ci.yml> -> one fact per line: JB <job> · RO/RD <job> [runs-on
     END { endjob(); if (!wpseen) print "WP (absent)" }' "$1"
 }
 
-check_runner_switch() {  # <ci.yml> -> 0 ok; 1 any of R1-R4 or R7 broken (every break is named on stderr)
-  _rs_facts "$1" | RS_FILE="$1" RS_EXPR="$KIT_RUNNER_EXPR" RS_HOSTED="$KIT_HOSTED_RUNNER" RS_MOVABLE=" $KIT_RUNNER_MOVABLE " RS_FLOOR=" $KIT_RUNNER_HOSTED_FLOOR " awk '
-    BEGIN { sq = "\047"; file = ENVIRON["RS_FILE"]; expr = ENVIRON["RS_EXPR"]; hosted = ENVIRON["RS_HOSTED"] }
+_rs_exc_jobs() {  # <workflow stem> -> the exception job names for that workflow, space-joined (R4: an entry with no known reason code, or MAC outside the macOS workflow, is printed as a BADCODE fact instead)
+  for _rex_e in $KIT_RUNNER_EXCEPTIONS; do
+    _rex_w=${_rex_e%%/*}; _rex_r=${_rex_e#*/}; _rex_j=${_rex_r%%:*}; _rex_c=${_rex_r#*:}
+    [ "$_rex_w" = "$1" ] || continue
+    case "$_rex_c" in
+      E1|E2|E3) printf ' %s' "$_rex_j" ;;
+      MAC) if [ "$1.yml" = "$KIT_MACOS_WORKFLOW" ]; then printf ' %s' "$_rex_j"; else printf ' BADCODE:%s' "$_rex_j"; fi ;;
+      *) printf ' BADCODE:%s' "$_rex_j" ;;
+    esac
+  done
+  printf ' '
+}
+
+check_runner_switch() {  # <workflow.yml> [<stem>] -> 0 ok; 1 any of R1-R4 or R7 broken (every break is named on stderr). <stem> (default: the file's base name) selects its exceptions.
+  _crs_stem=${2:-${1##*/}}; _crs_stem=${_crs_stem%.yml}; _crs_stem=${_crs_stem%.yaml}
+  _crs_trk=""; [ "$_crs_stem" = ci ] || _crs_trk="\${{ vars.KIT_TRACKER_RUNNER || '$KIT_HOSTED_RUNNER' }}"
+  _crs_mac=""; [ "$_crs_stem.yml" != "$KIT_MACOS_WORKFLOW" ] || _crs_mac=$KIT_MACOS_RUNNER
+  _rs_facts "$1" | RS_FILE="$1" RS_EXPR="$KIT_RUNNER_EXPR" RS_ALT="${RS_ALT_EXPR:-}" RS_HOSTED="$KIT_HOSTED_RUNNER" RS_TRK="$_crs_trk" RS_MAC="$_crs_mac" RS_EXC="$(_rs_exc_jobs "$_crs_stem")" awk '
+    BEGIN { sq = "\047"; file = ENVIRON["RS_FILE"]; expr = ENVIRON["RS_EXPR"]; alt = ENVIRON["RS_ALT"]; hosted = ENVIRON["RS_HOSTED"]; exc = ENVIRON["RS_EXC"] }
     function fail(m) { printf "FAIL: %s %s\n", file, m > "/dev/stderr"; bad = 1 }
     function listed(s, n) { return index(s, " " n " ") > 0 }
-    function why(v,   w) {
+    function moved(j) { return !listed(exc, j) }
+    function exprfor(j,   i) { i = index(expr, "@JOB@"); return substr(expr, 1, i - 1) j substr(expr, i + 5) }  # R1: the template filled with the job id (as _rs_expr_for)
+    function form(v,   i, r) { i = index(v, "format(" sq); if (i == 0) return ""; r = substr(v, i + 8); i = index(r, sq); return (i ? substr(r, 1, i - 1) : r) }  # R8: the label form literal
+    function why(v, j,   w) {
+      if (v == hosted) return "a GitHub-hosted label on a job that is not a named exception on KIT_RUNNER_EXCEPTIONS"
       if (index(v, "${{") == 0) return "a hand-written label"
-      if (index(v, "github.event_name == " sq "pull_request" sq) == 0) w = w " event guard"
+      if (index(v, "-" j "/{2}" sq) == 0) w = w " own job id in the label (SWAS-1423 E1)"
+      if (index(v, "(!github.event.pull_request || ") == 0) w = w " event guard"
       if (index(v, "github.event.pull_request.head.repo.full_name == github.repository") == 0) w = w " fork clause"
-      if (index(v, "github.event_name == " sq "schedule" sq) == 0) w = w " schedule branch"
       if (index(v, "&& vars.KIT_CI_RUNNER &&") == 0) w = w " variable guard"
       if (index(v, "|| " sq hosted sq " }}") == 0) w = w " " hosted " fallback"
       return (w == "" ? "an edited expression" : "missing:" w)
     }
     $1 == "BH" { fail("jobs: line " $2 " is not a bare job header (a quoted key, a flow mapping or an anchor hides a job from the line-based locks) (R4): " substr($0, length($2) + 5)); next }
     $1 == "AL" { fail("line " $2 " uses a YAML anchor, alias or merge key, which the line-based locks cannot expand (R4): " substr($0, length($2) + 5)); next }
-    $1 == "WP" { fail("workflow-level permissions are not exactly contents: read, and every moved job inherits them (R7): " substr($0, 4)); next }
-    $1 == "WT" { fail("a workflow-level env names a secret or the job token, and every moved job inherits it (R7): " substr($0, 4)); next }
+    $1 == "WP" { wp[++nwp] = "workflow-level permissions are not exactly contents: read, and every moved job inherits them (R7): " substr($0, 4); next }
+    $1 == "WT" { wp[++nwp] = "a workflow-level env names a secret or the job token, and every moved job inherits it (R7): " substr($0, 4); next }
     $1 == "RD" { fail("job " sq $2 sq " has more than one runs-on (R1)"); next }
-    $1 == "JB" { order[++nj] = $2; jobs[$2] = 1; next }
+    $1 == "JB" { order[++nj] = $2; jobs[$2] = 1; if (moved($2)) nmv++; next }
     $1 == "RO" { v = $0; sub(/^RO [^ ]+ ?/, "", v); ro[$2] = v; next }
-    $1 == "CO" { if (listed(ENVIRON["RS_MOVABLE"], $2) && $3 != "false") fail("job " sq $2 sq " has an actions/checkout step without persist-credentials: false (R2)"); nco++; next }
-    $1 == "TK" { if (listed(ENVIRON["RS_MOVABLE"], $2)) { v = $0; sub(/^TK [^ ]+ /, "", v); fail("moved job " sq $2 sq " names a secret or the job token (R7): " v) }; next }
-    $1 == "PM" { if (listed(ENVIRON["RS_MOVABLE"], $2)) { v = $0; sub(/^PM [^ ]+ /, "", v); fail("moved job " sq $2 sq " declares a permission beyond contents: read (R7): " v) }; next }
+    $1 == "CO" { if (moved($2)) { if ($3 != "false") fail("job " sq $2 sq " has an actions/checkout step without persist-credentials: false (R2)"); nco++ }; next }
+    $1 == "TK" { if (moved($2)) { v = $0; sub(/^TK [^ ]+ /, "", v); fail("moved job " sq $2 sq " names a secret or the job token (R7): " v) }; next }
+    $1 == "PM" { if (moved($2)) { v = $0; sub(/^PM [^ ]+ /, "", v); fail("moved job " sq $2 sq " declares a permission beyond contents: read (R7): " v) }; next }
     END {
       if (nj == 0) fail("no job found under jobs: (a lock that reads nothing must not pass)")
+      if (nmv > 0) for (i = 1; i <= nwp; i++) fail(wp[i])
       for (i = 1; i <= nj; i++) {
-        j = order[i]; v = ro[j]; m = listed(ENVIRON["RS_MOVABLE"], j); h = listed(ENVIRON["RS_FLOOR"], j);
-        if (v == hosted) { }
-        else if (v == expr) { if (!m) fail("job " sq j sq " carries the runner expression but is not on KIT_RUNNER_MOVABLE (R1)") }
-        else fail("job " sq j sq " runs-on is neither the literal " hosted " nor exactly KIT_RUNNER_EXPR (R1): " why(v))
-        if (h && v != hosted) fail("hosted-floor job " sq j sq " must run on the literal " hosted " (R3)")
-        if (!m && !h) fail("job " sq j sq " is on neither KIT_RUNNER_MOVABLE nor KIT_RUNNER_HOSTED_FLOOR: place it on one (R4)")
-        if (m && h) fail("job " sq j sq " is on both KIT_RUNNER_MOVABLE and KIT_RUNNER_HOSTED_FLOOR (R4)")
+        j = order[i]; v = ro[j]
+        if (!moved(j)) {
+          if (ENVIRON["RS_MAC"] != "") { if (v != ENVIRON["RS_MAC"]) fail("exception job " sq j sq " is in the macOS workflow, so it must run on the literal " ENVIRON["RS_MAC"] " and nothing else (R3): " v) }
+          else if (v != hosted && (ENVIRON["RS_TRK"] == "" || v != ENVIRON["RS_TRK"]))
+            fail("exception job " sq j sq " must run on the literal " hosted " or its file" sq "s own allowed form (R3): " v)
+        } else {
+          if (v != exprfor(j) && (alt == "" || v != alt)) fail("job " sq j sq " is moved, so its runs-on must be exactly KIT_RUNNER_EXPR with its own job id (R1): " why(v, j))
+          f = form(v)
+          if (f != "") { if (f in seenform) fail("moved jobs " sq seenform[f] sq " and " sq j sq " share one runner label form, so RunsOn can put both on one machine (R8): " f); else seenform[f] = j }
+        }
       }
-      nl = split(ENVIRON["RS_MOVABLE"] ENVIRON["RS_FLOOR"], names, " ")
-      for (i = 1; i <= nl; i++) if (!(names[i] in jobs)) fail("a runner list names " sq names[i] sq ", which is not a job of the workflow (R4)")
-      if (nco == 0) fail("no actions/checkout step found in any job (a lock that reads nothing must not pass)")
+      ne = split(exc, names, " ")
+      for (i = 1; i <= ne; i++) {
+        if (names[i] ~ /^BADCODE:/) { fail("KIT_RUNNER_EXCEPTIONS entry " sq substr(names[i], 9) sq " has no valid reason code (E1, E2, E3; MAC in the macOS workflow only) (R4)"); continue }
+        if (!(names[i] in jobs)) fail("KIT_RUNNER_EXCEPTIONS names " sq names[i] sq ", which is not a job of the workflow (R4)")
+      }
+      if (nmv > 0 && nco == 0) fail("no actions/checkout step found in any moved job (a lock that reads nothing must not pass)")
       exit bad
     }'
 }
 
-check_runner_switch_tree() {  # <root> -> 0 ok; 1 R1-R4/R7 on its ci.yml, R5 on its other workflows, or R6 broken
+check_runner_switch_tree() {  # <root> -> 0 ok; 1 R1-R4/R7 on any workflow, R5 on the workflows other than ci.yml, or R6 broken
   _rst_rc=0
-  [ ! -f "$1/.github/workflows/ci.yml" ] || check_runner_switch "$1/.github/workflows/ci.yml" || _rst_rc=1
   for _rst_f in "$1/.github/runs-on.yml" "$1/.github/runs-on.yaml"; do
     if [ -e "$_rst_f" ]; then echo "FAIL: $_rst_f exists: the RunsOn App can write that one file and the kit uses none (R6)" >&2; _rst_rc=1; fi
   done
-  # R5: every other workflow (dot-named ones too, as SWAS-447 walks them): no variable name (any case) or RunsOn fragment on a code line, and every
-  # runs-on value is on the ALLOW-LIST of the two forms the kit's other workflows use today (this closes the array label form `runs-on: [runs-on, ...]`).
+  # SWAS-1423: every workflow (dot-named ones too, as SWAS-447 walks them) is judged by R1-R4 and R7 (check_runner_switch). R5 adds, outside ci.yml: no variable name (any case) or RunsOn
+  # fragment on a code line once each exact runs-on value of KIT_RUNNER_EXPR is cut out, and every runs-on value at any indent on the ALLOW-LIST (this closes `runs-on: [runs-on, ...]`).
   for _rst_f in "$1"/.github/workflows/*.yml "$1"/.github/workflows/*.yaml "$1"/.github/workflows/.*.yml "$1"/.github/workflows/.*.yaml; do
     [ -f "$_rst_f" ] || continue
-    [ "${_rst_f##*/}" != ci.yml ] || continue
     _rst_code=$(awk '{ sub(/(^|[ \t])#.*/, ""); print }' "$_rst_f")
     # SWAS-725: KIT_FIXTURE_WORKFLOW may carry the dispatch runner expression (KIT_FIXTURE_EXPR), and only when it occurs EXACTLY ONCE, as that file's runs-on value (a second copy anywhere, e.g. in an env: value, admits nothing).
-    # The admitted text is cut out of the scan copy, so any OTHER variable name or RunsOn fragment in that file still reds. That file also owes R7's checks (below), since its job is a moved one.
-    _rst_fx=""; _rst_isfx=0
+    _rst_fx=""
     if [ "${_rst_f##*/}" = "$KIT_FIXTURE_WORKFLOW" ]; then
-      _rst_isfx=1
       _rst_fxn=$(printf '%s\n' "$_rst_code" | RS_FX="$KIT_FIXTURE_EXPR" awk 'BEGIN { x = ENVIRON["RS_FX"] } { l = $0; n = 0; while ((i = index(l, x)) > 0) { n++; l = substr(l, i + length(x)) } t += n; if (n > 0) { v = $0; sub(/^[ \t]*runs-on:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); if ($0 ~ /^[ \t]*runs-on:/ && v == x) ok++ } } END { print (t + 0) " " (ok + 0) }')
       [ "$_rst_fxn" != "1 1" ] || _rst_fx=$KIT_FIXTURE_EXPR
-      _rst_r7=$(_rs_facts "$_rst_f" | awk '$1 == "TK" || $1 == "PM" || $1 == "WP" || $1 == "WT" || ($1 == "CO" && $3 != "false")')
-      if [ -n "$_rst_r7" ]; then
-        echo "FAIL: $_rst_f names a secret or the job token, declares a permission beyond contents: read, or has a checkout without persist-credentials: false (R5, the R7 checks for the fixture workflow): $(printf '%s' "$_rst_r7" | head -n 1)" >&2; _rst_rc=1
-      fi
     fi
-    _rst_scan=$_rst_code
-    if [ -n "$_rst_fx" ]; then
-      _rst_scan=$(printf '%s\n' "$_rst_code" | RS_FX="$_rst_fx" awk 'BEGIN { x = ENVIRON["RS_FX"] } { while ((i = index($0, x)) > 0) $0 = substr($0, 1, i - 1) substr($0, i + length(x)); print }')
-    fi
+    RS_ALT_EXPR=$_rst_fx
+    check_runner_switch "$_rst_f" || _rst_rc=1
+    RS_ALT_EXPR=""
+    [ "${_rst_f##*/}" != ci.yml ] || continue
+    # The admitted texts (each runs-on value that is exactly KIT_RUNNER_EXPR, and the fixture form once) are cut out of the scan copy, so any OTHER variable name or RunsOn fragment still reds.
+    # SWAS-1423 E1: "exactly KIT_RUNNER_EXPR" here means the template with a job id ([A-Za-z0-9_-]+) in its @JOB@ slot; R1 above already pinned the id to the job's own.
+    _rst_adm='function adm(v,   i, pre, post, m) { i = index(x, "@JOB@"); pre = substr(x, 1, i - 1); post = substr(x, i + 5)
+        if (length(v) <= length(pre) + length(post) || substr(v, 1, length(pre)) != pre || substr(v, length(v) - length(post) + 1) != post) return 0
+        m = substr(v, length(pre) + 1, length(v) - length(pre) - length(post)); return (m ~ /^[A-Za-z0-9_-]+$/) }'
+    _rst_scan=$(printf '%s\n' "$_rst_code" | RS_X="$KIT_RUNNER_EXPR" RS_FX="$_rst_fx" awk "$_rst_adm"'
+        BEGIN { x = ENVIRON["RS_X"]; fx = ENVIRON["RS_FX"] }
+        /^[ \t]*runs-on:/ { v = $0; sub(/^[ \t]*runs-on:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); if (adm(v) || (fx != "" && v == fx)) { print "    runs-on: (admitted)"; next } }
+        { print }')
     if printf '%s\n' "$_rst_scan" | grep -q -i -e 'KIT_CI_RUNNER' -e 'runs-on=' -e 'runner=' -e 'image=ubuntu'; then
-      echo "FAIL: $_rst_f names KIT_CI_RUNNER or a RunsOn label fragment: only ci.yml may, and the exact fixture expression once as the runs-on value of $KIT_FIXTURE_WORKFLOW (R5)" >&2; _rst_rc=1
+      echo "FAIL: $_rst_f names KIT_CI_RUNNER or a RunsOn label fragment outside an exact runs-on value of KIT_RUNNER_EXPR (or, once, the fixture expression in $KIT_FIXTURE_WORKFLOW) (R5)" >&2; _rst_rc=1
     fi
     _rst_mac=""; [ "${_rst_f##*/}" != "$KIT_MACOS_WORKFLOW" ] || _rst_mac="$KIT_MACOS_RUNNER"  # SWAS-552: the one file that may carry the one macOS literal
-    if ! printf '%s\n' "$_rst_code" | RS_FX="$_rst_fx" awk -v hosted="$KIT_HOSTED_RUNNER" -v mac="$_rst_mac" 'BEGIN { fx = ENVIRON["RS_FX"]; ok2 = "${{ vars.KIT_TRACKER_RUNNER || \047" hosted "\047 }}" }
-        /^[ \t]*runs-on:/ { v = $0; sub(/^[ \t]*runs-on:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); if (v != hosted && v != ok2 && (mac == "" || v != mac) && (fx == "" || v != fx)) { print "runs-on value not on the allow-list: " v > "/dev/stderr"; bad = 1 } }
+    if ! printf '%s\n' "$_rst_code" | RS_X="$KIT_RUNNER_EXPR" RS_FX="$_rst_fx" awk -v hosted="$KIT_HOSTED_RUNNER" -v mac="$_rst_mac" "$_rst_adm"'
+        BEGIN { x = ENVIRON["RS_X"]; fx = ENVIRON["RS_FX"]; ok2 = "${{ vars.KIT_TRACKER_RUNNER || \047" hosted "\047 }}" }
+        /^[ \t]*runs-on:/ { v = $0; sub(/^[ \t]*runs-on:[ \t]*/, "", v); sub(/[ \t]+$/, "", v); if (v != hosted && !adm(v) && v != ok2 && (mac == "" || v != mac) && (fx == "" || v != fx)) { print "runs-on value not on the allow-list: " v > "/dev/stderr"; bad = 1 } }
         END { exit bad }'; then
-      echo "FAIL: $_rst_f has a runs-on value that is neither $KIT_HOSTED_RUNNER nor the KIT_TRACKER_RUNNER form (nor, in $KIT_FIXTURE_WORKFLOW only, the exact fixture form KIT_FIXTURE_EXPR used once): only ci.yml may carry another label (R5)" >&2; _rst_rc=1
+      echo "FAIL: $_rst_f has a runs-on value that is neither $KIT_HOSTED_RUNNER, KIT_RUNNER_EXPR nor the KIT_TRACKER_RUNNER form (nor, in $KIT_FIXTURE_WORKFLOW only, the exact fixture form KIT_FIXTURE_EXPR used once) (R5)" >&2; _rst_rc=1
+    fi
+  done
+  # R4 (SWAS-1423 review R1-2): an exception for a workflow file that does not exist is a stale grant; it reds, so a renamed or deleted workflow cannot leave one behind.
+  for _rst_e in $KIT_RUNNER_EXCEPTIONS; do
+    _rst_s=${_rst_e%%/*}
+    if [ ! -f "$1/.github/workflows/$_rst_s.yml" ] && [ ! -f "$1/.github/workflows/$_rst_s.yaml" ]; then
+      echo "FAIL: KIT_RUNNER_EXCEPTIONS entry '$_rst_e' names the workflow $_rst_s, which is not a file under $1/.github/workflows (a stale grant) (R4)" >&2; _rst_rc=1
     fi
   done
   return "$_rst_rc"
@@ -3276,7 +3406,32 @@ _tt_fixture() {  # <dir> <default-branch> -> <dir>/origin.git: trunk commit A, b
   printf 'n\n' > "$1/seed/notes.md"
   _tt_git -C "$1/seed" add notes.md && _tt_git -C "$1/seed" commit -q -m c || return 1
   _tt_c=$(_tt_git -C "$1/seed" rev-parse HEAD)
-  _tt_git -C "$1/seed" push -q "file://$1/origin.git" "$2" pr "$2:release" "$2:develop"
+  _tt_git -C "$1/seed" push -q "file://$1/origin.git" "$2" pr "$2:release" "$2:develop" "$2:stable"
+}
+
+_tt_mutkill() {  # <cell> <sed-script> <dir> <unset|1> <want-rc> <needle> <desc> -> one PASS when the sed mutant of the live tripwire BODY is KILLED by the named expectation, else one FAIL
+  # (SWAS-1264) _tt_mut edits a workflow's STEP; this edits the run: BODY (the file _tt_expect runs), restored after. Guards: the mutant must differ
+  # from the live body (vacuity), the unmutated body must PASS the same expectation (control), and only then must the mutant FAIL it (killed).
+  _tk_n=$1; _tk_sed=$2; _tk_dir=$3; _tk_mode=$4; _tk_rc=$5; _tk_nd=$6; _tk_ds=$7
+  if [ "$_tk_mode" = unset ]; then unset _tt_mode; else _tt_mode=$_tk_mode; fi
+  _tk_live="$d/tt-body-live.sh"; _tk_mut="$d/tt-body-mut.sh"
+  cp "$_tt_bodyf" "$_tk_live"
+  sed "$_tk_sed" "$_tk_live" > "$_tk_mut"
+  if cmp -s "$_tk_live" "$_tk_mut"; then
+    echo "selftest FAIL: $_tk_n setup — the mutant does not differ from the live body (a vacuous mutant kills nothing)"; sf=1; return 0
+  fi
+  _tk_ctl=$(_tt_expect "$_tk_n-control" "$_tk_dir" "$_tk_rc" "$_tk_nd" "$_tk_ds" 2>&1 || true)
+  cp "$_tk_mut" "$_tt_bodyf"
+  _tk_out=$(_tt_expect "$_tk_n-mutant" "$_tk_dir" "$_tk_rc" "$_tk_nd" "$_tk_ds" 2>&1 || true)
+  cp "$_tk_live" "$_tt_bodyf"
+  case "$_tk_ctl" in
+    *"selftest PASS: $_tk_n-control"*) : ;;
+    *) echo "selftest FAIL: $_tk_n setup — the live body does not pass the expectation the mutant is measured against (control): $_tk_ctl"; sf=1; return 0 ;;
+  esac
+  case "$_tk_out" in
+    *"selftest FAIL: $_tk_n-mutant"*) echo "selftest PASS: $_tk_n — the mutant is KILLED: $_tk_ds" ;;
+    *) echo "selftest FAIL: $_tk_n — the mutant SURVIVED (the expectation still passed on the mutated body): $_tk_ds"; sf=1 ;;
+  esac
 }
 
 # ══ SWAS-382 S1 (CS) — THE CHEAP-SET LOCK (--cheap-set [<workflow>]; also run by the kit block of --own-tree) ══════════════════════════════════════
@@ -3544,14 +3699,19 @@ check_gate_shape() {  # <workflow> [<decider>|-] -> 0 ok; 1 with a FAIL line per
 #   SA3 it uses no action (no `uses:`) and runs no repo script (no scripts/, conformance/, hooks/, .claude/ path, no sh, bash, source or . of a relative path)
 #   SA4 its job-level if: is exactly `always() && github.event_name == 'schedule'`
 #   SA5 its needs: lists every other job id except ci-time-report (which waits on it)
-#   SA6 its PR_SCOPED_JOBS literal equals the jobs whose job-level if: is exactly the PR-scoped clause (derived from the file): `github.event_name == 'pull_request' || github.ref != 'refs/heads/main'` (SWAS-1050 E2 layer 3);
+#   SA6 its PR_SCOPED_JOBS literal equals the jobs whose job-level if: is exactly the PR-scoped clause (derived from the file): `github.event_name == 'pull_request' || github.ref != 'refs/heads/main'` (SWAS-1050 E2 layer 3),
+#       OR exactly `needs.changes.outputs.records_only == 'true'` (SWAS-1421 E3: records-checks; sound only because the changes job writes records_only=false on every non-PR event, which SA6r pins);
 #       and every job-level if: that names pull_request is exactly that two-clause form (a one-clause, wrapped or joined form would skip on a non-main dispatch)
+#   SA6r the changes job's non-PR branch (`if [ "$EVENT" != "pull_request" ] || [ -z "${PR:-}" ]; then` ... its `fi`) writes `records_only=false` once and holds no `--records-only` classifier call; that call appears once, after the branch, on the pull_request path (SWAS-1421 E3)
 #   SA7 no workflow expression in a run body; toJSON(needs) once, in the env; the jq line pinned byte for byte; the only gh verbs are issue list, issue create and issue comment
 #   SA8 the changes job enters its push-graded lane on a push to main only, and writes docs_only=false before it: on a schedule the lane never runs, so every skip test sees false and the full set runs
 # HONEST CEILING: line-based awk at the indents the kit's workflows use, not a YAML parser; the run text is pinned only where named above, so another command in the run body is caught only by SA3 and SA7.
 _SA_JQ='          jq -r --arg scoped "$PR_SCOPED_JOBS" '\''to_entries[] | .key as $k | .value.result as $r | select($r != "success" and ($r != "skipped" or ($scoped | split(" ") | any(. == $k) | not))) | "- " + (if ($k | test("^[a-z0-9-]+$")) then $k else "off-shape-job-name" end) + ": " + (if ($r == "failure" or $r == "cancelled") then $r elif $r == "skipped" then "skipped-unexpected" else "unexpected" end)'\'' "$RUNNER_TEMP/needs.json" > "$RUNNER_TEMP/red.txt"'
 _SA_PUSH_LANE='            if [ "$EVENT" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then'
 _SA_DOCS_FALSE='            echo "docs_only=false" >> "$GITHUB_OUTPUT"'
+_SA_NONPR_OPEN='          if [ "$EVENT" != "pull_request" ] || [ -z "${PR:-}" ]; then'
+_SA_RO_FALSE='            echo "records_only=false" >> "$GITHUB_OUTPUT"'
+_SA_RO_CALL='          ro=$(sh conformance/ci-classify-changes.sh --records-only /tmp/changed.txt)'
 _sa_job() {  # <workflow> <job> -> the job's lines after its header, full-line comments and blank lines dropped
   awk -v job="$2" 'BEGIN { hdr = "^  " job ":[ \t]*(#.*)?$" }
     $0 ~ hdr { on = 1; next }
@@ -3607,9 +3767,9 @@ check_scheduled_anchor() {  # <workflow> -> a FAIL line per break (through _gsh_
   _sa_lit=$(printf '%s\n' "$_sa_blk" | sed -n 's/^          PR_SCOPED_JOBS: //p')
   _sa_ln=$(printf '%s\n' "$_sa_lit" | grep -c . || :)
   _sa_lw=$(printf '%s\n' $_sa_lit | sort | tr '\n' ' ')
-  _sa_dw=$(sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$_sa_wf" | awk '/^jobs:[ \t]*$/ { inj = 1; next } /^[^ \t]/ { inj = 0 } inj && /^  [A-Za-z0-9_-]+:$/ { j = $1; sub(/:$/, "", j) } inj && /^    if: github[.]event_name == \047pull_request\047 [|][|] github[.]ref != \047refs\/heads\/main\047$/ { print j }' | sort | tr '\n' ' ')
+  _sa_dw=$(sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$_sa_wf" | awk '/^jobs:[ \t]*$/ { inj = 1; next } /^[^ \t]/ { inj = 0 } inj && /^  [A-Za-z0-9_-]+:$/ { j = $1; sub(/:$/, "", j) } inj && /^    if: github[.]event_name == \047pull_request\047 [|][|] github[.]ref != \047refs\/heads\/main\047$/ { print j } inj && /^    if: needs[.]changes[.]outputs[.]records_only == \047true\047$/ { print j }' | sort | tr '\n' ' ')
   if [ "$_sa_ln" != 1 ] || [ -z "$_sa_dw" ] || [ "$_sa_lw" != "$_sa_dw" ]; then  # SA6
-    _gsh_fail "scheduled-anchor SA6 — PR_SCOPED_JOBS (once, in nightly-report's env) must equal the jobs whose job-level if: is exactly the PR-scoped clause (literal: ${_sa_lw:-none}; derived: ${_sa_dw:-none})"  # SA6
+    _gsh_fail "scheduled-anchor SA6 — PR_SCOPED_JOBS (once, in nightly-report's env) must equal the jobs whose job-level if: is exactly the PR-scoped clause or exactly needs.changes.outputs.records_only == 'true' (literal: ${_sa_lw:-none}; derived: ${_sa_dw:-none})"  # SA6
   fi  # SA6
   _sa_sx=$(sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' "$_sa_wf" | awk '/^jobs:[ \t]*$/ { inj = 1; next } /^[^ \t]/ { inj = 0 } inj && /^  [A-Za-z0-9_-]+:$/ { j = $1; sub(/:$/, "", j) } inj && /^    if:/ && /pull_request/ && $0 != "    if: github.event_name == \047pull_request\047 || github.ref != \047refs/heads/main\047" { print j }' | sort | tr '\n' ' ')
   if [ -n "$_sa_sx" ]; then  # SA6
@@ -3628,6 +3788,19 @@ check_scheduled_anchor() {  # <workflow> -> a FAIL line per break (through _gsh_
   if [ "$_sa_ch" != "1 1" ]; then  # SA8
     _gsh_fail "scheduled-anchor SA8 — the changes job must enter its push-graded lane only on [ \"\$EVENT\" = \"push\" ] && [ \"\$GITHUB_REF\" = \"refs/heads/main\" ] (once, byte for byte) and write docs_only=false before it (found: $_sa_ch): on a schedule the lane must not run, or the full proof would skip"  # SA8
   fi  # SA8
+  # SA6r limits, stated honestly: the records_only-write count is a text match on echo/printf lines, so a heredoc (cat >> "$GITHUB_OUTPUT" <<EOF), a { ...; } >> group or a reassigned ro= would escape it; the control behind it is the control-plane class and review.
+  _sa_ro=$(_sa_job "$_sa_wf" changes | awk -v o="$_SA_NONPR_OPEN" -v f="$_SA_RO_FALSE" -v r="          echo \"\$ro\" >> \"\$GITHUB_OUTPUT\"" -v x="            exit 0" '
+    $0 == o { no++; inb = 1; pv = $0; next }
+    inb && $0 == "          fi" { inb = 0; ex = (pv == x) ? 1 : 0; pv = $0; next }
+    index($0, "--records-only") { if (inb) ic++; else oc++ }
+    inb && $0 == f { nf++ }
+    $0 ~ /^ *(echo|printf) .*records_only.*GITHUB_OUTPUT/ { nw++ }
+    $0 == r { if (inb) nri++; else nro++ }
+    { pv = $0 }
+    END { print no + 0, nf + 0, ic + 0, oc + 0, nw + 0, nro + 0, nri + 0, ex + 0 }')
+  if [ "$_sa_ro" != "1 1 0 1 1 1 0 1" ]; then  # SA6r
+    _gsh_fail "scheduled-anchor SA6r — the changes job must hold its non-PR branch (if [ \"\$EVENT\" != \"pull_request\" ] || [ -z \"\${PR:-}\" ]; then, once, byte for byte) writing records_only=false once, with no --records-only call inside it, that call once after it, no other records_only output write anywhere in the job, the echo of its result once after the branch and never inside it, and the branch's last line before its closing fi exactly 'exit 0' (found branch/false-writes/calls-inside/calls-after/records_only-writes/result-echo-after/result-echo-inside/exit-0: $_sa_ro): records-checks counts as PR-scoped for the scheduled run only while every non-PR event reads records_only=false"  # SA6r
+  fi  # SA6r
   return 0
 }
 
@@ -4418,7 +4591,7 @@ selftest() {
       mkdir -p "$d/pc7/.github/workflows" "$d/pc7/docs" "$d/pc7/conformance"
       : > "$d/pc7/docs/ROADMAP-KIT.md"
       cp "$_pc_real" "$d/pc7/.github/workflows/ci.yml"
-      cp "$_kr/.github/workflows/golden-path.yml" "$d/pc7/.github/workflows/golden-path.yml"
+      cp "$_kr"/.github/workflows/*.yml "$d/pc7/.github/workflows/"  # SWAS-1423 R1-2: every exception names a workflow that must exist, so the scratch tree carries them all
       cp "$_kr/conformance/gate-dispositions.txt" "$d/pc7/conformance/gate-dispositions.txt"
       cp "$_kr/conformance/selftest-hermetic.sh" "$d/pc7/conformance/selftest-hermetic.sh"  # SWAS-460: a kit-marked tree owes the core-face list (CG)
       cp "$_kr/.github/workflows/$KIT_MACOS_WORKFLOW" "$d/pc7/.github/workflows/$KIT_MACOS_WORKFLOW"  # SWAS-552: a kit-marked tree owes the on-demand macOS workflow
@@ -4688,7 +4861,7 @@ selftest() {
       # second GITHUB_PATH write, BR70 the profile input on a run line. Resolver: BR71 PROFILE env renamed, BR72 the unknown-profile arm exits 0, BR75 a subset-rule breach. Parity: BR73 a cell dropped from full,
       # BR74 a cell added on the Linux side only. Graded body: BR76 a leg dropped, BR77 a constant exit code graded, BR78 bad=1 at the start, BR79 exit before the loop, BR80 a stray exit 0, BR81 a changed step if:.
       # Extras: BR82 the mask dropped, BR83 the step if: changed, BR84 an unlisted harness line. Others: BR85 retention-days removed, BR86 the ripgrep checksum altered, BR87 the jq presence check removed, BR89 a second
-      # job appended, BR90 the file absent. Extras run body (fix round 2): BR99 a bash-spelled line, BR100 an sh ./ line, BR101 a curl line, BR102 a chained command on a candidate-shaped line, BR103 the clean candidate line stays green. Candidate-line allowlist (fix round 4): BR104 a single &, BR105 <(, BR106 >(, BR107 an unclosed heredoc, BR108 a redirect into leg-1.out, BR109 >> the step summary, BR110 --measure, BR111 a backtick, BR112 a dollar-paren, BR113 a pipe, BR114 &&, BR115 a redirect into C42R.out (other case), each with its -M mutant (BRMT/BRMM/BRMG rule tags); BR116 a fresh macos-out redirect stays green. SWAS-564 (the eight pinned C73 candidate lines): BR117-BR132, each load-bearing cell with its -M mutant (see the BR117-BR132 block below).
+      # job appended, BR90 the file absent. Extras run body (fix round 2): BR99 a bash-spelled line, BR100 an sh ./ line, BR101 a curl line, BR102 a chained command on a candidate-shaped line, BR103 the clean candidate line stays green. Candidate-line allowlist (fix round 4): BR104 a single &, BR105 <(, BR106 >(, BR107 an unclosed heredoc, BR108 a redirect into leg-1.out, BR109 >> the step summary, BR110 --measure, BR111 a backtick, BR112 a dollar-paren, BR113 a pipe, BR114 &&, BR115 a redirect into C42R.out (other case), each with its -M mutant (BRMT/BRMM/BRMG rule tags); BR116 a fresh macos-out redirect stays green. SWAS-564 (the eight pinned C73 candidate lines): BR117-BR132, each load-bearing cell with its -M mutant (see the BR117-BR132 block below). SWAS-543 (the macOS-only cells C42k, C42m, C42z): BR136, a listed cell missing from both the full and the 543 arm reds with the refusal's own message, with its -M mutant (BRMK).
       mkdir -p "$d/bm"
       _bq_mac="$_kr/.github/workflows/$KIT_MACOS_WORKFLOW"
       _bq_in() { awk "$1" "$_bq_mac"; }   # <awk program>: a rewrite of the real macOS workflow
@@ -4715,6 +4888,7 @@ selftest() {
         _bq_in '/^          PROFILE: / { sub(/PROFILE: /, "PROFILEX: ") } { print }' > "$d/bm/m71.yml"
         _bq_in '/^            [*]\) echo "::error::unknown profile"; exit 1 ;;$/ { print "            *) echo \"::error::unknown profile\"; exit 0 ;;"; next } { print }' > "$d/bm/m72.yml"
         _bq_in '/^            full\) cells=/ { sub(/,C42s/, "") } { print }' > "$d/bm/m73.yml"
+        # BR74 is the witness for design 8's control: a macOS-only listed cell (C42z) added to the Linux list reds by parity
         awk '/--measure / && /leg[.]out" 2>&1/ { sub(/,C73F >/, ",C73F,C42z >") } { print }' "$_br_real" > "$d/bm/c74.yml"
         _bq_in '/^            534\) cells=/ { sub(/ ;;/, ",C99 ;;") } { print }' > "$d/bm/m75.yml"
         _bq_in '/for s in / { sub(/ "[$]RUNNER_TEMP\/c42\/candidate-desc[.]json"; do/, "; do") } { print }' > "$d/bm/m76.yml"
@@ -4792,6 +4966,8 @@ selftest() {
         # BR133-BR135 (SWAS-914, errata E1): the bash 3.2 parse step. BR133 missing (the step's three lines dropped), BR134 masked (|| : on its run line), BR135 moved after the extras (its three lines held, then printed before the upload step).
         _bq_in '/^      - name: bash 3[.]2 parse/ { skip = 3 } skip > 0 { skip--; next } { print }' > "$d/bm/m133.yml"
         _bq_in '/^        run: sh conformance\/bash32-parse[.]sh$/ { print $0 " || :"; next } { print }' > "$d/bm/m134.yml"
+        # BR136 (SWAS-543): the macOS-only cells. The fixture rewrites the full and 543 arms itself (every listed id stripped, then C42k and C42m put back after C42s), so it holds whatever the real workflow lists: C42z is missing from BOTH arms (the subset rule stays quiet), and the refusal's own message must be what reds
+        _bq_in '/^            (full|543)\) cells=/ { gsub(/,C42[kmz]/, ""); sub(/,C42s/, ",C42s,C42k,C42m") } { print }' > "$d/bm/m136.yml"
         _bq_in '/^      - name: bash 3[.]2 parse/ { hold = 3 } hold > 0 { held = held $0 "\n"; hold--; next } /^      - name: Upload the macOS readings/ { printf "%s", held } { print }' > "$d/bm/m135.yml"
         # each row is file|want|id|description, split on '|' (a separator no want or description holds; the descriptions carry ':' and quotes)
         for _bq_m in "m53|must run on the LITERAL|BR53|runs-on rewritten to a KIT_CI_RUNNER-style expression" \
@@ -4815,7 +4991,7 @@ selftest() {
                      "m71|profile resolver step|BR71|the resolver's env variable renamed (the case would read an empty subject)" \
                      "m72|profile resolver step|BR72|the unknown-profile arm made to exit 0" \
                      "m73|full profile's cell set differs|BR73|a cell dropped from the full profile (parity)" \
-                     "c74|full profile's cell set differs|BR74|a cell added to the Linux temp-root step only (parity)" \
+                     "c74|full profile's cell set differs|BR74|a macOS-only listed cell (C42z) added to the Linux list reds by parity (design 8's control)" \
                      "m75|subset rule|BR75|a profile arm with a cell the full profile lacks" \
                      "m76|graded legs step|BR76|a leg dropped from the graded loop" \
                      "m77|graded legs step|BR77|the --leg-verdict call made to grade a constant exit code" \
@@ -4881,7 +5057,8 @@ selftest() {
                      "m132d|report-only extra|BR132d|an extra --report-only flag on the A measure line" \
                      "m133|exactly eight steps|BR133|the bash 3.2 parse step missing (SWAS-914)" \
                      "m134|bash 3.2 parse step|BR134|the bash 3.2 parse step masked with || : (SWAS-914)" \
-                     "m135|bash 3.2 parse step|BR135|the bash 3.2 parse step moved after the extras (SWAS-914)"; do
+                     "m135|bash 3.2 parse step|BR135|the bash 3.2 parse step moved after the extras (SWAS-914)" \
+                     "m136|a macOS-only graded cell is missing from the full profile|BR136|C42z dropped from the full and 543 arms (the refusal's own message, before parity; SWAS-543)"; do
           _bq_f=${_bq_m%%|*}; _bq_r=${_bq_m#*|}; _bq_want=${_bq_r%%|*}; _bq_r=${_bq_r#*|}
           _bq_id=${_bq_r%%|*}; _bq_desc=${_bq_r#*|}
           _bq_ci="$_br_real"; _bq_mf="$d/bm/$_bq_f.yml"
@@ -5037,6 +5214,8 @@ selftest() {
         _bq_fc BR123-M "$d/bm/m123.yml" - '/# BRMD$/s/([$]0 in pin)/(index($0, "--measure C") > 0)/' "or one of the eight pinned SWAS-564 C73 candidate lines" "BRMD admitting any --measure C... line, not the exact pinned strings" "extras step's run body"
         _bq_fc BR124-M "$d/bm/m124.yml" - '/# BRMG$/s|c73-/|zzz-/|' "extras step's run body" "a generic line writing c73-a.out accepted (c73-* no longer reserved)"
         _bq_fc BR125-M "$d/bm/m125.yml" - '/# BRMO$/s/bad = 1/bad = 0/' "may only follow the last pinned" "a generic candidate line before the first pair accepted (BRMO removed)"
+        # BR136-M (SWAS-543): the missing-cell refusal weakened (BRMK) so the fixture runs on to parity and the subset rule, which both accept it (rc 0): the refusal is what reds BR136
+        _bq_fc BR136-M "$d/bm/m136.yml" - '/# BRMK$/s/if .*; then/if false; then/' "a macOS-only graded cell is missing from the full profile" "a listed macOS-only cell missing from the full arm accepted (the refusal removed)"
       else
         echo "selftest FAIL: BR0m — the real macOS workflow is not sound (SWAS-552)"; sf=1
       fi
@@ -5514,7 +5693,7 @@ AGGCLS
   }
 
   # liveness: a matched pair -> OK, rc0.
-  _agg_x="gate, secret-scan, sast, sbom, threat-obligation, uat-obligation, a11y-obligation"   # SWAS-382 S3: the gate and the six cheap jobs the aggregator also needs
+  _agg_x="gate, secret-scan, sast, sbom, threat-obligation, uat-obligation, a11y-obligation, records-checks"   # SWAS-382 S3: the gate and the six cheap jobs the aggregator also needs; SWAS-1421: and records-checks, the records-only lane's job (an extra, never in PG_NEEDED)
   _agg_write_yml "$d/agg/ci-ok.yml" "needs: [$_agg_x, changes, conformance-core, conformance-docs]"
   _agg_write_cls "$d/agg/cls-ok.sh" "changes conformance-core conformance"
   if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-ok.yml" "$d/agg/cls-ok.sh" 3 2>&1); then _agg_rc=0; else _agg_rc=$?; fi
@@ -5559,6 +5738,30 @@ AGGCLS
     *"PG_NEEDED"*) [ "$_agg_rc" -ne 0 ] && echo "selftest PASS: AGG4 — a phantom PG_NEEDED entry with no needs: match -> reds" \
       || { echo "selftest FAIL: AGG4 — flagged PG_NEEDED mismatch but rc=0"; sf=1; } ;;
     *) echo "selftest FAIL: AGG4 — a phantom PG_NEEDED entry did not red; out='$_agg_out'"; sf=1 ;;
+  esac
+
+  # SWAS-1421 AGG-RC1..3 — records-checks is an aggregator extra (like conformance-docs), never a PG_NEEDED member (it is skipped on every ordinary PR, so the all-shards evidence could never be met).
+  # RC1: the pair with records-checks in needs: reads OK. RC2: records-checks missing from needs: reds, naming it. RC3: records-checks listed in PG_NEEDED reds, naming that rule.
+  _agg_write_yml "$d/agg/ci-rc1.yml" "needs: [$_agg_x, changes, conformance-core, conformance-docs]"
+  if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-rc1.yml" "$d/agg/cls-ok.sh" 3 2>&1); then _agg_rc=0; else _agg_rc=$?; fi
+  case "$_agg_out" in
+    *"OK: aggregator-needs-lock"*) [ "$_agg_rc" -eq 0 ] && echo "selftest PASS: AGG-RC1 — records-checks in the aggregator's needs: (an extra, not in PG_NEEDED) -> OK, rc0" \
+      || { echo "selftest FAIL: AGG-RC1 — printed OK but rc=$_agg_rc"; sf=1; } ;;
+    *) echo "selftest FAIL: AGG-RC1 — the pair with records-checks in needs: did not read OK; out='$_agg_out'"; sf=1 ;;
+  esac
+  _agg_write_yml "$d/agg/ci-rc2.yml" "needs: [$(printf '%s' "$_agg_x" | sed 's/, records-checks//'), changes, conformance-core, conformance-docs]"
+  if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-rc2.yml" "$d/agg/cls-ok.sh" 3 2>&1); then _agg_rc=0; else _agg_rc=$?; fi
+  case "$_agg_out" in
+    *"missing from the aggregator's needs:"*"records-checks"*) [ "$_agg_rc" -ne 0 ] && echo "selftest PASS: AGG-RC2 — records-checks missing from the aggregator's needs: -> reds, naming it" \
+      || { echo "selftest FAIL: AGG-RC2 — named records-checks but rc=0"; sf=1; } ;;
+    *) echo "selftest FAIL: AGG-RC2 — dropping records-checks from needs: did not red / did not name it; out='$_agg_out'"; sf=1 ;;
+  esac
+  _agg_write_cls "$d/agg/cls-rc3.sh" "changes conformance-core records-checks conformance"
+  if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-rc1.yml" "$d/agg/cls-rc3.sh" 3 2>&1); then _agg_rc=0; else _agg_rc=$?; fi
+  case "$_agg_out" in
+    *"records-checks must never be in PG_NEEDED"*) [ "$_agg_rc" -ne 0 ] && echo "selftest PASS: AGG-RC3 — records-checks added to PG_NEEDED -> reds, naming the rule" \
+      || { echo "selftest FAIL: AGG-RC3 — named the rule but rc=0"; sf=1; } ;;
+    *) echo "selftest FAIL: AGG-RC3 — records-checks in PG_NEEDED did not red / did not name the rule; out='$_agg_out'"; sf=1 ;;
   esac
 
   # negative — the step-count pin: this file's OWN conformance-core step count must still equal
@@ -5733,6 +5936,7 @@ AGGCLS
       echo "selftest PASS: TT0 — the origin/main tag wins the short name and the merge-base change set lacks conformance/x.sh (the premise)"
     else echo "selftest FAIL: TT0 — the shadowing premise did not reproduce (short='$_t0_short' full='$_t0_full' bad='$_t0_bad' good='$_t0_good')"; sf=1; fi
 
+    _tt_ok="OK - no tag shadows the trunk or a name the kit reads by a short name"  # the I3 text (SWAS-1264): what a green says it checked
     # TT1 — no false positive: tags that merely resemble a refused name (exact prefix tests).
     mkdir -p "$d/tt1"; _tt_fixture "$d/tt1" main; _tt1_a=$_tt_a
     _tt_git clone -q "file://$d/tt1/origin.git" "$d/tt1/clone"
@@ -5743,11 +5947,11 @@ AGGCLS
     # both modes: the switch absent (local only) and exactly 1 (local plus remote). The fixture has branches release and develop, so release-1 is a tag that only resembles the branch release.
     for _tt_m in unset 1; do
       if [ "$_tt_m" = unset ]; then unset _tt_mode; _tt_ml=local; else _tt_mode=1; _tt_ml=remote; fi
-      _tt_expect "TT1[$_tt_ml]" "$d/tt1/clone" 0 "OK - no tag shadows the trunk or a branch" "v1.0.0, release-1 (beside a release branch), mainline, origin-x and AHEAD are not refused (exact rules)"
+      _tt_expect "TT1[$_tt_ml]" "$d/tt1/clone" 0 "$_tt_ok" "v1.0.0, release-1 (beside a release branch), mainline, origin-x and AHEAD are not refused (exact rules)"
     done
 
-    # TT2 — every refused shape, one at a time, in BOTH modes. Local mode: the tag exists only in the clone (the origin is not read). Remote mode: the tag exists only on the origin (the clone does not hold it), then in both. The shapes include HEAD, origin and the branch-name rule (develop, pr).
-    for _t2 in main master HEAD FETCH_HEAD origin origin/main refs/remotes/origin/main remotes/origin/main x/refs/y develop pr; do
+    # TT2 — every refused shape, one at a time, in BOTH modes. Local mode: the tag exists only in the clone (the origin is not read). Remote mode: the tag exists only on the origin (the clone does not hold it), then in both. The shapes include HEAD and origin. SWAS-1264: a tag that only equals a teammate's BRANCH name (develop, pr, stable) is no longer one of them; the TT2n loop below pins that it is not refused.
+    for _t2 in main master HEAD FETCH_HEAD origin origin/main refs/remotes/origin/main remotes/origin/main x/refs/y; do
       _tt_git -C "$d/tt1/origin.git" update-ref "refs/tags/$_t2" "$_tt1_a" 2>/dev/null \
         || { echo "selftest FAIL: TT2 — could not plant tag $_t2 on the origin"; sf=1; continue; }
       _tt_git -C "$d/tt1/clone" update-ref "refs/tags/$_t2" "$_tt1_a" 2>/dev/null \
@@ -5759,7 +5963,23 @@ AGGCLS
       _tt_git -C "$d/tt1/clone" update-ref -d "refs/tags/$_t2"
       _tt_expect "TT2[$_t2][remote]" "$d/tt1/clone" 1 "(refs/tags/$_t2; found: origin)" "the tag only the forge holds is refused and named, found origin, in remote mode"
       unset _tt_mode
-      _tt_expect "TT2[$_t2][local-clean]" "$d/tt1/clone" 0 "OK - no tag shadows the trunk or a branch (local only)" "the same tag on the forge only is NOT read in local mode (the local check judges this checkout)"
+      _tt_expect "TT2[$_t2][local-clean]" "$d/tt1/clone" 0 "$_tt_ok (local only)" "the same tag on the forge only is NOT read in local mode (the local check judges this checkout)"
+      _tt_git -C "$d/tt1/origin.git" update-ref -d "refs/tags/$_t2"
+    done
+    # TT2n (SWAS-1264) — a tag named after a teammate's branch (the fixture holds develop, pr and stable branches on the forge and as remote-tracking refs) is NOT refused, in all four modes.
+    for _t2 in develop pr stable; do
+      _tt_git -C "$d/tt1/origin.git" update-ref "refs/tags/$_t2" "$_tt1_a" 2>/dev/null \
+        || { echo "selftest FAIL: TT2n — could not plant tag $_t2 on the origin"; sf=1; continue; }
+      _tt_git -C "$d/tt1/clone" update-ref "refs/tags/$_t2" "$_tt1_a" 2>/dev/null \
+        || { echo "selftest FAIL: TT2n — could not plant tag $_t2 in the clone"; sf=1; continue; }
+      unset _tt_mode
+      _tt_expect "TT2n[$_t2][local]" "$d/tt1/clone" 0 "$_tt_ok (local only)" "a local tag beside a $_t2 branch is not refused, with the switch absent"
+      _tt_mode=1
+      _tt_expect "TT2n[$_t2][both]" "$d/tt1/clone" 0 "$_tt_ok (local and remote)" "a tag held by the checkout and the forge beside a $_t2 branch is not refused"
+      _tt_git -C "$d/tt1/clone" update-ref -d "refs/tags/$_t2"
+      _tt_expect "TT2n[$_t2][remote]" "$d/tt1/clone" 0 "$_tt_ok (local and remote)" "a tag only the forge holds beside a $_t2 branch is not refused in remote mode"
+      unset _tt_mode
+      _tt_expect "TT2n[$_t2][local-clean]" "$d/tt1/clone" 0 "$_tt_ok (local only)" "the same tag on the forge only is not read in local mode"
       _tt_git -C "$d/tt1/origin.git" update-ref -d "refs/tags/$_t2"
     done
     mkdir -p "$d/tt2b"; _tt_fixture "$d/tt2b" trunk
@@ -5767,12 +5987,20 @@ AGGCLS
     _tt_git -C "$d/tt2b/origin.git" update-ref refs/tags/trunk "$_tt_a"
     _tt_mode=1
     _tt_expect "TT2[default=trunk]" "$d/tt2b/clone" 1 "(refs/tags/trunk; found: origin)" "a tag named for the origin's own default branch is refused and named (remote mode reads the HEAD symref)"
+    # M2 (SWAS-1264) — the default-branch alternative removed from the condition: with the br array gone, nothing else refuses a tag named for the forge's default branch, so TT2[default=trunk] must now red.
+    _tt_mutkill TT-M2 's/ (d != "" && t == d) ||//' "$d/tt2b/clone" 1 1 "(refs/tags/trunk; found: origin)" "removing the (d != \"\" && t == d) alternative lets a tag named for the default branch through"
     # local-only: fetched into the clone, then deleted from the forge, so ls-remote is clean but the local copy still shadows.
     _tt_git -C "$d/tt1/origin.git" update-ref refs/tags/origin/main "$_tt1_a"
     _tt_git -C "$d/tt1/clone" fetch -q origin refs/tags/origin/main:refs/tags/origin/main
     _tt_git -C "$d/tt1/origin.git" update-ref -d refs/tags/origin/main
     _tt_expect "TT2[local-only]" "$d/tt1/clone" 1 "found: local)" "a shadowing tag that only the checkout still holds is refused, found local only, even in remote mode"
     _tt_git -C "$d/tt1/clone" tag -d origin/main >/dev/null
+    # M1 (SWAS-1264) — (t in br) restored together with the two lines that fill br (the remote-tracking line and the forge-heads line): a tag named after a teammate's branch is refused again, so the TT2n cell must red.
+    _tt_git -C "$d/tt1/clone" update-ref refs/tags/develop "$_tt1_a"
+    _tt_mutkill TT-M1 's/if (t == "main"/if ((t in br) || t == "main"/; s/{ rbr++ }/{ rbr++; br[b] = 1 }/; s/{ heads++; next }/{ heads++; br[substr($2, 12)] = 1; next }/' "$d/tt1/clone" unset 0 "$_tt_ok (local only)" "restoring (t in br) and its br population refuses a tag that only equals a branch name"
+    _tt_git -C "$d/tt1/clone" update-ref -d refs/tags/develop
+    # M9 (SWAS-1264) — the OK text changed back to the old claim: TT1's expectation of the I3 text must red.
+    _tt_mutkill TT-M9 's/OK - no tag shadows the trunk or a name the kit reads by a short name/OK - no tag shadows the trunk or a branch/' "$d/tt1/clone" unset 0 "$_tt_ok" "changing the OK text makes the green say something other than what the tripwire now checks"
 
     # TT3 — fail closed. Remote mode: an unreadable remote, a remote with no branches, a remote whose HEAD names an unborn branch (each clone keeps its local origin branches, so the remote cases are reached).
     _tt_mode=1
@@ -5908,23 +6136,48 @@ AGGCLS
       *conformance-docs-1*conformance-docs-2*) echo "selftest PASS: TT4ze — TT_CI_EXCLUDED names both docs legs" ;;
       *) echo "selftest FAIL: TT4ze — TT_CI_EXCLUDED lacks a docs leg: $TT_CI_EXCLUDED"; sf=1 ;;
     esac
+    # TT4zr (SWAS-1421): records-checks holds depth 0 (whitespace-clean reads the history) and is a named exclusion; without its name the real ci.yml must red on it.
+    _t4_msg=$(check_tt_tagbearing "$_tt_ci" "$TT_CI_JOBS" "conformance-core secret-scan conformance-docs-1 conformance-docs-2 h2-face" 2>&1 >/dev/null || true)
+    case "$_t4_msg" in
+      *"job records-checks holds tags (fetch-depth:0)"*) echo "selftest PASS: TT4zr — without its name in TT_CI_EXCLUDED the real ci.yml's depth-0 records-checks job -> FAIL, naming the job" ;;
+      *) echo "selftest FAIL: TT4zr — records-checks was not flagged without its exclusion; msg='$_t4_msg'"; sf=1 ;;
+    esac
+    case " $TT_CI_EXCLUDED " in
+      *" records-checks "*) echo "selftest PASS: TT4zs — TT_CI_EXCLUDED names records-checks" ;;
+      *) echo "selftest FAIL: TT4zs — TT_CI_EXCLUDED lacks records-checks"; sf=1 ;;
+    esac
     case " $TT_CI_EXCLUDED " in
       *" conformance-docs "*) echo "selftest FAIL: TT4zf — the docs JOIN is still in TT_CI_EXCLUDED, but it checks out at the default depth and holds no tags: drop it"; sf=1 ;;
       *) echo "selftest PASS: TT4zf — the docs join (default-depth checkout) is not in TT_CI_EXCLUDED" ;;
     esac
-    # TT7 (SWAS-258) — profiles/adopter-trunk-trace.yml, the third workflow file: its one job (trunk-trace) holds NO tags (a default-depth checkout
-    # and --no-tags fetches only), so it owes no tripwire and joins neither TT_AG_JOBS nor an exclusion list. What is pinned instead, on the real
-    # file: no tag-bearing job (the scan against EMPTY lists), main's persist-credentials value (the TT_PC_TABLE `tt` row), and the full-ref
+    # TT7 (SWAS-258) — profiles/adopter-trunk-trace.yml, the third workflow file: its three jobs (trunk-read, trunk-trace, trunk-judge) hold NO tags
+    # (default-depth checkouts and --no-tags fetches only; trunk-judge is the one named depth-0 exclusion, TT_TR_EXCLUDED, because it reads 40-hex shas
+    # only), so none owes a tripwire and the file joins neither TT_AG_JOBS nor TT_CI_EXCLUDED. What is pinned instead, on the real
+    # file: no tag-bearing job (the scan against EMPTY declared list and TT_TR_EXCLUDED), main's persist-credentials value (the TT_PC_TABLE `tt` row), and the full-ref
     # trunk read (check_trunk_full_ref; TF6 also sweeps profiles/*.yml). Each is graded against a mutant of the real file that must red.
     _tt_tr="$_agg_kr/profiles/adopter-trunk-trace.yml"
-    if [ -f "$_tt_tr" ] && check_tt_tagbearing "$_tt_tr" "" "" >/dev/null 2>&1; then
-      echo "selftest PASS: TT7a — trunk-trace holds no tags (no depth-0 checkout, no fetch-tags, every git fetch carries --no-tags), so no tripwire is owed"
-    else echo "selftest FAIL: TT7a — profiles/adopter-trunk-trace.yml is missing or a job in it holds tags without a tripwire"; sf=1; fi
+    if [ -f "$_tt_tr" ] && check_tt_tagbearing "$_tt_tr" "" "$TT_TR_EXCLUDED" >/dev/null 2>&1; then
+      echo "selftest PASS: TT7a — the trunk-trace file holds no tags beyond the named depth-0 exclusion (trunk-judge: no fetch-tags, every git fetch carries --no-tags), so no tripwire is owed"
+    else echo "selftest FAIL: TT7a — profiles/adopter-trunk-trace.yml is missing or a job in it holds tags without a tripwire (beyond the trunk-judge depth-0 exclusion)"; sf=1; fi
     { cat "$_tt_tr"; printf '  zz-tags:\n    steps:\n      - uses: actions/checkout@x\n        with:\n          fetch-depth: 0\n'; } > "$d/tt-tr.yml"
-    _t4_msg=$(check_tt_tagbearing "$d/tt-tr.yml" "" "" 2>&1 >/dev/null || true)
+    _t4_msg=$(check_tt_tagbearing "$d/tt-tr.yml" "" "$TT_TR_EXCLUDED" 2>&1 >/dev/null || true)
     case "$_t4_msg" in
-      *"job zz-tags holds tags (fetch-depth:0)"*) echo "selftest PASS: TT7b — a depth-0 job added beside trunk-trace -> FAIL, naming the job (the empty list is load-bearing)" ;;
+      *"job zz-tags holds tags (fetch-depth:0)"*) echo "selftest PASS: TT7b — a depth-0 job added beside the trunk-trace jobs -> FAIL, naming the job (the exclusion names only trunk-judge)" ;;
       *) echo "selftest FAIL: TT7b — the added depth-0 job was not caught; msg='$_t4_msg'"; sf=1 ;;
+    esac
+    # TT7-x1: fetch-tags: true added under trunk-judge's checkout reds even though trunk-judge is excluded (the exclusion covers the depth-0 trigger only).
+    awk '{ print } /^  trunk-judge:[ \t]*$/ { j = 1 } j && /^          fetch-depth: 0[ \t]*$/ && !d { print "          fetch-tags: true"; d = 1 }' "$_tt_tr" > "$d/tt-tr.yml"
+    _t4_msg=$(check_tt_tagbearing "$d/tt-tr.yml" "" "$TT_TR_EXCLUDED" 2>&1 >/dev/null || true)
+    case "$_t4_msg" in
+      *"job trunk-judge holds tags (fetch-tags:true)"*) echo "selftest PASS: TT7-x1 — fetch-tags: true under trunk-judge's checkout -> FAIL, naming the job (only the depth-0 trigger is excluded)" ;;
+      *) echo "selftest FAIL: TT7-x1 — the fetch-tags mutant in trunk-judge was not caught; msg='$_t4_msg'"; sf=1 ;;
+    esac
+    # TT7-x2: a plain git fetch origin step (no --no-tags) added to trunk-judge, the file's last job, reds too.
+    { cat "$_tt_tr"; printf '      - run: git fetch origin\n'; } > "$d/tt-tr.yml"
+    _t4_msg=$(check_tt_tagbearing "$d/tt-tr.yml" "" "$TT_TR_EXCLUDED" 2>&1 >/dev/null || true)
+    case "$_t4_msg" in
+      *"job trunk-judge holds tags (git-fetch-may-bring-tags)"*) echo "selftest PASS: TT7-x2 — a git fetch origin (no --no-tags) step in trunk-judge -> FAIL, naming the job" ;;
+      *) echo "selftest FAIL: TT7-x2 — the tag-bearing git fetch mutant in trunk-judge was not caught; msg='$_t4_msg'"; sf=1 ;;
     esac
     if check_tt_credentials tt "$_tt_tr" trunk-trace >/dev/null 2>&1; then
       echo "selftest PASS: TT7c — the trunk-trace checkout keeps the persisted credential its two fetches need (it is dropped by the CRED-DROP block, not by the flag)"
@@ -6355,7 +6608,7 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
     for _sjh_l in "$@"; do printf '      - %s\n' "$_sjh_l"; done
     printf '    if: ${{ !cancelled() && %s }}\n    runs-on: ubuntu-24.04\n    env:\n      LEG_RESULTS:' "$_sj_if"
     for _sjh_l in "$@"; do printf ' ${{ needs.%s.result }}' "$_sjh_l"; done
-    printf '\n    steps:\n      - uses: actions/checkout@x\n'
+    printf '\n    steps:\n      - uses: actions/checkout@x\n        with:\n          persist-credentials: false\n'  # SWAS-1423: the join is moved, so its checkout is token-free
   }
   _sj_base_st() {  # <file> [gatefirst] -> a sound selftests shard workflow: 2 legs with the trio, a join with shard-join, --legs, gate-test last
     {
@@ -6400,6 +6653,8 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
   _sj_base_st "$d/sj/st.yml"; _sj_base_dc "$d/sj/dc.yml"
   _sj_cell SJ1a "a sound selftests shard workflow (2 legs, trio byte-copied, join with shard-join, --legs, gate-test last) -> OK" 0 - "$d/sj/st.yml" conformance-selftests
   _sj_cell SJ1b "a sound docs shard workflow (2 legs of 2 members, the pin 4 matches) -> OK" 0 - "$d/sj/dc.yml" conformance-docs 4
+  grep -v -x '          persist-credentials: false' "$d/sj/st.yml" > "$d/sj/st-pc.yml"  # SWAS-1423: the join's checkout keeps the default (persisted) credential
+  _sj_cell SJ1c "the join's checkout without persist-credentials: false -> RED (the join is moved; R2)" 1 "persist-credentials: false and nothing else" "$d/sj/st-pc.yml" conformance-selftests
   # C31 — the leg results, through the run mode
   _sj_runcell SJ2 "all legs success -> OK, and the in-run negative ran" 0 "in-run negative" conformance-selftests "success success" "$d/sj/st.yml"
   _sj_runcell SJ3 "a skipped leg -> RED, naming the leg and the result" 1 "leg conformance-selftests-2 reported 'skipped'" conformance-selftests "success skipped" "$d/sj/st.yml"
@@ -6482,6 +6737,49 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
   _sj_cell SJ43 "a docs member byte-equal to a conformance-core step -> RED (foreign)" 1 "foreign member" "$d/sj/dcforeign.yml" conformance-docs 4
   awk '/^  conformance-docs-2:$/ { l2 = 1 } l2 && /^      - name: m[34]$/ { skip = 1; next } skip && /^        run:/ { skip = 0; next } { print }' "$d/sj/dc.yml" > "$d/sj/dcempty.yml"
   _sj_cell SJ44 "a docs leg holding only the prologue -> RED (empty leg)" 1 "empty leg" "$d/sj/dcempty.yml" conformance-docs 2
+  # SWAS-1421 RC-S1..S6 (the records-checks shape lock) and C30-R1..R3 (erratum E2: the C30 exemption for records-checks, valid only while the shape lock holds).
+  # _rc_job prints the sound job: needs changes, if: records_only == 'true', the RunsOn runs-on, the checkout (full history, no persisted credential) and the two byte-twin steps.
+  _rc_job() {
+    printf '  records-checks:\n    needs: changes\n%s\n%s\n    steps:\n' "$_rc_if" "$_rc_runs_on"
+    printf '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n'
+    printf '      - name: whitespace-clean live check (K12 — tracked source ships zero git-whitespace errors)\n        run: sh conformance/whitespace-clean.sh\n'
+    printf '      - name: Owner-step marker sweep (stale OWNER STEP OPEN / not-yet-bound-live markers red)\n        run: sh conformance/owner-step-markers.sh\n'
+  }
+  _rc_cell() {  # <id> <desc> <want-rc> <needle|-> <file> -> _recordschecks_jobs_shape on the fixture, graded on rc and one needle
+    if _rcc_o=$(_recordschecks_jobs_shape "$5" 2>&1); then _rcc_rc=0; else _rcc_rc=$?; fi
+    _rcc_ok=1
+    [ "$_rcc_rc" = "$3" ] || _rcc_ok=0
+    if [ "$4" != "-" ]; then case "$_rcc_o" in *"$4"*) : ;; *) _rcc_ok=0 ;; esac; fi
+    if [ "$_rcc_ok" = 1 ]; then echo "selftest PASS: $1 — $2"
+    else echo "selftest FAIL: $1 — $2 (rc=$_rcc_rc want $3; needle '$4'; out='$_rcc_o')"; sf=1; fi
+  }
+  mkdir -p "$d/rc"
+  { printf 'jobs:\n  changes:\n    runs-on: ubuntu-24.04\n'; _rc_job; } > "$d/rc/ok.yml"
+  _rc_cell RC-S1 "the sound records-checks job (needs changes, the records_only == 'true' if:, the RunsOn runs-on, the checkout, the two byte-twin steps) -> OK" 0 - "$d/rc/ok.yml"
+  { cat "$d/rc/ok.yml"; printf '      - name: extra\n        run: true\n'; } > "$d/rc/s2.yml"
+  _rc_cell RC-S2 "a third step in records-checks -> RED" 1 "steps are not exactly the checkout" "$d/rc/s2.yml"
+  grep -v -e 'Owner-step marker sweep' -e 'owner-step-markers.sh' "$d/rc/ok.yml" > "$d/rc/s3.yml"
+  _rc_cell RC-S3 "the owner-step-markers step removed from records-checks -> RED" 1 "steps are not exactly the checkout" "$d/rc/s3.yml"
+  sed "s/records_only == ${_sj_q}true${_sj_q}/records_only != ${_sj_q}true${_sj_q}/" "$d/rc/ok.yml" > "$d/rc/s4.yml"
+  _rc_cell RC-S4 "the job-level if: changed to records_only != 'true' -> RED" 1 "job-level if: is not exactly" "$d/rc/s4.yml"
+  sed 's/persist-credentials: false/persist-credentials: true/' "$d/rc/ok.yml" > "$d/rc/s5.yml"
+  _rc_cell RC-S5 "the checkout without persist-credentials: false -> RED" 1 "fetch-depth: 0 and persist-credentials: false" "$d/rc/s5.yml"
+  awk '{ print } /^    needs: changes$/ { print "    env:"; print "      GH_TOKEN: x" }' "$d/rc/ok.yml" > "$d/rc/s6.yml"
+  _rc_cell RC-S6 "an env: with a token on records-checks -> RED" 1 "job-level keys are not exactly" "$d/rc/s6.yml"
+  # C30-R1..R3: the fixture holds the two real members in the legs (pin 2) and the same two steps, byte for byte, in records-checks.
+  {
+    printf 'on:\n  pull_request:\njobs:\n  changes:\n    runs-on: ubuntu-24.04\n'
+    _sj_hdr conformance-docs-1 "$_sj_dif"; printf '      - uses: actions/checkout@x\n        with:\n          fetch-depth: 0\n      - name: jq available (x)\n        run: jq --version\n      - name: whitespace-clean live check (K12 — tracked source ships zero git-whitespace errors)\n        run: sh conformance/whitespace-clean.sh\n'
+    _sj_hdr conformance-docs-2 "$_sj_dif"; printf '      - uses: actions/checkout@x\n        with:\n          fetch-depth: 0\n      - name: jq available (x)\n        run: jq --version\n      - name: Owner-step marker sweep (stale OWNER STEP OPEN / not-yet-bound-live markers red)\n        run: sh conformance/owner-step-markers.sh\n'
+    _sj_join_head conformance-docs conformance-docs-1 conformance-docs-2
+    printf '      - name: Legs\n        run: sh conformance/ci-gates.sh --shard-join conformance-docs "$LEG_RESULTS"\n'
+    _rc_job
+  } > "$d/rc/c30-ok.yml"
+  _sj_cell C30-R1 "records-checks holding byte-twins of two docs members, with its shape lock green -> OK (the exemption holds on the sound shape)" 0 - "$d/rc/c30-ok.yml" conformance-docs 2
+  { cat "$d/rc/c30-ok.yml"; printf '  other-job:\n    needs: changes\n    steps:\n      - name: whitespace-clean live check (K12 — tracked source ships zero git-whitespace errors)\n        run: sh conformance/whitespace-clean.sh\n'; } > "$d/rc/c30-r2.yml"
+  _sj_cell C30-R2 "the same twin step in any other job -> RED (foreign member; the exemption is for records-checks alone)" 1 "step of job other-job" "$d/rc/c30-r2.yml" conformance-docs 2
+  { cat "$d/rc/c30-ok.yml"; printf '      - name: extra\n        run: true\n'; } > "$d/rc/c30-r3.yml"
+  _sj_cell C30-R3 "a third step in records-checks -> its shape lock reds, the exemption lapses, and C30 reds (foreign member)" 1 "step of job records-checks" "$d/rc/c30-r3.yml" conformance-docs 2
   # R-I1: the JOIN is locked like a leg (exact step list; the same masking keys), S-M1/S-M2: quoted keys are normalised, merge keys and aliases banned,
   # S-L1: a leg's run text may not switch errexit off or end in a bare exit 0, S-L2: a comment cannot satisfy the !cancelled() check
   _sj_jstep="        run: sh conformance/ci-gates.sh --shard-join conformance-selftests \"\$LEG_RESULTS\""
@@ -6725,8 +7023,9 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
     # 27 = the 26 plus SWAS-725's dispatch-only adopter fixture workflow (.github/workflows/adopter-fixture.yml), a deliberate add
     # 28 = the 27 plus SWAS-258's trunk-trace workflow template (profiles/adopter-trunk-trace.yml), a deliberate add
     # 29 = the 28 plus SWAS-901's solo-go workflow template (profiles/solo-go.yml), a deliberate add
-    if [ "$_lbr_rc" = 0 ] && [ "$_lb_files" = 29 ]; then echo "selftest PASS: LBr — the real kit tree holds no banned byte, and the walk read exactly the 29 judged files"
-    else echo "selftest FAIL: LBr — the real kit tree: rc=$_lbr_rc, $_lb_files file(s) read (want rc 0 and exactly 29; a template add or remove moves the count by a deliberate edit): $(cat "$d/lb/lbr.out")"; sf=1; fi
+    # 30 = the 29 plus SWAS-1084's identity-owner workflow template (profiles/adopter-identity-owner.yml), a deliberate add
+    if [ "$_lbr_rc" = 0 ] && [ "$_lb_files" = 30 ]; then echo "selftest PASS: LBr — the real kit tree holds no banned byte, and the walk read exactly the 30 judged files"
+    else echo "selftest FAIL: LBr — the real kit tree: rc=$_lbr_rc, $_lb_files file(s) read (want rc 0 and exactly 30; a template add or remove moves the count by a deliberate edit): $(cat "$d/lb/lbr.out")"; sf=1; fi
   else echo "selftest SKIP: LBr — not a kit tree"; fi
   # the mutants: a sed-edited COPY of this script runs the cell's fixture; the original must show the needle (the positive control) and the mutant must not.
   # A sed that matches nothing is "unbound" and fails loud: the pinned line moved, and a mutant equal to the original proves nothing.
@@ -6815,9 +7114,9 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
       else echo "selftest FAIL: $_ppcq_id — $_ppcq_desc (rc=$_ppcq_rc want $_ppcq_want; needle '$_ppcq_nd'; must lack '$_ppcq_ab'; FAIL: PPC: lines want '$_ppcq_nf'; out='$_ppcq_o')"; sf=1; fi
     }
     _ppc_mk ppc0 real
-    _ppc_cell PPC0 "the real tree: eleven files carry the group, six carry none (red until the profiles carry the block)" "$d/ppc/ppc0" 0 "OK: PPC: 11 file(s) carry the group; 6 carry none"
+    _ppc_cell PPC0 "the real tree: eleven files carry the group, seven carry none (red until the profiles carry the block)" "$d/ppc/ppc0" 0 "OK: PPC: 11 file(s) carry the group; 7 carry none"
     _ppc_mk ppc0f full
-    _ppc_cell PPC0f "the full fixture (the block inserted in the eleven PR-triggered copies) is green (the in-process twin of PPC0j)" "$d/ppc/ppc0f" 0 "OK: PPC: 11 file(s) carry the group; 6 carry none"
+    _ppc_cell PPC0f "the full fixture (the block inserted in the eleven PR-triggered copies) is green (the in-process twin of PPC0j)" "$d/ppc/ppc0f" 0 "OK: PPC: 11 file(s) carry the group; 7 carry none"
     _ppc_mk ppc1 full; _ppc_rm "$d/ppc/ppc1/profiles/python/ci.yml"
     _ppc_cell PPC1 "python/ci.yml without its block -> RED naming only it" "$d/ppc/ppc1" 1 "FAIL: PPC: profiles/python/ci.yml" - 1
     _ppc_mk ppc2 full; _ppc_rm "$d/ppc/ppc2/profiles/adopter-gates.yml"
@@ -6826,6 +7125,8 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
     _ppc_cell PPC3 "a trace workflow given the block -> RED" "$d/ppc/ppc3" 1 "PPC: profiles/adopter-trunk-trace.yml: carries a concurrency key"
     _ppc_mk ppc4 full; _ppc_app "$d/ppc/ppc4/profiles/solo-go.yml"
     _ppc_cell PPC4 "solo-go.yml given the block -> RED" "$d/ppc/ppc4" 1 "PPC: profiles/solo-go.yml: carries a concurrency key"
+    _ppc_mk ppc4i full; _ppc_app "$d/ppc/ppc4i/profiles/adopter-identity-owner.yml"
+    _ppc_cell PPC4i "the excluded adopter-identity-owner.yml (a pull_request_review run must not cancel the pull_request run) given the block -> RED" "$d/ppc/ppc4i" 1 "PPC: profiles/adopter-identity-owner.yml: carries a concurrency key"
     _ppc_mk ppc5 full; _ppc_app "$d/ppc/ppc5/profiles/adopter-tracker-gates.yml"
     _ppc_cell PPC5 "a pull_request_target workflow given the block -> RED (pull_request_target is not pull_request)" "$d/ppc/ppc5" 1 "PPC: profiles/adopter-tracker-gates.yml: carries a concurrency key"
     _ppc_mk ppc5r full; _ppc_app "$d/ppc/ppc5r/docs/operations/release-tag.github.yml"
@@ -6885,7 +7186,7 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
     else
       _ppc_a=$(sh "$0" --own-tree "$d/ppc/ppc0j" 2>&1) || :
       _ppc_b=$(sh "$d/ppc/Mp.sh" --own-tree "$d/ppc/ppc0j" 2>&1) || :
-      case "$_ppc_a" in *"OK: PPC: 11 file(s) carry the group; 6 carry none"*) _ppc_ha=1 ;; *) _ppc_ha=0 ;; esac
+      case "$_ppc_a" in *"OK: PPC: 11 file(s) carry the group; 7 carry none"*) _ppc_ha=1 ;; *) _ppc_ha=0 ;; esac
       case "$_ppc_b" in *"FAIL: PPC: profiles/adopter-tracker-gates.yml"*) _ppc_hb=1 ;; *) _ppc_hb=0 ;; esac
       if [ "$_ppc_ha" = 1 ] && [ "$_ppc_hb" = 1 ]; then echo "selftest PASS: PPC0j — a prefix test counts pull_request_target and reds the full fixture that the exact-key leg passes; PPC-Mp killed"
       else echo "selftest FAIL: PPC0j — PPC-Mp not killed: the original reaches the OK line: $_ppc_ha (want 1), the mutant names adopter-tracker-gates.yml: $_ppc_hb (want 1): $_ppc_a"; sf=1; fi
@@ -6893,7 +7194,7 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
   else echo "selftest SKIP: PPC — not a kit tree (no docs/ROADMAP-KIT.md, profiles/adopter-gates.yml or scripts/new-profile.sh)"; fi
   _st_mark PPC
 
-  # SCP1-SCP26 (SWAS-499) — the shellcheck pin lock (check_shellcheck_pin_tree). Fixtures are workflow files in scratch trees; every case runs the lock through its
+  # SCP1-SCP26 (SWAS-499; SCP27-SCP33 are SWAS-1237's, below) — the shellcheck pin lock (check_shellcheck_pin_tree). Fixtures are workflow files in scratch trees; every case runs the lock through its
   # REAL read-only entry point (--shellcheck-pin). Each mutant is a sed-edited COPY of this script run on the fixture the cell reds: the original must show the cell's
   # needle (it reds) and the mutant must not. A sed that matches nothing is "unbound" and fails loud.
   mkdir -p "$d/scp"
@@ -6922,7 +7223,7 @@ EOF
     printf '      - name: Gate\n        id: gate-lint\n        run: |\n'
     printf '          if sh conformance/shellcheck.sh > "$RUNNER_TEMP/sc.out" 2>&1; then rc=0; else rc=$?; fi\n'
     printf '          cat "$RUNNER_TEMP/sc.out"\n'
-    printf '          grep -q '"'"'^shellcheck: dataflow analysis OFF for 3 files'"'"' "$RUNNER_TEMP/sc.out" || exit 1\n'
+    printf '          grep -q '"'"'^shellcheck: dataflow analysis OFF for 5 files'"'"' "$RUNNER_TEMP/sc.out" || exit 1\n'
   } > "$d/scp/gl-ok.yml"
   sed '/dataflow analysis OFF/d' "$d/scp/gl-ok.yml" > "$d/scp/gl-nooff.yml"
   { cat "$d/scp/gl-ok.yml"; printf '          sh conformance/shellcheck.sh | cat\n'; } > "$d/scp/gl-pipe.yml"
@@ -7041,6 +7342,49 @@ EOF
   done
   _scp_tree "$d/scp/t-trail" trail
   _scp_case SCP25 "an installer line with trailing whitespace -> green (trailing whitespace is allowed)" 0 "OK: shellcheck-pin — 1 linting job(s)" "$d/scp/t-trail"
+  # SCP27-SCP33 (SWAS-1237): the doctor.sh full-analysis step in conformance-core, KIT TREE ONLY (a docs/ROADMAP-KIT.md beside ci.yml). One green fixture; the step deleted, given a
+  # step-level if:, given continue-on-error: true (each AFTER run:, so the verdict is decided at the step's end), moved above the installer (an F red), the deleted variant
+  # on a tree with no kit marker (adopter scope: green), and the step in a job other than conformance-core (a red: only conformance-core counts).
+  cat > "$d/scp/doc-ok.yml" <<'EOF'
+jobs:
+  conformance-core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@abc
+      - name: Install pinned shellcheck
+        run: sh scripts/install-shellcheck.sh "$RUNNER_TEMP/sc" && echo "$RUNNER_TEMP/sc" >> "$GITHUB_PATH"
+      - name: Pinned
+        run: sh scripts/install-shellcheck.sh --check
+      - name: doctor.sh full data-flow lint (SWAS-1237; peak RSS printed)
+        run: /usr/bin/time -f 'SWAS-1237 doctor.sh full data-flow lint, peak RSS %M KB' shellcheck -x -s sh -S warning scripts/doctor.sh
+EOF
+  sed -n '1,9p' "$d/scp/doc-ok.yml" > "$d/scp/doc-gone.yml"
+  awk '{ print } /scripts\/doctor[.]sh$/ { print "        if: always()" }' "$d/scp/doc-ok.yml" > "$d/scp/doc-if.yml"
+  awk '{ print } /scripts\/doctor[.]sh$/ { print "        continue-on-error: true" }' "$d/scp/doc-ok.yml" > "$d/scp/doc-coe.yml"
+  { sed -n '1,5p' "$d/scp/doc-ok.yml"; sed -n '10,11p' "$d/scp/doc-ok.yml"; sed -n '6,9p' "$d/scp/doc-ok.yml"; } > "$d/scp/doc-early.yml"
+  _scp_kit_tree() {  # <root> <ci-variant> — a scratch tree with ci.yml AND the kit marker docs/ROADMAP-KIT.md
+    _scp_tree "$1" "$2"; mkdir -p "$1/docs"; : > "$1/docs/ROADMAP-KIT.md"
+  }
+  _scp_doc_fail="conformance-core must run 'shellcheck -x -s sh -S warning scripts/doctor.sh' as an unconditional step (SWAS-1237: doctor.sh keeps its data-flow lint)"
+  _scp_kit_tree "$d/scp/t-doc-ok" doc-ok
+  _scp_case SCP27 "a kit tree whose conformance-core runs the doctor.sh full-analysis step unconditionally, after the installer and --check -> green, one linting job" 0 "OK: shellcheck-pin — 1 linting job(s)" "$d/scp/t-doc-ok"
+  _scp_kit_tree "$d/scp/t-doc-gone" doc-gone
+  _scp_case SCP28 "a kit tree whose conformance-core has no doctor.sh full-analysis step -> RED naming SWAS-1237" 1 "$_scp_doc_fail" "$d/scp/t-doc-gone"
+  _scp_kit_tree "$d/scp/t-doc-if" doc-if
+  _scp_case SCP29 "the doctor.sh step given a step-level if: after its run: -> RED naming SWAS-1237" 1 "$_scp_doc_fail" "$d/scp/t-doc-if"
+  _scp_kit_tree "$d/scp/t-doc-coe" doc-coe
+  _scp_case SCP30 "the doctor.sh step given continue-on-error: true after its run: -> RED naming SWAS-1237" 1 "$_scp_doc_fail" "$d/scp/t-doc-coe"
+  _scp_kit_tree "$d/scp/t-doc-early" doc-early
+  _scp_case SCP31 "the doctor.sh step moved above the pinned installer -> RED through the pin-order rule" 1 "lints before the pinned installer" "$d/scp/t-doc-early"
+  case "$_scp_o" in
+    *"$_scp_doc_fail"*) echo "selftest FAIL: SCP31b — the moved step also drew the presence FAIL, so the red is not the pin-order rule alone: $_scp_o"; sf=1 ;;
+    *) echo "selftest PASS: SCP31b — the moved step reds for the order alone (the step is present and unconditional, so no presence FAIL)" ;;
+  esac
+  _scp_tree "$d/scp/t-doc-adopter" doc-gone
+  _scp_case SCP32 "the same ci.yml with no step but NO docs/ROADMAP-KIT.md (an adopter tree) -> green, the presence rule is kit-tree only" 0 "OK: shellcheck-pin — 0 linting job(s)" "$d/scp/t-doc-adopter"
+  sed 's/^  conformance-core:$/  other-core:/' "$d/scp/doc-ok.yml" > "$d/scp/doc-otherjob.yml"
+  _scp_kit_tree "$d/scp/t-doc-otherjob" doc-otherjob
+  _scp_case SCP33 "the doctor.sh step in a job other than conformance-core -> RED naming SWAS-1237" 1 "$_scp_doc_fail" "$d/scp/t-doc-otherjob"
   # the mutants
   _scp_mut SCPm1 "scanning ci.yml only (SCP3)" 's|for _sp_f in .*; do|for _sp_f in "$1"/.github/workflows/ci.yml; do|' "$d/scp/t-other" "other.yml job lintjob"
   _scp_mut SCPm2 "skipping the failure report (SCP2)" 's/if \[ -n "[$]_sp_bad" \]; then/if false; then/' "$d/scp/t-none" "job lintjob"
@@ -7071,32 +7415,36 @@ EOF
   fi
   _st_mark SCP
 
-  # RS0-RS1 and M280-1..49 (24 is unused; 30-45 are the tree and fixture legs below; 46-49 are SWAS-882's) — the runner-switch lock (R1-R7). RS0 is the positive control on the REAL kit tree (and on its ci.yml alone);
+  # RS0-RS1 and M280-1..54 (24 is unused; 30-45 are the tree and fixture legs below) — the runner-switch lock (R1-R7). RS0 is the positive control on the REAL kit tree (and on its ci.yml alone);
   # each mutant is a SCRATCH COPY and must red AND name its cause. A mutant is judged only when RS0 is green, so a missing lock cannot make every
-  # mutant red for the wrong reason. M280-1/2 put the expression on a gate / write a label by hand, M280-3/4/5 break one part of the expression,
-  # M280-6/7 drop persist-credentials from a moved checkout, M280-8 moves a floor job, M280-9 adds a job on neither list, M280-10/11 plant a RunsOn
+  # mutant red for the wrong reason. M280-1/2 put the expression on an exception / write a label by hand, M280-3/4/5 break one part of the expression,
+  # M280-6/7 drop persist-credentials from a moved checkout, M280-8/9 (below), M280-10/11 plant a RunsOn
   # fragment in another workflow / the App-writable runs-on.yml, M280-13/14/15 give a moved job a token or a wider scope, and M280-12 runs an
   # INCEPTED adopter tree (expression on a non-moved job, runs-on.yml present) through the REAL --own-tree entry: it must PASS (the lock is N/A there).
-  # M280-46..49 (SWAS-882) pin the schedule branch: the old PR-only expression on one moved job, the parentheses dropped, a third event added, the schedule event swapped.
+  # SWAS-1423 re-aimed the cells at the moved-by-default lock: M280-1/26 put the expression / a glued fragment on a named exception (R3), M280-8/9 put the hosted
+  # label on a moved job / a new job with no exception, M280-46..49 pin the event guard (the fork clause alone on one moved job, the fork clause turned to !=, the
+  # parentheses dropped, the payload test swapped for an event-name list), M280-50/51 an exception naming no job / with no valid reason code (R4), M280-52 the hosted label in another
+  # workflow, M280-53 an exception whose workflow file is gone (a stale grant, R4), and M280-54 the macOS exception on a non-macOS label (R3). Errata E1: M280-55 two moved jobs
+  # sharing one label (R8), M280-56 the pre-E1 shared form with no job id (R1 names the own job id).
   mkdir -p "$d/rs"
   _rs_real="$_kr/.github/workflows/ci.yml"
   RSX=$(printf %s "$KIT_RUNNER_EXPR"); export RSX  # the awk actions below read the expression through ENVIRON (an awk -v would process escapes)
-  RSO=$(printf %s "$KIT_RUNNER_EXPR" | sed "s/(github\.event_name == 'schedule' || //; s/github\.repository) &&/github.repository \&\&/"); export RSO  # M280-46: the pre-SWAS-882 PR-only expression, derived from the constant (an unchanged derivation makes m46 equal the original, which the loop reds)
+  RSO=$(_rs_expr_for conformance-docs-1 | sed "s/(!github\.event\.pull_request || github\.event\.pull_request\.head\.repo\.full_name == github\.repository)/github.event.pull_request.head.repo.full_name == github.repository/"); export RSO  # M280-46: the fork clause alone (the pre-SWAS-882 PR-only guard), derived from the constant (an unchanged derivation makes m46 equal the original, which the loop reds)
   if [ ! -f "$_rs_real" ] || [ ! -f "$_kr/docs/ROADMAP-KIT.md" ]; then
     # the twin-marker discriminator (as AGG5/AGG6): ci.yml and the kit markers are export-ignored, so an adopter export has none of them
     echo "selftest SKIP: RS0/M280 — not a kit tree (no kit-source ci.yml, or an adopter export/incept where the kit markers are pruned); the cells grade the KIT's own ci.yml. M280-12 below runs everywhere"
   elif check_runner_switch "$_rs_real" >/dev/null 2>&1 && check_runner_switch_tree "$_kr" >/dev/null 2>&1; then
-    echo "selftest PASS: RS0 — the real kit tree keeps the one runner expression on the moved set only, the hosted floor on ubuntu-24.04, persist-credentials: false on every moved checkout, and no token or wider scope in a moved job"
+    echo "selftest PASS: RS0 — the real kit tree keeps the one runner expression on every job but the named exceptions, each exception on its allowed hosted form, persist-credentials: false on every moved checkout, and no token or wider scope in a moved job"
     # _rs_in_job <job> <awk-action>: run the action on every line of that job's block (its header to the next job key) of the real ci.yml
     _rs_in_job() { awk -v job="$1" 'BEGIN { hdr = "^  " job ":[ \t]*(#.*)?$" } $0 ~ hdr { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:[ \t]*(#.*)?$/ { j = 0 } '"$2" "$_rs_real"; }
-    _rs_in_job secret-scan 'j && /^    runs-on:/ { print "    runs-on: " ENVIRON["RSX"]; next } { print }' > "$d/rs/m1.yml"
+    _rs_in_job gate 'j && /^    runs-on:/ { print "    runs-on: " ENVIRON["RSX"]; next } { print }' > "$d/rs/m1.yml"
     _rs_in_job cf-claims 'j && /^    runs-on:/ { print "    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64"; next } { print }' > "$d/rs/m2.yml"
     sed "s/vars\.KIT_CI_RUNNER && //" "$_rs_real" > "$d/rs/m3.yml"
-    sed 's/ && github\.event\.pull_request\.head\.repo\.full_name == github\.repository//' "$_rs_real" > "$d/rs/m4.yml"
+    sed 's/ || github\.event\.pull_request\.head\.repo\.full_name == github\.repository//' "$_rs_real" > "$d/rs/m4.yml"
     sed "s/|| 'ubuntu-24.04' }}/|| 'runs-on=1\/runner=2cpu-linux-x64' }}/" "$_rs_real" > "$d/rs/m5.yml"
     _rs_in_job guard-delta 'j && /^ +persist-credentials: false[ \t]*$/ { next } { print }' > "$d/rs/m6.yml"
     _rs_in_job non-vacuity 'j && /^ +persist-credentials: false[ \t]*$/ { next } { print }' > "$d/rs/m7.yml"
-    _rs_in_job boundary-redteam 'j && /^    runs-on:/ { print "    runs-on: " ENVIRON["RSX"]; next } { print }' > "$d/rs/m8.yml"
+    _rs_in_job boundary-redteam 'j && /^    runs-on:/ { print "    runs-on: ubuntu-24.04"; next } { print }' > "$d/rs/m8.yml"
     awk '$0 == "  changes:" { print "  x-new:"; print "    runs-on: ubuntu-24.04"; print "    steps:"; print "      - run: echo x" } { print }' "$_rs_real" > "$d/rs/m9.yml"
     _rs_in_job conformance-docs-1 '{ print } j && /^    steps:[ \t]*$/ { print "      - run: echo x"; print "        env:"; print "          GH_TOKEN: ${{ github.token }}" }' > "$d/rs/m13.yml"
     _rs_in_job guard-delta '{ print } j && /^    steps:[ \t]*$/ { print "      - run: echo x"; print "        env:"; print "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" }' > "$d/rs/m14.yml"
@@ -7111,23 +7459,27 @@ EOF
     _rs_in_job conformance-docs-1 '{ print } j && /^    steps:[ \t]*$/ { print "      - run: echo x"; print "        env:"; print "          GH_TOKEN: ${{ secrets[\047GITHUB_TOKEN\047] }}" }' > "$d/rs/m22.yml"
     _rs_in_job guard-delta '{ print } j && /^    steps:[ \t]*$/ { print "      - run: echo x"; print "        env:"; print "          ALL: ${{ toJSON(secrets) }}" }' > "$d/rs/m23.yml"
     _rs_in_job non-vacuity '{ print } j && /^    steps:[ \t]*$/ { print "      - run: echo x"; print "        env: *anc" }' > "$d/rs/m25.yml"
-    _rs_in_job docs-links 'j && /^    runs-on:/ { print "    runs-on: ubuntu-24.04#/runs-on=1/runner=2cpu-linux-x64"; next } { print }' > "$d/rs/m26.yml"
+    _rs_in_job review-lane 'j && /^    runs-on:/ { print "    runs-on: ubuntu-24.04#/runs-on=1/runner=2cpu-linux-x64"; next } { print }' > "$d/rs/m26.yml"
     _rs_in_job boundary-redteam '{ print } j && /^    runs-on:/ { print "    runs-on: ubuntu-24.04" }' > "$d/rs/m27.yml"
     _rs_in_job non-vacuity 'j && /^ +persist-credentials: false[ \t]*$/ { next } j && /uses: actions\/checkout@/ { sub(/@[0-9a-f]+/, "&\"") ; sub(/uses: /, "uses: \"") } { print }' > "$d/rs/m28.yml"
     _rs_in_job guard-delta 'j && !done && /^        with:[ \t]*$/ { done = 1; print "        env:"; next } { print }' > "$d/rs/m29.yml"
     _rs_in_job conformance-docs-1 'j && /^    runs-on:/ { print "    runs-on: " ENVIRON["RSO"]; next } { print }' > "$d/rs/m46.yml"
-    sed "s/(github\.event_name == 'schedule'/github.event_name == 'schedule'/; s/github\.repository) &&/github.repository \&\&/" "$_rs_real" > "$d/rs/m47.yml"
-    sed "s/(github\.event_name == 'schedule'/(github.event_name == 'push' || github.event_name == 'schedule'/" "$_rs_real" > "$d/rs/m48.yml"
-    sed "s/(github\.event_name == 'schedule'/(github.event_name == 'workflow_dispatch'/" "$_rs_real" > "$d/rs/m49.yml"
-    for _rs_m in "m1:(R1):M280-1:the expression on a security gate" \
+    sed "s/head\.repo\.full_name == github\.repository)/head.repo.full_name != github.repository)/" "$_rs_real" > "$d/rs/m47.yml"
+    sed "s/(!github\.event\.pull_request ||/!github.event.pull_request ||/; s/github\.repository) &&/github.repository \&\&/" "$_rs_real" > "$d/rs/m48.yml"
+    sed "s/(!github\.event\.pull_request ||/(github.event_name != 'pull_request' ||/" "$_rs_real" > "$d/rs/m49.yml"
+    # M280-55/56 (SWAS-1423 errata E1, R8 and the R1 slot): one moved job carrying another job's label (non-vacuity on guard-delta's line), and the pre-E1 shared form on every line.
+    _rs_gdl=$(grep -F -- "-guard-delta/{2}'" "$_rs_real" | head -n 1); export _rs_gdl
+    _rs_in_job non-vacuity 'j && /^    runs-on:/ { print ENVIRON["_rs_gdl"]; next } { print }' > "$d/rs/m55.yml"
+    sed "s/format('runs-on={0}-{1}-[A-Za-z0-9_-]*\/{2}'/format('runs-on={0}-{1}\/{2}'/" "$_rs_real" > "$d/rs/m56.yml"
+    for _rs_m in "m1:(R3):M280-1:the expression on a named exception (gate)" \
                  "m2:cf-claims:M280-2:a hand-written RunsOn label on a moved job" \
                  "m3:variable guard:M280-3:the vars.KIT_CI_RUNNER guard removed" \
                  "m4:fork clause:M280-4:the fork clause removed" \
                  "m5:ubuntu-24.04 fallback:M280-5:the fallback changed to a RunsOn label" \
                  "m6:guard-delta:M280-6:persist-credentials removed from guard-delta's checkout" \
                  "m7:non-vacuity:M280-7:persist-credentials removed from non-vacuity's checkout" \
-                 "m8:boundary-redteam:M280-8:the expression on boundary-redteam" \
-                 "m9:x-new:M280-9:a new job on neither list" \
+                 "m8:GitHub-hosted label:M280-8:the hosted label on a moved job (boundary-redteam)" \
+                 "m9:x-new:M280-9:a new job on the hosted label with no exception" \
                  "m13:conformance-docs-1:M280-13:github.token named in a conformance-docs-1 step" \
                  "m14:guard-delta:M280-14:secrets.GITHUB_TOKEN named in guard-delta" \
                  "m15:non-vacuity:M280-15:a permissions: scope beyond contents: read on non-vacuity" \
@@ -7140,19 +7492,32 @@ EOF
                  "m22:conformance-docs-1:M280-22:secrets[...] index form in a moved job" \
                  "m23:guard-delta:M280-23:toJSON(secrets) in a moved job" \
                  "m25:anchor, alias or merge key:M280-25:a YAML alias" \
-                 "m26:docs-links:M280-26:a floor job runs-on with a #-glued RunsOn fragment" \
+                 "m26:review-lane:M280-26:an exception's runs-on with a #-glued RunsOn fragment" \
                  "m27:more than one runs-on:M280-27:a second job-level runs-on on boundary-redteam" \
                  "m28:non-vacuity:M280-28:a quoted uses: checkout without persist-credentials" \
                  "m29:guard-delta:M280-29:persist-credentials under env: instead of with:" \
-                 "m46:schedule branch:M280-46:the schedule term and the parentheses stripped from one moved job's expression" \
-                 "m47:(R1):M280-47:the parentheses dropped on every line" \
-                 "m48:(R1):M280-48:a third event added inside the parentheses" \
-                 "m49:schedule branch:M280-49:the schedule event replaced by a second workflow_dispatch term"; do
+                 "m46:event guard:M280-46:the event guard stripped from one moved job's expression (the fork clause alone)" \
+                 "m47:fork clause:M280-47:the fork clause turned to != on every line" \
+                 "m48:(R1):M280-48:the parentheses dropped on every line" \
+                 "m49:event guard:M280-49:the payload test swapped for an event-name list (a fork pull_request_target or review event would move: R1-1)" \
+                 "m55:(R8):M280-55:one moved job carrying another job's runner label (non-vacuity on guard-delta's): two jobs, one machine" \
+                 "m56:own job id:M280-56:the pre-E1 shared label form (no job id) on every line"; do
       _rs_f=${_rs_m%%:*}; _rs_r=${_rs_m#*:}; _rs_want=${_rs_r%%:*}; _rs_r=${_rs_r#*:}
       _rs_id=${_rs_r%%:*}; _rs_desc=${_rs_r#*:}
       if cmp -s "$_rs_real" "$d/rs/$_rs_f.yml"; then
         echo "selftest FAIL: $_rs_id — the mutant equals the original (nothing to mutate; the line is not pinned)"; sf=1
-      elif _rs_o=$(check_runner_switch "$d/rs/$_rs_f.yml" 2>&1); then
+      elif _rs_o=$(check_runner_switch "$d/rs/$_rs_f.yml" ci 2>&1); then
+        echo "selftest FAIL: $_rs_id — $_rs_desc was NOT caught"; sf=1
+      elif _has "$_rs_o" "$_rs_want"; then
+        echo "selftest PASS: $_rs_id — $_rs_desc -> RED, naming '$_rs_want'"
+      else echo "selftest FAIL: $_rs_id — $_rs_desc reds without naming '$_rs_want': $_rs_o"; sf=1; fi
+    done
+    # M280-50/51 (SWAS-1423, R4): the exception list itself, on the REAL ci.yml. An entry that names no job reds; an entry with no valid reason code reds.
+    for _rs_m in "50:x-gone:M280-50:an exception naming no job of ci.yml:ci/x-gone:E2" \
+                 "51:no valid reason code:M280-51:an exception with no valid reason code:ci/x-bad:E9"; do
+      _rs_n=${_rs_m%%:*}; _rs_r=${_rs_m#*:}; _rs_want=${_rs_r%%:*}; _rs_r=${_rs_r#*:}
+      _rs_id=${_rs_r%%:*}; _rs_r=${_rs_r#*:}; _rs_desc=${_rs_r%%:*}; _rs_ex=${_rs_r#*:}
+      if _rs_o=$(KIT_RUNNER_EXCEPTIONS="$KIT_RUNNER_EXCEPTIONS $_rs_ex"; check_runner_switch "$_rs_real" 2>&1); then
         echo "selftest FAIL: $_rs_id — $_rs_desc was NOT caught"; sf=1
       elif _has "$_rs_o" "$_rs_want"; then
         echo "selftest PASS: $_rs_id — $_rs_desc -> RED, naming '$_rs_want'"
@@ -7169,7 +7534,10 @@ EOF
                  "35:drift-watch.yml:M280-35:the fixture workflow's runner expression planted in another workflow (SWAS-725; allowed in adopter-fixture.yml only)" \
                  "36:adopter-fixture.yml:M280-36:a RunsOn label fragment (runner=2cpu) planted beside the admitted expression in the fixture workflow" \
                  "37:adopter-fixture.yml:M280-37:secrets.X planted in the fixture workflow (the R7 token check)" \
-                 "38:adopter-fixture.yml:M280-38:a second copy of the admitted expression in an env: value of the fixture workflow"; do
+                 "38:adopter-fixture.yml:M280-38:a second copy of the admitted expression in an env: value of the fixture workflow" \
+                 "52:GitHub-hosted label:M280-52:the hosted label on a moved golden-path.yml job with no exception (SWAS-1423: moved by default in every workflow)" \
+                 "53:stale grant:M280-53:a workflow named by an exception deleted (SWAS-1423 review R1-2)" \
+                 "54:and nothing else:M280-54:the macOS exception job on ubuntu-24.04 (SWAS-1423 review R1-3: MAC accepts only macos-15)"; do
       _rs_n=${_rs_m%%:*}; _rs_r=${_rs_m#*:}; _rs_want=${_rs_r%%:*}; _rs_r=${_rs_r#*:}
       _rs_id=${_rs_r%%:*}; _rs_desc=${_rs_r#*:}
       mkdir -p "$d/rs/t$_rs_n/.github/workflows"
@@ -7186,6 +7554,9 @@ EOF
         37) { cat "$_kr/.github/workflows/$KIT_FIXTURE_WORKFLOW"; printf '      - run: echo ${{ secrets.X }}\n'; } > "$d/rs/t37/.github/workflows/$KIT_FIXTURE_WORKFLOW" ;;
         38) { cat "$_kr/.github/workflows/$KIT_FIXTURE_WORKFLOW"; printf '      - env:\n          RUNNER: %s\n        run: echo x\n' "$KIT_FIXTURE_EXPR"; } > "$d/rs/t38/.github/workflows/$KIT_FIXTURE_WORKFLOW" ;;
         35) { cat "$_kr/.github/workflows/drift-watch.yml"; printf '    runs-on: %s\n' "$KIT_FIXTURE_EXPR"; } > "$d/rs/t35/.github/workflows/drift-watch.yml" ;;
+        52) awk '/^    runs-on: / && index($0, "KIT_CI_RUNNER") && !done { done = 1; print "    runs-on: ubuntu-24.04"; next } { print }' "$_kr/.github/workflows/golden-path.yml" > "$d/rs/t52/.github/workflows/golden-path.yml" ;;
+        53) rm -f "$d/rs/t53/.github/workflows/ratification.yml" ;;
+        54) sed 's/^    runs-on: macos-15$/    runs-on: ubuntu-24.04/' "$_kr/.github/workflows/$KIT_MACOS_WORKFLOW" > "$d/rs/t54/.github/workflows/$KIT_MACOS_WORKFLOW" ;;
       esac
       if _rs_o=$(check_runner_switch_tree "$d/rs/t$_rs_n" 2>&1); then
         echo "selftest FAIL: $_rs_id — $_rs_desc was NOT caught"; sf=1
@@ -7260,14 +7631,14 @@ $1"
     # M280-W: the --own-tree wiring, through the REAL entry point on a kit-marked scratch tree (as GD4): the secret-scan mutant must red there.
     mkdir -p "$d/rs/tw/.github/workflows" "$d/rs/tw/docs" "$d/rs/tw/conformance"
     : > "$d/rs/tw/docs/ROADMAP-KIT.md"
-    cp "$_kr/.github/workflows/golden-path.yml" "$d/rs/tw/.github/workflows/golden-path.yml"
+    cp "$_kr"/.github/workflows/*.yml "$d/rs/tw/.github/workflows/"  # SWAS-1423 R1-2: every exception names a workflow that must exist, so the scratch tree carries them all
     cp "$_kr/conformance/gate-dispositions.txt" "$d/rs/tw/conformance/gate-dispositions.txt"
     cp "$_kr/conformance/selftest-hermetic.sh" "$d/rs/tw/conformance/"  # SWAS-460: a kit-marked tree owes the core-face list (CG)
     cp "$_kr/.github/workflows/$KIT_MACOS_WORKFLOW" "$d/rs/tw/.github/workflows/$KIT_MACOS_WORKFLOW"  # SWAS-552: a kit-marked tree owes the on-demand macOS workflow
     cp "$_rs_real" "$d/rs/tw/.github/workflows/ci.yml"
     _ot_case M280-W0 "$d/rs/tw" 0 "OK: ci-gates --own-tree" "the real ci.yml on a kit-marked scratch tree -> green"
     cp "$d/rs/m1.yml" "$d/rs/tw/.github/workflows/ci.yml"
-    _ot_case M280-W "$d/rs/tw" 1 "KIT_RUNNER_MOVABLE" "--own-tree reds a kit tree whose ci.yml puts the expression on a security gate"
+    _ot_case M280-W "$d/rs/tw" 1 "(R3)" "--own-tree reds a kit tree whose ci.yml puts the expression on a named exception"
     # TR8P-1..10 (SWAS-658): the three artifact gates' TR8 assert steps (derived from verify's own run, not a re-run) are cut out of the REAL ci.yml by step name and run against
     # inline fixture trees. In the kit-tree branch ONLY: on an adopter artifact ci.yml is the adopter's own. Design: docs/architecture/2026-11-08-tr8-once-658-design.md.
     # TR8P-1: each block passes where P1-P5 hold. TR8P-2..6: each broken precondition reds, NAMING its own P-number. TR8P-7: the block minus P2 lets the one-commit fixture through (TR8P-3 binds).
@@ -7986,10 +8357,10 @@ $1"
       if [ "$_gt_rc" = "$8" ]; then echo "selftest PASS: $1 — $2"
       else echo "selftest FAIL: $1 — $2 (rc=$_gt_rc want $8; log='$(printf '%s' "$_gt_o" | tail -n 3 | tr '\n' '|')')"; sf=1; fi
     }
-    _gt_gs() {  # <id> <what> <workflow> <RESULTS> <GATE_RESULT> <want-rc> -> the light step's body, run the way the runner runs it (bash -e)
+    _gt_gs() {  # <id> <what> <workflow> <RESULTS> <GATE_RESULT> <want-rc> [<RECORDS_ONLY> <RECORDS_RESULT> [<DOCS_RESULT> [<DOCS_ONLY>]]] -> the light step's body, run the way the runner runs it (bash -e); SWAS-1421: RESULTS carries 14 tokens here, conformance-docs at position 7 and records-checks at position 8 (the real step's pair positions), and the pair's env defaults to a non-records PR (false, skipped, docs success)
       _gt_body "$3" conformance shards > "$d/gb-shards.sh"
       if [ ! -s "$d/gb-shards.sh" ]; then echo "selftest FAIL: $1 — $2: the aggregator has no step with id: shards to run"; sf=1; return 0; fi
-      if _gt_o=$(env -i PATH="$PATH" RESULTS="$4" GATE_RESULT="$5" CHANGES_RESULT=success DOCS_ONLY=false PUSH_GRADED=false GRADED_PR= DOCS_RESULT=success GB_RESULT=success GB_CONSUMERS="success success" bash -e "$d/gb-shards.sh" 2>&1); then _gt_rc=0; else _gt_rc=$?; fi
+      if _gt_o=$(env -i PATH="$PATH" RESULTS="$4" GATE_RESULT="$5" CHANGES_RESULT=success DOCS_ONLY="${10:-false}" PUSH_GRADED=false GRADED_PR= DOCS_RESULT="${9:-success}" RECORDS_ONLY="${7:-false}" RECORDS_RESULT="${8:-skipped}" GB_RESULT=success GB_CONSUMERS="success success" bash -e "$d/gb-shards.sh" 2>&1); then _gt_rc=0; else _gt_rc=$?; fi
       if [ "$_gt_rc" = "$6" ]; then echo "selftest PASS: $1 — $2"
       else echo "selftest FAIL: $1 — $2 (rc=$_gt_rc want $6; log='$(printf '%s' "$_gt_o" | tail -n 3 | tr '\n' '|')')"; sf=1; fi
     }
@@ -8002,9 +8373,16 @@ $1"
       _gt_ga GA3a "no base grader: the step grades in its own shell, and a red secret-scan reds" none "$_gt_real" full failure success 1
       _gt_ga GA3b "no base grader: cheap mode cannot be adjudicated, so it reds (fail closed)" none "$_gt_real" cheap success skipped 1
       _gt_ga GA3c "no base grader, a clean full run: green" none "$_gt_real" full success success 0
-      _gt_gs GA2a "the light step: all light jobs succeeded -> green" "$_gt_real" "success success success success success success success success success success success success success" success 0
-      _gt_gs GA2b "the light step: one light job failed -> red, whatever any script says" "$_gt_real" "success success success success success success failure success success success success success success" success 1
-      _gt_gs GA2c "the light step: a gate that did not succeed -> red" "$_gt_real" "success success success success success success success success success success success success success" failure 1
+      _gt_gs GA2a "the light step: a normal PR, all light jobs succeeded and records-checks skipped -> green" "$_gt_real" "success success success success success success success skipped success success success success success success" success 0
+      _gt_gs GA2b "the light step: one light job failed (position 9, outside the pair) -> red, whatever any script says" "$_gt_real" "success success success success success success success skipped failure success success success success success" success 1
+      _gt_gs GA2c "the light step: a gate that did not succeed -> red" "$_gt_real" "success success success success success success success skipped success success success success success success" failure 1
+      _gt_gs GA2r "the light step: a records-only PR (records-checks success, conformance-docs skipped, every other light job success) -> green" "$_gt_real" "success success success success success success skipped success success success success success success success" success 0 true success skipped
+      _gt_gs GA2s "the light step: a records-only PR whose records-checks failed -> red" "$_gt_real" "success success success success success success skipped failure success success success success success success" success 1 true failure skipped
+      _gt_gs GA2d "the light step: a normal PR whose conformance-docs failed (position 7 = failure) -> red; the pair's skip is excused on a records-only PR only" "$_gt_real" "success success success success success success failure skipped success success success success success success" success 1 false skipped failure
+      _gt_gs GA2e "the light step: the lane leaked (records_only false, yet records-checks ran and succeeded at position 8) -> red" "$_gt_real" "success success success success success success success success success success success success success success" success 1 false success success
+      _gt_gs GA2f "the light step: both paths ran (records_only true, records-checks and conformance-docs both success) -> red" "$_gt_real" "success success success success success success success success success success success success success success" success 1 true success success
+      _gt_gs GA2g "the light step: the drift guard (RESULTS position 7 is success while conformance-docs reported skipped) -> red, not excused by position" "$_gt_real" "success success success success success success success success success success success success success success" success 1 true success skipped
+      _gt_gs GA2h "the light step: an all-.md records-only PR (docs_only and records_only true, records-checks success, conformance-docs skipped) -> green" "$_gt_real" "success success success success success success skipped success success success success success success success" success 0 true success skipped true
     fi
   fi
   # GTL1-GTL4 — mutants of THIS script: delete one scan and require the broken workflow to pass (the lock is carried by that line).
@@ -8048,13 +8426,13 @@ $1"
   # AGG7-AGG9 — the aggregator's needs: is (PG_NEEDED - conformance + conformance-docs) + gate + the six cheap jobs (leg 2 widened). The matched fixture is green; each of
   # a missing gate, a missing cheap job and a foreign job reds.
   _gt_xneeds="gate, secret-scan, sast, sbom, threat-obligation, uat-obligation, a11y-obligation"
-  _agg_write_yml "$d/agg/ci-gt-ok.yml" "needs: [$_gt_xneeds, changes, conformance-core, conformance-docs]"
+  _agg_write_yml "$d/agg/ci-gt-ok.yml" "needs: [$_gt_xneeds, changes, conformance-core, conformance-docs, records-checks]"
   if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-gt-ok.yml" "$d/agg/cls-ok.sh" 3 2>&1); then echo "selftest PASS: AGG7 — needs: carrying the gate and the six cheap jobs beside the PG_NEEDED set -> OK"
   else echo "selftest FAIL: AGG7 — the widened needs: pair was rejected: $_agg_out"; sf=1; fi
   _agg_write_yml "$d/agg/ci-gt-nogate.yml" "needs: [secret-scan, sast, sbom, threat-obligation, uat-obligation, a11y-obligation, changes, conformance-core, conformance-docs]"
   if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-gt-nogate.yml" "$d/agg/cls-ok.sh" 3 2>&1); then echo "selftest FAIL: AGG8a — a needs: without the gate was NOT caught"; sf=1
   else case "$_agg_out" in *"missing from the aggregator's needs: gate"*) echo "selftest PASS: AGG8a — a needs: without the gate -> RED, on the 'missing from the aggregator's needs: gate' line" ;; *) echo "selftest FAIL: AGG8a — reds without the missing-gate line: $_agg_out"; sf=1 ;; esac; fi
-  _agg_write_yml "$d/agg/ci-gt-nocheap.yml" "needs: [gate, secret-scan, sbom, threat-obligation, uat-obligation, a11y-obligation, changes, conformance-core, conformance-docs]"
+  _agg_write_yml "$d/agg/ci-gt-nocheap.yml" "needs: [gate, secret-scan, sbom, threat-obligation, uat-obligation, a11y-obligation, changes, conformance-core, conformance-docs, records-checks]"
   if _agg_out=$(sh "$0" --aggregator-lock "$d/agg/ci-gt-nocheap.yml" "$d/agg/cls-ok.sh" 3 2>&1); then echo "selftest FAIL: AGG8b — a needs: without a cheap job (sast) was NOT caught"; sf=1
   else case "$_agg_out" in *"missing from the aggregator's needs: sast"*) echo "selftest PASS: AGG8b — a needs: without a cheap job -> RED, on the 'missing from the aggregator's needs: sast' line" ;; *) echo "selftest FAIL: AGG8b — reds without the missing-sast line: $_agg_out"; sf=1 ;; esac; fi
   _agg_write_yml "$d/agg/ci-gt-foreign.yml" "needs: [$_gt_xneeds, changes, conformance-core, conformance-docs, side-job]"
@@ -8080,7 +8458,7 @@ $1"
     else echo "selftest FAIL: SA0 — the real ci.yml does not satisfy the scheduled-anchor lock: $o"; sf=1; fi
     # SA0b — a small fixture (printf-built, the nightly-report job cut from the real file with its needs: and PR_SCOPED_JOBS rewritten): another weekday and hour pass too, so the lock is not tied to the kit's own numbers
     { printf 'on:\n  pull_request:\n    types: [opened]\n  push:\n    branches: [main]\n  schedule:\n    - cron: %s\n  workflow_dispatch:\njobs:\n  a:\n    if: %s\n    runs-on: ubuntu-24.04\n' "'5 4 * * 2'" "github.event_name == 'pull_request' || github.ref != 'refs/heads/main'"
-      printf '  changes:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: |\n%s\n%s\n            :\n            fi\n  nightly-report:\n    needs:\n      - a\n      - changes\n' "$_SA_DOCS_FALSE" "$_SA_PUSH_LANE"
+      printf '  changes:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: |\n%s\n%s\n%s\n%s\n            :\n            fi\n            exit 0\n          fi\n%s\n          echo "$ro" >> "$GITHUB_OUTPUT"\n  nightly-report:\n    needs:\n      - a\n      - changes\n' "$_SA_NONPR_OPEN" "$_SA_DOCS_FALSE" "$_SA_RO_FALSE" "$_SA_PUSH_LANE" "$_SA_RO_CALL"
       _sa_job "$_gt_real" nightly-report | awk '/^    needs:[ \t]*$/ { n = 1; next } n && /^      - / { next } { n = 0; print }' | sed 's/^\(          PR_SCOPED_JOBS: \).*$/\1a/'; } > "$d/sa/fx.yml"
     o=$(check_scheduled_anchor "$d/sa/fx.yml" 2>&1)
     if [ -z "$o" ]; then echo "selftest PASS: SA0b — the printf-built fixture (weekly cron on another weekday and hour, the real job text, a two-job needs: list) satisfies the lock"
@@ -8156,6 +8534,32 @@ $1"
     _gt_m SAM15 m15 "status function" "GT5x — an always() job other than nightly-report without the changes-result clause (the exemption is name-exact)"
     _sa_case SAM16 m16 "scheduled-anchor SA8" "the changes job's push lane widened to any non-PR event"
     _sa_case SAM17 m17 "scheduled-anchor SA8" "the changes job's docs_only=false line dropped"
+    # SA6 (SWAS-1421 E3) — records-checks counts as PR-scoped: its exact job-level if: is derived, so PR_SCOPED_JOBS must list it. SA6r — that is sound only while the changes job writes records_only=false on every non-PR event.
+    sed 's/^\(          PR_SCOPED_JOBS: .*\) records-checks\(.*\)$/\1\2/' "$_gt_real" > "$d/sa/m18.yml"
+    sed "/^  records-checks:\$/,/^    runs-on:/ s/records_only == 'true'/records_only != 'true'/" "$_gt_real" > "$d/sa/m19.yml"
+    sed "/^  records-checks:\$/,/^    runs-on:/ s/records_only == 'true'/docs_only == 'true'/" "$_gt_real" > "$d/sa/m20.yml"
+    awk -v f="$_SA_RO_FALSE" '$0 != f { print }' "$_gt_real" > "$d/sa/m21.yml"
+    awk -v c="$_SA_RO_CALL" -v f="$_SA_RO_FALSE" '$0 == c { next } { print } $0 == f { print c }' "$_gt_real" > "$d/sa/m22.yml"
+    if [ -n "$(_sa_job "$_gt_real" nightly-report | grep -E '^          PR_SCOPED_JOBS: (.* )?records-checks( .*)?$' || :)" ] && [ "$(_sa_job "$_gt_real" records-checks | grep -Fxc "    if: needs.changes.outputs.records_only == 'true'" || :)" = 1 ] && ! _has "$(check_scheduled_anchor "$_gt_real" 2>&1)" "scheduled-anchor SA6"; then
+      echo "selftest PASS: SA6a — the real ci.yml lists records-checks in PR_SCOPED_JOBS, its job-level if: is exactly needs.changes.outputs.records_only == 'true', and SA6 and SA6r accept it"
+    else echo "selftest FAIL: SA6a — records-checks is not listed with its exact if:, or SA6/SA6r rejects the real ci.yml"; sf=1; fi
+    _sa_case SAM18 m18 "scheduled-anchor SA6" "records-checks missing from PR_SCOPED_JOBS (the derived set holds it, the literal does not)"
+    _sa_case SAM19 m19 "scheduled-anchor SA6" "records-checks's if: made != 'true' (a near-miss is not derived as PR-scoped, so listing it reds)"
+    _sa_case SAM20 m20 "scheduled-anchor SA6" "records-checks's if: made docs_only == 'true' (another output is not derived as PR-scoped, so listing it reds)"
+    _sa_case SAM21 m21 "scheduled-anchor SA6r" "the changes job's non-PR records_only=false write dropped"
+    _sa_case SAM22 m22 "scheduled-anchor SA6r" "the --records-only classifier call moved onto the non-PR path"
+    # SAM23/SAM24 (SWAS-1421 review R3) — no other records_only output write in the job (a duplicate output key lets the later write win), and the non-PR branch ends in exit 0.
+    awk -v f="$_SA_RO_FALSE" '{ print } $0 == f { print "            echo \"records_only=true\" >> \"$GITHUB_OUTPUT\"" }' "$_gt_real" > "$d/sa/m23.yml"
+    awk 'NR > 1 { if (inch && !d && p == "            exit 0" && $0 == "          fi") d = 1; else print p } { if ($0 ~ /^  [A-Za-z0-9_-]+:$/) inch = ($0 == "  changes:"); p = $0 } END { print p }' "$_gt_real" > "$d/sa/m24.yml"
+    _sa_case SAM23 m23 "scheduled-anchor SA6r" "an extra records_only=true output write inside the non-PR branch"
+    _sa_case SAM24 m24 "scheduled-anchor SA6r" "the non-PR branch's exit 0 removed (the branch would fall through to the PR listing)"
+    # RC-S7 (SWAS-1421 review R6) — records-checks's step lines are pinned byte for byte to the docs legs' own: a renamed step (here the third) reds the shape lock naming the step.
+    awk '/^  records-checks:$/ { j = 1; print; next } j && /^  [A-Za-z0-9_-]+:/ { j = 0 } j && /^      - name: Owner-step marker sweep / { print "      - name: Owner-step marker sweep (renamed)"; next } { print }' "$_gt_real" > "$d/sa/rcs7.yml"
+    if ! o=$(_recordschecks_jobs_shape "$_gt_real" 2>&1); then echo "selftest FAIL: RC-S7 — the real ci.yml does not satisfy the records-checks shape lock, so the mutant proves nothing: $o"; sf=1
+    elif cmp -s "$_gt_real" "$d/sa/rcs7.yml"; then echo "selftest FAIL: RC-S7 — the mutant equals the original (nothing to mutate; the step name is not pinned)"; sf=1
+    elif o=$(_recordschecks_jobs_shape "$d/sa/rcs7.yml" 2>&1); then echo "selftest FAIL: RC-S7 — a changed step name in records-checks was NOT caught"; sf=1
+    elif _has "$o" "third step name is not byte for byte"; then echo "selftest PASS: RC-S7 — a changed records-checks step name -> RED, naming 'third step name is not byte for byte'"
+    else echo "selftest FAIL: RC-S7 — a changed step name reds without naming the step: $o"; sf=1; fi
     # A1a-A1d (SWAS-1008 slice 3a, E57) — the A1 jobs bind the merge, and always run. Each mutant is a scratch copy of the real ci.yml (and, for d2, of ci-classify-changes.sh) and must differ from it, red AND name its cause.
     mkdir -p "$d/a1"
     _a1_cls="$_kr/conformance/ci-classify-changes.sh"
@@ -8714,11 +9118,11 @@ S1B_TREE_EOF
     }
     _s1b_pos HP-DISPATCH "the real ci.yml: the changes arm and the on: block carry the dispatch, every schedule site is twinned or allow-listed with its reason, and no run: block holds a ref expression" _s1b_disp
     sed 's/then echo "a1_full=true"/then echo "a1_full=false"/' "$_gt_real" > "$d/s1b/m44.yml"
-    awk '/^  artifact-gate-brownfield-shard:$/ { inj = 1; print; next } inj && /^  [A-Za-z0-9_-]+:/ { inj = 0 } inj && /^    runs-on:/ { sub(/ [|][|] github[.]event_name == .workflow_dispatch./, "") } { print }' "$_gt_real" > "$d/s1b/m46.yml"
+    sed 's/\.event == "schedule" or \.event == "workflow_dispatch"/.event == "schedule"/' "$_gt_real" > "$d/s1b/m46.yml"  # SWAS-1423: the runs-on expression names no event now, so M46 drops the twin from the drift-watch run lookup instead
     { cat "$_gt_real"; printf "  extra-sched:\n    runs-on: ubuntu-24.04\n    if: github.event_name == 'schedule'\n    steps:\n      - run: echo x\n"; } > "$d/s1b/m47.yml"
     awk '{ print } index($0, "rm -f \042$RUNNER_TEMP/gate-pr.json\042") { print "          echo \042${{ github.ref_name }}\042" }' "$_gt_real" > "$d/s1b/m56.yml"
     _s1b_mut HP-DISPATCH-M44 "the dispatch arm giving the out-of-scope a1_full" "hp-dispatch (a)" "$d/s1b/m44.yml" _s1b_disp
-    _s1b_mut HP-DISPATCH-M46 "the twin dropped from the brownfield shard's runs-on:" "hp-dispatch (c)" "$d/s1b/m46.yml" _s1b_disp
+    _s1b_mut HP-DISPATCH-M46 "the twin dropped from the drift-watch run lookup's event test" "hp-dispatch (c)" "$d/s1b/m46.yml" _s1b_disp
     _s1b_mut HP-DISPATCH-M47 "a new schedule test with no twin and no allow-list entry" "hp-dispatch (c)" "$d/s1b/m47.yml" _s1b_disp
     _s1b_mut HP-DISPATCH-M56 "a github.ref_name expression in a run: block" "hp-dispatch (d)" "$d/s1b/m56.yml" _s1b_disp
     # HP-DREF (M57, M58, M59 x7, M60; erratum E2 item 4, layers 1 and 3): the inline main-only check before the non-PR decider and grader calls, and the seven PR-scoped jobs failing off main

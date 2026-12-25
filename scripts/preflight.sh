@@ -7183,7 +7183,7 @@ EOF
     _ic_run() {  # <incept copy> [NAME=value ...] -> _ic_out; leaves the stub's recorded calls in $_ic/calls and, per call, whether the run-env names file existed in $_ic/seen (SWAS-934)
       _ic_cp=$1; shift
       rm -f "$_ic/calls" "$_ic/seen"; cp "$_ic_cp" "$_ic/scripts/incept.sh"; cp "$_sd/stamp-lib.sh" "$_ic/scripts/stamp-lib.sh"
-      _ic_out=$( cd "$_ic" && env -u CI -u GITHUB_ACTIONS -u SANDBOX_RUNTIME -u CLAUDE_CONFIG_DIR -u GH_CONFIG_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM "$@" sh scripts/incept.sh --name T --intent-owner O --stack typescript-node --harness generic < /dev/null 2>&1 ) || true
+      _ic_out=$( cd "$_ic" && env -u CI -u GITHUB_ACTIONS -u SANDBOX_RUNTIME -u CLAUDE_CONFIG_DIR -u GH_CONFIG_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM "$@" sh scripts/incept.sh --name T --intent-owner O --stack typescript-node --harness generic --agent-login agent-login < /dev/null 2>&1 ) || true
     }
     _ic_run "$_sd/incept.sh"
     _ic_n=$(grep -c -e '--boundary-advisory' "$_ic/calls" 2>/dev/null || true); _ic_n=${_ic_n:-0}

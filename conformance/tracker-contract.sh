@@ -101,9 +101,10 @@ _dl_ids() {
   [ -n "$_di_names" ] || _di_names="In Progress"
   _di_ids=""
   while IFS= read -r _di_n; do
-    _di_one=$(awk -F'\t' -v n="$_di_n" '$1 == "status" && $3 == n { print $2 }' "$1/s" | tr '\n' ' ')
+    # SWAS-1238: the name goes in through ENVIRON, never `awk -v`, which processes backslash escapes (a name such as QA\Dev).
+    _di_one=$(_di_nm="$_di_n" awk -F'\t' '$1 == "status" && $3 == ENVIRON["_di_nm"] { print $2 }' "$1/s" | tr '\n' ' ')
     if [ -z "$_di_one" ]; then
-      echo "FAIL: deep — the conf's state.in-progress '$_di_n' is not a status of $2 (run --discover, then fix state.in-progress in $CONF)"; return 1
+      printf '%s\n' "FAIL: deep — the conf's state.in-progress '$_di_n' is not a status of $2 (run --discover, then fix state.in-progress in $CONF)"; return 1
     fi
     _di_ids="$_di_ids $_di_one"
   done <<EOF_DI
@@ -937,7 +938,11 @@ EOF
              "no-check:basic:company:company:builds:4:2:2:1:UNVERIFIED: deep — could not check the credential" \
              "missing-workflow:basic:company:company:builds:2::2:1:UNVERIFIED: deep — the project's workflows could not be read" \
              "dc:dc:team:team:team:::2:0:UNVERIFIED: deep — Data Center exposes no REST read of workflow transition conditions; the tier is attested, not proven" \
-             "in-progress-unknown:doing:company:company:builds:::1:0:FAIL: deep — the conf's state.in-progress 'Doing' is not a status of AB"; do
+             "in-progress-unknown:doing:company:company:builds:::1:0:FAIL: deep — the conf's state.in-progress 'Doing' is not a status of AB" \
+             "backslash-name:bsname:company:bsname:builds:::0:1:PASS: deep — server-enforced claim (Only-Assignee on every transition into In Progress in 1 workflow(s)) (the restriction is measured to display; enforcement against a non-assignee is not yet measured — JIRA-SETUP.md §3)" \
+             "backslash-t-name:bstname:company:bstname:builds:::0:1:PASS: deep — server-enforced claim (Only-Assignee on every transition into In Progress in 1 workflow(s)) (the restriction is measured to display; enforcement against a non-assignee is not yet measured — JIRA-SETUP.md §3)" \
+             "a13-esc:a13esc:company:company:builds:::1:0:FAIL: deep — the conf's state.in-progress '\033[2J' is not a status of AB" \
+             "a13-xcy:a13xcy:company:company:builds:::1:0:FAIL: deep — the conf's state.in-progress 'X\cY' is not a status of AB"; do
     _dln=${_dl%%:*}; _dl=${_dl#*:}; _dlc=${_dl%%:*}; _dl=${_dl#*:}; _dlp=${_dl%%:*}; _dl=${_dl#*:}
     _dls=${_dl%%:*}; _dl=${_dl#*:}; _dlw=${_dl%%:*}; _dl=${_dl#*:}; _dlwr=${_dl%%:*}; _dl=${_dl#*:}
     _dlmr=${_dl%%:*}; _dl=${_dl#*:}; _dlrc=${_dl%%:*}; _dl=${_dl#*:}; _dlrd=${_dl%%:*}; _dlt=${_dl#*:}

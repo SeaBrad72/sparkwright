@@ -19,7 +19,8 @@
 #              profiles).
 #              Without --team it picks between TWO profiles (SWAS-901): SOLO-AGENT (enforce_admins:true · required_approving_review_count:0 ·
 #              dismiss_stale_reviews:true · require_last_push_approval:false · require_code_owner_reviews:false) only when GitHub itself
-#              says the default branch reads solo (.kit/dials.conf MERGE_RELATIONSHIP=solo, no Governance team line) AND REQUIRED-CHECKS.md lists
+#              says the default branch reads solo (.kit/dials.conf MERGE_RELATIONSHIP=one-account, or its one-release alias solo, no Governance team line, and an
+#              AGENT_LOGIN that is the repository's owner (a User) whenever one is declared; the account model, SWAS-1084) AND REQUIRED-CHECKS.md lists
 #              solo-go-bound AND .github/workflows/solo-go.yml and the go-bound verb are installed there; the check `solo-go-bound`, run from the
 #              base, then stands in for the approval one account cannot give. Any other case, a failed read or a --branch that is not the
 #              default branch included, writes the SOLO profile below byte for byte. Show-only prints `review-count: live=<n> target=<0|1>`.
@@ -58,11 +59,13 @@
 #            the parsed active-context list, one per line, no gh calls — used by
 #            branch-protection.sh's parser-drift-lock selftest cell; not part of the operator flow)
 # Exit: 0 = shown/applied/N-A · 1 = FAIL (malformed declaration, refused/failed mutation) ·
-#   2 = UNVERIFIED (no gh, no repo context, live fetch failed — NOT a pass) · usage errors also exit 2.
+#   2 = UNVERIFIED (no gh, no repo context, live fetch failed — NOT a pass) · usage errors also exit 2 ·
+#   12 = REFUSED (contributor mode, SWAS-1291: the target's default branch does not carry the kit, or could not be read; nothing was written).
 # What it changes: read-only unless --apply or --replace is passed AND its confirmation is answered
 #   affirmatively; --apply POSTs only the declared-but-unbound contexts (additive); --replace PUTs
 #   the whole protection object (the clobber path) and then PATCHes the repo's merge-method settings
 #   to squash-only. Never touches anything outside branch protection and those three merge-method flags.
+#   The two write modes first judge the target (kit_mode_gh, below); show-only writes nothing and is never refused.
 # Guardrails: default is show-only (no mutation without an explicit flag AND a confirmation); the
 #   additive endpoint is used for --apply so unrelated settings are never touched; --replace requires
 #   typing the literal word REPLACE at an actual /dev/tty (a plain pipe/redirect, e.g. `yes REPLACE |`,
@@ -82,6 +85,10 @@
 # explicitly). GH_TOKEN, GITHUB_TOKEN and GH_CONFIG_DIR select the operator's ACCOUNT and are honored
 # (as `gh` and `sparkwright doctor` honor them). The acting identity is printed to stderr first
 # (gh_identity_line), so a wrong account is visible before any lookup, listing or prompt.
+# CONTRIBUTOR MODE (SWAS-1291, P3a S10; design docs/architecture/2026-12-05-contributor-mode-p3-design.md §2 `gh` writes, §3): --apply and --replace judge the target BEFORE
+# their first read of the protection and their first write, through scripts/kit-mode-lib.sh (read from beside this script, only then): step 0, then kit_mode_gh on OWNER/REPO
+# with NO host (none of this verb's gh calls passes --hostname, so gh's default host is the host its writes reach, and a clone's remote host never moves them) under the same
+# four strips as every gh call here, with --repo= and without it. A contributor answer (definite or unverified) refuses with status 12 and writes nothing.
 set -eu
 set -f   # noglob — every `for x in $LIST` expansion in this file is data, never a filesystem glob.
 
@@ -352,13 +359,17 @@ valid_branch() {
 # gh_quiet <args...> — one `gh` call with the stale-state strip (SEC M-3, narrowed) applied.
 gh_quiet() { (unset GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; gh "$@"); }
 
-# valid_login <login> — ^[A-Za-z0-9-]{1,39}$ with the class spelled out (no locale range): only a
-# well-formed login is ever echoed, so a hostile or garbled `api user` reply cannot reach the terminal.
+# valid_login <login>: a core of 1 to 39 bytes of [A-Za-z0-9-] (the class spelled out, no locale range), plus an optional
+# literal [bot] suffix, stripped once (SWAS-1084 PR 3, E4 C2): only a well-formed login is ever echoed, so a hostile or garbled
+# `api user` reply cannot reach the terminal. [BOT] in another case, a doubled suffix and a bare [bot] are malformed.
+# Duplicated byte for byte in conformance/branch-protection.sh (that script's selftest diffs the two copies).
 valid_login() {
-  case "$1" in
+  _vl=$1
+  case "$_vl" in *\[bot\]) _vl=${_vl%\[bot\]} ;; esac
+  case "$_vl" in
     ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
   esac
-  [ "${#1}" -le 39 ]
+  [ "${#_vl}" -le 39 ]
 }
 
 # gh_identity_line — name the account the next `gh` calls act as, on STDERR (never stdout, never the rc).
@@ -398,29 +409,68 @@ ba_forge_file() {
   gh_quiet api -H 'Accept: application/vnd.github.raw' "repos/$1/contents/$3?ref=$2" 2>/dev/null || return 2
 }
 
+# ba_agent_read <dial text> -> `undeclared` | `malformed` | `ok:<login>` (SWAS-1084 PR 3, E4 C2). Never the dial idiom: AGENT_LOGIN lines are counted
+# (two or more are malformed, whatever their values), the value is everything after `=` with spaces and tabs trimmed from both ends only, and the
+# trimmed value takes the login rule (a space, tab, # or quote left inside it, a carriage return included, is malformed).
+# KEEP IN STEP with the other readers of the account-model grammar: bp_agent_login and read_merge_relationship (conformance/branch-protection.sh),
+# pv_rel_from_tip (scripts/promotion-verify.sh) and _fg_rel_read (scripts/doctor.sh); ba-rel-parity and rel-parity-cross hold them to one fixture table.
+ba_agent_read() {
+  _bar_n=$(printf '%s\n' "$1" | grep -c -E '^[[:space:]]*AGENT_LOGIN[[:space:]]*=' || true)
+  if [ "${_bar_n:-0}" -lt 1 ]; then echo undeclared; return 0; fi
+  if [ "$_bar_n" != 1 ]; then echo malformed; return 0; fi
+  _bar_ws=$(printf ' \t')
+  _bar_v=$(printf '%s\n' "$1" | grep -E '^[[:space:]]*AGENT_LOGIN[[:space:]]*=' | sed -E "s/^[[:space:]]*AGENT_LOGIN[[:space:]]*=//; s/^[$_bar_ws]*//; s/[$_bar_ws]*\$//")   # MUT-DIALIDIOM-BA
+  if valid_login "$_bar_v"; then echo "ok:$_bar_v"; else echo malformed; fi
+}
+
 # ba_rel_from_text <dial read rc> <dial text> <CLAUDE.md read rc> <CLAUDE.md text> -> `solo` | `team`: the grammar of promotion-verify.sh's
-# pv_rel_from_tip, re-stated (that script cannot be sourced): the last MERGE_RELATIONSHIP line wins and its first word must be `solo`; a Governance
-# `team` field line overrides it (solo alone grants nothing); a dial or CLAUDE.md read that failed, or is not a regular file, reads team. T14 diffs them.
+# pv_rel_from_tip, re-stated (that script cannot be sourced): the last MERGE_RELATIONSHIP line wins and its first word must be `one-account` or
+# `solo` (the one-release alias); `one-account` needs a well-formed AGENT_LOGIN, `solo` with none keeps the grace and `solo` with a malformed one reads
+# team; a Governance `team` field line overrides either spelling (the fallback alone grants nothing); a dial or CLAUDE.md read that failed, or is not a
+# regular file, reads team. The output keeps the internal value `solo` for "the fallback holds" (plan rule 4). The owner step (an AGENT_LOGIN that is
+# not the repository's owner, or an owner that is not a User, reads team) is ba_owner_step, run by ba_pick_profile. T14 diffs this against the verb's reader.
+# KEEP IN STEP with the other readers: read_merge_relationship (conformance/branch-protection.sh), pv_rel_from_tip (scripts/promotion-verify.sh) and _fg_rel_read (scripts/doctor.sh).
 ba_rel_from_text() {
   [ "$1" = 0 ] || { echo team; return 0; }
   _brt_line=$(printf '%s\n' "$2" | grep -E '^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=' | tail -n 1 || true)
   _brt_val=$(printf '%s' "$_brt_line" | sed -E "s/^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*//; s/#.*\$//; s/[\"']//g; s/[[:space:]].*\$//")
-  [ "$_brt_val" = solo ] || { echo team; return 0; }
+  _brt_ar=$(ba_agent_read "$2")   # MUT-SOLOGRANT-BA
+  case "$_brt_val:$_brt_ar" in solo:undeclared|solo:ok:*|one-account:ok:*) : ;; *) echo team; return 0 ;; esac
   if [ "$3" != 0 ] && [ "$3" != 1 ]; then echo team; return 0; fi
   if [ "$3" = 0 ]; then
     _brt_n=$(printf '%s\n' "$4" | grep -c -e '^[-*+[:space:]]*\*\*Governance\*\* (§ solo/team):' || true)
     if [ "${_brt_n:-0}" -ge 1 ]; then
       _brt_vals=$(printf '%s\n' "$4" | sed -n 's#^[-*+[:space:]]*\*\*Governance\*\* (§ solo/team): \([^[:space:]]*\).*$#\1#p')
-      if printf '%s\n' "$_brt_vals" | grep -qx team; then echo team; return 0; fi
+      if printf '%s\n' "$_brt_vals" | grep -qx team; then echo team; return 0; fi   # MUT-GOVONEACCT-BA
     fi
   fi
   echo solo
 }
 
+# ba_owner_step <dial text> <owner login> <owner type> -> `ok` | `team`: the A5 owner step, no network call (the owner comes from the picker's one
+# widened read). `ok` when the dial declares no AGENT_LOGIN (the grace), or its well-formed AGENT_LOGIN equals the owner (case-insensitive) and the owner's
+# type is exactly `User`; every other case, an empty or malformed owner read included, is `team` (the picker then writes the ordinary solo profile).
+ba_owner_step() {
+  _bos=$(ba_agent_read "$1")
+  case "$_bos" in
+    undeclared) echo ok; return 0 ;;
+    ok:*) : ;;
+    *) echo team; return 0 ;;
+  esac
+  [ "$3" = User ] || { echo team; return 0; }
+  valid_login "$2" || { echo team; return 0; }
+  if [ "$(printf '%s' "$2" | LC_ALL=C tr 'A-Z' 'a-z')" = "$(printf '%s' "${_bos#ok:}" | LC_ALL=C tr 'A-Z' 'a-z')" ]; then echo ok; else echo team; fi
+}
+
 # ba_pick_profile -> sets PROFILE (solo | solo-agent) and PICK_WHY. Only called without --team.
 ba_pick_profile() {
   PROFILE=solo; PICK_WHY=""
-  _bp_def=$(gh_quiet api "repos/$REPO" --jq .default_branch 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-100) || _bp_def=""
+  # One read answers three lines: the default branch, the owner's login and the owner's type (SWAS-1084 PR 3, E4 C1: no new API call). The lines are
+  # split BEFORE the control-byte strip, which would otherwise join them.
+  _bp_dr=$(gh_quiet api "repos/$REPO" --jq '.default_branch,.owner.login,.owner.type' 2>/dev/null) || _bp_dr=""
+  _bp_def=$(printf '%s\n' "$_bp_dr" | sed -n 1p | tr -d '[:cntrl:]' | cut -c1-100)
+  _bp_ol=$(printf '%s\n' "$_bp_dr" | sed -n 2p | tr -d '[:cntrl:]' | cut -c1-100)
+  _bp_ot=$(printf '%s\n' "$_bp_dr" | sed -n 3p | tr -d '[:cntrl:]' | cut -c1-100)
   if [ -z "$_bp_def" ]; then PICK_WHY="the default branch could not be read (an unreadable forge reads the solo profile)"; return 0; fi
   if [ "$BRANCH" != "$_bp_def" ]; then PICK_WHY="--branch is not the default branch ($_bp_def)"; return 0; fi
   # E6 R2-5: the tip is resolved ONCE and every read below is at that sha, so a push between two reads cannot mix two trees.
@@ -429,6 +479,8 @@ ba_pick_profile() {
   _bp_drc=0; _bp_dial=$(ba_forge_file "$REPO" "$_bp_tip" .kit/dials.conf) || _bp_drc=$?
   _bp_crc=0; _bp_cl=$(ba_forge_file "$REPO" "$_bp_tip" CLAUDE.md) || _bp_crc=$?
   if [ "$(ba_rel_from_text "$_bp_drc" "$_bp_dial" "$_bp_crc" "$_bp_cl")" != solo ]; then PICK_WHY="the default branch does not read solo"; PICK_TEAM_WARN=1; return 0; fi   # MUT-BA-TEAMWARN
+  # A5, fallback consistency (E4 C1): a fallback spelling with an AGENT_LOGIN holds only when that login is the repository's owner and the owner is a User.
+  if [ "$(ba_owner_step "$_bp_dial" "$_bp_ol" "$_bp_ot")" != ok ]; then PICK_WHY="the AGENT_LOGIN on the default branch is not the repository's owner (a User), so the one-account fallback reads team"; PICK_TEAM_WARN=1; return 0; fi
   _bp_rct=$(ba_forge_file "$REPO" "$_bp_tip" REQUIRED-CHECKS.md) || _bp_rct=""
   _bp_wft=$(ba_forge_file "$REPO" "$_bp_tip" .github/workflows/solo-go.yml) || _bp_wft=""
   _bp_pvt=$(ba_forge_file "$REPO" "$_bp_tip" scripts/promotion-verify.sh) || _bp_pvt=""
@@ -547,6 +599,35 @@ confirm_replace() {  # [solo|team] [current merge methods]
   [ "$_cfrans" = "REPLACE" ]
 }
 
+# _bpa_judge — SWAS-1291 (P3a S10): judge the write's target before the first write. Run in the two write modes only; show-only changes nothing and is never refused.
+# A gh-only verb: step 0 first (once per call), then kit_mode_gh on $REPO with NO host and under this verb's four strips (--repo= or the repo `gh repo view` resolved).
+# A contributor answer, definite or unverified, prints the design's section 3 message and exits 12; adopted proceeds as today. A copy of this script with no library
+# beside it cannot judge, so it refuses too (fail closed).
+_bpa_judge() {
+  _bpj_lib=$(dirname -- "$0")/kit-mode-lib.sh
+  _bpj_rc=0; _bpj_strip="GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN"   # MUT-BPA-STRIP
+  if [ ! -f "$_bpj_lib" ]; then
+    _bpj_ans="contributor unverified env"
+  else
+    # shellcheck source=scripts/kit-mode-lib.sh
+    . "$_bpj_lib"
+    _bpj_ans=$(kit_mode_step0) || _bpj_rc=$?   # MUT-BPA-STEP0
+    if [ "$_bpj_rc" != 0 ]; then
+      _bpj_ans="contributor unverified env"
+    else
+      _bpj_ans=$(kit_mode_gh --strip "$_bpj_strip" "$REPO") || :   # MUT-BPA-HOST
+      if ! kit_mode_valid_answer "$_bpj_ans"; then _bpj_ans="contributor unverified gh"; fi
+    fi
+  fi
+  case "$_bpj_ans" in
+    adopted|local|own) return 0 ;;
+    "contributor definite") _bpj_why="does not carry the kit" ;;
+    *) _bpj_why="does not carry the kit, or: could not be read: ${_bpj_ans#contributor unverified }" ;;   # MUT-BPA-UNVER
+  esac
+  printf '%s\n' "branch-protection-apply.sh: contributor mode ($REPO's default branch $_bpj_why) — branch-protection-apply.sh refused: changes the team's branch protection. Instead: none: not yours."
+  exit 12
+}
+
 main() {
   if [ ! -f "$DECLARATION" ]; then
     printf '%s\n' "FAIL: $DECLARATION not found — nothing declared to apply (see templates/REQUIRED-CHECKS-TEMPLATE.md). No change was made."
@@ -576,13 +657,14 @@ main() {
 
   command -v gh >/dev/null 2>&1 || { printf '%s\n' "UNVERIFIED: gh not installed — cannot read or apply live branch protection. No change was made."; exit 2; }
   # SWAS-945: every gh call in this script strips these four (SEC M-3, SWAS-198), so the probe's gh does too.
-  unset GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  unset GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN   # MUT-BPA-GUNSET
   if command -v kit_gh_tls_pin >/dev/null 2>&1; then kit_gh_tls_pin; fi   # SWAS-945: the probe, once, before the first gh call
   gh_identity_line
   REPO="$REPO_OVERRIDE"
   if [ -z "$REPO" ]; then REPO=$(unset GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true); fi
   [ -n "$REPO" ] || { printf '%s\n' "UNVERIFIED: no GitHub repo context for the gh identity above (pass --repo=OWNER/REPO, or use an account that can read this repo). No change was made."; exit 2; }
   valid_repo "$REPO" || { printf '%s\n' "UNVERIFIED: gh reported a repository name that is not OWNER/REPO (characters A-Za-z0-9._- only, no . or .. segment) — refusing to build API paths from it. No change was made."; exit 2; }
+  if [ "$MODE" != dry-run ]; then _bpa_judge; fi   # MUT-BPA-JUDGE
 
   if BODY=$(fetch_live_protection "$REPO" "$BRANCH"); then LIVE_RC=0; else LIVE_RC=$?; fi
   if [ "$LIVE_RC" = 4 ]; then
@@ -677,6 +759,27 @@ validate_args() {
 }
 
 selftest() {
+  # SWAS-1291 (P3a S10): the selftest runs from a STAGED copy of this verb beside a copy of the library whose answer line says `adopted` (kit_mode_stub_lib: only that line
+  # changes), so every existing cell below keeps judging nothing; the new BP cells stage their own copies (a contributor stub, or the real library). The marker file holds
+  # the real scripts directory, for the cells that run a sibling verb.
+  if [ ! -f "$(dirname -- "$0")/.bpa-selftest-stage" ]; then
+    _bpa_real=$(cd "$(dirname -- "$0")" && pwd) || { echo "selftest FAIL: cannot resolve the scripts directory"; exit 1; }
+    [ -f "$_bpa_real/kit-mode-lib.sh" ] || { echo "selftest FAIL: no kit-mode-lib.sh beside this verb"; exit 1; }
+    # shellcheck source=scripts/kit-mode-lib.sh
+    . "$_bpa_real/kit-mode-lib.sh"
+    _stg=$(mktemp -d "${TMPDIR:-/tmp}/kit.XXXXXX") || { echo "selftest FAIL: no tmpdir for the staged copy"; exit 1; }
+    if ! cp "$0" "$_stg/branch-protection-apply.sh" || ! kit_mode_stub_lib "$_bpa_real/kit-mode-lib.sh" "$_stg/kit-mode-lib.sh" adopted; then
+      rm -rf "$_stg"; echo "selftest FAIL: could not stage the copy"; exit 1
+    fi
+    if [ -f "$_bpa_real/gh-tls.sh" ]; then cp "$_bpa_real/gh-tls.sh" "$_stg/gh-tls.sh"; fi
+    printf '%s\n' "$_bpa_real" > "$_stg/.bpa-selftest-stage"
+    _stgrc=0; sh "$_stg/branch-protection-apply.sh" --selftest || _stgrc=$?
+    rm -rf "$_stg"
+    exit "$_stgrc"
+  fi
+  _bpa_real=$(cat "$(dirname -- "$0")/.bpa-selftest-stage")
+  # shellcheck source=scripts/kit-mode-lib.sh
+  . "$_bpa_real/kit-mode-lib.sh"
   st=0
   _d=""; _ghdir=""; _extradir=""; _ghenvdir=""; _tp=""; _ng=""
   trap 'rm -rf "$_d" "$_ghdir" "$_extradir" "$_ghenvdir" "$_tp" "${_ng:-}" 2>/dev/null || true' EXIT
@@ -1276,6 +1379,7 @@ STUBTP
   # show-only line. Each mutant is a sed COPY of this script; `cmp` proves the sed applied. No cell can reach a PUT: --replace is tty-gated.
   _bf=$(mktemp -d) || { echo "selftest FAIL: no tmpdir for the solo-agent fixtures"; exit 1; }
   printf '```\nci\nsolo-go-bound\n```\n' > "$_bf/decl-sg.md"
+  cp "$(dirname -- "$0")/kit-mode-lib.sh" "$_bf/kit-mode-lib.sh"   # the sed mutants below run from here, so they find the staged (adopted) library beside them
   _ba_script="$0"
   _SGD='MERGE_RELATIONSHIP=solo'; _SGC='# COPY & ADAPT'; _SGP='# KIT-MODE: go-bound'
   _SGR="$(printf '```\nci\nsolo-go-bound\n```')"; _SGR0="$(printf '```\nci\n```')"
@@ -1293,7 +1397,7 @@ STUBTP
     printf '%s\n' '#!/bin/sh' 'd=$(dirname "$0"); a="$*"; printf "%s\n" "$a" >> "$d/log"' 'case "$a" in' \
       '  *"api user"*) echo stub-login ;;' \
       '  *"-X POST"*|*"-X PUT"*|*"-X PATCH"*) exit 0 ;;' \
-      '  *"--jq .default_branch"*) echo main ;;' \
+      '  *"--jq .default_branch"*) echo main; if [ -f "$d/owner" ]; then cat "$d/owner"; fi ;;' \
       '  *"--jq .sha"*) cat "$d/tipsha" ;;' \
       '  *contents/*)' \
       '    p=${a#*contents/}; p=${p%%\?*}' \
@@ -1405,7 +1509,7 @@ STUBTP
         && git -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m rel \
         && git update-ref refs/kit/solo-go-default HEAD ) >/dev/null 2>&1
     _brs=$(git -C "$_brg" rev-parse HEAD 2>/dev/null) || _brs=""
-    _brx=$(cd "$(dirname "$0")" && pwd)/promotion-verify.sh
+    _brx=$_bpa_real/promotion-verify.sh
     _brv=$(cd "$_brg" && sh "$_brx" go-bound --approved-sha "$_brs" --pr 7 --base-ref main --default-branch main 2>/dev/null) || _brv=""
     if [ "$_brv" = "go-bound: na" ]; then _brw=team; else _brw=solo; fi
     if [ "$_brw" != "$3" ]; then _rowbad="$_rowbad [verb $1|$2 gave $_brw, want $3]"; fi
@@ -1430,7 +1534,7 @@ STUBTP
     . "$_bmf"
   }
   _ba_cell T14 _f_t14 "reader parity: ba_rel_from_text and the verb's own reader agree with one battery of dial and Governance rows"
-  _t14m 's@^  \[ "\$_brt_val" = solo \] || { echo team; return 0; }$@  [ "$_brt_val" = solo ] || [ "$_brt_val" = team ] || { echo team; return 0; }@' "a reader that lets MERGE_RELATIONSHIP=team fall through reads solo"
+  _t14m 's@solo:undeclared|solo:ok:@team:undeclared|solo:undeclared|solo:ok:@' "a reader that lets MERGE_RELATIONSHIP=team fall through reads solo"
   _t14m 's@^  if \[ "\$3" != 0 \] && \[ "\$3" != 1 \]; then echo team; return 0; fi$@  :@' "a reader that treats a non-regular CLAUDE.md as no Governance line reads solo"
   _f_t14b() {   # --replace without a terminal discloses the solo-agent values AND the ceiling, then stops (ABORT with no tty, or the prompt's own abort with one), with no PUT
     _ba_fx "$1" "$_SGD" - "$_SGR" "$_SGC" "$_SGP"; _ba_run "$1" --replace
@@ -1447,7 +1551,7 @@ STUBTP
   _ba_mut T14cm '/self-asserted and a note the agent records satisfies it/d' _f_t14b "a confirmation without the ceiling hides that a recorded note is the whole check"
   # T16 (SWAS-901 R3-3): declaration-reader parity. The picker's ad_read_declaration, the verifier's read_declaration and the verb's pv_gb_declared
   # (through go-bound: `na` exactly when the base is not solo and solo-go-bound is NOT declared) must all read the FIRST fenced block only.
-  _bpx="$(cd "$(dirname "$0")/.." && pwd)/conformance/branch-protection.sh"; _bpfn="$_bf/bpfn.sh"
+  _bpx="$(cd "$_bpa_real/.." && pwd)/conformance/branch-protection.sh"; _bpfn="$_bf/bpfn.sh"
   sed -n '/^RD_MAX_LINES=/p;/^valid_context_name() {$/,/^}$/p;/^read_declaration() {$/,/^}$/p' "$_bpx" > "$_bpfn" 2>/dev/null || true
   _dc_rows() {   # <callback>: a declaration text and whether it declares solo-go-bound
     "$1" "$(printf '```\nci\n```\n\n```\nsolo-go-bound\n```')" no
@@ -1470,7 +1574,7 @@ STUBTP
         && git add REQUIRED-CHECKS.md && git -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m rc \
         && git update-ref refs/kit/solo-go-default HEAD ) >/dev/null 2>&1
     _dcs=$(git -C "$_dcg" rev-parse HEAD 2>/dev/null) || _dcs=""
-    _dcx=$(cd "$(dirname "$0")" && pwd)/promotion-verify.sh
+    _dcx=$_bpa_real/promotion-verify.sh
     _dcv=$(cd "$_dcg" && sh "$_dcx" go-bound --approved-sha "$_dcs" --pr 7 --base-ref main --default-branch main 2>/dev/null) || _dcv=""
     if [ "$_dcv" = "go-bound: na" ]; then _dcw=no; else _dcw=yes; fi; _dc_note "$_dcw" "$2" verb
   }
@@ -1494,6 +1598,247 @@ STUBTP
   }
   _ba_cell T16 _f_t16 "declaration-reader parity: the picker, the verifier and the verb all read the first fenced block only"
   _t16m 's@else _ad_in=0; _ad_done=1; fi@else _ad_in=0; fi@' "a picker reader that reads every block takes a second block's solo-go-bound"
+
+  # ── SWAS-1084 PR 3 (Task 5, E4 C1/C2): reader 4 and the login rule. One fixture table (F1-F26) is the contract for all four readers; this is the
+  # picker's run of it (ba_rel_from_text, then ba_owner_step, as ba_pick_profile runs them), and conformance/branch-protection.sh's rel-parity-cross holds
+  # this reader to the same table. A function mutant is a sed copy of the named functions, sourced into this shell for one cell, then the real ones put back.
+  _ba_c39=""; _ba_i=0; while [ "$_ba_i" -lt 39 ]; do _ba_c39="${_ba_c39}a"; _ba_i=$((_ba_i + 1)); done
+  _ba_c40="${_ba_c39}a"
+  _ba_d() { _bad_k=$1; shift; printf 'MERGE_RELATIONSHIP=%s\n' "$_bad_k"; for _bad_l in "$@"; do printf '%s\n' "$_bad_l"; done; }
+  _ba_rr_rows() {  # <callback>: called as cb <id> <dial text> <CLAUDE.md text|-> <owner login> <owner type> <want: fallback|team>
+    _bar_o=owner-login; _bar_g='- **Governance** (§ solo/team): team'; _bar_cr=$(printf '\r'); _bar_ag="AGENT_LOGIN=$_bar_o"
+    "$1" F1 "$(_ba_d one-account "$_bar_ag")" - "$_bar_o" User fallback
+    "$1" F2 "$(_ba_d one-account)" - "$_bar_o" User team
+    "$1" F3 "$(_ba_d one-account AGENT_LOGIN=other-login)" - "$_bar_o" User team
+    "$1" F4 "$(_ba_d one-account AGENT_LOGIN=Owner-Login)" - "$_bar_o" User fallback
+    "$1" F5a "$(_ba_d one-account 'AGENT_LOGIN=owner login')" - "$_bar_o" User team
+    "$1" F5b "$(_ba_d one-account "AGENT_LOGIN='owner-login'")" - "$_bar_o" User team
+    "$1" F5c "$(_ba_d one-account "AGENT_LOGIN=$_ba_c40")" - "$_bar_o" User team
+    "$1" F5d "$(_ba_d one-account 'AGENT_LOGIN=')" - "$_bar_o" User team
+    "$1" F6 "$(_ba_d one-account "$_bar_ag" AGENT_LOGIN=other-login)" - "$_bar_o" User team
+    "$1" F7 "$(_ba_d solo)" - "$_bar_o" User fallback
+    "$1" F8 "$(_ba_d solo AGENT_LOGIN=other-login)" - "$_bar_o" User team
+    "$1" F9 "$(_ba_d solo 'AGENT_LOGIN=owner login')" - "$_bar_o" User team
+    "$1" F10 "$(_ba_d one-account "$_bar_ag")" "$_bar_g" "$_bar_o" User team
+    "$1" F11 "$(_ba_d one-account "$_bar_ag")" - "$_bar_o" Organization team
+    "$1" F12 "$(_ba_d One-Account "$_bar_ag")" - "$_bar_o" User team
+    "$1" F13 "$(_ba_d team "$_bar_ag")" - "$_bar_o" User team
+    "$1" F14 "$(_ba_d one-account "AGENT_LOGIN=${_bar_o}[bot]")" - "$_bar_o" User team
+    "$1" F15a "$(_ba_d one-account "AGENT_LOGIN=$_ba_c39")" - "$_ba_c39" User fallback
+    "$1" F15b "$(_ba_d one-account "AGENT_LOGIN=$_ba_c40")" - "$_ba_c40" User team
+    "$1" F16 "$(_ba_d solo AGENT_LOGIN=other-login)" - "$_bar_o" User team
+    "$1" F17 "$(_ba_d one-account "$_bar_ag")" "$_bar_g" "$_bar_o" User team
+    "$1" F18 "$(_ba_d solo "$_bar_ag")" "$_bar_g" "$_bar_o" User team
+    "$1" F19 "$(_ba_d one-account "$_bar_ag" "$_bar_ag")" - "$_bar_o" User team
+    "$1" F20 "$(_ba_d one-account "AGENT_LOGIN=  $_bar_o  ")" - "$_bar_o" User fallback
+    "$1" F21 "$(_ba_d one-account "AGENT_LOGIN=$_bar_o extra")" - "$_bar_o" User team
+    "$1" F22 "$(_ba_d one-account "AGENT_LOGIN=$_bar_o # note")" - "$_bar_o" User team
+    "$1" F23 "$(_ba_d one-account "AGENT_LOGIN=\"$_bar_o\"")" - "$_bar_o" User team
+    "$1" F24 "$(_ba_d one-account "AGENT_LOGIN=${_bar_o}${_bar_cr}")" - "$_bar_o" User team
+    "$1" F25 "$(_ba_d one-account "$_bar_ag" 'APPROVER=a b')" - "$_bar_o" User fallback   # a void APPROVER set never touches the relationship reading
+    "$1" F26 "$(_ba_d one-account 'AGENT_LOGIN=')" - "$_bar_o" User team
+  }
+  _ba_row_t() {  # id dial claude owner otype want -> reader 4 as the picker runs it: ba_rel_from_text, then ba_owner_step when it says solo
+    _bt_n=$((_bt_n + 1)); _bt_crc=0; [ "$3" != - ] || _bt_crc=1
+    _bt_r=$(ba_rel_from_text 0 "$2" "$_bt_crc" "$3")
+    if [ "$_bt_r" = solo ] && [ "$(ba_owner_step "$2" "$4" "$5")" = ok ]; then _bt_g=fallback; else _bt_g=team; fi
+    [ "$_bt_g" = "$6" ] || _bt_bad="$_bt_bad [$1 want $6 got $_bt_g]"
+  }
+  _f_ba_par() {  # 0 when reader 4 reads every F-row as the table says, and all 30 rows ran
+    _bt_bad=""; _bt_n=0; _ba_rr_rows _ba_row_t
+    if [ "$_bt_n" != 30 ]; then _bt_bad="$_bt_bad [only $_bt_n rows ran]"; fi
+    if [ -n "$_bt_bad" ] && [ "$_t14_quiet" = 0 ]; then echo "selftest NOTE: ba-rel-parity rows that disagree:$_bt_bad"; fi
+    [ -z "$_bt_bad" ]
+  }
+  _bam_fn() {  # <label> <sed> <cell fn> <desc> <function names...>: the cell must FAIL with the sed copy of those functions sourced
+    _bml="$1"; _bms="$2"; _bmc="$3"; _bmd="$4"; shift 4
+    _bmr="$_bf/bam-real.sh"; : > "$_bmr"; for _bmn in "$@"; do sed -n "/^$_bmn() {\$/,/^}\$/p" "$0" >> "$_bmr"; done
+    sed "$_bms" "$_bmr" > "$_bf/bam-mut.sh"
+    if cmp -s "$_bmr" "$_bf/bam-mut.sh" || [ ! -s "$_bmr" ]; then echo "selftest FAIL: $_bml: the mutant changed nothing"; st=1; return 0; fi
+    # shellcheck source=/dev/null  # a function file this cell just wrote
+    . "$_bf/bam-mut.sh"
+    _t14_quiet=1
+    if "$_bmc"; then echo "selftest FAIL: $_bml: $_bmd -- the mutant SURVIVED"; st=1; else echo "selftest PASS: $_bml: $_bmd (the mutant is killed)"; fi
+    _t14_quiet=0
+    # shellcheck source=/dev/null  # the real functions, put back
+    . "$_bmr"
+  }
+  _ba_cell ba-rel-parity _f_ba_par "reader 4 (ba_rel_from_text then ba_owner_step) reads F1-F26 as the fixture table says"
+  _bam_fn MUT-SOLOGRANT-BA 's/^.*# MUT-SOLOGRANT-BA$/  _brt_ar=undeclared; _brt_val=solo/' _f_ba_par "a reader that ignores AGENT_LOGIN grants the fallback to one-account with no agent (F2, F3)" ba_agent_read ba_rel_from_text ba_owner_step
+  _bam_fn MUT-GOVONEACCT-BA '/# MUT-GOVONEACCT-BA$/s/grep -qx team; then/grep -qx team \&\& [ "$_brt_val" != one-account ]; then/' _f_ba_par "a reader that skips the Governance team override for one-account grants the fallback under a team line (F10, F17)" ba_agent_read ba_rel_from_text ba_owner_step
+  _bam_fn MUT-DIALIDIOM-BA 's|//")   # MUT-DIALIDIOM-BA$|//; s/#.*\\$//; s/[[:space:]].*\\$//")   # MUT-DIALIDIOM-BA|' _f_ba_par "the dial idiom for AGENT_LOGIN reads a trailing comment or extra word as the login (F21, F22)" ba_agent_read ba_rel_from_text ba_owner_step
+  # the login rule (E4 C2): a 39-byte core, x[bot] and a 39-byte core plus [bot] are well-formed; a 40-byte core, [bot] alone, x[bot][bot] and x[BOT] are not.
+  _f_ba_lrc() {
+    valid_login "$_ba_c39" && valid_login 'x[bot]' && valid_login "${_ba_c39}[bot]" \
+      && ! valid_login "$_ba_c40" && ! valid_login '[bot]' && ! valid_login 'x[bot][bot]' && ! valid_login 'x[BOT]'
+  }
+  _ba_cell ba-login-rule-cases _f_ba_lrc "valid_login: 39-byte core, x[bot] and 39-byte core plus [bot] pass; 40-byte core, [bot], x[bot][bot] and x[BOT] fail"
+  _bam_fn MUT-BOTSUFFIX-BA '/^  case "\$_vl" in \*\\\[bot\\]) /d' _f_ba_lrc "a valid_login that drops the [bot] suffix rejects x[bot]" valid_login
+  # the picker end to end: the owner comes from the ONE widened default-branch read (the stub answers three lines from it; a second repos/<repo> call for the
+  # owner would put a second owner.login line in the log), and a fallback spelling whose AGENT_LOGIN is not the owner writes the ordinary solo profile.
+  _SGD1="$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=owner-login')"; _SGD2="$(printf 'MERGE_RELATIONSHIP=one-account\nAGENT_LOGIN=other-login')"
+  _f_ba_oa1() { _ba_fx "$1" "$_SGD1" - "$_SGR" "$_SGC" "$_SGP"; printf '%s\n%s\n' owner-login User > "$_bf/$1/owner"; _ba_pick "$1" solo-agent && printf '%s\n' "$_bo" | grep -qF 'review-count: live=1 target=0'; }
+  _f_ba_oa2() { _ba_fx "$1" "$_SGD2" - "$_SGR" "$_SGC" "$_SGP"; printf '%s\n%s\n' owner-login User > "$_bf/$1/owner"; _ba_pick "$1" solo; }
+  _f_ba_oa3() {
+    _ba_fx "$1" "$_SGD1" - "$_SGR" "$_SGC" "$_SGP"; printf '%s\n%s\n' owner-login User > "$_bf/$1/owner"; _ba_pick "$1" solo-agent \
+      && [ "$(grep -c 'owner\.login' "$_bf/$1/log")" = 1 ] && grep 'owner\.login' "$_bf/$1/log" | grep -qF '.default_branch'
+  }
+  _ba_cell ba-one-account-solo-agent _f_ba_oa1 "a one-account default branch whose AGENT_LOGIN is the owner (a User) and all three probes: the solo-agent profile"
+  _ba_cell ba-agent-not-owner-solo-profile _f_ba_oa2 "a one-account default branch whose AGENT_LOGIN is not the owner: the ordinary solo profile"
+  _ba_cell ba-owner-from-default-branch-read _f_ba_oa3 "the owner comes from the one widened default-branch read: exactly one owner.login call, the same call that reads .default_branch"
+  # ── SWAS-1291 P3a S10: the contributor-mode refusal (design §2 `gh` writes, §3 row). Each cell runs a COPY of this verb: beside a stub library (`adopted`, or `contributor
+  # definite`: only the answer line differs, built by kit_mode_stub_lib) or beside the REAL library, reading a canned forge from a PATH gh shim that logs every call's argv and
+  # its GH_ environment. A gh write is a `-X POST|PUT|PATCH` line in the shim's log; "state unchanged" is that no such line exists. Each mutant is a sed copy; `cmp` proves it applied.
+  _pa_d="$_bf/p3a"; mkdir -p "$_pa_d"
+  _pa_decl="$_d/decl-new.md"   # ci (live) and new-check (missing live): --apply has one context to add
+  _pa_c1=1111111111111111111111111111111111111111; _pa_c2=2222222222222222222222222222222222222222; _pa_c3=3333333333333333333333333333333333333333
+  _pa_c4=4444444444444444444444444444444444444444; _pa_c5=5555555555555555555555555555555555555555
+  _pa_forge() {   # <dir> <adopted|bare|failing> <what `gh repo view` answers>: a gh shim plus the canned answers it serves
+    _pa_fd="$1"; rm -rf "$_pa_fd"; mkdir -p "$_pa_fd"; : > "$_pa_fd/log"; printf '%s\n' "$3" > "$_pa_fd/repoview"
+    cat > "$_pa_fd/gh" <<'PASHIM'
+#!/bin/sh
+d=$(dirname "$0"); a="$*"
+printf '== ARGS: %s\n' "$a" >> "$d/log"
+env | grep -e '^GH_' -e '^GITHUB_ENTERPRISE_TOKEN=' | sed 's/^\([A-Za-z_]*TOKEN\)=.*/\1=<set>/' | sort >> "$d/log" 2>/dev/null || true
+case "$a" in
+  *"--hostname"*) echo "gh: not logged in to that host" >&2; exit 1 ;;
+  *"-X POST"*|*"-X PUT"*|*"-X PATCH"*) exit 0 ;;
+  *"api user"*) echo stub-login ;;
+  *"repo view"*) cat "$d/repoview" ;;
+  *"git/trees/"*) t=${a#*git/trees/}; t=${t%% *}; if [ -f "$d/tree-$t" ]; then cat "$d/tree-$t"; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+  *"git/ref/heads/"*) if [ -f "$d/ref" ]; then cat "$d/ref"; else exit 1; fi ;;
+  *"--jq .default_branch"*) if [ -f "$d/nodefault" ]; then echo "gh: HTTP 500" >&2; exit 1; fi; echo main ;;
+  *"branches/main/protection"*) printf '%s' '{"required_pull_request_reviews":{},"required_status_checks":{"contexts":["ci"]}}' ;;
+  *) echo true true true ;;
+esac
+PASHIM
+    chmod +x "$_pa_fd/gh"
+    printf '{"ref":"refs/heads/main","node_id":"n","url":"u","object":{"sha":"%s","type":"commit","url":"u"}}' "$_pa_c1" > "$_pa_fd/ref"
+    case "$2" in
+      adopted)
+        printf '{"sha":"%s","url":"u","tree":[{"path":".claude","mode":"040000","type":"tree","sha":"%s","url":"u"},{"path":"REQUIRED-CHECKS.md","mode":"100644","type":"blob","sha":"%s","size":3,"url":"u"}],"truncated":false}' "$_pa_c1" "$_pa_c2" "$_pa_c5" > "$_pa_fd/tree-$_pa_c1"
+        printf '{"sha":"%s","url":"u","tree":[{"path":"hooks","mode":"040000","type":"tree","sha":"%s","url":"u"}],"truncated":false}' "$_pa_c2" "$_pa_c3" > "$_pa_fd/tree-$_pa_c2"
+        printf '{"sha":"%s","url":"u","tree":[{"path":"guard-core.sh","mode":"100755","type":"blob","sha":"%s","size":3,"url":"u"}],"truncated":false}' "$_pa_c3" "$_pa_c4" > "$_pa_fd/tree-$_pa_c3" ;;
+      bare) printf '{"sha":"%s","url":"u","tree":[{"path":"README.md","mode":"100644","type":"blob","sha":"%s","size":3,"url":"u"}],"truncated":false}' "$_pa_c1" "$_pa_c5" > "$_pa_fd/tree-$_pa_c1" ;;
+      failing) : > "$_pa_fd/nodefault" ;;
+    esac
+  }
+  _pa_stage() {   # <dir> <real|adopted|contributor-definite> [<sed script for the verb copy>]: a copy of this verb with its library beside it
+    mkdir -p "$1"
+    if [ -n "${3:-}" ]; then sed "$3" "$0" > "$1/branch-protection-apply.sh"; else cp "$0" "$1/branch-protection-apply.sh"; fi
+    case "$2" in
+      real) cp "$_bpa_real/kit-mode-lib.sh" "$1/kit-mode-lib.sh" ;;
+      *) kit_mode_stub_lib "$_bpa_real/kit-mode-lib.sh" "$1/kit-mode-lib.sh" "$2" ;;
+    esac
+  }
+  _pa_go() {   # <forge dir> <stage dir> <stdin line> <cwd> <env words> <args...> -> _pa_o (stdout and stderr), _pa_rc
+    _pg_f=$1; _pg_s=$2; _pg_i=$3; _pg_w=$4; _pg_e=$5; shift 5
+    # shellcheck disable=SC2086  # $_pg_e is a list of NAME=value words, split on purpose
+    if _pa_o=$(cd "$_pg_w" && printf '%s\n' "$_pg_i" | env $_pg_e PATH="$_pg_f:$PATH" sh "$_pg_s/branch-protection-apply.sh" "$@" 2>&1); then _pa_rc=0; else _pa_rc=$?; fi
+  }
+  _pa_nowrite() { ! grep -qF -e '-X POST' -e '-X PUT' -e '-X PATCH' "$1/log"; }   # <forge dir>: the shim saw no gh write
+  _pa_has() { printf '%s\n' "$_pa_o" | grep -qF -e "$1"; }   # <text>: the last run's output holds it
+  _f_bp01a() {   # <stage dir> <tag>: --apply --repo=<contributor> from a contributor copy: refused 12 with the section 3 message, before any protection read, no write
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" y . '' --repo=other/contrib --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 12 ] && _pa_has "branch-protection-apply.sh: contributor mode (other/contrib's default branch does not carry the kit)" \
+      && _pa_has "refused: changes the team's branch protection. Instead: none: not yours." \
+      && _pa_nowrite "$_pa_d/$2" && ! grep -qF 'branches/main/protection' "$_pa_d/$2/log"
+  }
+  _f_bp01b() {   # --replace from a contributor copy: refused 12 before its disclosure and its tty gate, no write
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" REPLACE . '' --repo=other/contrib --declaration="$_pa_decl" --replace
+    [ "$_pa_rc" = 12 ] && _pa_has "contributor mode (other/contrib's" && ! _pa_has 'WARNING: --replace performs a full PUT' && _pa_nowrite "$_pa_d/$2"
+  }
+  _f_bp01c() {   # show-only from a contributor copy is kept: it changes nothing and is never refused
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" y . '' --repo=other/contrib --declaration="$_pa_decl"
+    [ "$_pa_rc" = 0 ] && _pa_has 'Dry-run' && ! _pa_has 'contributor mode' && _pa_nowrite "$_pa_d/$2"
+  }
+  _f_bp01e() {   # the real library, a target gh cannot read: refused 12 naming the step, no write
+    _pa_forge "$_pa_d/$2" failing me/repo
+    _pa_go "$_pa_d/$2" "$1" y . '' --repo=other/contrib --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 12 ] && _pa_has "other/contrib's default branch does not carry the kit, or: could not be read: gh)" && _pa_nowrite "$_pa_d/$2"
+  }
+  _f_bp01f() {   # the real library, a default branch without the markers: refused 12 (definite), the trees really read from the TARGET, no write
+    _pa_forge "$_pa_d/$2" bare me/repo
+    _pa_go "$_pa_d/$2" "$1" y . '' --repo=other/contrib --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 12 ] && _pa_has "other/contrib's default branch does not carry the kit)" && ! _pa_has 'could not be read' \
+      && grep -qF 'repos/other/contrib/git/trees/' "$_pa_d/$2/log" && _pa_nowrite "$_pa_d/$2"
+  }
+  _f_bp01g() {   # the real library, both markers served by the trees API: adopted, the additive POST goes to the same path as today
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" y . '' --repo=me/repo --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 0 ] && grep -qF -- '-X POST repos/me/repo/branches/main/protection/required_status_checks/contexts -f contexts[]=new-check' "$_pa_d/$2/log"
+  }
+  _f_bp02() {   # the four stale-state names reach neither the judging reads nor the write; GH_TOKEN reaches the judging reads
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" y . 'GH_HOST=evil.example GH_REPO=evil/evil GH_ENTERPRISE_TOKEN=evil-ent GITHUB_ENTERPRISE_TOKEN=evil-gh GH_TOKEN=real' --repo=me/repo --declaration="$_pa_decl" --apply
+    _pa_l="$_pa_d/$2/log"
+    [ "$_pa_rc" = 0 ] || return 1
+    [ "$(grep -c '^== ARGS: .*git/trees/' "$_pa_l")" = 3 ] || return 1
+    for _pa_n in 'git/trees/' 'git/ref/heads/' '--jq .default_branch' '-X POST'; do
+      _pa_b=$(blk "$_pa_l" "$_pa_n")
+      [ -n "$_pa_b" ] || return 1
+      if printf '%s\n' "$_pa_b" | grep -q -e '^GH_HOST=' -e '^GH_REPO=' -e '^GH_ENTERPRISE_TOKEN=' -e '^GITHUB_ENTERPRISE_TOKEN='; then return 1; fi
+    done
+    blk "$_pa_l" 'git/trees/' | grep -q '^GH_TOKEN=<set>'
+  }
+  _f_bp03() {   # two hosts: a GHES-style remote beside a different default host: the judging read and the write name the same target and pass no --hostname, as the unjudged copy does
+    _pa_clone="$_pa_d/$2-clone"; rm -rf "$_pa_clone"; mkdir -p "$_pa_clone"
+    git init -q "$_pa_clone" > /dev/null 2>&1 && git -C "$_pa_clone" remote add origin https://ghes.example.com/me/repo.git > /dev/null 2>&1 || return 1
+    _pa_forge "$_pa_d/$2-base" adopted me/repo
+    _pa_stage "$_pa_d/$2-basestage" adopted
+    _pa_go "$_pa_d/$2-base" "$_pa_d/$2-basestage" y "$_pa_clone" '' --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 0 ] || return 1
+    _pa_w0=$(grep -F -- '-X POST' "$_pa_d/$2-base/log" || true)
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" y "$_pa_clone" '' --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 0 ] || return 1
+    _pa_w1=$(grep -F -- '-X POST' "$_pa_d/$2/log" || true)
+    [ -n "$_pa_w0" ] && [ "$_pa_w1" = "$_pa_w0" ] && ! grep -qF -- '--hostname' "$_pa_d/$2/log" \
+      && grep -qF 'repos/me/repo/git/trees/' "$_pa_d/$2/log" && [ "$(grep -c 'repo view' "$_pa_d/$2/log")" = 1 ]
+  }
+  _f_bp04() {   # without --repo=: the repository `gh repo view` resolved is the one judged (refused when it is a contributor's) and the one written (when it is not)
+    _pa_forge "$_pa_d/$2" bare team/contrib
+    _pa_go "$_pa_d/$2" "$1" y . '' --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 12 ] && _pa_has "contributor mode (team/contrib's default branch does not carry the kit)" \
+      && grep -qF 'repos/team/contrib/git/trees/' "$_pa_d/$2/log" && _pa_nowrite "$_pa_d/$2" || return 1
+    _pa_forge "$_pa_d/$2-ok" adopted me/repo
+    _pa_go "$_pa_d/$2-ok" "$1" y . '' --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 0 ] && grep -qF -- '-X POST repos/me/repo/branches/main/protection/required_status_checks/contexts' "$_pa_d/$2-ok/log"
+  }
+  _f_bp05() {   # step 0 runs before the shell, in a gh-only verb too: an exported GIT_SSH refuses 12 and no judging read is made
+    _pa_forge "$_pa_d/$2" adopted me/repo
+    _pa_go "$_pa_d/$2" "$1" y . 'GIT_SSH=/usr/bin/ssh' --repo=me/repo --declaration="$_pa_decl" --apply
+    [ "$_pa_rc" = 12 ] && _pa_has 'could not be read: env)' && _pa_nowrite "$_pa_d/$2" && ! grep -qF -e 'git/trees/' -e '.default_branch' "$_pa_d/$2/log"
+  }
+  _pa_cell() {   # <label> <cell fn> <stage kind> <desc>
+    _pa_stage "$_pa_d/st-$1" "$3"
+    if "$2" "$_pa_d/st-$1" "$1"; then echo "selftest PASS: $1: $4"; else echo "selftest FAIL: $1: $4"; st=1; fi
+  }
+  _pa_mut() {   # <label> <sed script> <cell fn> <stage kind> <desc>: the cell must FAIL against the sed copy
+    _pa_stage "$_pa_d/st-$1" "$4" "$2"
+    if cmp -s "$0" "$_pa_d/st-$1/branch-protection-apply.sh"; then echo "selftest FAIL: $1: the mutant changed nothing"; st=1; return 0; fi
+    if "$3" "$_pa_d/st-$1" "$1"; then echo "selftest FAIL: $1: $5 -- the mutant SURVIVED"; st=1; else echo "selftest PASS: $1: $5 (the mutant is killed)"; fi
+  }
+  _pa_cell BP01a _f_bp01a contributor-definite "--apply --repo=<contributor> from a contributor copy: refused 12 with the design's message, before any protection read, and the gh shim records no write"
+  _pa_cell BP01b _f_bp01b contributor-definite "--replace from a contributor copy is refused 12 before its disclosure, and no write is recorded"
+  _pa_cell BP01c _f_bp01c contributor-definite "show-only from a contributor copy is kept: rc 0, the diff printed, nothing written"
+  _pa_cell BP01e _f_bp01e real "a target gh cannot read (the real library): refused 12, 'could not be read: gh', no write"
+  _pa_cell BP01f _f_bp01f real "a default branch with no markers (the real library, the trees API): refused 12 (definite), read from the target's own trees, no write"
+  _pa_cell BP01g _f_bp01g real "both markers served by the trees API (the real library): adopted, the additive POST is written to the unchanged path"
+  _pa_cell BP02 _f_bp02 real "the four stale-state names reach neither the judging reads nor the write, and GH_TOKEN reaches the judging reads"
+  _pa_cell BP03 _f_bp03 real "two hosts: a GHES-style remote and a different default host leave the target and the host unchanged (the write equals the unjudged copy's; no --hostname anywhere)"
+  _pa_cell BP04 _f_bp04 real "no --repo=: the repository gh repo view resolves is judged and written (refused when a contributor's, written when adopted)"
+  _pa_cell BP05 _f_bp05 adopted "step 0 runs first in a gh-only verb: an exported GIT_SSH is refused 12 before any judging read"
+  _pa_mut BP01am '/# MUT-BPA-JUDGE$/s/then _bpa_judge;/then :;/' _f_bp01a contributor-definite "a verb that never judges writes for a contributor"
+  _pa_mut BP04jm '/# MUT-BPA-JUDGE$/s/then _bpa_judge;/then :;/' _f_bp04 real "a verb that never judges writes to the repository gh resolved"
+  _pa_mut BP04om '/# MUT-BPA-JUDGE$/s/\[ "\$MODE" != dry-run \]/[ "$MODE" != dry-run ] \&\& [ -n "$REPO_OVERRIDE" ]/' _f_bp04 real "a verb that judges only with --repo= lets the resolved target through"
+  _pa_mut BP01em '/# MUT-BPA-UNVER$/s/_bpj_why=.*;;/return 0 ;;/' _f_bp01e real "an unverified answer admitted writes to a target nobody could read"
+  _pa_mut BP02m "$(printf '%s\n%s' '/# MUT-BPA-STRIP$/s/=".*"/=""/' '/# MUT-BPA-GUNSET$/s/^  unset .*/  :/')" _f_bp02 real "a judging read with no strip (the name list emptied, the global unset gone) sees the stale-state names"
+  _pa_mut BP03m '/# MUT-BPA-HOST$/s/"\$_bpj_strip" "\$REPO"/"$_bpj_strip" ghes.example "$REPO"/' _f_bp03 real "a judging read that passes --hostname moves the target to the remote's host"
+  _pa_mut BP05m '/# MUT-BPA-STEP0$/s/.*/    _bpj_ans=; _bpj_rc=0   # MUT-BPA-STEP0/' _f_bp05 adopted "a gh-only verb that skips step 0 goes on to the judging read"
   rm -rf "$_bf" 2>/dev/null || true
 
   [ "$st" = "0" ] && echo "branch-protection-apply --selftest: OK"

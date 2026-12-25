@@ -1,0 +1,128 @@
+# Reference IDENTITY-OWNER workflow — the required check that reds an owner-authored pull request no second human has approved
+# (SWAS-1084, PR 5b, P1). Its one job, `identity-owner`, reads the pull request and its reviews from the forge, then judges them
+# with `promotion-verify.sh identity-owner` run from the DEFAULT BRANCH checkout. THE SINGLE, STACK-NEUTRAL SOURCE, like
+# profiles/solo-go.yml: it runs no toolchain step, so it is identical for every stack.
+# COPY & ADAPT: this file is INERT here in the kit repo (GitHub only runs workflows under .github/workflows/). incept installs it
+# into every GitHub adopter; it blocks a merge only after `branch-protection-apply.sh --apply` binds the check as a required
+# context. Under a one-account fallback declared on the default branch's tip, or when the owner is an Organization, or when the
+# author is not the owner, it reads green or na (docs/architecture/2026-11-27-account-model-1084-errata-7.md).
+#
+# TRIPWIRE UNTIL MEASURED. This check is labelled "tripwire until measured" until the live probe (S1-W) records how the forge
+# treats it. Do not call it enforced.
+#
+# THE SHAPE (the PR 4 read/judge split):
+#   * step 1 reads the forge with the job's read-only token and runs NO repository code and no checkout (the token never sits
+#     beside repository code); it writes plain files and every read's exit code, and always exits 0;
+#   * step 2 checks out the DEFAULT branch, never the PR ref, credential not persisted;
+#   * step 3 holds no token: it runs the default branch's judge over the files, and the exit is a FIXED MAP of its one output line:
+#     `identity-owner: na ...` and `identity-owner: green` exit 0, anything else (red, error, no line, a non-zero rc) exits 1;
+#   * every event value reaches a shell through `env:`, never written into a `run:` body; no job-level `if:` (a skipped
+#     required job reads as success); no `concurrency:` key (errata 7, Q1: a review run could cancel a queued pull_request run).
+#
+# WORST-WINS, AND THE RE-RUN. Same-named runs on one head are judged worst-wins: a later green run from the review event does NOT
+# clear an earlier red one. After a qualifying approval, re-run the latest red identity-owner run (Actions, "Re-run failed jobs"):
+# the re-run attempt replaces the red one. The review trigger stays so a dismissed approval reds again. This worst-wins plus
+# re-run behaviour is expected, unmeasured until S1-W.
+#
+# INSTALLED NAME IS LOAD-BEARING. Keep the installed file name .github/workflows/adopter-identity-owner.yml: the step 3 skew probe
+# looks for that path on the default branch, and the required context is bound to this job's name from this file.
+#
+# TOKENS. Step 1 reads with GH_TOKEN, the job token (contents: read, pull-requests: read). actions/checkout in step 2 uses the job
+# token internally, with persist-credentials: false, so nothing stays on disk for step 3. Step 3 holds none.
+#
+# AGENT EXCLUSION. The agent login is excluded from the second-human count only when AGENT_LOGIN is declared in
+# .kit/dials.conf; with none declared, no login is excluded.
+#
+# HONEST CEILING — READ BEFORE TRUSTING A GREEN.
+#   * The judge is the default branch's code, but THIS YAML is the pull request's own (it runs on `pull_request`, so GitHub
+#     takes the workflow file from the PR). A PR can edit this file to exit 0; the check is a tripwire, not a lock (S1).
+#   * The bound context is NOT pinned to the Actions app: `branch-protection-apply.sh --apply` binds it by name, so a write token
+#     can post a commit status of the same name (Q4, SWAS-1487; measured by S1-W field 8).
+#   * The pull request that INSTALLS this file reads na: the default branch has no judge yet ("not installed on the default
+#     branch yet"). From the next pull request on, the check judges.
+#   * REACH, NOT RUNTIME. The parity lock proves the shape of this source; only a live run proves it attaches and blocks.
+name: Identity Owner
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+jobs:
+  identity-owner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # Step 1: the forge reads. The only GH_TOKEN binding of this file sits in this step's env: and nowhere else. Each read's exit code is
+      # recorded beside its result; a failed read is the judge's to report, so this step always exits 0.
+      - name: Read the pull request, its reviews and each reviewer's permission from the forge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set +e
+          io="$RUNNER_TEMP/io"
+          mkdir -p "$io"
+          login_ok() {
+            _lov="$1"
+            case "$_lov" in
+              *\[bot\]) _lov="${_lov%\[bot\]}" ;;
+            esac
+            case "$_lov" in
+              ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
+            esac
+            [ "${#_lov}" -le 39 ]
+          }
+          gh api "repos/$REPO/pulls/$PR" > "$io/pull.json"
+          echo "$?" > "$io/pull.rc"
+          jq -r '.head.sha // empty' "$io/pull.json" > "$io/api-head"
+          jq -r '.user.login // empty' "$io/pull.json" > "$io/author"
+          gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[] | "\(.user.login // "none") \(.user.type // "none") \(.state) \(.commit_id // "none")"' > "$io/reviews.txt"
+          echo "$?" > "$io/reviews.rc"
+          awk '$2 == "User" { print $1 }' "$io/reviews.txt" | sort -u > "$io/logins.txt"
+          while read -r login; do
+            login_ok "$login" || continue
+            lc="$(printf '%s' "$login" | tr 'A-Z' 'a-z')"
+            gh api "repos/$REPO/collaborators/$login/permission" --jq '.permission' > "$io/perm.$lc" < /dev/null
+            echo "$?" > "$io/perm.$lc.rc"
+          done < "$io/logins.txt"
+          exit 0
+      # Step 2: the DEFAULT branch, by name from the event's repository data. Never the PR ref. A failed checkout fails the job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      # Step 3: the judge. No token here. The skew probe first: a default branch that does not carry this workflow yet reads na
+      # (the installing PR); one whose judge predates the verb is an error. Else the default branch's own judge decides.
+      - name: Judge with the default branch's promotion-verify
+        env:
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO_OWNER: ${{ github.event.repository.owner.login }}
+          REPO_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ ! -f .github/workflows/adopter-identity-owner.yml ]; then
+            echo "::notice title=identity-owner::identity-owner: na not installed on the default branch yet"
+            echo "identity-owner: na not installed on the default branch yet"
+            exit 0
+          fi
+          if ! grep -q '# KIT-MODE: identity-owner' scripts/promotion-verify.sh; then
+            echo "::error title=identity-owner::identity-owner: error the default branch's promotion-verify.sh predates identity-owner"
+            exit 1
+          fi
+          rc=0
+          out="$(sh scripts/promotion-verify.sh identity-owner --from-dir "$RUNNER_TEMP/io" --event-head "$EVENT_HEAD" --pr "$PR" --repo-owner "$REPO_OWNER" --repo-owner-type "$REPO_OWNER_TYPE" --default-branch "$DEFAULT_BRANCH")" || rc=$?
+          line="$(printf '%s\n' "$out" | head -n 1)"
+          if [ "$rc" = 0 ]; then
+            case "$line" in
+              "identity-owner: na "*|"identity-owner: green"*) echo "::notice title=identity-owner::$line"; echo "$line"; exit 0 ;;
+            esac
+          fi
+          echo "::error title=identity-owner::${line:-identity-owner: error no parsable identity-owner line} (judge rc $rc)"
+          exit 1

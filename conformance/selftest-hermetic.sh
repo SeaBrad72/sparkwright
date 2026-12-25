@@ -434,6 +434,9 @@ hf_load() {
 # hf_body_a / hf_body_b — the two face subshells' bodies (hf_run runs each in a subshell): the stripped environment of face (a), and the clone of face (b).
 hf_body_a() {
   unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE || true
+  # SWAS-1415/1416: the agent harness's session and credential names (CLAUDE_PROJECT_DIR places the guard's launch); CI exports none. SOURCE OF TRUTH for this list:
+  # the `# SCRUB-PREFIXES:` line in prepush-lane.sh's scrubbed_run (errata E1; PL-HARNESS-ROWS reads this line and reds on a prefix missing here). Each prefix is anchored at the name's start; GOOGLE_API_KEY is one exact name.
+  for _cv in $(env | LC_ALL=C awk -F= '$1 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { n = split("CLAUDE_ ANTHROPIC_ OPENAI_ CODEX_ GEMINI_ GOOGLE_GENAI_ CURSOR_ AIDER_ OPENCODE_ GOOSE_ AMP_", P, " "); for (i = 1; i <= n; i++) if (index($1, P[i]) == 1) { print $1; next }; if ($1 == "GOOGLE_API_KEY") print $1 }'); do unset "$_cv" 2>/dev/null || :; done   # SCRUBFACEA
   HOME=$_hh; GIT_CONFIG_GLOBAL=/dev/null; GIT_CONFIG_SYSTEM=/dev/null
   GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=user.useConfigOnly; GIT_CONFIG_VALUE_0=true
   TMPDIR=$_ta
@@ -1359,6 +1362,24 @@ _has 'x a y' '[a]' || echo n4" 2>&1)
     st_lacks "FL4mm with the moved-tree report dropped from the scan-failed branch it is not printed, so FL4m has teeth" "$out" 'UNVERIFIED (live tree changed during face (a): HEAD)'
   fi
 
+  # HF-CLAUDE-SCRUB (SWAS-1415) — face (a) drops every CLAUDE_* name: the lane runs with CLAUDE_PROJECT_DIR and a second CLAUDE_ name exported to an unrelated directory, and the fixture (checked on face (a) only, where its untracked cmark exists) reds naming each name that reached it
+  st_repo "$st/fcl"; st_fix "$st/fcl/conformance/claude-check.sh" claude; st_commit "$st/fcl"; : > "$st/fcl/cmark"
+  _clx=$(mktemp -d "$WORK/clx.XXXXXX")
+  # SWAS-1416 (E1): one planted name per prefix of prepush-lane's `# SCRUB-PREFIXES:` list, plus the exact name GOOGLE_API_KEY; all set to the unrelated test directory
+  rc=0; out=$( cd "$st/fcl" && CLAUDE_PROJECT_DIR=$_clx CLAUDE_X_1415=$_clx ANTHROPIC_X_1416=$_clx OPENAI_X_1416=$_clx CODEX_X_1416=$_clx GEMINI_X_1416=$_clx GOOGLE_GENAI_X_1416=$_clx GOOGLE_API_KEY=$_clx CURSOR_X_1416=$_clx AIDER_X_1416=$_clx OPENCODE_X_1416=$_clx GOOSE_X_1416=$_clx AMP_X_1416=$_clx sh "$_self" conformance/claude-check.sh 2>&1 ) || rc=$?
+  st_expect "HF-CLAUDE-SCRUB with the harness names exported to an unrelated directory both faces pass, lane rc 0" 0 "$rc"
+  for _cn in CLAUDE_PROJECT_DIR CLAUDE_X_1415 ANTHROPIC_X_1416 OPENAI_X_1416 CODEX_X_1416 GEMINI_X_1416 GOOGLE_GENAI_X_1416 GOOGLE_API_KEY CURSOR_X_1416 AIDER_X_1416 OPENCODE_X_1416 GOOSE_X_1416 AMP_X_1416; do
+    st_lacks "HF-CLAUDE-SCRUB $_cn did not leak into face (a)" "$out" "FAIL: $_cn leaked into face (a)"
+  done
+  st_has "HF-CLAUDE-SCRUB face (a) ran and passed" "$out" 'PASS: face (a)'
+  # M2 (SWAS-1416): OPENAI_ dropped from face (a)'s awk test - the same fixture reds naming OPENAI_X_1416
+  sed '/# SCRUBFACEA$/s/ OPENAI_//' "$_self" > "$WORK/hfm2.sh"
+  if cmp -s "$_self" "$WORK/hfm2.sh"; then echo "FAIL: selftest — HF-CLAUDE-SCRUB M2 the OPENAI_-dropping copy changed nothing (the SCRUBFACEA tag or the prefix is gone)"; sfail=1
+  else
+    rc=0; out=$( cd "$st/fcl" && OPENAI_X_1416=$_clx sh "$WORK/hfm2.sh" conformance/claude-check.sh 2>&1 ) || rc=$?
+    st_has "HF-CLAUDE-SCRUB mutant M2: with OPENAI_ out of face (a)'s awk test OPENAI_X_1416 leaks (the cell is RED)" "$out" 'FAIL: OPENAI_X_1416 leaked into face (a)'
+  fi
+
   # BP1 (SWAS-864, design section 5) — roster() over a large file whose first line names --selftest, with SIGPIPE ignored (as on the CI runner), prints nothing on stderr: the sed|grep -q pipe is gone. BP1m restores the pipe in a copy: GNU sed then prints Broken pipe.
   mkdir -p "$st/bp/conformance"
   { printf 'case "${1:-}" in --selftest) : ;; esac\n'; awk 'BEGIN { for (i = 0; i < 20000; i++) print "filler line " i " padding padding padding padding" }'; } > "$st/bp/conformance/big.sh"
@@ -1818,6 +1839,7 @@ st_fix() { # <path> <kind: fail1|nofail|passshape|fail15|sentinel|probe*|sleep2>
     failrc0)    _b='echo "PASS: selftest — leg 1"; echo "FAIL: planted stub"; echo OK' ;;
     failquote)  _b='echo "PASS: selftest — a gate said FAIL, as required"; echo "selftest FAIL: not at the line start"; echo "  FAIL: an indented relay"; echo OK' ;;
     failb)      _b='if [ ! -e fbmark ]; then echo "FAIL: planted in the clone"; fi; echo OK' ;;
+    claude)     _b='if [ -e cmark ]; then _r=0; for _n in CLAUDE_PROJECT_DIR CLAUDE_X_1415 ANTHROPIC_X_1416 OPENAI_X_1416 CODEX_X_1416 GEMINI_X_1416 GOOGLE_GENAI_X_1416 GOOGLE_API_KEY CURSOR_X_1416 AIDER_X_1416 OPENCODE_X_1416 GOOSE_X_1416 AMP_X_1416; do eval "_v=\${$_n-unset}"; [ "$_v" = unset ] || { echo "FAIL: $_n leaked into face (a)"; _r=1; }; done; [ "$_r" = 0 ] || exit 1; fi; echo OK' ;;   # SWAS-1415: the check runs only where the untracked cmark exists (the live tree, face (a)); the clone (face (b)) does not strip CLAUDE_*
     crash)      _b='if [ -e crashmark ]; then kill -s SEGV $$; fi; echo OK' ;;
     crashnest)  _b='if [ -e crashmark ]; then sh -c "kill -s SEGV \$\$"; fi; echo OK' ;;
     crashb)     _b='if [ ! -e crashmark ]; then kill -s SEGV $$; fi; echo OK' ;;

@@ -14,7 +14,7 @@
 # Memory (SWAS-471): shellcheck runs in bounded batches (1 file per process by default), never one process over
 #   every file; with GNU or BSD time a one-line "peak RSS top-5" summary is printed (never part of the verdict), a file above 4096 MB
 #   gets a warn-only HEADROOM line, and with no usable time binary "peak RSS: not measured" says so.
-# Data-flow (SWAS-499): every run prints "dataflow analysis OFF for 3 files …" (shellcheck >=0.10) or "… ON" (older/unreadable), and the
+# Data-flow (SWAS-499): every run prints "dataflow analysis OFF for 5 files …" (shellcheck >=0.10) or "… ON" (older/unreadable), and the
 #   verdict line names the shellcheck version. See SC_NOFLOW_FILES below for what goes quiet and why.
 # Exit: 0 = clean or SKIP · 1 = a finding · 2 = bad usage (incl. a missing/unreadable listing). POSIX sh; dash-clean.
 set -eu
@@ -51,12 +51,12 @@ SC_BATCH=1
 _sc_time=/usr/bin/time
 _sc_tmp=""
 
-# Data-flow analysis (SWAS-499): on shellcheck >=0.10 three files run with `--extended-analysis=false`, and the first of them without `-x`,
-# because their peaks were 4-11 GB (agent-autonomy 9.4-11.3 GB, tracker-read 4.3 GB, preflight 3.0 GB; 0.11.0, macOS) on a 7.9 GB runner that
-# was OOM-killed three times. What goes quiet there: SC2218 (a function used before it is defined), SC2319/SC2320 (an exit code overwritten
+# Data-flow analysis (SWAS-499, SWAS-1236): on shellcheck >=0.10 five files run with `--extended-analysis=false`, and the first of them without `-x`,
+# because their peaks were 3-11 GB (agent-autonomy 9.4-11.3 GB, tracker-read 4.3 GB, preflight 3.0 GB; 0.11.0, macOS; SWAS-1236, Linux: ci-gates 7319 MB,
+# doctor 3990 MB, conformance-core on main, 0.11.0) on a 7.9 GB runner that was OOM-killed three times. What goes quiet there: SC2218 (a function used before it is defined), SC2319/SC2320 (an exit code overwritten
 # before it is read), SC2324 (`+=` on a number). On 0.9 the flag does not exist, so older versions lint EXACTLY as before. The lists are
 # LITERAL and reviewed here, no argv flag or environment variable reaches them, and conformance/ci-gates.sh holds a copy of both (check_shellcheck_pin_tree).
-SC_NOFLOW_FILES="conformance/agent-autonomy.sh scripts/tracker-read.sh scripts/preflight.sh"
+SC_NOFLOW_FILES="conformance/agent-autonomy.sh scripts/tracker-read.sh scripts/preflight.sh conformance/ci-gates.sh scripts/doctor.sh"
 SC_NOFOLLOW_FILES="conformance/agent-autonomy.sh"
 _sc_ver=""; _sc_reduced=0
 
@@ -163,7 +163,7 @@ lint_set() {
   if [ "$_sc_reduced" = 1 ]; then
     _ls_off=0  # how many of THIS run's files sit on the literal list (a --listed run may hold none, or one)
     for _ls_f in "$@"; do if sc_noflow "$_ls_f"; then _ls_off=$((_ls_off + 1)); fi; done
-    echo "shellcheck: dataflow analysis OFF for $_ls_off files in this run (the 3 listed: agent-autonomy, tracker-read, preflight) on shellcheck >=0.10: SC2218/2319/2320/2324 not checked there; agent-autonomy linted without -x"
+    echo "shellcheck: dataflow analysis OFF for $_ls_off files in this run (the 5 listed: agent-autonomy, tracker-read, preflight, ci-gates, doctor) on shellcheck >=0.10: SC2218/2319/2320/2324 not checked there; agent-autonomy linted without -x"
   elif [ -n "$_sc_ver" ]; then echo "shellcheck: dataflow analysis ON (shellcheck <0.10)"
   else echo "shellcheck: dataflow analysis ON (shellcheck version not readable: treated as <0.10)"; fi
   while [ "$#" -gt 0 ]; do  # batches
@@ -286,18 +286,20 @@ _sb_p_big() { _sb_p_green && grep -q '^shellcheck: peak RSS conformance/f1.sh+1=
 _sb_p_red() { [ "$_cr" = 1 ] && grep -q 'shellcheck: FAIL' "$_sb_d/out"; }
 _sb_p_green() { [ "$_cr" = 0 ] && grep -q 'shellcheck: OK' "$_sb_d/out"; }
 # SWAS-499 version-branch predicates (read the stub's per-call args log, one line per shellcheck call, and the wrapper's output)
-_sb_p_off() {  # >=0.10: exactly the 3 listed files get the literal flag; agent-autonomy alone loses -x; the OFF line is printed
+_sb_p_off() {  # >=0.10: exactly the 5 listed files get the literal flag; agent-autonomy alone loses -x; the OFF line is printed
   _sb_p_green \
-    && [ "$(grep -c -e '--extended-analysis=false' "$_sb_d/args")" = 3 ] \
+    && [ "$(grep -c -e '--extended-analysis=false' "$_sb_d/args")" = 5 ] \
     && grep -qxF -e '--extended-analysis=false -s sh -S warning conformance/agent-autonomy.sh' "$_sb_d/args" \
     && grep -qxF -e '-x --extended-analysis=false -s sh -S warning scripts/tracker-read.sh' "$_sb_d/args" \
     && grep -qxF -e '-x --extended-analysis=false -s sh -S warning scripts/preflight.sh' "$_sb_d/args" \
+    && grep -qxF -e '-x --extended-analysis=false -s sh -S warning conformance/ci-gates.sh' "$_sb_d/args" \
+    && grep -qxF -e '-x --extended-analysis=false -s sh -S warning scripts/doctor.sh' "$_sb_d/args" \
     && grep -qxF -e '-x -s sh -S warning conformance/f1.sh' "$_sb_d/args" \
-    && grep -q '^shellcheck: dataflow analysis OFF for 3 files' "$_sb_d/out"
+    && grep -q '^shellcheck: dataflow analysis OFF for 5 files' "$_sb_d/out"
 }
-_sb_p_on() {  # <0.10, or a version that cannot be read: every one of the 4 files runs as before (-x, no flag); the ON line is printed
+_sb_p_on() {  # <0.10, or a version that cannot be read: every one of the 6 files runs as before (-x, no flag); the ON line is printed
   _sb_p_green \
-    && [ "$(tr ' ' '\n' < "$_sb_d/args" | grep -c '[.]sh$')" = 4 ] \
+    && [ "$(tr ' ' '\n' < "$_sb_d/args" | grep -c '[.]sh$')" = 6 ] \
     && [ "$(grep -vc '^-x -s sh -S warning ' "$_sb_d/args")" = 0 ] \
     && ! grep -q 'extended-analysis' "$_sb_d/args" \
     && grep -q '^shellcheck: dataflow analysis ON' "$_sb_d/out"
@@ -373,9 +375,10 @@ EOF
   chmod +x "$_sb_d/bin/shellcheck" "$_sb_d/bin/faketime" "$_sb_d/bin/lietime" "$_sb_d/bin/faketimebsd" "$_sb_d/bin/lietimebsd"
   for _n in f1 f2 f3-FAILME f4 f5 f6 f7; do : > "$_sb_d/fx/conformance/$_n.sh"; done
   for _n in f1 f2; do : > "$_sb_d/fx2/conformance/$_n.sh"; done
-  # fx4 (SWAS-499): the three files the >=0.10 branch treats apart, plus one ordinary file
+  # fx4 (SWAS-499, SWAS-1236): the five listed files the >=0.10 branch treats apart, plus one ordinary file
   : > "$_sb_d/fx4/conformance/agent-autonomy.sh"; : > "$_sb_d/fx4/conformance/f1.sh"
   : > "$_sb_d/fx4/scripts/tracker-read.sh"; : > "$_sb_d/fx4/scripts/preflight.sh"
+  : > "$_sb_d/fx4/conformance/ci-gates.sh"; : > "$_sb_d/fx4/scripts/doctor.sh"
   _sb_want="conformance/f1.sh conformance/f2.sh conformance/f3-FAILME.sh conformance/f4.sh conformance/f5.sh conformance/f6.sh conformance/f7.sh "
   _sb_cwd="$_sb_d/fx"; _sb_tm="$_sb_d/none"; _sb_kb=""
   _sb_cell "batch bound (no call gets more than 3 files)" _sb_p_bound 's/"[$]_b" -lt "[$]SC_BATCH"/1 -eq 1/' || return 1
@@ -415,14 +418,16 @@ EOF
   # SWAS-499 version branches. The stub answers `--version` from _sb_ver; the wrapper's choice is read off the per-call args log.
   _sb_cwd="$_sb_d/fx4"; _sb_tm="$_sb_d/none"; _sb_kb=""; _sb_bytes=""
   _sb_ver=0.11.0
-  _sb_cell "0.11.0: 3 listed files get exactly --extended-analysis=false, agent-autonomy loses -x, the rest unchanged" _sb_p_off 's/_sc_reduced=[1]/_sc_reduced=0/' || return 1
+  _sb_cell "0.11.0: 5 listed files get exactly --extended-analysis=false, agent-autonomy loses -x, the rest unchanged" _sb_p_off 's/_sc_reduced=[1]/_sc_reduced=0/' || return 1
   _sb_cell "0.11.0: an unlisted file never gets the flag" _sb_p_unlisted 's/[*]" [$]1 "[*]) return 0/*) return 0/' || return 1
+  _sb_cell "0.11.0: ci-gates.sh is on the data-flow list" _sb_p_off '/^SC_NOFLOW_FILES=/s| conformance/ci-gates.sh||' || return 1
+  _sb_cell "0.11.0: doctor.sh is on the data-flow list" _sb_p_off '/^SC_NOFLOW_FILES=/s| scripts/doctor.sh||' || return 1
   # --listed: the OFF line counts the files of THIS run that sit on the literal list (a listing with none of them says 0, one with one says 1)
   printf 'conformance/f1.sh\n' > "$_sb_d/list-f1"; printf 'conformance/f1.sh\nscripts/preflight.sh\n' > "$_sb_d/list-two"
   _sb_args="--listed $_sb_d/list-f1"
-  _sb_cell "--listed with none of the 3 files: the OFF line says 0" _sb_p_off0 's/_ls_off=[0]  #/_ls_off=3  #/' || return 1
+  _sb_cell "--listed with none of the 5 files: the OFF line says 0" _sb_p_off0 's/_ls_off=[0]  #/_ls_off=3  #/' || return 1
   _sb_args="--listed $_sb_d/list-two"
-  _sb_cell "--listed with one of the 3 files: the OFF line says 1" _sb_p_off1 's/_ls_off=[$]((_ls_off + 1))/_ls_off=$((_ls_off + 2))/' || return 1
+  _sb_cell "--listed with one of the 5 files: the OFF line says 1" _sb_p_off1 's/_ls_off=[$]((_ls_off + 1))/_ls_off=$((_ls_off + 2))/' || return 1
   _sb_args=""
   _sb_ver=0.10.0
   _sb_cell "0.10.0 (the boundary): the reduced branch" _sb_p_off 's/"[$]_sp_minor" -ge 10/"$_sp_minor" -gt 10/' || return 1

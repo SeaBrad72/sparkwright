@@ -243,6 +243,7 @@ st_emit() {
   esac
   echo ""
   st_budget "$_cls" "${3:-}"
+  echo "Open the PR as a Draft (gh pr create --draft --body-file <file>); at the merge ask: sh scripts/sparkwright ready <PR> --head <sha>, then --verify before NEEDS GO."
 }
 
 # do_start <args...> — parse strictly, classify, claim, then (and only then) print acts 4-5.
@@ -347,6 +348,27 @@ selftest() {
   # a real classifier spawn returning `ordinary` -> the reduced two-key block.
   printf 'docs/example.md\n' > "$st_base/listing-ordinary"
 
+  # ---- contributor mode (SWAS-1291 P3a): board.sh and board-claim.sh load scripts/kit-mode-lib.sh and judge the repo before any write. The fixture remotes
+  # (clones A, B, C) are PATH urls, which the real library reads as `unverified url`, so the legs that claim against them run start from a COPY of this kit whose
+  # library answers `adopted` (the board.sh bd_cp_kit pattern). Local-repository legs (ST-L, board-twin) keep running the real tree, as they always did.
+  st_kit="$st_stub/kit"; st_kself="$st_kit/scripts/start.sh"; st_kok=0
+  if st_mkkit "$st_kit"; then
+    st_pass "leg cm/kit: the fixture kit copy was made, and its stub library differs from the real one"
+    st_runself=$st_kself; st_kok=1
+  else
+    st_fail "leg cm/kit: the fixture kit copy could not be made, or its library equals the real one (the legs would silently run the real library)"
+  fi
+  # The real tree and the real library against the same path-url remote: the claim refuses 12 before any write, and start passes the 12 through
+  # unchanged. This shows the stub is the only reason the legs below claim.
+  st_runself=$ST_SELF; st_run "$st_base/B" ROW-1 --branch feat/cm --changed "$st_base/listing-ordinary"
+  st_expect_rc 12 "leg cm/real: the real library refuses the path-url remote and start passes 12 through"
+  if git ls-remote "$st_remote" refs/claims/ROW-1 2>/dev/null | grep -q refs/claims/ROW-1; then
+    st_fail "leg cm/real: refs/claims/ROW-1 appeared on the fixture remote after the refusal"
+  else
+    st_pass "leg cm/real: no claim ref was pushed"
+  fi
+  if [ "$st_kok" = 1 ]; then st_runself=$st_kself; fi
+
   # ---- leg (a): siblings via $(dirname "$0"); a real claim; the ref on the FIXTURE remote; act 1 ---
   # A DECOY board.sh sits in the cwd (TBG-BOARD-VERBS S-L5: start's claim step now resolves board.sh,
   # not board-claim.sh, as its sibling). If `start` resolved its sibling by $PWD it would run the
@@ -444,10 +466,12 @@ selftest() {
   st_emit_has "$_e_cp" "leg f/cp-class: control-plane emits its real class" "Kit-Class: control-plane"
   st_emit_hasnt "$_e_cp" "leg f/cp-twokey: control-plane is a two-key block (no Kit-Stage)" "Kit-Stage:"
   st_emit_hasnt "$_e_cp" "leg f/cp-twokey: control-plane is a two-key block (no Kit-Skill)" "Kit-Skill:"
+  # SWAS-1299 D7: the Draft-first next-step line is pinned, so a block that drops it fails here
+  st_emit_has "$_e_cp" "leg f/draft-line: the block prints the Draft-first next step" "Open the PR as a Draft (gh pr create --draft --body-file <file>); at the merge ask: sh scripts/sparkwright ready <PR> --head <sha>, then --verify before NEEDS GO."
 
   # ---- leg (g): the tree line (SWAS-784). start resolves its tree from $0, so its first line names the tree that holds this script, whatever the cwd; it refuses nothing
   # (a held row still returns rc 3). A mutant copy that drops the line must lose it; the unmutated copy beside it proves the cell is live.
-  _g_want="start: tree $(CDPATH='' cd -- "$(dirname -- "$ST_SELF")/.." && pwd -P)"
+  _g_want="start: tree $(CDPATH='' cd -- "$(dirname -- "$st_kself")/.." && pwd -P)"   # the tree the legs above ran from: the fixture kit copy
   st_run "$st_base/B" ROW-1 --branch feat/g
   st_expect_rc 3 "leg g/no-refusal: the tree line changes no exit code (a held row is still rc 3)"
   if [ "$(printf '%s\n' "$st_out" | sed -n 1p)" = "$_g_want" ]; then
@@ -482,6 +506,7 @@ selftest() {
   # ---- leg ST-L (SWAS-783): in a repository with NO remote, start claims locally and prints the trailer ----
   # The first card of a new project is claimed before its remote exists. The claim is a local ref (never a
   # refs/claims/* ref), the Kit-* block prints as it does with a remote, and the usage names this route.
+  st_runself=$ST_SELF   # local repositories (no remote, so no path-url refusal): the real tree, the real library
   st_mklocal N "Session N" n@example.com
   st_run "$st_base/N" ROW-1 --branch feat/n --changed "$st_base/listing-ordinary"
   st_expect_rc 0 "leg ST-L/claim: start in a repository with no remote -> rc 0"
@@ -554,9 +579,11 @@ selftest() {
 
   # ---- leg a/print (continued): a row sized M, claimed from a FRESH clone C (so no session holds two rows, and the ceiling is untouched) ----
   # Last among the remote claims: A holds ROW-1, and a second foreign claim would put legs b and g at the WIP ceiling.
+  st_runself=$st_kself   # clone C's remote is a path url again: the fixture kit copy
   st_run "$st_base/C" ROW-3 --branch feat/c --changed "$st_base/listing-ordinary"
+  st_runself=$ST_SELF
   st_expect_rc 0 "leg a/print: C claims ROW-3 (Size M) -> rc 0"
-  st_has "leg a/print: the budget line carries size M and the M+ row" "ordinary, size M — design doc with the twelve-lens table"
+  st_has "leg a/print: the budget line carries size M and the M+ row" "ordinary, size M — design doc with the thirteen-lens table"
 
   # ---- leg h (SWAS-947): the printed budget IS the review skill's table row for the class and size ----
   # The expected cell comes from a reader that is NOT start's parser (grep -F + sed over the table row), so a parser
@@ -652,7 +679,7 @@ selftest() {
   st_mktree twin
   st_tree_claim "$st_tree" TWIN
   st_expect_rc 0 "leg h/twin: the unmutated fixture tree claims ROW-3 -> rc 0"
-  st_has   "leg h/twin: it prints the M+ row for the Size M read from the Ready row" "ordinary, size M — design doc with the twelve-lens table"
+  st_has   "leg h/twin: it prints the M+ row for the Size M read from the Ready row" "ordinary, size M — design doc with the thirteen-lens table"
   st_hasnt "leg h/twin: it never reads self-review" "self-review"
   st_mktree twin-notable "$st_stub/blk.none"
   st_tree_claim "$st_tree" TWINNT
@@ -660,7 +687,7 @@ selftest() {
   st_has "leg h/twin: ... and prints the trailer block" "Kit-Row: ROW-3"
   st_has "leg h/twin: ... and the fixed strictest line" "assume the strictest budget (control-plane)"
   st_has "leg h/twin: ... and the table note on stderr" "start: no ceremony-budget table in "
-  st_mutant m2 lacks "ordinary, size M — design doc with the twelve-lens table" "$st_real_skill" \
+  st_mutant m2 lacks "ordinary, size M — design doc with the thirteen-lens table" "$st_real_skill" \
     -e "/# MUT-BAND\$/s#'M+'#'XS/S'#"
   st_mutant m3 lacks "assume the strictest budget (control-plane)" "$st_stub/blk.none" \
     -e '/# MUT-FALLBACK$/s#assume the strictest budget (control-plane)#ordinary, size M#'
@@ -738,10 +765,28 @@ st_board() {
 BOARD_EOF
 }
 
-# st_run <clone-dir> <args...> — run THIS script inside the clone, capturing rc + merged output.
+# st_mkkit <dest> — a fixture kit: a copy of scripts/ beside symlinks to conformance/ and skills/, whose kit-mode-lib.sh is the `adopted` stub
+# (kit_mode_stub_lib: only the lines ending KIT-MODE-ANSWER are fixed; step 0 stays real) with the library's own fixture-only path-url relaxation
+# (the line ending MUT-PATHURL-FIXTURE), as board.sh's bd_cp_kit does. rc 1 when any step fails or the copy's library equals the real one.
+st_mkkit() {
+  mkdir -p "$1" || return 1
+  cp -R "$here" "$1/scripts" || return 1
+  cp "$ST_SELF" "$1/scripts/start.sh" || return 1   # the script under test (a mutant copy too), never the tree's own start.sh
+  ln -s "$(dirname -- "$here")/conformance" "$1/conformance" || return 1
+  ln -s "$(dirname -- "$here")/skills" "$1/skills" || return 1
+  # act 1's classifier (conformance/promotion-readiness.sh) cds to the kit root and reads the guard core and the adapter manifests there; without them it fails closed to control-plane
+  ln -s "$(dirname -- "$here")/.claude" "$1/.claude" || return 1
+  ln -s "$(dirname -- "$here")/adapters" "$1/adapters" || return 1
+  ( . "$here/kit-mode-lib.sh" && kit_mode_stub_lib "$here/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.stub" adopted ) || return 1
+  sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$1/scripts/kit-mode-lib.stub" > "$1/scripts/kit-mode-lib.sh" || return 1
+  rm -f "$1/scripts/kit-mode-lib.stub"
+  ! cmp -s "$here/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.sh"
+}
+
+# st_run <clone-dir> <args...> — run THIS script (or, while st_runself names the fixture kit's copy, that copy) inside the clone, capturing rc + merged output.
 st_run() {
   _sd=$1; shift
-  if st_out=$( cd "$_sd" && sh "$ST_SELF" "$@" 2>&1 ); then st_rc=0; else st_rc=$?; fi
+  if st_out=$( cd "$_sd" && sh "${st_runself:-$ST_SELF}" "$@" 2>&1 ); then st_rc=0; else st_rc=$?; fi
 }
 st_expect_rc() { # <want> <label>
   if [ "$st_rc" -eq "$1" ]; then st_pass "$2"
@@ -854,7 +899,7 @@ st_mktree() {
   _mtroot=$(CDPATH='' cd -- "$(dirname -- "$ST_SELF")/.." && pwd)
   [ -n "$_mtskill" ] || _mtskill="$_mtroot/skills/review/SKILL.md"
   mkdir -p "$st_tree/scripts" "$st_tree/conformance" "$st_tree/skills/review"
-  cp "$_mtroot/scripts/board.sh" "$_mtroot/scripts/board-claim.sh" "$st_tree/scripts/"
+  cp "$_mtroot/scripts/board.sh" "$_mtroot/scripts/board-claim.sh" "$_mtroot/scripts/kit-mode-lib.sh" "$st_tree/scripts/"   # board.sh and board-claim.sh source the library (SWAS-1291); the tree claims in local repositories, so the real library answers `local`
   if [ "${st_nolib:-0}" != 1 ]; then cp "$_mtroot/conformance/backlog-lib.sh" "$st_tree/conformance/"; fi
   cp "$_mtskill" "$st_tree/skills/review/SKILL.md"
   printf '#!/bin/sh\necho ordinary\n' > "$st_tree/conformance/promotion-readiness.sh"

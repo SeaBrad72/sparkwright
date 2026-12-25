@@ -422,7 +422,10 @@ jobs:
           # PR-controlled code executes. See ci.yml's ceremony-binding for the measured reason.
       # Trunk-name tag tripwire. Git resolves a short name such as `origin/main` with refs/tags/ ahead of
       # refs/remotes/, so a pushed tag of that name becomes "the trunk" for every short-name read in this
-      # job (the class derivation included). A forge tag ruleset may not bind the repository owner's
+      # job (the class derivation included). The step judges the trunk (`main`, `master`), the forge's
+      # default branch and the fixed shapes (`origin`, a HEAD name, `origin/...`, `refs/...`, `remotes/...`, `.../refs/...`), the names
+      # the kit reads by a short name; it does not judge every branch name (SWAS-1264: the kit's own
+      # base reads use full refs). A forge tag ruleset may not bind the repository owner's
       # account, so this step binds every pusher: the job is RED while any such tag exists in this
       # checkout, and on the forge too (this job held the checkout credential for its notes fetch below,
       # so the mode switch `TRUNK_TAG_REMOTE: "1"` also reads the forge with `ls-remote`, retried then
@@ -462,8 +465,8 @@ jobs:
           fi
           awk -v remote="$remote" 'BEGIN { FS = "\t" }
             $1 ~ /^ref: refs\/heads\// && $2 == "HEAD" { d = substr($1, 17); next }
-            $1 == "local" && $2 ~ /^refs\/remotes\/origin\// { b = substr($2, 21); if (b != "HEAD") { rbr++; br[b] = 1 }; next }
-            $1 != "local" && $2 ~ /^refs\/heads\// { heads++; br[substr($2, 12)] = 1; next }
+            $1 == "local" && $2 ~ /^refs\/remotes\/origin\// { b = substr($2, 21); if (b != "HEAD") { rbr++ }; next }
+            $1 != "local" && $2 ~ /^refs\/heads\// { heads++; next }
             $2 ~ /^refs\/tags\// {
               t = substr($2, 11); sub(/\^\{\}$/, "", t)
               w = ($1 == "local") ? "local" : "origin"
@@ -475,13 +478,13 @@ jobs:
               if (remote == 1 && d == "") { print "trunk-tag-tripwire: the remote advertises no HEAD symref (no default branch) - refusing (fail-closed)."; exit 1 }
               bad = 0
               for (t in where) {
-                if (t == "main" || t == "master" || t == "origin" || (d != "" && t == d) || (t in br) || t ~ /^([A-Z_]*_)?HEAD$/ || t ~ /^origin\// || t ~ /^(refs|remotes)\// || t ~ /\/refs\//) {
-                  printf "trunk-tag-tripwire: tag \"%s\" shadows the trunk, a branch or a remote-tracking ref (refs/tags/%s; found:%s). Delete it on the forge.\n", t, t, where[t]
+                if (t == "main" || t == "master" || t == "origin" || (d != "" && t == d) || t ~ /^([A-Z_]*_)?HEAD$/ || t ~ /^origin\// || t ~ /^(refs|remotes)\// || t ~ /\/refs\//) {
+                  printf "trunk-tag-tripwire: tag \"%s\" shadows the trunk or a name the kit reads by a short name (refs/tags/%s; found:%s). Delete it on the forge.\n", t, t, where[t]
                   bad = 1
                 }
               }
               if (bad) exit 1
-              print "trunk-tag-tripwire: OK - no tag shadows the trunk or a branch (" (remote == 1 ? "local and remote" : "local only") ")."
+              print "trunk-tag-tripwire: OK - no tag shadows the trunk or a name the kit reads by a short name (" (remote == 1 ? "local and remote" : "local only") ")."
             }' "$L"
       - name: Fetch the promotion GO ledger (refs/notes/promotions), then drop the credential
         run: |
@@ -564,6 +567,18 @@ jobs:
           case "$BASE_SHA" in ''|*[!0-9a-f]*) adoption=0 ;; esac
           echo "adoption=$adoption" | tee -a "$GITHUB_OUTPUT"
           # ADOPTION-BASE-END
+      # THE TRUNK THIS GATE GRADES AGAINST (SWAS-1258). The class derivation under this gate diffs the PR against the
+      # repository's trunk, and that name is an ADMIN-SET value, never the PR's base: the repo variable KIT_TRUNK when it is
+      # set (a team whose PRs integrate into a branch other than the default, for example git-flow), else the repository's
+      # default branch. The env line below is only a carrier. The value reaches the script as the ARGUMENT --trunk, because
+      # no kit script reads an environment variable for it (a stray variable must never decide a class). The argument is passed
+      # only when this checkout's conformance/ceremony-binding.sh has the flag (the version-skew guard, the same probe the
+      # loop-state job uses for --base-dir): a workflow newer than its scripts, as on the PR that adds the flag or in a
+      # half-updated tree, would otherwise fail with a usage error on every PR. Without the flag the call is as before and
+      # the script reads origin/main, then main. CEILING, said plainly: this workflow is read from the PR's own branch, so a
+      # PR can hard-code its own --trunk; that is the same self-service ceiling the mode dial at the top of this file
+      # discloses, and an edit to a workflow is control-plane content. Commentary stays here, above the step, because the
+      # kit's parity locks compare run: bodies.
       - name: DESIGN GATE binding (Sensitive/Control-plane change requires a recorded, scoped design GO)
         id: gate
         env:
@@ -579,14 +594,20 @@ jobs:
           # mainline and a new branch inherits it. Without this the gate discloses a reachable-only
           # run rather than refusing. Env-bound, passed as an ARGUMENT, never interpolated.
           BASE_REF: ${{ github.base_ref }}
+          KIT_TRUNK: ${{ vars.KIT_TRUNK || github.event.repository.default_branch }}
         # THIS STEP exits 0 whatever the gate says, and that is a SEQUENCING choice, not a colour
         # choice: the render step below is load-bearing (the matched GO record must reach a reviewer's
         # field of view) and a red step here would be free to skip it. The rc is carried as this step's
         # output and the JOB ends on it in the Verdict step at the bottom.
         run: |
           set +e
-          sh conformance/ceremony-binding.sh --scope "PR-$PR_NUMBER" --head-branch "$HEAD_REF" \
-            --base-ref "$BASE_REF"
+          if grep -q -- '--trunk' conformance/ceremony-binding.sh 2>/dev/null; then
+            sh conformance/ceremony-binding.sh --scope "PR-$PR_NUMBER" --head-branch "$HEAD_REF" \
+              --base-ref "$BASE_REF" --trunk "$KIT_TRUNK"
+          else
+            sh conformance/ceremony-binding.sh --scope "PR-$PR_NUMBER" --head-branch "$HEAD_REF" \
+              --base-ref "$BASE_REF"
+          fi
           rc=$?
           set -e
           case "$rc" in
@@ -773,8 +794,8 @@ jobs:
           fi
           awk -v remote="$remote" 'BEGIN { FS = "\t" }
             $1 ~ /^ref: refs\/heads\// && $2 == "HEAD" { d = substr($1, 17); next }
-            $1 == "local" && $2 ~ /^refs\/remotes\/origin\// { b = substr($2, 21); if (b != "HEAD") { rbr++; br[b] = 1 }; next }
-            $1 != "local" && $2 ~ /^refs\/heads\// { heads++; br[substr($2, 12)] = 1; next }
+            $1 == "local" && $2 ~ /^refs\/remotes\/origin\// { b = substr($2, 21); if (b != "HEAD") { rbr++ }; next }
+            $1 != "local" && $2 ~ /^refs\/heads\// { heads++; next }
             $2 ~ /^refs\/tags\// {
               t = substr($2, 11); sub(/\^\{\}$/, "", t)
               w = ($1 == "local") ? "local" : "origin"
@@ -786,13 +807,13 @@ jobs:
               if (remote == 1 && d == "") { print "trunk-tag-tripwire: the remote advertises no HEAD symref (no default branch) - refusing (fail-closed)."; exit 1 }
               bad = 0
               for (t in where) {
-                if (t == "main" || t == "master" || t == "origin" || (d != "" && t == d) || (t in br) || t ~ /^([A-Z_]*_)?HEAD$/ || t ~ /^origin\// || t ~ /^(refs|remotes)\// || t ~ /\/refs\//) {
-                  printf "trunk-tag-tripwire: tag \"%s\" shadows the trunk, a branch or a remote-tracking ref (refs/tags/%s; found:%s). Delete it on the forge.\n", t, t, where[t]
+                if (t == "main" || t == "master" || t == "origin" || (d != "" && t == d) || t ~ /^([A-Z_]*_)?HEAD$/ || t ~ /^origin\// || t ~ /^(refs|remotes)\// || t ~ /\/refs\//) {
+                  printf "trunk-tag-tripwire: tag \"%s\" shadows the trunk or a name the kit reads by a short name (refs/tags/%s; found:%s). Delete it on the forge.\n", t, t, where[t]
                   bad = 1
                 }
               }
               if (bad) exit 1
-              print "trunk-tag-tripwire: OK - no tag shadows the trunk or a branch (" (remote == 1 ? "local and remote" : "local only") ")."
+              print "trunk-tag-tripwire: OK - no tag shadows the trunk or a name the kit reads by a short name (" (remote == 1 ? "local and remote" : "local only") ")."
             }' "$L"
       # ★ THE ADOPTION-PR TEST (SWAS-1010) — see the backlog-presence job for the full note: a NAMED
       # EXCEPTION to "the policy lives in the script", the body byte-identical in four jobs (parity leg P1),
@@ -842,10 +863,18 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           gh api "repos/${REPO}/branches/${BASE_REF}" --jq 'select(.name == env.BASE_REF) | .protection.required_status_checks.contexts[]?' > /tmp/live-contexts 2>/tmp/live-contexts.err || { rm -f /tmp/live-contexts; echo "loop-state: could not read the base branch's required contexts — the tracker step-aside stays off"; }
+      # THE TRUNK THIS GATE GRADES AGAINST (SWAS-1258): see the note above the ceremony-binding gate step. KIT_TRUNK is the
+      # repo variable of that name when set, else the repository's default branch; it is a carrier only, and the script gets
+      # it as the ARGUMENT --trunk. The call below has THREE SHAPES, picked by what this checkout's conformance/loop-state.sh
+      # understands: (1) --base-dir and --trunk, both passed; (2) --base-dir only, today's call, so the class is derived
+      # against main as before; (3) neither, the old bare call. Shape 2 prints nothing extra, so a skewed run reads as it did
+      # before the flag existed. The probes are the version-skew guard: a workflow newer than its scripts must not fail with a
+      # usage error on every PR. Commentary stays here, above the step, because the kit's parity locks compare run: bodies.
       - name: Entry Declaration on the PR head commit (row · class)
         id: gate
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          KIT_TRUNK: ${{ vars.KIT_TRUNK || github.event.repository.default_branch }}
         run: |
           set +e
           # VERSION SKEW (mirrors :280's --check-complete guard): the workflow can pass flags the
@@ -853,7 +882,11 @@ jobs:
           # introducing them, and the normal upgrade path for a tree whose profiles/ and
           # conformance/ advance out of step. Fall back to the old call shape rather than break.
           if grep -q -- '--base-dir' conformance/loop-state.sh 2>/dev/null; then
-            sh conformance/loop-state.sh --head "$HEAD_SHA" --base-dir "$GITHUB_WORKSPACE/.kit-base" --live-contexts /tmp/live-contexts
+            if grep -q -- '--trunk' conformance/loop-state.sh 2>/dev/null; then
+              sh conformance/loop-state.sh --head "$HEAD_SHA" --base-dir "$GITHUB_WORKSPACE/.kit-base" --live-contexts /tmp/live-contexts --trunk "$KIT_TRUNK"
+            else
+              sh conformance/loop-state.sh --head "$HEAD_SHA" --base-dir "$GITHUB_WORKSPACE/.kit-base" --live-contexts /tmp/live-contexts
+            fi
           else
             echo "loop-state: this checkout's conformance/loop-state.sh predates --base-dir, so the tracker step-aside is OFF for this run (old call shape). Expected during an upgrade where profiles/ and conformance/ advance out of step."
             sh conformance/loop-state.sh --head "$HEAD_SHA"
@@ -955,9 +988,12 @@ jobs:
           fetch-depth: 0
       # Trunk-name tag tripwire. Git resolves a short name such as `origin/main` with
       # refs/tags/ ahead of refs/remotes/, and this job's checkout is the BASE tree at fetch-depth 0, so
-      # the tags are here and the grader's `rl_base` tries a short name (`origin/<base_ref>`) before the
-      # full ref. A decoy tag plus a rerun of this one job would grade against the wrong base: the step
-      # reds the job while any such tag exists in this checkout (a LOCAL read: no network, no credential).
+      # the tags are here; the grader's `rl_base` reads a full ref (`refs/heads/<b>` or
+      # `refs/remotes/origin/<b>`), never a short name a tag could shadow (SWAS-1264). `rl_base` checks
+      # each candidate as an exact ref (show-ref), so no name falls through to a tag. The step still reds
+      # the job while a tag shadows the trunk (`main`, `master`) or a fixed shape (the default branch is
+      # judged only in ceremony-binding's remote mode), as a backstop for the
+      # names the kit reads by a short name (a LOCAL read: no network, no credential).
       # It sits after the checkout and before the head fetch that drops the credential, so no
       # PR-controlled code has run. Inline, never a PR-tree script; the run: body is
       # byte-identical to every other copy (the kit's ci.yml included), so commentary lives HERE, never
@@ -992,8 +1028,8 @@ jobs:
           fi
           awk -v remote="$remote" 'BEGIN { FS = "\t" }
             $1 ~ /^ref: refs\/heads\// && $2 == "HEAD" { d = substr($1, 17); next }
-            $1 == "local" && $2 ~ /^refs\/remotes\/origin\// { b = substr($2, 21); if (b != "HEAD") { rbr++; br[b] = 1 }; next }
-            $1 != "local" && $2 ~ /^refs\/heads\// { heads++; br[substr($2, 12)] = 1; next }
+            $1 == "local" && $2 ~ /^refs\/remotes\/origin\// { b = substr($2, 21); if (b != "HEAD") { rbr++ }; next }
+            $1 != "local" && $2 ~ /^refs\/heads\// { heads++; next }
             $2 ~ /^refs\/tags\// {
               t = substr($2, 11); sub(/\^\{\}$/, "", t)
               w = ($1 == "local") ? "local" : "origin"
@@ -1005,13 +1041,13 @@ jobs:
               if (remote == 1 && d == "") { print "trunk-tag-tripwire: the remote advertises no HEAD symref (no default branch) - refusing (fail-closed)."; exit 1 }
               bad = 0
               for (t in where) {
-                if (t == "main" || t == "master" || t == "origin" || (d != "" && t == d) || (t in br) || t ~ /^([A-Z_]*_)?HEAD$/ || t ~ /^origin\// || t ~ /^(refs|remotes)\// || t ~ /\/refs\//) {
-                  printf "trunk-tag-tripwire: tag \"%s\" shadows the trunk, a branch or a remote-tracking ref (refs/tags/%s; found:%s). Delete it on the forge.\n", t, t, where[t]
+                if (t == "main" || t == "master" || t == "origin" || (d != "" && t == d) || t ~ /^([A-Z_]*_)?HEAD$/ || t ~ /^origin\// || t ~ /^(refs|remotes)\// || t ~ /\/refs\//) {
+                  printf "trunk-tag-tripwire: tag \"%s\" shadows the trunk or a name the kit reads by a short name (refs/tags/%s; found:%s). Delete it on the forge.\n", t, t, where[t]
                   bad = 1
                 }
               }
               if (bad) exit 1
-              print "trunk-tag-tripwire: OK - no tag shadows the trunk or a branch (" (remote == 1 ? "local and remote" : "local only") ")."
+              print "trunk-tag-tripwire: OK - no tag shadows the trunk or a name the kit reads by a short name (" (remote == 1 ? "local and remote" : "local only") ")."
             }' "$L"
       - name: Fetch the PR head as OBJECTS (never a checkout), then drop the credential
         env:

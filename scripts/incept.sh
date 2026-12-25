@@ -3,11 +3,17 @@
 # Transforms a freshly-cloned Sparkwright kit into a configured, Inception-complete
 # project, in place. Interactive by default; --noninteractive for automation/CI.
 #
-#   sh scripts/incept.sh [--name N] [--intent-owner O] [--stack S] [--team solo|team] \
+#   sh scripts/incept.sh [--name N] [--intent-owner O] [--stack S] [--team team|solo] \
+#                        [--agent-login LOGIN] [--approver LOGIN]... [--one-account] \
 #                        [--backlog md|github|jira|ado|linear|gitlab] \
 #                        [--ci github|gitlab] [--harness claude-code[,generic,...]] \
 #                        [--operator-fluency novice|adjacent|practitioner] \
 #                        [--mode lean|enterprise] [--date YYYY-MM-DD] [--noninteractive]
+#
+# --agent-login names the agent's forge account and is required (C0c): a team incept stamps .kit/dials.conf with MERGE_RELATIONSHIP=team,
+# AGENT_LOGIN and one APPROVER line per --approver. The one-account fallback (below the minimum) is declared only by a person at a terminal:
+# --one-account (alias: --team solo, INCEPT_TEAM=solo) asks for a typed confirmation, and a noninteractive run refuses it. All of these are flags
+# (never an env var, except the INCEPT_TEAM=solo alias, which needs the same confirmation). Every fallback stamp reads one-account, never solo.
 #
 # --date pins the stamped **Created:** date (default: today). Reproducible-reconstruction seam for
 # `kit-update`: re-running incept over the vendored kit-base must reproduce the adopter's ADOPTION
@@ -55,6 +61,8 @@ RELAUNCH_LIVE=$(relaunch_live_names)   # MUT-1089-RLLIVE
 _SL_DIR=$(CDPATH='' cd -P "$(dirname "$0")" && pwd -P)
 [ -f "$_SL_DIR/stamp-lib.sh" ] || { echo "incept: a broken kit distribution: $_SL_DIR/stamp-lib.sh is missing" >&2; exit 1; }
 . "$_SL_DIR/stamp-lib.sh"
+# shellcheck disable=SC2034  # read by stamp-lib.sh dials_conf_write (sourced); deliberately not exported
+STAMP_CALLER=incept   # SWAS-1084 R1: incept names itself; an STAMP_CALLER in the environment is never trusted (it is written into .kit/dials.conf)   # MUT-CALLERENV
 
 # --- DB-archetype curation (KW3) — defined FIRST so the internal `__db-curate` seam needs none of the
 #     inception preamble (adapters registry, preflight, safety guards). The ts-node profile ships the
@@ -339,11 +347,18 @@ STACK="${INCEPT_STACK:-typescript-node}"; BACKLOG="${INCEPT_BACKLOG:-md}"; INTER
 # ${...:-0}, so a hostile/leftover ALLOW_NESTED in the environment cannot skip the ownership gate.
 ALLOW_NESTED=0
 ALLOW_RUNTIME_MISMATCH=0   # K2: forwarded to the stack-aware preflight as its documented waiver
-# KW5: solo/team governance fork (mirrors STACK/STACK_EXPLICIT). Default solo (announced below).
+# KW5: solo/team governance fork (mirrors STACK/STACK_EXPLICIT). SWAS-1084 PR 5a: the default is team (announced below); `solo` is the deprecated
+# alias of --one-account (D10), so it takes the same typed confirmation and a noninteractive run refuses it.
 # A team chosen via INCEPT_TEAM is deliberate too — only an un-set team is a silent default.
-TEAM="${INCEPT_TEAM:-solo}"
+TEAM="${INCEPT_TEAM:-team}"
 [ -n "${INCEPT_TEAM:-}" ] && TEAM_EXPLICIT=1 || TEAM_EXPLICIT=0
 TEAM_MODES="solo team"
+# The account model (SWAS-1084 PR 5a). Flags only, like --date: never an env var, except INCEPT_TEAM=solo, the alias below.
+AGENT_LOGIN=''; AGENT_LOGIN_GIVEN=0
+APPROVERS=''; APPROVER_BAD=0            # APPROVERS is newline-separated; a value that is empty or carries a control character sets APPROVER_BAD instead of splitting the list
+ONE_FLAG=0; TEAM_SOLO_FLAG=0; TEAM_SOLO=0; ONE_ACCOUNT=0
+KIT_UPDATE_REPLAY=0
+[ "${INCEPT_TEAM:-}" != solo ] || TEAM_SOLO=1   # MUT-ENVSOLO
 CI="${INCEPT_CI:-github}"
 HARNESS="${INCEPT_HARNESS:-claude-code}"        # default keeps today's experience identical
 FLUENCY="${INCEPT_OPERATOR_FLUENCY:-}"          # empty = undeclared (nudge); else stamped
@@ -392,7 +407,17 @@ while [ $# -gt 0 ]; do
     --name) reqval $# --name; NAME="$2"; shift 2 ;;
     --intent-owner) reqval $# --intent-owner; OWNER="$2"; shift 2 ;;
     --stack) reqval $# --stack; STACK="$2"; STACK_EXPLICIT=1; shift 2 ;;
-    --team) reqval $# --team; TEAM="$2"; TEAM_EXPLICIT=1; shift 2 ;;
+    --team) reqval $# --team; TEAM="$2"; TEAM_EXPLICIT=1; TEAM_SOLO=0; TEAM_SOLO_FLAG=0; [ "$2" != solo ] || { TEAM_SOLO=1; TEAM_SOLO_FLAG=1; }; shift 2 ;;   # MUT-SOLOALIAS: --team solo is the deprecated alias of --one-account
+    # SWAS-1084 PR 5a. The values are only RECORDED here; incept_c0c judges them after the tree refusals (rule 1), so CP-11, CP-4 and the contributor judge still win.
+    --agent-login) reqval $# --agent-login; AGENT_LOGIN="$2"; AGENT_LOGIN_GIVEN=1; shift 2 ;;
+    --approver) reqval $# --approver
+      case "$2" in ''|*[[:cntrl:]]*) APPROVER_BAD=1 ;; esac
+      APPROVERS="${APPROVERS:+$APPROVERS
+}$2"; shift 2 ;;
+    --one-account) ONE_FLAG=1; shift ;;
+# KIT-INCEPT: replay-seam
+    # kit-update's replay seam: it satisfies C0c and stamps NO dial, so a replayed tree declares nothing (and reads team). Only with --noninteractive and --date, checked in incept_c0c.
+    --kit-update-replay) KIT_UPDATE_REPLAY=1; shift ;;
     # VALIDATED AT THE FRONT DOOR against the six canonical tokens (security S-L4). The value is
     # stamped into CLAUDE.md AND, on a non-md choice, interpolated into a markdown table row in
     # WAIVER-REGISTER.md, so an unconstrained string is a text-injection surface in two files at
@@ -427,7 +452,7 @@ while [ $# -gt 0 ]; do
     --existing) EXISTING=1; shift ;;
     --kit-base-keep) KB_KEEP=1; shift ;;
     --kit-base-replace) KB_REPLACE=1; shift ;;
-    -h|--help) echo "usage: incept.sh [--name N] [--intent-owner O] [--stack S] [--team solo|team] [--backlog md|github|jira|ado|linear|gitlab] [--existing] [--ci github|gitlab] [--harness claude-code[,generic,...]] [--operator-fluency novice|adjacent|practitioner] [--mode lean|enterprise] [--date YYYY-MM-DD] [--no-db] [--allow-runtime-mismatch] [--kit-base-keep | --kit-base-replace] [--noninteractive]"; exit 0 ;;
+    -h|--help) echo "usage: incept.sh [--name N] [--intent-owner O] [--stack S] [--team team|solo] [--agent-login LOGIN] [--approver LOGIN]... [--one-account] [--backlog md|github|jira|ado|linear|gitlab] [--existing] [--ci github|gitlab] [--harness claude-code[,generic,...]] [--operator-fluency novice|adjacent|practitioner] [--mode lean|enterprise] [--date YYYY-MM-DD] [--no-db] [--allow-runtime-mismatch] [--kit-base-keep | --kit-base-replace] [--kit-update-replay (internal: the kit-update replay seam; needs --noninteractive and --date, stamps no dial)] [--noninteractive]"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -436,6 +461,86 @@ if [ "$KB_KEEP" -eq 1 ] && [ "$KB_REPLACE" -eq 1 ]; then
   echo "incept: --kit-base-keep and --kit-base-replace are opposites; pass at most one (usage error, nothing was changed)" >&2
   exit 2
 fi
+
+# SWAS-1084 PR 5a: --team solo is the deprecated spelling of --one-account (and so is INCEPT_TEAM=solo). Pass one, not both. Pure validation: nothing has been written.
+if [ "$ONE_FLAG" -eq 1 ] && [ "$TEAM_SOLO_FLAG" -eq 1 ]; then   # MUT-ALIASBOTH
+  echo "incept: --team solo is the deprecated spelling of --one-account; pass only one of them (usage error, nothing was changed)" >&2
+  exit 2
+fi
+if [ "$ONE_FLAG" -eq 1 ] || [ "$TEAM_SOLO" -eq 1 ]; then ONE_ACCOUNT=1; TEAM=solo; fi   # the one-account tree keeps the CLAUDE.md Governance token solo (R3); the dial never does
+
+# --- C0c (SWAS-1084 PR 5a, design §10): an agent login, or a human-confirmed one-account declaration, or incept refuses ------------------
+# incept_c0c runs at the rule-1 slot: AFTER CP-11, CP-4, the contributor judge and the tree refusals (so those refusals win), BEFORE record_run_env and every write.
+# incept_logins_check judges the logins given so far (the flags, or an interactive answer): a malformed login or an approver equal to the agent grants nothing.
+# A refused value is never echoed back: a malformed one may carry control characters.
+incept_c0c_die() {  # <message> : a noninteractive-slot refusal; nothing has been written yet
+  printf '%s\n' "incept: $1 Nothing has been written." >&2
+  exit 2
+}
+incept_logins_check() {  # -> 0 when every login given is well formed and no approver is the agent; else 1 with _lc_msg set
+  _lc_msg=""
+  _lc_shape="1 to 39 letters, digits or hyphens, with an optional [bot] suffix"
+  if [ "$AGENT_LOGIN_GIVEN" -eq 1 ] || [ -n "$AGENT_LOGIN" ]; then
+    stamp_login_ok "$AGENT_LOGIN" || { _lc_msg="the agent login is not a valid forge login ($_lc_shape)."; return 1; }   # MUT-INCEPTLOGINGATE
+  fi
+  [ "$APPROVER_BAD" -eq 0 ] || { _lc_msg="an --approver value is empty or has a control character."; return 1; }
+  _lc_al=$(printf '%s' "$AGENT_LOGIN" | tr '[:upper:]' '[:lower:]')
+  while IFS= read -r _lc_a; do
+    [ -n "$_lc_a" ] || continue
+    stamp_login_ok "$_lc_a" || { _lc_msg="an approver login is not a valid forge login ($_lc_shape)."; return 1; }
+    _lc_ap=$(printf '%s' "$_lc_a" | tr '[:upper:]' '[:lower:]')
+    [ "$_lc_ap" != "$_lc_al" ] || { _lc_msg="an approver cannot be the agent account (the same login, compared without regard to case)."; return 1; }   # MUT-STAMPAPPAGENT
+  done <<EOF
+$APPROVERS
+EOF
+  return 0
+}
+incept_c0c() {
+  if [ "$KIT_UPDATE_REPLAY" -eq 1 ]; then   # the declare-nothing seam (design §3.4): it satisfies C0c, stamps no dial, and is accepted only the way kit-update calls it
+    { [ "$INTERACTIVE" -eq 0 ] && [ -n "$DATE_PIN" ]; } || incept_c0c_die "--kit-update-replay is accepted only together with --noninteractive and --date."
+    { [ "$AGENT_LOGIN_GIVEN" -eq 0 ] && [ -z "$APPROVERS" ]; } || incept_c0c_die "--kit-update-replay stamps no dial, so it takes no --agent-login and no --approver."
+    # --team solo stays accepted under replay: kit-update replays a one-account project with its recorded Governance stamp, solo (SWAS-1467 design Q1).
+    [ "$ONE_FLAG" -eq 0 ] || incept_c0c_die "--kit-update-replay replays the recorded stamps and declares nothing, so it does not combine with --one-account (a person declares the fallback at a terminal: sparkwright one-account)."   # MUT-REPLAYONE
+    if incept_dial_declares_one; then incept_c0c_die "$_ED_MSG"; fi   # S4 under replay   # MUT-REPLAYS4
+    return 0
+  fi
+  if [ "$ONE_ACCOUNT" -eq 1 ] && [ "$INTERACTIVE" -eq 0 ]; then
+    incept_c0c_die "a noninteractive --one-account is refused: nothing can confirm it. Run it at a terminal, or pass --agent-login <login>."
+  fi
+  if [ "$ONE_ACCOUNT" -eq 0 ] && [ "$INTERACTIVE" -eq 0 ] && [ "$AGENT_LOGIN_GIVEN" -eq 0 ]; then   # MUT-INCEPTDEFAULT
+    incept_c0c_die "no --agent-login: pass the agent account's forge login with --agent-login <login>. The one-account fallback is declared only by a person at a terminal (sparkwright one-account)."
+  fi
+  incept_logins_check || incept_c0c_die "$_lc_msg"
+  if [ "$ONE_ACCOUNT" -eq 1 ] && [ -n "$APPROVERS" ]; then
+    incept_c0c_die "--approver does not combine with --one-account: the fallback has no approver."
+  fi
+  if [ "$INTERACTIVE" -eq 0 ] && incept_dial_declares_one; then   # S4; an interactive run is judged after its own confirmation   # MUT-EXISTINGDIAL
+    incept_c0c_die "$_ED_MSG"
+  fi
+}
+# S4: an existing .kit/dials.conf that already declares the one-account fallback (or its old spelling solo) is refused unless THIS run confirmed one-account.
+_ED_MSG="an existing .kit/dials.conf already declares the one-account fallback, and this run did not confirm it. Only a person declares it: run 'sparkwright one-account' at a terminal (the human-only route)."
+incept_dial_declares_one() {  # -> 0 when .kit/dials.conf names MERGE_RELATIONSHIP one-account or solo
+  [ -f .kit/dials.conf ] || return 1
+  grep -Eq "^[[:space:]]*MERGE_RELATIONSHIP[[:space:]]*=[[:space:]]*[\"']?(one-account|solo)[\"']?[[:space:]]*(#.*)?\$" .kit/dials.conf 2>/dev/null   # spaces around =, an optional quote, an optional trailing comment: the forms the dial readers accept
+}
+incept_interactive_die() {  # <message> : an interactive refusal; it runs after record_run_env, so the run-env record may exist
+  printf '%s\n' "incept: $1 Nothing else has been written (a redirected run may already have recorded .kit-run/run-env.names)." >&2
+  exit 2
+}
+incept_one_account_confirm() {  # the typed confirmation of the one-account fallback: a person at a terminal, or nothing is declared
+  if ! [ -t 0 ] || ! [ -t 1 ]; then
+    incept_interactive_die "the one-account fallback needs a person at a terminal, and stdin and stdout are not both one, so it was not declared. Run incept at a terminal, or pass --agent-login <login>."
+  fi
+  printf '%s\n' "The one-account fallback is below the minimum: one forge account holds the agent's and the owner's login, so the merge GO is a record, not a second pair of eyes (docs/adoption/vc-hosts.md)."
+  if [ "$AGENT_LOGIN_GIVEN" -eq 0 ]; then
+    printf "The owner's forge login (the one account): "; read -r AGENT_LOGIN || true
+    AGENT_LOGIN_GIVEN=1
+    incept_logins_check || incept_interactive_die "$_lc_msg"
+  fi
+  printf 'Type ONE-ACCOUNT to declare the fallback: '; read -r _oa_conf || true
+  [ "${_oa_conf:-}" = ONE-ACCOUNT ] || incept_interactive_die "the one-account fallback was not confirmed, so it was not declared."
+}
 
 # security L-5: validate the --existing/--backlog PAIR at arg-parse time, before ANY mutation (git
 # init, scaffold copy, .gitignore edit) — refusing this AFTER the scaffold is already written left a
@@ -512,7 +617,7 @@ elif git_dir_outside "$PWD" && [ "${ALLOW_NESTED:-0}" -eq 0 ]; then
   echo "" >&2
   echo "ERROR: this directory's git dir lives outside it (nested dir, submodule, or linked worktree)." >&2
   echo "  git dir: $_gcd_show  — the pre-push hook would land in that shared/other repo." >&2
-  echo "  If this is intentional, re-run with:  sh scripts/incept.sh --allow-nested ..." >&2
+  echo "  If the parent repo is yours (a monorepo package), re-run with --allow-nested; it checks the parent first:  sh scripts/incept.sh --allow-nested ..." >&2
   exit 1
 fi
 
@@ -530,9 +635,43 @@ if ! owns_itself "$PWD" && [ "${ALLOW_NESTED:-0}" -eq 0 ]; then
   echo "Incept would skip 'git init' and install the pre-push hook into" >&2
   echo "$_parent/.git/hooks/ — outside your product. Nothing has been written." >&2
   echo "" >&2
-  echo "If this nesting is intentional (e.g. a monorepo package), re-run with:" >&2
+  echo "If the parent repo is yours (a monorepo package), re-run with --allow-nested; it checks the parent first:" >&2
   echo "  sh scripts/incept.sh --allow-nested ..." >&2
   exit 1
+fi
+
+# --- Contributor mode (SWAS-1291, P3a; design §3 "incept --allow-nested is judged") ----------------------------------------------------
+# Only under --allow-nested, and only when this directory does not own its git dir (a parent repo owns it, or the git dir lives outside it): incept would then record kit-base and its tag in that
+# git dir, install its pre-push hook there and stamp the export's files into that work tree. It judges the repo this directory sits in BEFORE its first write, by the file rule (kit_mode_file:
+# its discovery reads the git-dir case too, which owning_repo_root cannot see). A contributor answer, definite or unverified, refuses with status 12; adopted, local and own proceed as today.
+# Plain incept is NOT judged and makes no network call: CP-11 and CP-4 above refuse it at once, offline, as they always did.
+incept_nested_refuse() {  # <answer line> -> the refusal (status 12), before any write
+  case "$PWD" in *[[:cntrl:]]*) _ic_dst='<unprintable path>' ;; *) _ic_dst=$PWD ;; esac
+  case "$1" in
+    "contributor unverified "*) _ic_why="does not carry the kit, or: could not be read: ${1#contributor unverified }" ;;
+    *) _ic_why="does not carry the kit" ;;
+  esac
+  printf '%s\n' "incept: contributor mode ($_ic_dst's default branch $_ic_why) — incept refused: it would write its kit-base refs, its pre-push hook and the export's files into the team's repo. Instead: incept into a directory outside the team's clone. Nothing has been written." >&2
+  exit 12
+}
+incept_nested_judge() {  # returns on adopted, local or own; refuses (status 12) on anything else, a failed read included
+  _ic_lib="$_SL_DIR/kit-mode-lib.sh"
+  [ -f "$_ic_lib" ] || incept_nested_refuse "contributor unverified file"   # a distribution without the library cannot judge: fail closed
+  # shellcheck source=/dev/null
+  . "$_ic_lib"
+  export KM_LIB=$_ic_lib
+  kit_mode_kit_root "$_SL_DIR/incept.sh"   # the kit root, from incept's own resolved directory, before any cd
+  _ic_rc=0; _ic_a=$(kit_mode_step0) || _ic_rc=$?
+  if [ "$_ic_rc" -eq 0 ]; then
+    _ic_a=$(kit_mode_file "$PWD") || _ic_rc=$?   # MUT-INFILE
+  fi
+  case "$_ic_rc" in 0|4|5) return 0 ;; esac
+  kit_mode_valid_answer "$_ic_a" || _ic_a="contributor unverified file"
+  incept_nested_refuse "$_ic_a"
+}
+:   # MUT-C0CORDER: the mutant makes this line the incept_c0c call, which would refuse 2 before the contributor answer's 12
+if [ "$ALLOW_NESTED" -eq 1 ] && { ! owns_itself "$PWD" || git_dir_outside "$PWD"; }; then   # MUT-INFLAG
+  incept_nested_judge   # MUT-INNEST
 fi
 
 # (esc, sedi, warn_codeowners_active_placeholder and codeowners_seed_handle live in scripts/stamp-lib.sh.)
@@ -595,6 +734,9 @@ for _m in $KIT_INTERNAL_MARKERS; do   # values are glob-free literals; `set -eu`
   [ -e "$_m" ] || continue
   incept_kit_die "$_m"
 done
+
+# C0c (SWAS-1084 PR 5a), at the rule-1 slot: after every refusal above (CP-11, CP-4, the contributor judge, the tree checks), before record_run_env and the first write.
+incept_c0c
 
 # 9f: fail fast if universal prerequisites are missing — jq is hard-required by the
 # guard and conformance, so proceeding would only defer a cryptic failure.
@@ -695,24 +837,34 @@ if [ "$INTERACTIVE" -eq 1 ]; then
   printf 'Backlog backend (md/github/jira/ado/linear/gitlab) [%s]: ' "$BACKLOG"; read -r _b || true; [ -n "${_b:-}" ] && BACKLOG="$_b"
   printf 'CI platform (github/gitlab) [%s]: ' "$CI"; read -r _c || true; [ -n "${_c:-}" ] && CI="$_c"
   printf 'Harness(es), comma-separated, of: %s [%s]: ' "$HARNESS_ADAPTERS" "$HARNESS"; read -r _h || true; [ -n "${_h:-}" ] && HARNESS="$_h"
-  # SWAS-843 (SWAS-774 PR 1): the question is the forge-account count the merge verbs ask (docs/adoption/vc-hosts.md §Solo or team): 1 = solo, 2 or more = team.
-  # Enter takes team, the safe side, unless --team/INCEPT_TEAM already chose. A typed answer that maps to nothing is refused just below; only a preset default (--team or INCEPT_TEAM) reaches the registry check. No dial is written.
-  _tm_def="$TEAM"; [ "$TEAM_EXPLICIT" -eq 1 ] || _tm_def="team"   # MUT-I1D
-  printf 'How many forge accounts will this work run under? 1 = solo, 2 or more = team [%s]: ' "$_tm_def"; read -r _tm || true
-  _tm_typed="${_tm:-}"
-  _tm="${_tm:-$_tm_def}"
-  case "$_tm" in
-    solo|team) : ;;                            # the words are accepted as typed
-    *[!0-9]*) : ;;                              # not all digits: refused just below when typed, else the default goes to the registry check
-    1) _tm="solo" ;;                           # MUT-I1
-    [2-9]|[1-9][0-9]*) _tm="team" ;;
-  esac
-  # An answer that maps to nothing (0, 3x, Solo) is refused here in the person's own words, not as a flag they never typed.
-  case "$_tm" in
-    solo|team) : ;;
-    *) [ -z "$_tm_typed" ] || { printf '%s\n' "incept: answer 1, 2 or more, solo or team (got '$_tm_typed')." >&2; exit 2; } ;;
-  esac
-  TEAM="$_tm"; TEAM_EXPLICIT=1
+  # SWAS-1084 PR 5a (replaces SWAS-843's forge-account count): the question is the agent account's forge login, or the word one-account for the fallback below the minimum.
+  # A login sets AGENT_LOGIN (the dial stamps MERGE_RELATIONSHIP=team); an empty or malformed answer is refused (rc 2); one-account, --one-account or --team solo goes to the typed confirmation.
+  # This runs after record_run_env, so every refusal here says a redirected run may already have recorded .kit-run/run-env.names.
+  if [ "$ONE_ACCOUNT" -eq 0 ] && [ "$AGENT_LOGIN_GIVEN" -eq 0 ]; then
+    printf "The agent account's forge login (or type one-account for the fallback, below the minimum): "; read -r _al || true
+    _alc=$(printf '%s' "${_al:-}" | tr '[:upper:]' '[:lower:]')   # the reserved word is matched without regard to case (R8)
+    case "$_alc" in
+      '') incept_interactive_die "no agent login was given." ;;
+      one-account) ONE_ACCOUNT=1; TEAM=solo ;;
+      *) AGENT_LOGIN="$_al"; AGENT_LOGIN_GIVEN=1 ;;
+    esac
+  fi
+  if [ "$ONE_ACCOUNT" -eq 0 ] && [ -z "$APPROVERS" ]; then
+    printf 'Approver logins, space-separated (Enter for none): '; read -r _ap || true
+    case "${_ap:-}" in *[[:cntrl:]]*) APPROVER_BAD=1 ;; esac
+    set -f   # the answer is word-split, never globbed
+    for _a in ${_ap:-}; do APPROVERS="${APPROVERS:+$APPROVERS
+}$_a"; done
+    set +f
+  fi
+  incept_logins_check || incept_interactive_die "$_lc_msg"
+  if [ "$ONE_ACCOUNT" -eq 1 ]; then
+    [ -z "$APPROVERS" ] || incept_interactive_die "--approver does not combine with --one-account: the fallback has no approver."
+    incept_one_account_confirm
+  fi
+  [ "$ONE_ACCOUNT" -eq 1 ] || ! incept_dial_declares_one || incept_interactive_die "$_ED_MSG"   # S4: a team answer over an existing one-account dial is refused
+  [ "$ONE_ACCOUNT" -eq 1 ] || TEAM=team
+  TEAM_EXPLICIT=1
 fi
 [ -n "$NAME" ]  || { echo "error: --name required" >&2; exit 2; }
 [ -n "$OWNER" ] || { echo "error: --intent-owner required" >&2; exit 2; }
@@ -881,6 +1033,12 @@ if [ "$CI" = "github" ] && [ ! -f profiles/solo-go.yml ]; then
   echo "       This is a broken kit distribution; refusing to produce an ungoverned project. Nothing has been written." >&2
   exit 1
 fi
+# SWAS-1084 (PR 5b): the identity-owner check (profiles/adopter-identity-owner.yml) installs for every GitHub adopter, same early refusal as above.
+if [ "$CI" = "github" ] && [ ! -f profiles/adopter-identity-owner.yml ]; then
+  echo "error: profiles/adopter-identity-owner.yml is MISSING — cannot install the identity-owner check." >&2
+  echo "       This is a broken kit distribution; refusing to produce an ungoverned project. Nothing has been written." >&2
+  exit 1
+fi
 if [ -n "$FLUENCY" ]; then
   case " $OPERATOR_FLUENCIES " in *" $FLUENCY "*) : ;; *) echo "error: unknown --operator-fluency '$FLUENCY' (one of: $OPERATOR_FLUENCIES)" >&2; exit 2 ;; esac
 fi
@@ -937,7 +1095,7 @@ if [ "$STACK_EXPLICIT" -eq 0 ]; then
   echo "notice: no --stack given — using '$STACK'. Choose deliberately (fit AND maturity): docs/STACK-SELECTION.md" >&2
 fi
 # KW5: never SILENTLY default the solo/team governance fork — announce it (SoD stays server-side).
-[ "$TEAM_EXPLICIT" -eq 1 ] || echo "notice: no --team given — using 'solo' (enforce_admins:false + admin-merge). Team scale? pass --team team, then run: sh scripts/branch-protection-apply.sh --replace --team (read its trap first: an admin can then no longer merge their own PR, so a second write collaborator must approve every PR). See docs/operations/review-lane.md + START-HERE 'Solo / lite track'." >&2
+[ "$TEAM_EXPLICIT" -eq 1 ] || echo "notice: no --team given — using 'team': the agent account (--agent-login) and its approvers (--approver) are stamped into .kit/dials.conf. Below the minimum, one forge account only? A person runs sparkwright one-account at a terminal (docs/adoption/vc-hosts.md). See docs/operations/review-lane.md + START-HERE 'Solo / lite track'." >&2
 # KW5: deploy-target is BYO (no default) — nudge a deliberate, fit-driven choice.
 echo "notice: choose your deploy target deliberately — docs/adoption/DEPLOYMENT-ENVIRONMENT.md (cards + fit rubric); record fit + maturity in RUNBOOK §4 (linted by conformance/deploy-decision-integrity.sh)." >&2
 # KW9-B: surface harness FIT + honest MATURITY — the harness is a concretization axis (instance #3).
@@ -1235,6 +1393,26 @@ sedi "s#\*\*Process mode\*\* (§ ceremony): \[lean / enterprise\]#**Process mode
 # KW5: stamp the governance (solo/team) choice — records the fork so it's a ratified decision, not a
 # silent default (mirrors the process-mode stamp). No-op if the template lacks the §3 governance slot.
 sedi "s#\*\*Governance\*\* (§ solo/team): \[solo / team\]#**Governance** (§ solo/team): $(esc "$TEAM")#" CLAUDE.md
+# SWAS-1084 PR 5a (R6, C10): the account declaration, stamped beside the Governance line. A team incept writes MERGE_RELATIONSHIP=team, AGENT_LOGIN and one APPROVER line per --approver and
+# never an approver that was not given; the fallback writes MERGE_RELATIONSHIP=one-account (never solo, D10) and the one login. The kit-update replay seam stamps no dial at all.
+# An existing .kit/dials.conf (a brownfield tree) is left as it is: the lines a person would add are printed instead.
+incept_stamp_dials() {
+  _sd_rel=team; [ "$ONE_ACCOUNT" -eq 0 ] || _sd_rel=one-account
+  if [ -e .kit/dials.conf ] || [ -L .kit/dials.conf ] || [ -L .kit ] || ! mkdir -p .kit 2>/dev/null; then
+    echo "notice: .kit/dials.conf was left as it is (it exists, or .kit cannot take a new file). A person adds these lines through a reviewed PR:" >&2
+    printf '  MERGE_RELATIONSHIP=%s\n  AGENT_LOGIN=%s\n' "$_sd_rel" "$AGENT_LOGIN" >&2
+    while IFS= read -r _sd_a; do [ -z "$_sd_a" ] || printf '  APPROVER=%s\n' "$_sd_a" >&2; done <<EOF
+$APPROVERS
+EOF
+    return 0
+  fi
+  set -- "$_sd_rel" "$AGENT_LOGIN"   # MUT-STAMPDEFAULT
+  while IFS= read -r _sd_a; do [ -z "$_sd_a" ] || set -- "$@" "$_sd_a"; done <<EOF
+$APPROVERS
+EOF
+  dials_conf_write .kit/dials.conf "$@" || { echo "incept: could not write .kit/dials.conf (scripts/stamp-lib.sh dials_conf_write refused or failed)." >&2; exit 1; }
+}
+if [ "$KIT_UPDATE_REPLAY" -eq 0 ]; then incept_stamp_dials; fi  # MUT-REPLAYSTAMP
 # KW6-A: stamp the backlog backend — the operator ALREADY chose it (prompt above / --backlog), but the
 # answer never reached CLAUDE.md §3, so conformance/backlog-current.sh read the raw choice-list
 # placeholder as *undeclared* → N/A → the board gate silently never ran. Record the chosen token
@@ -1347,8 +1525,9 @@ esac
 # branch-protection-apply.sh had nothing to bind, and inception-done said "verified protected" with
 # none of the gates this script installs actually required — the fail-closed argument the four
 # workflows print inverted to fail-open on the control-plane class. Now the placeholder becomes the
-# five contexts incept knows the names of: `ci` (every profile's CI job key), control-plane-ratification
-# (ratification.yml), backlog-presence + ceremony-binding + loop-state (adopter-gates.yml).
+# six contexts incept knows the names of: `ci` (every profile's CI job key), control-plane-ratification
+# (ratification.yml), backlog-presence + ceremony-binding + loop-state (adopter-gates.yml), and
+# identity-owner (adopter-identity-owner.yml, always last; SWAS-1084 PR 5b).
 # ⚠️ loop-state WAS RESERVED AS A COMMENT until 2026-08-30, because binding a context whose job
 # always exits 0 is a silent pass-through (Δ1) and adopter-gates.yml shipped `observe`. It now ships
 # `enforce` (LOOP-STATE-ADOPTER-ENFORCE), so the ordering rule that reserved the comment — flip the
@@ -1371,7 +1550,9 @@ if [ "$CI" = github ] && grep -q '^<your-check-name>$' REQUIRED-CHECKS.md; then
   # cannot drift apart — a future backend joins BOTH by flipping ONE line, not two independently.
   _tbg_line=''
   [ "$_TBG_CONF_STAMPED" -eq 1 ] && _tbg_line='tracker-board-gates'
-  required_checks_fill REQUIRED-CHECKS.md "$_ci_line" "$_tbg_line" ''   # scripts/stamp-lib.sh; the empty solo slot: incept never writes solo-go-bound
+  # SWAS-1084 PR 5a: a one-account tree binds solo-go-bound (branch-protection-apply.sh needs it listed for the solo-agent profile); a team tree and the kit-update replay (which declares nothing) leave the slot empty.
+  _solo_line=''; { [ "$ONE_ACCOUNT" -eq 0 ] || [ "$KIT_UPDATE_REPLAY" -eq 1 ]; } || _solo_line='solo-go-bound'
+  required_checks_fill REQUIRED-CHECKS.md "$_ci_line" "$_tbg_line" "$_solo_line"   # scripts/stamp-lib.sh
   # FIRST-RUN TRUTH, PRINTED RATHER THAN ASSUMED. loop-state is now a live required context and it
   # ENFORCES, so the adopter's very first PR must carry an Entry Declaration or it will not merge.
   # There is no incept commit on their branch to carry one for them (this script writes a kit-base
@@ -1672,6 +1853,16 @@ case "$CI" in
       echo "        This is a broken kit distribution; refusing to produce an ungoverned project. Aborting." >&2
       exit 1
     fi
+    # SWAS-1084 (PR 5b): the identity-owner check (`identity-owner`, pull_request + pull_request_review), installed unconditionally like the
+    # files above. It reads `na` under a declared one-account fallback and blocks nothing until `branch-protection-apply.sh --apply`.
+    # conformance/adopter-gates-parity.sh (IO8a-IO8b) locks this install and the early refusal.
+    if [ -f profiles/adopter-identity-owner.yml ]; then
+      cp_kit_replace profiles/adopter-identity-owner.yml .github/workflows/adopter-identity-owner.yml 'COPY & ADAPT|Sparkwright'
+    else
+      echo "incept: profiles/adopter-identity-owner.yml is MISSING — cannot install the identity-owner check." >&2
+      echo "        This is a broken kit distribution; refusing to produce an ungoverned project. Aborting." >&2
+      exit 1
+    fi
     if [ -f "profiles/${STACK}/ci.yml" ]; then
       install_pipeline "profiles/${STACK}/ci.yml" .github/workflows/ci.yml 'Kit-own CI|Sparkwright'
       [ -f "profiles/${STACK}/CODEOWNERS" ] && install_codeowners "profiles/${STACK}/CODEOWNERS" .github/CODEOWNERS
@@ -1772,7 +1963,7 @@ fi
 # stack is known (the release is stack-neutral), so prune here — mirroring `adopter-export --profile`
 # (scripts/adopter-export.sh). Keep profiles/<STACK>/, profiles/ratification.yml, profiles/adopter-gates.yml,
 # profiles/adopter-tracker-gates.yml (TBG-TRUSTED-JOB — same top-level, non-stack asset shape as
-# ratification.yml/adopter-gates.yml, B6), profiles/adopter-trunk-trace.yml (SWAS-258 — same shape), profiles/solo-go.yml (SWAS-901 — same shape), profiles/_TEMPLATE.md,
+# ratification.yml/adopter-gates.yml, B6), profiles/adopter-trunk-trace.yml (SWAS-258 — same shape), profiles/solo-go.yml (SWAS-901 — same shape), profiles/adopter-identity-owner.yml (SWAS-1084 — same shape), profiles/_TEMPLATE.md,
 # profiles/.gitignore (the tree-level build-output ignore file — CP7R5-K4-IGNORE; it MUST outlive the prune)
 # (adopter-export iterates known-profile DIRS only). Prune BOTH the working tree AND KIT_BASE_STAGE:
 # capture_kit_base already staged the UNPRUNED set (before $STACK was known), so pruning both keeps

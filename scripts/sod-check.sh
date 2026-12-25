@@ -15,7 +15,9 @@
 # Honest ceiling: this proves the IDENTITY logic. Server-side enforcement is the adopter's
 # branch-protection / forge approval rules; the ratifying identity must be one the building
 # agent cannot assume. See docs/operations/separation-of-duties.md.
-#   usage: sh scripts/sod-check.sh [--require] | --seat-approvals | --selftest
+#   usage: sh scripts/sod-check.sh [--require] | --seat-approvals | --owner | --selftest
+# THIRD MODE — `--owner` (SWAS-1084 PR 4): the trunk legs T1-T5 and TF, a pure comparison of the
+# declaration states and the forge identities passed in as env; see owner_legs() below.
 # SECOND MODE — `--seat-approvals` (A5, `D-240825-1`; the SENTENCE RULE was RETIRED 2026-08-28):
 # DETECT whether a declared RATIFICATION SEAT is among the approvers, BY LOGIN. Same file because it
 # is the same question one level down — who ratified, and on what standing. It reports; it does not
@@ -32,7 +34,8 @@ for a in "$@"; do
     --selftest) ;;    # dispatched below
     --seat-approvals) ;; # dispatched below
     --seat-bodies) ;;    # DEPRECATED ALIAS of --seat-approvals; dispatched below
-    -*) echo "usage: sod-check.sh [--require] | --seat-approvals | --selftest" >&2; exit 2 ;;
+    --owner) ;;          # dispatched below
+    -*) echo "usage: sod-check.sh [--require] | --seat-approvals | --owner | --selftest" >&2; exit 2 ;;
   esac
 done
 
@@ -138,6 +141,327 @@ SOD_APPROVALS_EOF
   return 0
 }
 
+# ── --owner: the TRUNK-LEGS mode (SWAS-1084 PR 4; E5 G2.1, G2.2, G3, G5; N4) ────────────────────────
+# A THIRD question, same file: given the declaration read at the pushed tip and at `before`, and the
+# forge's identities for the push, which of the legs T1, T2, T3, T4, T5 and TF fire? Pure comparison:
+# NO git, NO gh, NO file read. The caller (the judge step of profiles/adopter-trunk-trace.yml) reads
+# the declaration through `promotion-verify.sh rel-read` and the identities through `trunk-read`.
+#   Inputs (env; every STATE is required, and an empty value is never read as "undeclared"):
+#     SOD_MODE observe|enforce · SOD_OWNER (login) · SOD_OWNER_TYPE User|Organization
+#     SOD_TIP_REL, SOD_BEFORE_REL         fallback|team|error (before also none, only on a first push)
+#     SOD_TIP_AGENT, SOD_TIP_AGENT_ST     a login; undeclared|ok|malformed (and the same at BEFORE)
+#     SOD_TIP_DECL_APPROVERS, ..._ST      the set; undeclared|ok|malformed|malformed-agent (and BEFORE)
+#     SOD_READ ok|bot-no-pr|failed <word> (api, gate, multi-match, merged-by, outputs, ...)
+#     SOD_KIND pr|direct · SOD_PR_AUTHOR, SOD_MERGER, SOD_ACTOR (logins) · SOD_FIRST_PUSH 0|1
+#     SOD_T3_TOUCH 0|1 (a commit in the range touched .kit/dials.conf or CLAUDE.md) · SOD_T5_TOUCH 0|1
+#   Output: one line per leg (T1 T2 T3 T4 T5 TF), then one `owner:` verdict line. A leg line is
+#     `<leg>: PASS|FAIL|NOTICE|MISSING|na: <fixed reason>`. A raw value is never echoed: a login or a
+#     state outside its closed set is refused by NAME, so no line can start with "::" (C4b).
+#   exit 0 — no leg is red · 1 — a leg is red, or an input is missing under CI/--require (C8)
+#   exit 2 — an input is missing and NOT under CI/--require (UNVERIFIED, not a pass).
+#   T1, T2 red in either mode · T3 and TF follow SOD_MODE (red under enforce, a notice under observe)
+#   · T4 and T5 never red. "Declared" means an agent reads `ok` at the tip or at before.
+_ow_bad() {  # name: an input is missing or not a known state (C8)
+  if [ "$REQUIRE" = "1" ]; then
+    echo "owner: FAIL - input $1 missing or not a known state"
+    return 1
+  fi
+  echo "owner: UNVERIFIED - input $1 missing or not a known state (NOT a pass)"
+  return 2
+}
+
+_ow_need() {  # name value 'a|b|c': the whole value must be one member (a value holding '|' is refused)
+  case "$2" in ''|*'|'*) _ow_badname=$1; return 1 ;; esac
+  case "|$3|" in *"|$2|"*) return 0 ;; esac
+  _ow_badname=$1
+  return 1
+}
+
+# The login rule, as pv_rel_login_ok: 1-39 bytes of the spelled-out alphabet, plus an optional [bot].
+_ow_login_ok() {
+  _ow_lv=${1%'[bot]'}
+  [ -n "$_ow_lv" ] || return 1
+  case "$_ow_lv" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;; esac
+  [ "${#_ow_lv}" -le 39 ]
+}
+
+_ow_agentst() {  # state login: an `ok` agent needs a gated login; the other states carry none
+  case "$1" in
+    undeclared|malformed) return 0 ;;
+    ok) _ow_login_ok "$2" ;; # MUT-OWNERSTATE
+    *) return 1 ;;
+  esac
+}
+
+_ow_appset_ok() {  # a non-empty set of gated logins, single-space separated
+  [ -n "$1" ] || return 1
+  printf '%s\n' "$1" | tr ' ' '\n' | while IFS= read -r _ow_tok; do
+    _ow_login_ok "$_ow_tok" || exit 1
+  done
+}
+
+_ow_appset() {  # state set
+  [ "$1" = ok ] || return 0
+  _ow_appset_ok "$2"
+}
+
+# Two logins are one identity: through norm, whole-line grep -xF, never a pattern. Empty is never equal.
+_ow_same() {
+  _ow_a=$(norm "$1")
+  [ -n "$_ow_a" ] || return 1
+  printf '%s\n' "$(norm "$2")" | grep -qxF -- "$_ow_a"
+}
+
+_ow_load() {
+  _ow_mode=${SOD_MODE:-}; _ow_owner=${SOD_OWNER:-}; _ow_otype=${SOD_OWNER_TYPE:-}
+  _ow_trel=${SOD_TIP_REL:-}; _ow_brel=${SOD_BEFORE_REL:-}
+  _ow_tag=${SOD_TIP_AGENT:-}; _ow_tagst=${SOD_TIP_AGENT_ST:-}
+  _ow_bag=${SOD_BEFORE_AGENT:-}; _ow_bagst=${SOD_BEFORE_AGENT_ST:-}
+  _ow_tapp=${SOD_TIP_DECL_APPROVERS:-}; _ow_tappst=${SOD_TIP_DECL_APPROVERS_ST:-}
+  _ow_bapp=${SOD_BEFORE_DECL_APPROVERS:-}; _ow_bappst=${SOD_BEFORE_DECL_APPROVERS_ST:-}
+  _ow_read=${SOD_READ:-}; _ow_kind=${SOD_KIND:-}; _ow_pra=${SOD_PR_AUTHOR:-}
+  _ow_merger=${SOD_MERGER:-}; _ow_actor=${SOD_ACTOR:-}
+  _ow_first=${SOD_FIRST_PUSH:-}; _ow_t3t=${SOD_T3_TOUCH:-}; _ow_t5t=${SOD_T5_TOUCH:-}
+  return 0
+}
+
+_ow_val_flags() {
+  _ow_need SOD_MODE "$_ow_mode" 'observe|enforce' || return 1
+  _ow_need SOD_FIRST_PUSH "$_ow_first" '0|1' || return 1
+  _ow_need SOD_T3_TOUCH "$_ow_t3t" '0|1' || return 1
+  _ow_need SOD_T5_TOUCH "$_ow_t5t" '0|1' || return 1
+  return 0
+}
+
+_ow_val_tip() {
+  _ow_need SOD_TIP_REL "$_ow_trel" 'fallback|team|error' || return 1
+  _ow_need SOD_TIP_AGENT_ST "$_ow_tagst" 'undeclared|ok|malformed' || return 1
+  _ow_agentst "$_ow_tagst" "$_ow_tag" || { _ow_badname=SOD_TIP_AGENT; return 1; }
+  _ow_need SOD_TIP_DECL_APPROVERS_ST "$_ow_tappst" 'undeclared|ok|malformed|malformed-agent' || return 1
+  _ow_appset "$_ow_tappst" "$_ow_tapp" || { _ow_badname=SOD_TIP_DECL_APPROVERS; return 1; }
+  [ "$_ow_tagst" = ok ] || _ow_tag=
+  [ "$_ow_tappst" = ok ] || _ow_tapp=
+  return 0
+}
+
+_ow_val_before() {
+  if [ "$_ow_first" = 1 ]; then  # a first push has no parent declaration: before is not read
+    _ow_brel=none; _ow_bagst=undeclared; _ow_bag=; _ow_bappst=undeclared; _ow_bapp=
+    return 0
+  fi
+  _ow_need SOD_BEFORE_REL "$_ow_brel" 'fallback|team|error' || return 1
+  _ow_need SOD_BEFORE_AGENT_ST "$_ow_bagst" 'undeclared|ok|malformed' || return 1
+  _ow_agentst "$_ow_bagst" "$_ow_bag" || { _ow_badname=SOD_BEFORE_AGENT; return 1; }
+  _ow_need SOD_BEFORE_DECL_APPROVERS_ST "$_ow_bappst" 'undeclared|ok|malformed|malformed-agent' || return 1
+  _ow_appset "$_ow_bappst" "$_ow_bapp" || { _ow_badname=SOD_BEFORE_DECL_APPROVERS; return 1; }
+  [ "$_ow_bagst" = ok ] || _ow_bag=
+  [ "$_ow_bappst" = ok ] || _ow_bapp=
+  return 0
+}
+
+_ow_readok() {  # ok, bot-no-pr, or "failed <word>" (lowercase word, hyphen allowed); nothing else
+  case "$1" in
+    ok|bot-no-pr) return 0 ;;
+    "failed "*)
+      _ow_w=${1#failed }
+      [ -n "$_ow_w" ] || return 1
+      case "$_ow_w" in *[!abcdefghijklmnopqrstuvwxyz-]*) return 1 ;; esac
+      return 0 ;;
+  esac
+  return 1
+}
+
+_ow_val_read() {
+  _ow_readok "$_ow_read" || { _ow_badname=SOD_READ; return 1; }
+  if [ "$_ow_read" != ok ]; then  # no identity to judge: nothing from the failed read is kept
+    _ow_kind=; _ow_pra=; _ow_merger=; _ow_actor=
+    return 0
+  fi
+  _ow_need SOD_KIND "$_ow_kind" 'pr|direct' || return 1
+  if [ "$_ow_kind" = pr ]; then
+    _ow_login_ok "$_ow_pra" || { _ow_badname=SOD_PR_AUTHOR; return 1; }
+    _ow_login_ok "$_ow_merger" || { _ow_badname=SOD_MERGER; return 1; }
+  else
+    _ow_login_ok "$_ow_actor" || { _ow_badname=SOD_ACTOR; return 1; }
+  fi
+  return 0
+}
+
+# The owner pair is judged only where a leg can use it: a declared tree, or one whose declaration is
+# unknown (a force push). On an undeclared tree every leg is na and an empty owner is not an input error.
+_ow_val_owner() {
+  _ow_declared || _ow_declunk || return 0
+  _ow_need SOD_OWNER_TYPE "$_ow_otype" 'User|Organization' || return 1
+  _ow_login_ok "$_ow_owner" || { _ow_badname=SOD_OWNER; return 1; }
+  return 0
+}
+
+_ow_validate() {
+  _ow_val_flags || return 1
+  _ow_val_tip || return 1
+  _ow_val_before || return 1
+  _ow_val_owner || return 1
+  _ow_val_read || return 1
+  return 0
+}
+
+_ow_declared() { [ "$_ow_tagst" = ok ] || [ "$_ow_bagst" = ok ]; }
+# On a non-first push whose before reading is unreadable (a force push), "declared" is UNKNOWN, not false.
+_ow_declunk() { [ "$_ow_first" != 1 ] && [ "$_ow_brel" = error ]; } # MUT-FORCEUNDECL
+_ow_idok() { [ "$_ow_read" = ok ]; } # MUT-TRUNKBOTOPEN
+_ow_anyfb() { [ "$_ow_trel" = fallback ] || [ "$_ow_brel" = fallback ]; } # MUT-TFTIPONLY
+
+# "The identity" is the merger of a PR merge, the pusher of a direct push (E5 G2.2).
+_ow_ident() {
+  if [ "$_ow_kind" = pr ]; then _ow_id=$_ow_merger; else _ow_id=$_ow_actor; fi
+  return 0
+}
+
+# A finding in the leg's mode (T3, TF): FAIL under enforce, a NOTICE under observe.
+_ow_find() {  # leg reason
+  if [ "$_ow_mode" = enforce ]; then # MUT-FINDEITHER
+    printf '%s: FAIL: %s\n' "$1" "$2"
+    _ow_rc=1
+  else
+    printf '%s: NOTICE: %s (observe: not red)\n' "$1" "$2"
+  fi
+  return 0
+}
+
+# A missing input follows its leg's mode (E5 G2.1, revision 3): MISSING and red under enforce.
+_ow_miss() {  # leg reason
+  if [ "$_ow_mode" = enforce ]; then # MUT-MISSINGEITHER
+    printf '%s: MISSING: %s\n' "$1" "$2"
+    _ow_rc=1
+  else
+    printf '%s: NOTICE: %s (observe: not red)\n' "$1" "$2"
+  fi
+  return 0
+}
+
+_ow_t1() {
+  [ "$_ow_trel" != error ] || { echo 'T1: MISSING: the tip reading is unavailable'; _ow_rc=1; return 0; }
+  [ "$_ow_tagst" = ok ] || { echo 'T1: na: no agent declared at the tip'; return 0; }
+  [ "$_ow_trel" != fallback ] || { echo 'T1: na: the one-account fallback lets the agent be the owner'; return 0; }
+  if _ow_same "$_ow_tag" "$_ow_owner"; then # MUT-T1
+    echo 'T1: FAIL: the declared agent is the repository owner'
+    _ow_rc=1
+    return 0
+  fi
+  echo 'T1: PASS: the declared agent is not the repository owner'
+  return 0
+}
+
+_ow_t2() {
+  [ "$_ow_trel" != error ] || { echo 'T2: MISSING: the tip reading is unavailable'; _ow_rc=1; return 0; }
+  if [ "$_ow_tappst" = malformed-agent ]; then # MUT-T2
+    echo 'T2: FAIL: a declared approver is the declared agent'
+    _ow_rc=1
+    return 0
+  fi
+  [ "$_ow_tagst" = ok ] || { echo 'T2: na: no agent declared at the tip'; return 0; }
+  echo 'T2: PASS: no declared approver is the declared agent'
+  return 0
+}
+
+# T3 fires when the reading differs between before and the tip, or a governed file was touched (G5).
+_ow_differs() {
+  [ "$_ow_trel" = "$_ow_brel" ] || return 0
+  [ "$_ow_tagst" = "$_ow_bagst" ] || return 0
+  [ "$_ow_tappst" = "$_ow_bappst" ] || return 0
+  [ "$(norm "$_ow_tag")" = "$(norm "$_ow_bag")" ] || return 0
+  [ "$(norm "$_ow_tapp")" = "$(norm "$_ow_bapp")" ] || return 0
+  return 1
+}
+
+_ow_t3trigger() {
+  [ "$_ow_t3t" = 1 ] && return 0
+  [ "$_ow_brel" = error ] && return 0
+  _ow_differs && return 0 # MUT-T3NODIFF
+  return 1
+}
+
+_ow_t3() {
+  _ow_declared || _ow_declunk || { echo 'T3: na: no agent declared at the tip or before'; return 0; }
+  [ "$_ow_first" != 1 ] || { echo 'T3: na: first push, no parent declaration'; return 0; }
+  _ow_t3trigger || { echo 'T3: PASS: the declaration is unchanged and no governed file was touched'; return 0; }
+  [ "$_ow_brel" != error ] || { _ow_miss T3 'the parent reading is unavailable'; return 0; }
+  [ "$_ow_trel" != error ] || { _ow_miss T3 'the tip reading is unavailable'; return 0; }
+  if [ "$_ow_bagst" = ok ] && [ "$_ow_tagst" != ok ]; then
+    _ow_find T3 'the declared agent was removed by this push'
+    return 0
+  fi
+  _ow_idok || { _ow_miss T3 'the pusher identity could not be read'; return 0; }
+  if [ "$_ow_bagst" = ok ] && _ow_same "$_ow_id" "$_ow_bag"; then # MUT-T3SELF
+    _ow_find T3 'the pusher is the agent declared before this push'
+    return 0
+  fi
+  if [ "$_ow_brel" = fallback ] && ! _ow_same "$_ow_id" "$_ow_owner"; then
+    _ow_find T3 'the one-account fallback held before this push and the pusher is not the owner'
+    return 0
+  fi
+  echo 'T3: PASS: the pusher is neither the parent agent nor a non-owner under the fallback'
+  return 0
+}
+
+# T4 reads before: advisory. A person may legitimately open the PR, so it is never red (G3).
+_ow_t4() {
+  _ow_declared || { echo 'T4: na: no agent declared at the tip or before'; return 0; }
+  { [ "$_ow_bagst" = ok ] && [ "$_ow_read" = ok ] && [ "$_ow_kind" = pr ]; } \
+    || { echo 'T4: na: needs an agent declared before this push and a matched PR'; return 0; }
+  if _ow_same "$_ow_pra" "$_ow_bag"; then
+    echo 'T4: PASS: the PR author is the agent declared before this push'
+    return 0
+  fi
+  echo 'T4: NOTICE: the PR author is not the agent declared before this push (advisory, never red)'; return 0 # MUT-T4ENFORCE
+}
+
+# T5 flags a change to the judge or its scripts: advisory, never red (G3).
+_ow_t5() {
+  _ow_declared || { echo 'T5: na: no agent declared at the tip or before'; return 0; }
+  [ "$_ow_first" != 1 ] || { echo 'T5: na: first push, the baseline touches every path'; return 0; }
+  [ "$_ow_t5t" = 1 ] || { echo 'T5: PASS: the push does not touch the trunk judge or its scripts'; return 0; }
+  echo 'T5: NOTICE: the push touches the trunk judge or its scripts (advisory, never red)'; return 0 # MUT-T5ENFORCE
+}
+
+# TF: author, merger and a User owner are one login under a fallback reading, at either reading.
+_ow_tfsame() {
+  if [ "$_ow_kind" = direct ]; then _ow_fa=$_ow_actor; _ow_fm=$_ow_actor; else _ow_fa=$_ow_pra; _ow_fm=$_ow_merger; fi
+  _ow_same "$_ow_fa" "$_ow_fm" && _ow_same "$_ow_fa" "$_ow_owner"
+}
+
+_ow_tf() {
+  _ow_declared || { echo 'TF: na: no agent declared at the tip or before'; return 0; }
+  _ow_anyfb || { echo 'TF: na: no one-account fallback reading'; return 0; }
+  _ow_idok || { _ow_miss TF 'the author and merger identities could not be read'; return 0; }
+  [ "$_ow_otype" = User ] || { echo 'TF: PASS: the owner is an organization'; return 0; }
+  _ow_tfsame || { echo 'TF: PASS: the author, merger and owner are not one login'; return 0; }
+  _ow_find TF 'the author, merger and owner are one login: below the minimum'
+  return 0
+}
+
+_ow_verdict() {
+  if [ "$_ow_rc" != 0 ]; then
+    echo 'owner: FAIL - at least one leg is red'
+    return 1
+  fi
+  _ow_declared || { _ow_declunk && { echo 'owner: NOTICE - the declaration could not be read at the parent (observe: not red)'; return 0; }; }
+  _ow_declared || { echo 'owner: NOTICE - no agent declared at the tip or before; every leg is na'; return 0; }
+  echo 'owner: PASS - no leg is red'
+  return 0
+}
+
+owner_legs() {
+  [ -n "${SOD_MODE:-}" ] || { _ow_bad SOD_MODE || return $?; } # MUT-OWNERVACUOUS
+  _ow_load
+  _ow_validate || { _ow_bad "$_ow_badname" || return $?; }
+  _ow_ident
+  _ow_rc=0
+  _ow_t1; _ow_t2; _ow_t3; _ow_t4; _ow_t5; _ow_tf
+  _ow_verdict || return $?
+  return 0
+}
+
 selftest() {
   st=0
   chk() {  # expect author approvers commit_authors require label
@@ -192,6 +516,94 @@ selftest() {
     && { echo "selftest FAIL: a seat login appearing in the BODY was treated as a seat approval"; st=1; } \
     || echo "selftest PASS: the approval BODY is not read (a seat login in the body is not a seat approval)"
 
+  # ── --owner (SWAS-1084 PR 4). Pure env cells. owner_base is a declared tree where no leg fires;
+  # each cell edits it with an override string. "@empty" in front skips the base (no inputs at all).
+  # Every cell also fails if any output line starts with "::" (C4b: no workflow command from data).
+  owner_base() {
+    SOD_MODE=enforce; SOD_OWNER=owner-login; SOD_OWNER_TYPE=User
+    SOD_TIP_REL=team; SOD_BEFORE_REL=team
+    SOD_TIP_AGENT=agent-login; SOD_TIP_AGENT_ST=ok
+    SOD_BEFORE_AGENT=agent-login; SOD_BEFORE_AGENT_ST=ok
+    SOD_TIP_DECL_APPROVERS=owner-login; SOD_TIP_DECL_APPROVERS_ST=ok
+    SOD_BEFORE_DECL_APPROVERS=owner-login; SOD_BEFORE_DECL_APPROVERS_ST=ok
+    SOD_READ='ok'; SOD_KIND='pr'; SOD_PR_AUTHOR='agent-login'; SOD_MERGER='owner-login'; SOD_ACTOR='owner-login'
+    SOD_FIRST_PUSH=0; SOD_T3_TOUCH=0; SOD_T5_TOUCH=0
+  }
+  owner_chk() {  # expect label overrides [text the output must hold] [text it must not hold]
+    e=$1; lbl=$2; ov=$3; want=${4:-}; nope=${5:-}; ob=1
+    case "$ov" in "@empty"*) ob=0; ov=${ov#@empty} ;; esac
+    out=$( ( REQUIRE=1; [ "$ob" = 0 ] || owner_base; eval "$ov"; owner_legs ) 2>&1 ) && g=0 || g=$?
+    ok=1
+    [ "$g" = "$e" ] || ok=0
+    if [ -n "$want" ] && ! printf '%s\n' "$out" | grep -qF -- "$want"; then ok=0; fi
+    if [ -n "$nope" ] && printf '%s\n' "$out" | grep -qF -- "$nope"; then ok=0; fi
+    if printf '%s\n' "$out" | grep -q '^::'; then ok=0; fi
+    if [ "$ok" = 1 ]; then echo "selftest PASS: $lbl -> exit $g"; else echo "selftest FAIL: $lbl want $e got $g"; st=1; fi
+  }
+  # C7: T1 (the declared agent is the owner) and T2 (an approver is the agent) red in EITHER mode.
+  owner_chk 1 "sod-owner-t1-agent-is-owner" "SOD_MODE=observe; SOD_TIP_AGENT=owner-login" "T1: FAIL"
+  owner_chk 1 "sod-owner-t1-case" "SOD_TIP_AGENT=Agent-Login; SOD_OWNER=agent-login" "T1: FAIL"
+  owner_chk 0 "sod-owner-t1-fallback-na" \
+    "SOD_TIP_AGENT=owner-login; SOD_TIP_REL=fallback; SOD_BEFORE_REL=fallback" "T1: na" "T1: FAIL"
+  owner_chk 1 "sod-owner-t2-malformed-agent" \
+    "SOD_MODE=observe; SOD_TIP_DECL_APPROVERS=; SOD_TIP_DECL_APPROVERS_ST=malformed-agent" "T2: FAIL"
+  # C8, N4: no inputs under CI fails closed; a state is required and never read as undeclared.
+  owner_chk 1 "sod-owner-empty-ci" "@empty" "owner: FAIL - input"
+  owner_chk 1 "sod-owner-state-required (a login with no state)" "SOD_TIP_AGENT_ST=" \
+    "owner: FAIL - input SOD_TIP_AGENT_ST"
+  owner_chk 1 "sod-owner-state-required (an empty login with state ok)" "SOD_TIP_AGENT=" \
+    "owner: FAIL - input SOD_TIP_AGENT"
+  # C4c: T3 reads the parent's declaration; the removal of the agent is a finding.
+  owner_chk 1 "t3-parent-declaration" \
+    "SOD_TIP_AGENT=other-login; SOD_MERGER=agent-login; SOD_T3_TOUCH=1" "T3: FAIL"
+  owner_chk 1 "t3-agent-login-removed" "SOD_TIP_AGENT_ST=undeclared; SOD_TIP_AGENT=" "T3: FAIL"
+  # G5: the readings differ with no touched file: fires. Unchanged readings, no touch: silent.
+  owner_chk 1 "trunk-t3-reading-differs-no-touch" \
+    "SOD_TIP_AGENT=other-login; SOD_MERGER=agent-login; SOD_T3_TOUCH=0" "T3: FAIL"
+  owner_chk 0 "trunk-t3-reading-unchanged-no-touch" "SOD_MERGER=agent-login; SOD_T3_TOUCH=0" \
+    "T3: PASS" "T3: FAIL"
+  # G2.2: TF reads either reading (before fallback and tip team, then the reverse); the first push.
+  owner_chk 1 "trunk-tf-either-reading (before is the fallback)" \
+    "SOD_BEFORE_REL=fallback; SOD_PR_AUTHOR=owner-login; SOD_MERGER=owner-login" "below the minimum"
+  owner_chk 1 "trunk-tf-either-reading (tip is the fallback)" \
+    "SOD_TIP_REL=fallback; SOD_PR_AUTHOR=owner-login; SOD_MERGER=owner-login" "TF: FAIL"
+  owner_chk 0 "sod-owner-first-push-t3-na" \
+    "SOD_FIRST_PUSH=1; SOD_BEFORE_REL=none; SOD_T3_TOUCH=1" "T3: na: first push, no parent declaration"
+  # G2.1: a bad read on a declared tree is a missing input in the leg's mode; undeclared is na.
+  owner_chk 1 "sod-owner-missing-declared-enforce (read failed)" \
+    "SOD_READ='failed api'; SOD_T3_TOUCH=1" "T3: MISSING"
+  owner_chk 1 "sod-owner-missing-declared-enforce (bot with no PR)" \
+    "SOD_READ=bot-no-pr; SOD_T3_TOUCH=1" "T3: MISSING"
+  owner_chk 0 "sod-owner-missing-declared-observe" \
+    "SOD_MODE=observe; SOD_READ='failed api'; SOD_T3_TOUCH=1" "T3: NOTICE"
+  owner_chk 0 "sod-owner-missing-undeclared-na" \
+    "SOD_TIP_AGENT_ST=undeclared; SOD_BEFORE_AGENT_ST=undeclared; SOD_READ='failed api'; SOD_T3_TOUCH=1" \
+    "owner: NOTICE"
+  # G3: T4 and T5 are advisory, even under enforce.
+  owner_chk 0 "trunk-t4-advisory-under-enforce" "SOD_PR_AUTHOR=owner-login" "T4: NOTICE"
+  owner_chk 0 "trunk-t5-advisory-under-enforce" "SOD_T5_TOUCH=1" "T5: NOTICE"
+  # C4b: a login that is a workflow command is refused, never echoed, and no line starts with "::".
+  owner_chk 1 "trunk-no-workflow-command" "SOD_TIP_AGENT='::error::x'" "owner: FAIL - input" "::error::x"
+  # S-1: a force push (before unreadable) leaves "declared" unknown; an undeclared tip is never na.
+  _ow_force="SOD_BEFORE_REL=error; SOD_TIP_AGENT_ST=undeclared; SOD_TIP_AGENT=; SOD_BEFORE_AGENT_ST=undeclared; SOD_BEFORE_AGENT=; SOD_TIP_DECL_APPROVERS_ST=undeclared; SOD_TIP_DECL_APPROVERS=; SOD_BEFORE_DECL_APPROVERS_ST=undeclared; SOD_BEFORE_DECL_APPROVERS="
+  owner_chk 1 "trunk-force-push-tip-undeclared (enforce)" "$_ow_force" "T3: MISSING" "T3: na"
+  owner_chk 0 "trunk-force-push-tip-undeclared (observe)" "SOD_MODE=observe; $_ow_force" "T3: NOTICE" "T3: na"
+  # R-2: a T3 finding and a TF finding are notices under observe, never FAIL.
+  owner_chk 0 "trunk-find-observe-notice (T3)" \
+    "SOD_MODE=observe; SOD_TIP_AGENT=other-login; SOD_MERGER=agent-login; SOD_T3_TOUCH=1" "T3: NOTICE" "FAIL"
+  owner_chk 0 "trunk-find-observe-notice (TF)" \
+    "SOD_MODE=observe; SOD_BEFORE_REL=fallback; SOD_PR_AUTHOR=owner-login; SOD_MERGER=owner-login" "TF: NOTICE" "FAIL"
+  # R-3, S-5: the owner pair is judged only on a declared tree (or a declared-unknown one).
+  _ow_undecl="SOD_TIP_AGENT_ST=undeclared; SOD_TIP_AGENT=; SOD_BEFORE_AGENT_ST=undeclared; SOD_BEFORE_AGENT="
+  owner_chk 0 "sod-owner-undeclared-empty-owner-type" "$_ow_undecl; SOD_OWNER_TYPE=" "owner: NOTICE" "FAIL"
+  owner_chk 0 "sod-owner-undeclared-empty-owner" "$_ow_undecl; SOD_OWNER=" "owner: NOTICE" "FAIL"
+  owner_chk 1 "sod-owner-declared-empty-owner-type" "SOD_OWNER_TYPE=" "owner: FAIL - input SOD_OWNER_TYPE"
+  owner_chk 1 "sod-owner-declared-empty-owner" "SOD_OWNER=" "owner: FAIL - input SOD_OWNER"
+  # R-4: an unreadable tip is never blamed on the push as a removal.
+  owner_chk 1 "trunk-t3-tip-unavailable-not-removal" \
+    "SOD_TIP_REL=error; SOD_TIP_AGENT_ST=undeclared; SOD_TIP_AGENT=; SOD_TIP_DECL_APPROVERS_ST=undeclared; SOD_TIP_DECL_APPROVERS=" \
+    "T3: MISSING: the tip reading is unavailable" "removed by this push"
+
   [ "$st" = "0" ] && echo "sod-check --selftest: OK"
   return "$st"
 }
@@ -199,6 +611,8 @@ selftest() {
 case "${1:-}" in
   --selftest)       selftest;       exit $? ;;
   --seat-approvals) seat_approvals; exit $? ;;
+  # KIT-MODE: owner
+  --owner)          owner_legs;     exit $? ;;
   # DEPRECATED ALIAS (2026-08-28). `--seat-bodies` named the retired sentence rule. Kept so an
   # in-flight caller — notably a checked-out BASE tree whose workflow is newer than its scripts, the
   # version-skew case the ratification job is built around — does not fail on an unknown flag. It is

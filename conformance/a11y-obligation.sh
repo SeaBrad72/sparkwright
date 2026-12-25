@@ -81,7 +81,12 @@
 # The record carries a Date and a Feature/story link so a reviewer can see staleness; the gate cannot.
 #
 # Usage:
-#   sh conformance/a11y-obligation.sh                 (derive change-set: merge-base HEAD origin/main)
+#   sh conformance/a11y-obligation.sh                 (derive change-set: merge-base HEAD origin/main, else main)
+#   sh conformance/a11y-obligation.sh --trunk NAME    (derive it against the branch NAME instead — origin/NAME,
+#                                                      else the local NAME, full refs, NO fallback to main; an
+#                                                      unresolved or malformed NAME fails CLOSED, so the record
+#                                                      is required. A CI caller may pass the repo's trunk here (the typescript-node profile does, from SWAS-1258's second PR); an empty
+#                                                      NAME means no flag. Never read from the environment)
 #   sh conformance/a11y-obligation.sh --changed FILE  (fixture path list; honored ONLY under
 #                                                      --selftest / the KIT_OBL_TEST env flag — ignored in production)
 #   sh conformance/a11y-obligation.sh --selftest
@@ -179,7 +184,7 @@ A11Y_EXCLUDE_GLOBS='*.conf.j2|*.cfg.j2|*.yaml.j2|*.yml.j2|*.conf.erb|*.ini.erb|t
 # command is announced as ignored and the verdict is unchanged. The fixture flags in "$@"
 # (--changed/--root/--force-uncertain) still parse — the sentinel fences only the six, and every leg
 # forwards theirs AFTER it.
-run_a11y_obligation() {   # args: forwarded (--changed FILE | none)
+run_a11y_obligation() {   # args: forwarded (--changed FILE | --trunk NAME | none); --trunk is plumbed by obligation_gate, not here
   obligation_gate \
     --name "a11y" \
     --surface-globs "$A11Y_SURFACE_GLOBS" \
@@ -662,9 +667,32 @@ lib/my_app_web/templates/layout/app.html.eex'
   case "$_msg" in
     *"N/A:"*|*"PASS:"*) echo "SELFTEST FAIL: a caller-appended --exclude-globs switched the a11y surface off through this wrapper — its obligation_gate call is missing the '--' sentinel: $_msg"; rc=1 ;;
   esac
+  # LEG E5 (SWAS-1258, --trunk through THIS entry point). A real git fixture whose trunk is `trunk` (no main
+  # anywhere), whose own change is README.md (ordinary, non-empty, no UI surface), and NO --changed — so the
+  # real derivation runs, which no leg above exercises. TWO runs, because the pair is what makes the answer
+  # attributable to the flag: (i) liveness — without --trunk there is no base, the derive failure requires the
+  # record, rc 1; (ii) with `--trunk trunk` the change-set is [README.md] and reads N/A, rc 0. A wrapper or an
+  # engine that stopped carrying --trunk down to obl_changeset reds (ii) — that is mutant M9's killer.
+  _e5="$_tmp/e5"; mkdir -p "$_e5"
+  git -C "$_e5" init -q >/dev/null 2>&1
+  git -C "$_e5" config user.email obl@test.local
+  git -C "$_e5" config user.name obl-test
+  : > "$_e5/seed.txt"; git -C "$_e5" add seed.txt; git -C "$_e5" commit -qm seed >/dev/null 2>&1
+  git -C "$_e5" branch -M trunk >/dev/null 2>&1
+  git -C "$_e5" checkout -q -b feat >/dev/null 2>&1
+  printf 'x\n' > "$_e5/README.md"; git -C "$_e5" add README.md; git -C "$_e5" commit -qm change >/dev/null 2>&1
+  _e5a="$(cd "$_e5" && run_a11y_obligation --root "$_e5" 2>&1)" && _e5arc=0 || _e5arc=$?
+  _e5b="$(cd "$_e5" && run_a11y_obligation --trunk trunk --root "$_e5" 2>&1)" && _e5brc=0 || _e5brc=$?
+  if [ "$_e5arc" != 1 ]; then
+    echo "SELFTEST FAIL: E5 liveness — with no --trunk the fixture (trunk is not main) did not require the record (exit $_e5arc: $_e5a), so the --trunk run below proves nothing"; rc=1
+  fi
+  case "$_e5b" in
+    "N/A:"*) [ "$_e5brc" = 0 ] || { echo "SELFTEST FAIL: E5 — --trunk trunk read N/A but exited $_e5brc"; rc=1; } ;;
+    *) echo "SELFTEST FAIL: E5 — --trunk trunk on an untriggered change did not read N/A (exit $_e5brc: $_e5b); --trunk is not reaching the derivation"; rc=1 ;;
+  esac
   unset KIT_OBL_TEST   # defence in depth: if this file is ever SOURCED rather than run, the fixture-flag
                        # escape hatch must not survive into the caller's environment.
-  [ "$rc" = 0 ] && printf 'OK (a11y-obligation: 13 legs; every surface glob derived+probed AND corpus-locked against %s real-world UI paths so a mistyped glob matching nothing real reds, every bracketed template stub cell probed and count-locked at %s rows, every one of the %s config-template exclusions shape-asserted as a compound suffix or a Helm partial and derived+probed with its load-bearing negative, real view templates on the same extensions AND the two canonical UI compound-suffix conventions still gated)\n' \
+  [ "$rc" = 0 ] && printf 'OK (a11y-obligation: 13 legs + E5 (--trunk reaches the derivation); every surface glob derived+probed AND corpus-locked against %s real-world UI paths so a mistyped glob matching nothing real reds, every bracketed template stub cell probed and count-locked at %s rows, every one of the %s config-template exclusions shape-asserted as a compound suffix or a Helm partial and derived+probed with its load-bearing negative, real view templates on the same extensions AND the two canonical UI compound-suffix conventions still gated)\n' \
     "$A11Y_CORPUS_PATH_COUNT" "$A11Y_TEMPLATE_STUB_ROWS" "$A11Y_EXCLUDE_GLOB_COUNT"
   return $rc
 }

@@ -1,0 +1,11 @@
+{"id":"10009","key":"AB-9","fields":{"project":{"key":"AB","id":"10000"},"labels":["parked","kit-keep-open"],"description":{"type":"doc","version":1,"content":[
+{"type":"paragraph","content":[{"type":"text","text":"SENTINELWORD intro"}]},
+{"type":"taskList","attrs":{"localId":"t1"},"content":[
+ {"type":"taskItem","attrs":{"localId":"a","state":"TODO"},"content":[{"type":"text","text":"task one"}]},
+ {"type":"taskItem","attrs":{"localId":"b","state":"DONE"},"content":[{"type":"text","text":"task two"}]},
+ {"type":"taskItem","attrs":{"localId":"c","state":"TODO"},"content":[{"type":"text","text":"task three"}]}]},
+{"type":"orderedList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"[ ] ordered item"}]}]},{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"[x] ordered ticked"}]}]}]},
+{"type":"panel","attrs":{"panelType":"info"},"content":[{"type":"paragraph","content":[{"type":"text","text":"[ ] in a panel"}]},{"type":"taskList","attrs":{"localId":"t2"},"content":[{"type":"taskItem","attrs":{"localId":"d","state":"TODO"},"content":[{"type":"text","text":"nested task"}]}]}]},
+{"type":"table","content":[{"type":"tableRow","content":[{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"[ ] in a cell"}]}]}]}]},
+{"type":"paragraph","content":[{"type":"text","text":"[ ] line a"},{"type":"hardBreak"},{"type":"text","text":"  [ ] line b"},{"type":"hardBreak"},{"type":"text","text":"not an item [ ]"}]}
+]}}}

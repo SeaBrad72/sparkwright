@@ -23,7 +23,12 @@
 # review are what cover that — this gate is diff-relative and name-based, and claims nothing more.
 #
 # Usage:
-#   sh conformance/threat-obligation.sh                 (derive change-set: merge-base HEAD origin/main)
+#   sh conformance/threat-obligation.sh                 (derive change-set: merge-base HEAD origin/main, else main)
+#   sh conformance/threat-obligation.sh --trunk NAME    (derive it against the branch NAME instead — origin/NAME,
+#                                                         else the local NAME, full refs, NO fallback to main; an
+#                                                         unresolved or malformed NAME fails CLOSED, so the record
+#                                                         is required. A CI caller may pass the repo's trunk here (the typescript-node profile does, from SWAS-1258's second PR); an empty
+#                                                         NAME means no flag. Never read from the environment)
 #   sh conformance/threat-obligation.sh --changed FILE  (fixture path list; honored ONLY under
 #                                                         --selftest / the KIT_OBL_TEST env flag — ignored in production)
 #   sh conformance/threat-obligation.sh --selftest
@@ -140,7 +145,7 @@ THREAT_SURFACE_GLOBS="$THREAT_LEGACY_GLOBS$OBL_GLOB_SEP$THREAT_REGULATED_GLOBS"
 # the same command with `--stub-pattern '\[zzz'` PASSed). LEG 6 below is the proof; delete the `--` and it
 # reds. The fixture flags in "$@" (--changed/--root/--force-uncertain) still parse — the sentinel fences
 # only the six.
-run_threat_obligation() {   # args: forwarded (--changed FILE | none)
+run_threat_obligation() {   # args: forwarded (--changed FILE | --trunk NAME | none); --trunk is plumbed by obligation_gate, not here
   obligation_gate \
     --name "threat-model" \
     --surface-globs "$THREAT_SURFACE_GLOBS" \
@@ -535,9 +540,32 @@ selftest() {
   # LEG 5 itself is unchanged above and already covers it; this is the explicit cross-reference the
   # K4 design's non-vacuity section calls for, not a new fixture.
   # (LEG 5's assertion already ran above in this same selftest(); nothing further to build here.)
+  # LEG E5 (SWAS-1258, --trunk through THIS entry point). A real git fixture whose trunk is `trunk` (no main
+  # anywhere), whose own change is README.md (ordinary, non-empty), and NO --changed — so the real derivation
+  # runs, which no leg above exercises. TWO runs, because the pair is what makes the answer attributable to the
+  # flag: (i) liveness — without --trunk there is no base, the derive failure requires the record, rc 1; (ii) with
+  # `--trunk trunk` the change-set is [README.md], touches no sensitive surface, and reads N/A, rc 0. A wrapper
+  # or an engine that stopped carrying --trunk down to obl_changeset reds (ii) — that is mutant M9's killer.
+  _e5="$_tmp/e5"; mkdir -p "$_e5"
+  git -C "$_e5" init -q >/dev/null 2>&1
+  git -C "$_e5" config user.email obl@test.local
+  git -C "$_e5" config user.name obl-test
+  : > "$_e5/seed.txt"; git -C "$_e5" add seed.txt; git -C "$_e5" commit -qm seed >/dev/null 2>&1
+  git -C "$_e5" branch -M trunk >/dev/null 2>&1
+  git -C "$_e5" checkout -q -b feat >/dev/null 2>&1
+  printf 'x\n' > "$_e5/README.md"; git -C "$_e5" add README.md; git -C "$_e5" commit -qm change >/dev/null 2>&1
+  _e5a="$(cd "$_e5" && run_threat_obligation --root "$_e5" 2>&1)" && _e5arc=0 || _e5arc=$?
+  _e5b="$(cd "$_e5" && run_threat_obligation --trunk trunk --root "$_e5" 2>&1)" && _e5brc=0 || _e5brc=$?
+  if [ "$_e5arc" != 1 ]; then
+    echo "SELFTEST FAIL: E5 liveness — with no --trunk the fixture (trunk is not main) did not require the record (exit $_e5arc: $_e5a), so the --trunk run below proves nothing"; rc=1
+  fi
+  case "$_e5b" in
+    "N/A:"*) [ "$_e5brc" = 0 ] || { echo "SELFTEST FAIL: E5 — --trunk trunk read N/A but exited $_e5brc"; rc=1; } ;;
+    *) echo "SELFTEST FAIL: E5 — --trunk trunk on an untriggered change did not read N/A (exit $_e5brc: $_e5b); --trunk is not reaching the derivation"; rc=1 ;;
+  esac
   unset KIT_OBL_TEST   # defence in depth: if this file is ever SOURCED rather than run, the fixture-flag
                        # escape hatch must not survive into the caller's environment.
-  [ "$rc" = 0 ] && printf 'OK (threat-obligation: 13 legs (+2 drift checks: 11b on the kit'\''s own tree only, 11c skip-safe); all %s surface globs probed both through the wrapper and alone, the regulated-data half proved absent from the pre-HITL-5 surface, the four measured phi/ssn decoys held N/A, a fingerprinted fixture is denied on an adopter-shaped tree and still passes on a kit-shaped one)\n' \
+  [ "$rc" = 0 ] && printf 'OK (threat-obligation: 13 legs + E5, --trunk reaches the derivation (+2 drift checks: 11b on the kit'\''s own tree only, 11c skip-safe); all %s surface globs probed both through the wrapper and alone, the regulated-data half proved absent from the pre-HITL-5 surface, the four measured phi/ssn decoys held N/A, a fingerprinted fixture is denied on an adopter-shaped tree and still passes on a kit-shaped one)\n' \
     "$THREAT_SURFACE_GLOB_COUNT"
   return $rc
 }

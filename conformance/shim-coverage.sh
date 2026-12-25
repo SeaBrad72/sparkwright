@@ -58,6 +58,23 @@ set -e
 case "$out" in *"REAL-GIT ran: status"*) : ;; *) echo "FAIL: stdout not passed through (got '$out')"; exit 1 ;; esac
 echo "PASS: allowed call reached real binary; exit code + stdout passed through (no recursion)"
 
+# 2b) MUT-KGT5 (SWAS-1295 T5, ruling (a)): kit-guard `cmd` builds the clean PATH through the core's guard_t5_clean_path, so the core's own git reads never resolve to the shim (or to this fake git).
+# The mutant removes that one call (the line tagged MUT-KGT5); the same allowed call must then NOT reach the real binary, which proves the call is load-bearing. The copy is not next to the core, so KIT_GUARD_CORE names it.
+kgcore="$(CDPATH='' cd -- "$(dirname -- "$KG")" && pwd)/../.claude/hooks/guard-core.sh"
+[ -f "$kgcore" ] || { echo "FAIL: guard-core.sh not found next to kit-guard ($kgcore)"; exit 1; }
+kgcore=$(CDPATH='' cd -- "$(dirname -- "$kgcore")" && pwd)/guard-core.sh
+sed '/# MUT-KGT5$/s/.*/  :   # (mutant)/' "$KG" > "$work/kg-mut"
+cmp -s "$KG" "$work/kg-mut" && { echo "FAIL: MUT-KGT5 sed matched nothing (the tagged line is gone from kit-guard)"; exit 1; }
+chmod +x "$work/kg-mut"
+KIT_GUARD_CORE="$kgcore" sh "$work/kg-mut" install-shims --dir "$work/shims-mut" >/dev/null 2>&1 || { echo "FAIL: MUT-KGT5 mutant install-shims errored"; exit 1; }
+[ -x "$work/shims-mut/git" ] || { echo "FAIL: MUT-KGT5 mutant generated no git shim"; exit 1; }
+rm -f "$work/ran"
+set +e
+KIT_GUARD_CORE="$kgcore" PATH="$work/shims-mut:$real_dir:$PATH" git status >/dev/null 2>&1
+set -e
+[ -f "$work/ran" ] && { echo "FAIL: MUT-KGT5 survived: with the clean-PATH call removed the allowed call still reached the real binary (the call is not load-bearing)"; exit 1; }
+echo "PASS: MUT-KGT5 — with the clean-PATH call removed, the allowed call no longer reaches the real binary (the call is load-bearing)"
+
 # 3) RECURSION HARDENING: reach the shim dir through a SYMLINKED spelling (the case logical-pwd
 # canonicalization missed). The -ef inode test must still skip the shim and resolve the real
 # binary. Bounded by the in-shim depth circuit-breaker, so a regression ABORTS (exit 70), never
@@ -140,7 +157,23 @@ fi
 # shellcheck disable=SC1007 # `CDPATH= cd` clears CDPATH for this one command so a user's CDPATH
 # cannot redirect it; the empty assignment is intentional (same idiom and justification as the `pv`
 # resolution in case 4 above).
-bc="$(CDPATH= cd -- "$(dirname -- "$KG")" && pwd)/board-claim.sh"
+bcsrc="$(CDPATH= cd -- "$(dirname -- "$KG")" && pwd)"
+bc="$bcsrc/board-claim.sh"
+# SWAS-1291 (P3a, S6b): board-claim.sh judges its clone before it pushes, and the judgement reads a fixture remote that is a PATH, which the real
+# library refuses. So the two board-claim legs below run a COPY of the scripts directory whose kit-mode-lib.sh answers `adopted` (kit_mode_stub_lib)
+# with the library's own FIXTURE-ONLY path-URL relaxation (the sed its K cells use at the line tagged MUT-PATHURL-FIXTURE). Only board-claim.sh and
+# its library move: the guard the shims are installed from ($KG) and every shim stay the real ones.
+if [ -f "$bc" ]; then
+  bccopy="$work/bccopy"; mkdir -p "$bccopy"
+  cp -R "$bcsrc" "$bccopy/scripts"
+  if [ -d "$bcsrc/../.kit" ]; then cp -R "$bcsrc/../.kit" "$bccopy/.kit" 2>/dev/null || true; fi
+  if [ -d "$bcsrc/../conformance" ]; then cp -R "$bcsrc/../conformance" "$bccopy/conformance" 2>/dev/null || true; fi
+  ( . "$bcsrc/kit-mode-lib.sh" && kit_mode_stub_lib "$bcsrc/kit-mode-lib.sh" "$bccopy/scripts/kit-mode-lib.stub" adopted ) \
+    || { echo "FAIL: could not make the adopted stub library for the board-claim legs"; exit 1; }
+  sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$bccopy/scripts/kit-mode-lib.stub" > "$bccopy/scripts/kit-mode-lib.sh"
+  rm -f "$bccopy/scripts/kit-mode-lib.stub"
+  bc="$bccopy/scripts/board-claim.sh"
+fi
 if [ -f "$bc" ]; then
   cremote="$work/claims.git"; cwork="$work/claimwork"
   git init -q --bare "$cremote"
@@ -163,13 +196,49 @@ if [ -f "$bc" ]; then
 | Item | Owner | Started | Links |
 |------|-------|---------|-------|
 SHIM_BOARD_EOF
+  # SWAS-1295 (P3b): these legs test the FULL-mode claim, so the fixture declares itself adopted. The guard reads its mode from the clone's agreed
+  # origin URL (plain URL, no insteadOf) and a clone is adopted when that URL is a whole line of $HOME/.sparkwright/adopted-remotes. The fixture HOME
+  # below lists exactly what `git config --get remote.origin.url` prints in the clone; it is set per shimmed invocation, never exported for the script.
+  adhome="$work/home-adopted"; mkdir -p "$adhome/.sparkwright"
+  git -C "$cwork" config --get remote.origin.url > "$adhome/.sparkwright/adopted-remotes"
   set +e
-  cout=$( cd "$cwork" && PATH="$shim_dir:$PATH" sh "$bc" claim ROW-SHIM --branch feat/shim 2>&1 ); crc=$?
+  cout=$( cd "$cwork" && PATH="$shim_dir:$PATH" HOME="$adhome" sh "$bc" claim ROW-SHIM --branch feat/shim 2>&1 ); crc=$?
   set -e
   if [ "$crc" = 0 ] && git --git-dir="$cremote" rev-parse --verify -q refs/claims/ROW-SHIM >/dev/null; then
     echo "PASS: the claim front door still pushes under install-shims (the process-env sentinel is honoured)"
   else
     echo "FAIL: board-claim.sh DEADLOCKED under install-shims (rc=$crc): $cout"; exit 1
+  fi
+  # SWAS-1295 (P3b) negative cell: the same claim from a clone whose origin is NOT in any adopted-remotes list is a CONTRIBUTOR clone, and the guard
+  # refuses the claim push there (the design's P3 rule), so the contributor refusal stays proved under the shims.
+  naremote="$work/claims-na.git"; nawork="$work/claimwork-na"; nahome="$work/home-na"; mkdir -p "$nahome"
+  git init -q --bare "$naremote"
+  git clone -q "$naremote" "$nawork" 2>/dev/null
+  (
+    cd "$nawork" && git config user.email fixture@example.invalid && git config user.name Fixture \
+      && git config commit.gpgsign false
+  ) >/dev/null 2>&1
+  cat > "$nawork/BACKLOG.md" <<'SHIM_BOARD_NA_EOF'
+# Fixture — Backlog
+
+## Ready
+
+| Item | Intent (why) | Acceptance criteria | Size | Risk | Type | Owner | Links | Success metric / hypothesis |
+|------|--------------|---------------------|------|------|------|-------|-------|-----------------------------|
+| `ROW-SHIM` — the claimable row | because | it is claimed | S | low | feature | agent | — | a claim serializes |
+
+## In Progress
+
+| Item | Owner | Started | Links |
+|------|-------|---------|-------|
+SHIM_BOARD_NA_EOF
+  set +e
+  naout=$( cd "$nawork" && PATH="$shim_dir:$PATH" HOME="$nahome" sh "$bc" claim ROW-SHIM --branch feat/shim 2>&1 ); narc=$?
+  set -e
+  if [ "$narc" != 0 ] && ! git --git-dir="$naremote" rev-parse --verify -q refs/claims/ROW-SHIM >/dev/null 2>&1; then
+    echo "PASS: the same claim from a non-adopted (contributor) clone is refused under install-shims (P3: claim is refused in contributor mode)"
+  else
+    echo "FAIL: the claim from a non-adopted (contributor) clone was not refused under install-shims (rc=$narc, claim ref present on the bare remote): $naout"; exit 1
   fi
   # ⚠️ NOT PROBED HERE: prefixing the sentinel to a raw shell command in THIS process exports it into
   # the shim's environment, so it allows — which is the arm's own stated ceiling ("forgeable by an
@@ -178,7 +247,7 @@ SHIM_BOARD_EOF
   # below read REFUSED for the wrong reason.) What must NOT be possible is typing the sentinel as
   # command TEXT, which is the thing an agent can actually do, and `kit-guard cmd` grades it:
   set +e
-  ( PATH="$shim_dir:$PATH" sh "$KG" cmd 'KIT_CLAIM_FRONT_DOOR=1 git push origin :refs/claims/ROW-SHIM' ) >/dev/null 2>&1
+  ( PATH="$shim_dir:$PATH" HOME="$adhome" CLAUDE_PROJECT_DIR="$cwork" sh "$KG" cmd 'KIT_CLAIM_FRONT_DOOR=1 git push origin :refs/claims/ROW-SHIM' ) >/dev/null 2>&1
   ctextrc=$?
   set -e
   if [ "$ctextrc" = 0 ]; then
@@ -190,14 +259,13 @@ SHIM_BOARD_EOF
   # the verb wrote a compensating `-FAILED` log entry); it is an assertion now. Three things must hold: the verb's rc is 0, the claim ref is gone
   # on the bare remote, and the LAST `refs/claims-log/ROW-SHIM` entry is not a `-FAILED` one. Under the Claude hook the release always worked
   # (the guard grades `sh scripts/board-claim.sh ...`, not its child git); this is the shimmed runtime's half.
-  # The release resolves its remote to a URL for the log push and the throwaway-dir reads (`git remote get-url` expands `insteadOf`), and a plain-path
-  # remote (and a `.git`-suffixed one) trips the guard's path rule under the shims before the delete is ever reached (SWAS-841). So the release is given
-  # the origin shape real use has: an https-shaped URL named by BOARD_CLAIM_REMOTE, mapped to the bare directory by a global `insteadOf` in a config file
-  # that only this call reads. The claim above used the plain `origin` name, which the guard sees as a name.
-  relurl="https://example.invalid/owner-login/repo-a.git"
-  printf '[url "%s"]\n\tinsteadOf = %s\n' "$cremote" "$relurl" > "$work/claim-gitcfg"
+  # The release used to resolve its remote to a URL for the log push and the throwaway-dir reads (`git remote get-url` expands `insteadOf`), and a plain-path
+  # remote (and a `.git`-suffixed one) trips the guard's path rule under the shims before the delete is ever reached (SWAS-841), so this call was given an
+  # https-shaped URL mapped to the bare directory by a global `insteadOf`. SWAS-1291 (S6b): the throwaway-dir pushes and reads now go through the remote
+  # NAME `origin` of a dir that carries the tested URL (the claim above already used the plain `origin` name, which the guard sees as a name), so the
+  # release runs here with that same plain `origin`, and no `insteadOf` file or BOARD_CLAIM_REMOTE is needed. The assertions below are unchanged.
   set +e
-  relout=$( cd "$cwork" && PATH="$shim_dir:$PATH" GIT_CONFIG_GLOBAL="$work/claim-gitcfg" BOARD_CLAIM_REMOTE="$relurl" \
+  relout=$( cd "$cwork" && PATH="$shim_dir:$PATH" HOME="$adhome" \
               KIT_CLAIM_FORCE_RELEASE='shim coverage measurement' sh "$bc" release ROW-SHIM --stale 2>&1 ); relrc=$?
   set -e
   relgone=1; git --git-dir="$cremote" rev-parse --verify -q refs/claims/ROW-SHIM >/dev/null 2>&1 && relgone=0
@@ -206,7 +274,10 @@ SHIM_BOARD_EOF
   if [ "$relrc" = 0 ] && [ "$relgone" = 1 ] && [ "$relfailed" = 0 ]; then
     echo "PASS: the release push (--force-with-lease) is admitted under install-shims: rc 0, the claim ref is gone, the last log entry is not -FAILED (SWAS-842)"
   else
-    echo "FAIL: the release push is not admitted under install-shims (rc=$relrc, claim ref gone=$relgone, last log entry -FAILED=$relfailed) [$(printf '%s' "$relout" | tr '\n' ' ' | cut -c1-160)]"; exit 1
+    # SWAS-1291 diagnostics only (no assertion changed): the guard's last denials for this leg's work tree, read before the work dir is cleaned.
+    reldenial=$(tail -n 3 "$cwork/.kit-run/guard-denials.ndjson" 2>/dev/null | tr '\n' ' ' || true)
+    [ -n "$reldenial" ] || reldenial='(no guard-denials.ndjson entry under the claim clone)'
+    echo "FAIL: the release push is not admitted under install-shims (rc=$relrc, claim ref gone=$relgone, last log entry -FAILED=$relfailed) [$(printf '%s' "$relout" | tr '\n' ' ' | tail -c 400)] [last guard denial: $reldenial]"; exit 1
   fi
 else
   echo "N/A: scripts/board-claim.sh not present next to kit-guard — claim front-door shim case skipped"
@@ -216,32 +287,53 @@ fi
 # plain push and returns with the compare-and-swap delete (`push -q --force-with-lease=refs/leases/land:<sha> <url> :refs/leases/land`), and under
 # install-shims every child `git` is graded, so the delete met the force-push rule and the lease stayed held after every land (measured in SWAS-839).
 # The sentinel is KIT_LEASE_FRONT_DOOR=1 from the guard's process environment. This case acquires, releases and acquires again through the shims on a
-# bare origin in a throwaway tree, with the origin shape real use has (an https-shaped URL mapped to the bare directory by `url.<dir>.insteadOf`, because a
-# plain-path origin trips the guard's path rule under the shims). The CI holder form is used (`--run`, `--expect-base`): it is the form that needs no
+# bare origin in a throwaway tree, with a PLAIN-URL origin (the bare directory itself, pushed by the remote NAME `origin`; SWAS-1295 replaced the earlier
+# `url.<dir>.insteadOf` mapping, which leaves the guard no agreed origin URL and so reads contributor mode) listed in a fixture HOME's adopted-remotes. The CI holder form is used (`--run`, `--expect-base`): it is the form that needs no
 # opted-in checkout. F6, the regression anchor: the same three steps with no shim on PATH (the hook adapter's runtime) are rc 0 too.
 # shellcheck disable=SC1007 # `CDPATH= cd` clears CDPATH for this one command (same idiom and justification as case 4's `pv`).
-cl="$(CDPATH= cd -- "$(dirname -- "$KG")" && pwd)/checkout-lease.sh"
+clsrc="$(CDPATH= cd -- "$(dirname -- "$KG")" && pwd)"
+cl="$clsrc/checkout-lease.sh"
+# SWAS-1291 (P3a, S9): checkout-lease.sh judges its clone before a land-lease write, and the lease fixture's origin is a PATH-mapped URL, which the real
+# library refuses. So the lease legs below run a COPY of the scripts directory whose kit-mode-lib.sh answers `adopted` (kit_mode_stub_lib) with the library's
+# FIXTURE-ONLY path-URL relaxation (the sed at the line tagged MUT-PATHURL-FIXTURE), as the board-claim legs above do. Only checkout-lease.sh and its
+# library move: the guard the shims are installed from ($KG) and every shim stay the real ones. No assertion below changes.
 if [ -f "$cl" ]; then
-  lremote="$work/lease-origin"; lwork="$work/leasework"; lurl="https://example.invalid/owner-login/repo-a.git"
+  clcopy="$work/clcopy"; mkdir -p "$clcopy"
+  cp -R "$clsrc" "$clcopy/scripts"
+  if [ -d "$clsrc/../.kit" ]; then cp -R "$clsrc/../.kit" "$clcopy/.kit" 2>/dev/null || true; fi
+  if [ -d "$clsrc/../conformance" ]; then cp -R "$clsrc/../conformance" "$clcopy/conformance" 2>/dev/null || true; fi
+  ( . "$clsrc/kit-mode-lib.sh" && kit_mode_stub_lib "$clsrc/kit-mode-lib.sh" "$clcopy/scripts/kit-mode-lib.stub" adopted ) \
+    || { echo "FAIL: could not make the adopted stub library for the lease legs"; exit 1; }
+  sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$clcopy/scripts/kit-mode-lib.stub" > "$clcopy/scripts/kit-mode-lib.sh"
+  rm -f "$clcopy/scripts/kit-mode-lib.stub"
+  cl="$clcopy/scripts/checkout-lease.sh"
+fi
+if [ -f "$cl" ]; then
+  # SWAS-1295 (P3b): the lease legs test the FULL-mode lease, so the fixture declares itself adopted: origin is the PLAIN bare-directory URL (an `insteadOf`
+  # rewrite leaves the guard no agreed origin URL, which is contributor mode), and a fixture HOME lists that URL in .sparkwright/adopted-remotes. HOME is
+  # set per shimmed invocation below, never exported for the script. $lurl is that same plain URL; the probes below name the remote `origin` in their argv.
+  lremote="$work/lease-origin"; lwork="$work/leasework"; lurl="$lremote"
   git init -q --bare "$lremote"; git -C "$lremote" symbolic-ref HEAD refs/heads/main
   git init -q "$lwork" >/dev/null 2>&1
   (
     cd "$lwork" && git symbolic-ref HEAD refs/heads/main && git config user.email fixture@example.invalid && git config user.name Fixture \
       && git config commit.gpgsign false && printf 'x\n' > f.txt && git add f.txt && git commit -qm c1 \
-      && git config "url.$lremote.insteadOf" "$lurl" && git remote add origin "$lurl" && git push -q origin main
+      && git remote add origin "$lurl" && git push -q origin main
   ) >/dev/null 2>&1
+  lhome="$work/home-adopted-lease"; mkdir -p "$lhome/.sparkwright"
+  git -C "$lwork" config --get remote.origin.url > "$lhome/.sparkwright/adopted-remotes"
   lbase=$(git --git-dir="$lremote" rev-parse --verify -q refs/heads/main || true)
   # lease_leg <label> <PATH prefix or empty>: acquire, release, acquire again; every step rc 0, the ref gone after the release, present after the second acquire
   lease_leg() {
     _lp=$2; _lsh=''
     [ -z "$_lp" ] || _lsh="$_lp:"
     set +e
-    _lo=$( cd "$lwork" && PATH="$_lsh$PATH" sh "$cl" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$lbase" 2>&1 ); _lr1=$?
+    _lo=$( cd "$lwork" && PATH="$_lsh$PATH" HOME="$lhome" sh "$cl" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$lbase" 2>&1 ); _lr1=$?
     _lt=$(printf '%s\n' "$_lo" | sed -n 's/^lease-token: //p' | head -1)
-    _lo2=$( cd "$lwork" && PATH="$_lsh$PATH" sh "$cl" release --lease land --lease-token "$_lt" 2>&1 ); _lr2=$?
+    _lo2=$( cd "$lwork" && PATH="$_lsh$PATH" HOME="$lhome" sh "$cl" release --lease land --lease-token "$_lt" 2>&1 ); _lr2=$?
     _lgone=1; git --git-dir="$lremote" rev-parse --verify -q refs/leases/land >/dev/null 2>&1 && _lgone=0
     _lfailed=0; git --git-dir="$lremote" cat-file blob refs/leases-log/land:LOG 2>/dev/null | grep -q '^proof: release-FAILED$' && _lfailed=1
-    _lo3=$( cd "$lwork" && PATH="$_lsh$PATH" sh "$cl" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$lbase" 2>&1 ); _lr3=$?
+    _lo3=$( cd "$lwork" && PATH="$_lsh$PATH" HOME="$lhome" sh "$cl" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$lbase" 2>&1 ); _lr3=$?
     set -e
     if [ "$_lr1" = 0 ] && [ -n "$_lt" ] && [ "$_lr2" = 0 ] && [ "$_lgone" = 1 ] && [ "$_lfailed" = 0 ] && [ "$_lr3" = 0 ]; then
       echo "PASS: $1: the land lease is acquired, released (rc 0, the ref gone, no -FAILED entry) and acquired again, so the next land is not blocked"
@@ -258,14 +350,14 @@ if [ -f "$cl" ]; then
   # real git must never run. N8a: an element that HOLDS a space reads to the guard as two tokens; the verdict is recorded and git must reject the call.
   # N9: the admitted form against a remote with `remote.<name>.mirror=true`, and one with `remote.<name>.push` set: git refuses, or deletes only the named ref.
   set +e
-  n8o=$( cd "$lwork" && PATH="$shim_dir:$PATH" sh "$cl" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$lbase" 2>&1 )
+  n8o=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" sh "$cl" acquire --lease land --holder lane-a --purpose land --run 1/1 --expect-base "$lbase" 2>&1 )
   n8t=$(printf '%s\n' "$n8o" | sed -n 's/^lease-token: //p' | head -1)
   n8before=$(git --git-dir="$lremote" for-each-ref --format='%(refname) %(objectname)')
   n8a="--force-with-lease=refs/leases/land:$n8t"
-  n8x1=$( cd "$lwork" && PATH="$shim_dir:$PATH" KIT_LEASE_FRONT_DOOR=1 git -C "" push -q "$n8a" "$lurl" :refs/leases/land 2>&1 ); n8r1=$?
-  n8x2=$( cd "$lwork" && PATH="$shim_dir:$PATH" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a" "$lurl" "" :refs/leases/land 2>&1 ); n8r2=$?
-  n8x3=$( cd "$lwork" && PATH="$shim_dir:$PATH" KIT_LEASE_FRONT_DOOR=1 git push -q "" "$n8a" "$lurl" :refs/leases/land 2>&1 ); n8r3=$?
-  n8x4=$( cd "$lwork" && PATH="$shim_dir:$PATH" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a" "$lurl :refs/leases/land" 2>&1 ); n8r4=$?
+  n8x1=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" KIT_LEASE_FRONT_DOOR=1 git -C "" push -q "$n8a" origin :refs/leases/land 2>&1 ); n8r1=$?
+  n8x2=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a" origin "" :refs/leases/land 2>&1 ); n8r2=$?
+  n8x3=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" KIT_LEASE_FRONT_DOOR=1 git push -q "" "$n8a" origin :refs/leases/land 2>&1 ); n8r3=$?
+  n8x4=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a" "origin :refs/leases/land" 2>&1 ); n8r4=$?
   n8after=$(git --git-dir="$lremote" for-each-ref --format='%(refname) %(objectname)')
   set -e
   n8ok=1
@@ -287,7 +379,7 @@ if [ -f "$cl" ]; then
   # N8c (the second placement): the LEASE option joined to the remote in one argv element, which the guard reads as two tokens. git must reject the call (the
   # joined element is no option and no remote it can use), and the lease ref must still be on the bare remote. The guard's verdict and git's rc are recorded.
   set +e
-  n8x5=$( cd "$lwork" && PATH="$shim_dir:$PATH" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a $lurl" :refs/leases/land 2>&1 ); n8r5=$?
+  n8x5=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a origin" :refs/leases/land 2>&1 ); n8r5=$?
   set -e
   n8after5=$(git --git-dir="$lremote" for-each-ref --format='%(refname) %(objectname)')
   case "$n8x5" in *"blocked single-invocation"*) n8v5=REFUSED-BY-GUARD ;; *) n8v5=ADMITTED-BY-GUARD ;; esac
@@ -302,7 +394,7 @@ if [ -f "$cl" ]; then
   git -C "$lwork" remote add pushr "$lurl"; git -C "$lwork" config remote.pushr.push 'refs/heads/main:refs/heads/main'
   for n9r in mirrorr pushr; do
     set +e
-    n9o=$( cd "$lwork" && PATH="$shim_dir:$PATH" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a" "$n9r" :refs/leases/land 2>&1 ); n9rc=$?
+    n9o=$( cd "$lwork" && PATH="$shim_dir:$PATH" HOME="$lhome" KIT_LEASE_FRONT_DOOR=1 git push -q "$n8a" "$n9r" :refs/leases/land 2>&1 ); n9rc=$?
     set -e
     n9others=$(git --git-dir="$lremote" for-each-ref --format='%(refname) %(objectname)' | grep -v 'refs/leases/land' || true)
     n9want=$(printf '%s\n' "$n8before" | grep -v 'refs/leases/land' || true)

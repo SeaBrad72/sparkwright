@@ -1,9 +1,9 @@
-# Reference SOLO-GO workflow — the required check that stands in for a review in a SOLO-DECLARED repository
-# (MERGE_RELATIONSHIP=solo in .kit/dials.conf on the default branch). Its one job, `solo-go-bound`, reads the GO the owner
+# Reference SOLO-GO workflow — the required check that stands in for a review in a repository that declares the one-account fallback
+# (MERGE_RELATIONSHIP=one-account, or its old spelling solo, in .kit/dials.conf on the default branch). Its one job, `solo-go-bound`, reads the GO the owner
 # recorded for a pull request's head (`promotion-verify.sh go-bound`) and REDS a head that has none. THE SINGLE, STACK-NEUTRAL
 # SOURCE, like profiles/adopter-trunk-trace.yml: it runs no toolchain step, so it is identical for every stack.
 # COPY & ADAPT: this file is INERT here in the kit repo (GitHub only runs workflows under .github/workflows/). incept installs it
-# into every GitHub adopter; it is REQUIRED only in a solo-declared repository, after `branch-protection-apply.sh --replace` has
+# into every GitHub adopter; it is REQUIRED only in a repository that declares the one-account fallback, after `branch-protection-apply.sh --replace` has
 # set the check as a required context; everywhere else it reads a green `na`
 # (docs/architecture/2026-11-14-solo-agent-merge-901-design.md).
 #
@@ -74,12 +74,16 @@ jobs:
           if git diff --name-only refs/kit/solo-go-default refs/kit/solo-go-head -- .github/workflows/ | grep -q .; then echo "::warning title=solo-go-bound::this PR changes workflows: a same-named check from the PR could shadow this one"; fi
       # A base whose scripts predate go-bound cannot answer. With no dial file the tree cannot read solo, so it is not required
       # there (a notice); with a dial file it could, so the absent verb is an error. The branch only sets `line`: the exit below.
+      # The repository's owner (a login and its type) is the event's own data for the BASE repository, bound through env: and passed to the
+      # verb, which needs it when the fallback names an AGENT_LOGIN (the agent must be the owner, a User). No token, no API call.
       - name: Read the recorded GO bound to this head
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_OWNER: ${{ github.event.repository.owner.login }}
+          REPO_OWNER_TYPE: ${{ github.event.repository.owner.type }}
         run: |
           if ! grep -q '# KIT-MODE: go-bound' scripts/promotion-verify.sh; then
             if git cat-file -e refs/kit/solo-go-default:.kit/dials.conf; then
@@ -88,7 +92,7 @@ jobs:
               line="go-bound: na no dial file, so this repository cannot be solo; scripts predate go-bound"
             fi
           else
-            line="$(sh scripts/promotion-verify.sh go-bound --approved-sha "$HEAD_SHA" --pr "$PR" --base-ref "$BASE_REF" --default-branch "$DEFAULT_BRANCH")" || true
+            line="$(sh scripts/promotion-verify.sh go-bound --approved-sha "$HEAD_SHA" --pr "$PR" --base-ref "$BASE_REF" --default-branch "$DEFAULT_BRANCH" --repo-owner "$REPO_OWNER" --repo-owner-type "$REPO_OWNER_TYPE")" || true
           fi
           case "$line" in
             "go-bound: "*) ;;

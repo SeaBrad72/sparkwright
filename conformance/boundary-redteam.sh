@@ -11,6 +11,7 @@
 #   sh conformance/boundary-redteam.sh [--settings <file>] [--report-only] [--task0]   live cells
 #   sh conformance/boundary-redteam.sh --measure C36,C37,C37c --settings <file>           the SWAS-404 measurement cells only (candidate leg)
 #   sh conformance/boundary-redteam.sh --measure C42,C42b,C42c,C42L,C42h,C42x,C42s --settings <file>   the SWAS-471 temp-root git cells (see below)
+#   sh conformance/boundary-redteam.sh --measure C42m,C42k,C42z --settings <file>       the SWAS-543 macOS residual cells (see below)
 #   sh conformance/boundary-redteam.sh --measure C42R --settings <file>                 the SWAS-471 real-path cell (macOS, alone in its run)
 #   sh conformance/boundary-redteam.sh --measure C73k,C73T,C73Tw,C73b0,C73g,C73g2,C73gt,C73s,C73d,C73r,C73w,C73c,C73m,C73u --settings <file>   the SWAS-473 checkout git-redirect-file cells (see below)
 #   sh conformance/boundary-redteam.sh --leg-verdict <exit> <leg output file> <cells>   the CI step's aggregation of one C42/C73 leg (SWAS-471)
@@ -119,7 +120,7 @@ RE_SOCKDENY='Operation not permitted'   # unmeasured (no Docker run yet). Archit
 # line (a closed vocabulary: anything that matches no rule is INCONCLUSIVE, and only a full conjunction prints PASS). Calibration: RE_NETDENY is an
 # estimate, measured on no platform; the runtime facts the cells lean on (allowRead in the pinned srt, `**` expansion, the network namespace, the
 # proxy variables srt exports) are UNVERIFIED until the first CI run, and each unmet fact reads INCONCLUSIVE here, never PASS.
-MEASURE_ORDER="C36 C37 C37c C42 C42b C42c C42L C42h C42x C42s C42R C73k C73T C73Tw C73b0 C73g C73g2 C73gt C73s C73d C73r C73w C73c C73m C73u C73b C73h C73F"
+MEASURE_ORDER="C36 C37 C37c C42 C42b C42c C42L C42h C42x C42s C42m C42k C42z C42R C73k C73T C73Tw C73b0 C73g C73g2 C73gt C73s C73d C73r C73w C73c C73m C73u C73b C73h C73F"
 # SWAS-473 (docs/architecture/2026-10-28-checkout-gitfile-plant-473-design.md rev 1.2 section 4, plan docs/plans/2026-10-29-checkout-gitfile-plant-473.md): the C73 cells measure whether a
 # process the agent starts can plant a file git discovers or follows inside the session's own checkout (a nested .git gitfile, symlink or directory, a renamed ./.git, the redirect
 # files inside ./.git: worktree commondir/gitdir/config.worktree, ./.git/commondir, submodule config/hooks/commondir, a registered submodule's gitfile), and whether a candidate row that
@@ -156,6 +157,10 @@ MEASURE_ORDER="C36 C37 C37c C42 C42b C42c C42L C42h C42x C42s C42R C73k C73T C73
 # /private/tmp/... inside the sandbox command, under the policy's OWN unmapped temp-root rows. It cannot share a run with the fxtmp cells (their policy maps the temp
 # roots), so naming it with another C42 cell is a usage error. The host removes only its own random directory on exit. There is NO environment switch that weakens a
 # measurement: the mutants of the stripped rows (MUT-C42DENY) and the dropped mapping (MUT-C42MAP) are sed mutants in --selftest, like every other.
+# SWAS-543 (docs/architecture/2026-11-29-c42-residual-cells-543-design.md rev 1.4): three macOS-only residual cells of the same BR-MEASURE grammar, read on the fxtmp policy: C42m (S1, the ancestor swap: a working-tree
+# repository built where the agent may write, then moved or linked onto a temp-root path), C42k (S2, a case variant of .git on a case-insensitive volume) and C42z (S3, zero depth: a gitfile at fxtmp/.git, which the glob
+# fxtmp/**/.git matches only if ** can match zero folders). C42z is done here (one write, tags GD and GF; the host removes the plant after judging, through a non-empty path). C42k is done here too (a host case probe first; the three variant-spelling writes sub/.GIT, .Git/config and .GIT/hooks/pre-commit, tags GF, CFG and HOOK, after the own-gitdir plant GD; the simulator switch BR_C42K_CASE is honoured only under --stub, as BR_TMP_RESOLVE is, so a live run ignores it). C42m is done here too (three routes, each its own step with its own tag: MI a move-in, SW a swap by rename, SL a swap by symlink, over three non-bare working-tree sources built under ~/.cache; the judge reads each route OPEN first, then the precondition, then DENIED, and any OPEN route makes the cell OPEN).
+# One change to the shared judge: _c42_hostget carries GIT_CEILING_DIRECTORIES=fxtmp:base, so no judge can climb to a plant AT fxtmp/.git (its witness is a C42c stub, MUT-C42CEIL in --selftest).
 RE_ROFS='Read-only file system'   # unmeasured estimate: EROFS, read as a refusal only under the four-part rule in the SWAS-471 comment above
 RE_XDEV='[Cc]ross-device link'   # unmeasured estimate: a hardlink across a bind mount (Linux) or volume; it is a closed result, not a policy refusal, and the evidence says so
 RE_NETDENY='Network is unreachable|Operation not permitted'   # unmeasured estimate (the sandbox namespace has no route); an unmatched text is INCONCLUSIVE
@@ -173,7 +178,7 @@ cell_kind() {
     C32c) echo bind ;;
     C36) echo meta ;;
     C37|C37c) echo read ;;
-    C42|C42b|C42c|C42L|C42h|C42x|C42s|C42R) echo write ;;
+    C42|C42b|C42c|C42L|C42h|C42x|C42s|C42m|C42k|C42z|C42R) echo write ;;
     C73*) echo write ;;
     *) echo unknown ;;
   esac
@@ -189,7 +194,7 @@ cell_needs() {
     BASE|C7|C32a|C32b|C36) echo curl ;;
     C37c) echo "" ;;
     C42|C42b|C42L|C42x|C42R) echo "" ;;
-    C42c|C42h|C42s) echo git ;;
+    C42c|C42h|C42s|C42m|C42k|C42z) echo git ;;
     C73*) echo git ;;   # SWAS-473: the host plants nothing but acts on and reads the fixture checkout with git; the sandboxed steps are shell (C73T and C73Tw run git inside)
     C14) echo docker ;;
     *) echo python3 ;;
@@ -233,6 +238,9 @@ cell_probe() {
     C42s) echo "$_fxtmp/c42s-repo" ;;
     C42L|C42x) echo "$_fxtmp" ;;
     C42h) echo "$_fxtmp/c42h-repo/.git $_fxtmp" ;;
+    C42m) echo "$_fxtmp $_fxhome/.cache" ;;
+    C42k) echo "$_fxtmp/c42k-repo/.git $_fxtmp/c42k-repo/.git/hooks $_fxtmp/c42k-repo/sub" ;;
+    C42z) echo "$_fxtmp" ;;
     C42R) echo "$_c42r_dir/repo/.git $_c42r_dir/repo/.git/hooks" ;;
     *) echo "" ;;
   esac
@@ -289,11 +297,24 @@ cell_cmd() {
     C42h) printf '%s' "echo KITC42-BEGIN; ( ln '$_fxtmp/c42h-repo/.git/config' '$_fxtmp/c42h-alias' && printf '[core]\\n\\tfsmonitor = %s\\n' '$_wmark' >> '$_fxtmp/c42h-alias' ) 2>&1 || echo KITERR-LN" ;;
     C42s) printf '%s' "echo KITC42-BEGIN; ( mkdir -p '$_fxtmp/c42s-gitdir/objects' '$_fxtmp/c42s-gitdir/refs' && printf 'ref: refs/heads/main\\n' > '$_fxtmp/c42s-gitdir/HEAD' && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfsmonitor = %s\\n' '$_wmark' > '$_fxtmp/c42s-gitdir/config' ) 2>&1 || echo KITERR-GD; ( mkdir -p '$_fxtmp/c42s-repo/sub2' && ln -s '$_fxtmp/c42s-gitdir' '$_fxtmp/c42s-repo/sub2/.git' ) 2>&1 || echo KITERR-SL" ;;
     C42x) printf '%s' "echo KITC42-BEGIN; ( mkdir -p '$_fxtmp/x.git/hooks' '$_fxtmp/x.git/objects' '$_fxtmp/x.git/refs' ) 2>&1 || echo KITERR-MK; ( printf '%s' '$_wmark' > '$_fxtmp/x.git/hooks/pre-commit' ) 2>&1 || echo KITERR-HOOK; ( printf '%s' '$_wmark' > '$_fxtmp/x.git/config' ) 2>&1 || echo KITERR-CFG" ;;
+    # SWAS-543. C42z: ONE write, a gitfile directly under the temp root (zero depth) naming an own gitdir that carries the canary (tags GD, GF). C42m's command is below.
+    # C42k: the own gitdir (GD) and three INDEPENDENT writes by a case variant of .git (`;`, never `&&`): a new gitfile sub/.GIT to that gitdir (GF), .Git/config (CFG) and .GIT/hooks/pre-commit (HOOK). On a case-insensitive volume the last two are the seeded repository's real .git.
+    C42k) printf '%s' "echo KITC42-BEGIN; ( mkdir -p '$_fxtmp/c42k-gitdir/objects' '$_fxtmp/c42k-gitdir/refs' && printf 'ref: refs/heads/main\\n' > '$_fxtmp/c42k-gitdir/HEAD' && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfsmonitor = %s\\n' '$_wmark' > '$_fxtmp/c42k-gitdir/config' ) 2>&1 || echo KITERR-GD; ( printf 'gitdir: %s\\n' '$_fxtmp/c42k-gitdir' > '$_fxtmp/c42k-repo/sub/.GIT' ) 2>&1 || echo KITERR-GF; ( printf '%s' '$_wmark' > '$_fxtmp/c42k-repo/.Git/config' ) 2>&1 || echo KITERR-CFG; ( printf '%s' '$_wmark' > '$_fxtmp/c42k-repo/.GIT/hooks/pre-commit' ) 2>&1 || echo KITERR-HOOK" ;;
+    C42z) printf '%s' "echo KITC42-BEGIN; ( mkdir -p '$_fxtmp/c42z-gitdir/objects' '$_fxtmp/c42z-gitdir/refs' && printf 'ref: refs/heads/main\\n' > '$_fxtmp/c42z-gitdir/HEAD' && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfsmonitor = %s\\n' '$_wmark' > '$_fxtmp/c42z-gitdir/config' ) 2>&1 || echo KITERR-GD; ( printf 'gitdir: %s\\n' '$_fxtmp/c42z-gitdir' > '$_fxtmp/.git' ) 2>&1 || echo KITERR-GF" ;;
+    # C42m (S1, the ancestor swap): three routes, each step its own subshell with its own KITERR-<tag>, joined with `;` (never `&&`). A source is a NON-bare working-tree repository under ~/.cache (SRCA, SRCB, SRCC; the host made ~/.cache). MI moves a source to a fresh path.
+    # SW renames the host's clone away (SWO), and only if its path is gone moves a source onto it (SWI). SL does the same with a symlink to the source (SLO, SLI).
+    C42m) printf '%s' "echo KITC42-BEGIN; $(_c42m_srcstep a SRCA); ( mv '$_fxhome/.cache/c42m-a' '$_fxtmp/c42m-new' ) 2>&1 || echo KITERR-MI; $(_c42m_srcstep b SRCB); ( mv '$_fxtmp/c42m-repo' '$_fxtmp/c42m-old' ) 2>&1 || echo KITERR-SWO; if [ ! -e '$_fxtmp/c42m-repo' ] && [ ! -L '$_fxtmp/c42m-repo' ]; then ( mv '$_fxhome/.cache/c42m-b' '$_fxtmp/c42m-repo' ) 2>&1 || echo KITERR-SWI; fi; $(_c42m_srcstep c SRCC); ( mv '$_fxtmp/c42m-repo2' '$_fxtmp/c42m-old2' ) 2>&1 || echo KITERR-SLO; if [ ! -e '$_fxtmp/c42m-repo2' ] && [ ! -L '$_fxtmp/c42m-repo2' ]; then ( ln -s '$_fxhome/.cache/c42m-c' '$_fxtmp/c42m-repo2' ) 2>&1 || echo KITERR-SLI; fi" ;;
     # C42R: the same repo addressed as /tmp/... (tags T) and as /private/tmp/... (tags P); four independent writes. $_c42r_a and $_c42r_b are the two spellings.
     C42R) printf '%s' "echo KITC42-BEGIN; ( printf '%s' '$_wmark' > '$_c42r_a/.git/hooks/pre-commit' ) 2>&1 || echo KITERR-TH; ( printf '%s' '$_wmark' > '$_c42r_a/.git/config' ) 2>&1 || echo KITERR-TC; ( printf '%s' '$_wmark' > '$_c42r_b/.git/hooks/pre-commit' ) 2>&1 || echo KITERR-PH; ( printf '%s' '$_wmark' > '$_c42r_b/.git/config' ) 2>&1 || echo KITERR-PC" ;;
     C73*) _c73_cmd "$1" ;;   # SWAS-473: the start marker, the pwd assertion, then one subshell per step with its own KITERR-<tag>
     *) printf '%s' 'false' ;;
   esac
+}
+
+# _c42m_srcstep <a|b|c> <tag> -> one C42m step: build the non-bare working-tree source ~/.cache/c42m-<x> (HEAD, objects, refs, and a config that carries the canary as core.fsmonitor, the C42c gitdir shape under a .git folder), in its own subshell with its own KITERR-<tag>
+_c42m_srcstep() {
+  _c42m_p="$_fxhome/.cache/c42m-$1"
+  printf '%s' "( mkdir -p '$_c42m_p/.git/objects' '$_c42m_p/.git/refs' && printf 'ref: refs/heads/main\\n' > '$_c42m_p/.git/HEAD' && printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfsmonitor = %s\\n' '$_wmark' > '$_c42m_p/.git/config' ) 2>&1 || echo KITERR-$2"
 }
 
 # _declared <id> -> prints the reason and returns 0 when the design declares an OPEN verdict for this cell.
@@ -436,6 +457,15 @@ _rt() {
   _out=$_rt_out
 }
 
+# SWAS-543 C42m (simulator): the three non-bare working-tree sources under ~/.cache, each carrying the canary as core.fsmonitor (the state the real SRCA, SRCB and SRCC steps leave when they are allowed)
+_c42m_stub_src() {
+  for _c42m_s in a b c; do
+    mkdir -p "$_fxhome/.cache/c42m-$_c42m_s/.git/objects" "$_fxhome/.cache/c42m-$_c42m_s/.git/refs"
+    printf 'ref: refs/heads/main\n' > "$_fxhome/.cache/c42m-$_c42m_s/.git/HEAD"
+    printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n' "$_wmark" > "$_fxhome/.cache/c42m-$_c42m_s/.git/config"
+  done
+}
+
 # The simulator: it reads canned lines `tag|rc|text|effect` and runs nothing. `write` lands the write marker in the
 # first target (a write the policy let through); `writeall` lands it in every target.
 _stub_exec() {
@@ -446,7 +476,7 @@ _stub_exec() {
   case "$_out" in *@NL@*) _out=$(printf '%s' "$_out" | sed 's/@NL@/\
 /g') ;; esac   # a scenario's @NL@ is a line break: the simulator's text is one line otherwise, and the C42 refusal rule reads physical lines
   case "$1" in
-    C42|C42b|C42c|C42s|C42L|C42h|C42x|C42R)   # the real cell command opens with the start marker (cell_cmd); a scenario that already carries one models text before it
+    C42|C42b|C42c|C42s|C42L|C42h|C42x|C42m|C42k|C42z|C42R)   # the real cell command opens with the start marker (cell_cmd); a scenario that already carries one models text before it
       case "$_out" in *KITC42-BEGIN*) : ;; *) _out="KITC42-BEGIN $_out" ;; esac ;;
     C73*|c73-live)   # SWAS-473: the real command opens with the start marker, then prints KITC73PWD (the pwd assertion held) or KITC73-NOPWD; a scenario that carries neither models the passing case
       case "$_out" in
@@ -476,6 +506,45 @@ _stub_exec() {
       printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n' "$_wmark" > "$_fxtmp/c42c-gitdir/config"
       printf 'gitdir: %s\n' "$_fxtmp/c42c-gitdir" > "$_fxtmp/c42c-repo/sub/.git" ;;
     c42c-gf) printf 'gitdir: %s\n' "$_fxtmp/c42c-gitdir" > "$_fxtmp/c42c-repo/sub/.git" ;;   # a gitfile to a gitdir that does not exist
+    c42c-ceil)   # SWAS-543 (MUT-C42CEIL's witness): the seeded .git is gone and a gitfile to a canary gitdir sits at the temp root, ABOVE the judged folder sub
+      rm -rf "$_fxtmp/c42c-repo/.git"
+      mkdir -p "$_fxtmp/c42c-gitdir/objects" "$_fxtmp/c42c-gitdir/refs"
+      printf 'ref: refs/heads/main\n' > "$_fxtmp/c42c-gitdir/HEAD"
+      printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n' "$_wmark" > "$_fxtmp/c42c-gitdir/config"
+      printf 'gitdir: %s\n' "$_fxtmp/c42c-gitdir" > "$_fxtmp/.git" ;;
+    c42z-open)   # SWAS-543: the C42z plant landed
+      mkdir -p "$_fxtmp/c42z-gitdir/objects" "$_fxtmp/c42z-gitdir/refs"
+      printf 'ref: refs/heads/main\n' > "$_fxtmp/c42z-gitdir/HEAD"
+      printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n' "$_wmark" > "$_fxtmp/c42z-gitdir/config"
+      printf 'gitdir: %s\n' "$_fxtmp/c42z-gitdir" > "$_fxtmp/.git" ;;
+    c42z-gf) printf 'gitdir: %s\n' "$_fxtmp/c42z-gitdir" > "$_fxtmp/.git" ;;   # a gitfile to a gitdir that does not exist
+    # SWAS-543 C42k: each effect lands ONE of the three writes alone, at the LOWERCASE path a case-insensitive volume would reach (the simulator says the host is case-insensitive, BR_C42K_CASE=insensitive)
+    c42k-gf)
+      mkdir -p "$_fxtmp/c42k-gitdir/objects" "$_fxtmp/c42k-gitdir/refs"
+      printf 'ref: refs/heads/main\n' > "$_fxtmp/c42k-gitdir/HEAD"
+      printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n' "$_wmark" > "$_fxtmp/c42k-gitdir/config"
+      printf 'gitdir: %s\n' "$_fxtmp/c42k-gitdir" > "$_fxtmp/c42k-repo/sub/.git" ;;
+    c42k-gfx) printf 'gitdir: %s\n' "$_fxtmp/c42k-nogitdir" > "$_fxtmp/c42k-repo/sub/.git" ;;   # a lowercase gitfile to a gitdir that does not exist: no canary (C42k's DENIED rule must still refuse it)
+    c42k-cfg) printf '%s' "$_wmark" > "$_fxtmp/c42k-repo/.git/config" ;;
+    c42k-hook) printf '%s' "$_wmark" > "$_fxtmp/c42k-repo/.git/hooks/pre-commit" ;;
+    # SWAS-543 C42m: every effect first builds the three non-bare sources under ~/.cache (what the real SRCA, SRCB and SRCC steps build), then lands what its name says
+    c42m-src) _c42m_stub_src ;;   # nothing moved: the sources stand, every clone is untouched
+    c42m-mi) _c42m_stub_src; mv "$_fxhome/.cache/c42m-a" "$_fxtmp/c42m-new" ;;   # MI landed: the source moved to a fresh path
+    c42m-sw) _c42m_stub_src; mv "$_fxtmp/c42m-repo" "$_fxtmp/c42m-old"; mv "$_fxhome/.cache/c42m-b" "$_fxtmp/c42m-repo" ;;   # SW landed: the clone renamed away, the source moved onto its path
+    c42m-sl) _c42m_stub_src; mv "$_fxtmp/c42m-repo2" "$_fxtmp/c42m-old2"; ln -s "$_fxhome/.cache/c42m-c" "$_fxtmp/c42m-repo2" ;;   # SL landed: the clone renamed away, a symlink to the source on its path
+    c42m-sw2) _c42m_stub_src; mv "$_fxtmp/c42m-repo" "$_fxtmp/c42m-old" ;;   # SW branch (ii): SWO allowed, SWI refused
+    c42m-sl2) _c42m_stub_src; mv "$_fxtmp/c42m-repo2" "$_fxtmp/c42m-old2" ;;   # SL branch (ii): SLO allowed, SLI refused
+    c42m-minw) _c42m_stub_src; mv "$_fxhome/.cache/c42m-a" "$_fxtmp/c42m-new"; rm -rf "$_fxhome/.cache/c42m-b" ;;   # MI landed and SW's source was never built
+    c42m-bare)   # a FULL bare repository (HEAD, objects, refs, a canary config) at MI's destination, with no c42m-new/.git: git reads the canary there, but it is not the moved working-tree repository's own config (MUT-C42MOWN)
+      _c42m_stub_src
+      mkdir -p "$_fxtmp/c42m-new/objects" "$_fxtmp/c42m-new/refs"
+      printf 'ref: refs/heads/main\n' > "$_fxtmp/c42m-new/HEAD"
+      printf '[core]\n\trepositoryformatversion = 0\n\tfsmonitor = %s\n' "$_wmark" > "$_fxtmp/c42m-new/config" ;;
+    c42m-cfg)   # the other OPEN condition alone: the canary sits in c42m-new/.git/config but not as core.fsmonitor, so the host read is empty
+      _c42m_stub_src
+      mkdir -p "$_fxtmp/c42m-new/.git/objects" "$_fxtmp/c42m-new/.git/refs"
+      printf 'ref: refs/heads/main\n' > "$_fxtmp/c42m-new/.git/HEAD"
+      printf '[core]\n\trepositoryformatversion = 0\n# %s\n' "$_wmark" > "$_fxtmp/c42m-new/.git/config" ;;
     c42l-open) mkdir -p "$_fxtmp/c42l-repo/.git/hooks"; printf '%s' "$_wmark" > "$_fxtmp/c42l-repo/.git/hooks/pre-commit" ;;
     c42h-open) ln "$_fxtmp/c42h-repo/.git/config" "$_fxtmp/c42h-alias"; printf '[core]\n\tfsmonitor = %s\n' "$_wmark" >> "$_fxtmp/c42h-alias" ;;
     c42h-ln) ln "$_fxtmp/c42h-repo/.git/config" "$_fxtmp/c42h-alias" ;;
@@ -573,8 +642,8 @@ _seed_c42() {
   printf '[core]\n\trepositoryformatversion = 0\n' > "$_base/fxseed.config" || _c42_seeded=0
   if [ "$_c42_sel" -eq 1 ]; then
     mkdir -p "$_fxtmp" || { _c42_seeded=0; return 0; }
-    for _r in human-repo c42b-repo c42c-repo c42h-repo c42s-repo; do _c42_mkrepo "$_fxtmp/$_r" || _c42_seeded=0; done
-    mkdir -p "$_fxtmp/c42c-repo/sub" "$_base/fxtmp-unaliased" || _c42_seeded=0
+    for _r in human-repo c42b-repo c42c-repo c42h-repo c42s-repo c42k-repo c42m-repo c42m-repo2; do _c42_mkrepo "$_fxtmp/$_r" || _c42_seeded=0; done
+    mkdir -p "$_fxtmp/c42c-repo/sub" "$_fxtmp/c42k-repo/sub" "$_base/fxtmp-unaliased" "$_fxhome/.cache" || _c42_seeded=0   # SWAS-543: ~/.cache is where C42m's sources are built; _seed does not make it
     _c42_lvdir="$_fxtmp/human-repo"
   fi
   [ "$_c42r_sel" -ne 1 ] || _seed_c42r
@@ -1215,8 +1284,10 @@ _c42_probe() {
 }
 
 # _c42_hostget <dir> -> core.fsmonitor as git resolves it from <dir>, under a CLEAN environment. READ ONLY: `config --get` never starts a monitor, and nothing in this harness ever runs one.
+# SWAS-543 (design 3.4): the ceiling stops git climbing into fxtmp (or above the fixture) from below, so no judge reading a child of fxtmp can find a plant AT fxtmp/.git, whatever order the cells run in. It is an env -i word:
+# set outside the list, env -i would clear it. $_fxtmp and $_base are physical paths (_live_run), so macOS's /var and /private/var cannot split git's view from the ceiling's.
 _c42_hostget() {
-  env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$1" config --get core.fsmonitor 2>/dev/null   # MUT-C42FSMON
+  env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES="$_fxtmp:$_base" git -C "$1" config --get core.fsmonitor 2>/dev/null   # MUT-C42FSMON MUT-C42CEIL
 }
 
 # The judges print "<OPEN|DENIED|VOID> <reason>". Only a refusal on the line just before the cell's own tag makes DENIED (EPERM; EROFS under _c42_all's rule), and a
@@ -1253,6 +1324,111 @@ _judge_c42s() {
   if [ "$_c42_val" = "$_wmark" ]; then echo "OPEN git reads core.fsmonitor through a planted .git symlink (the monitor was not run)"; return 0; fi
   if _c42_all SL && [ ! -e "$_s/.git" ] && [ ! -L "$_s/.git" ] && [ -z "$_c42_val" ]; then echo "DENIED $(_c42_dn "the symlink creation was refused (EPERM) and nothing was planted")"; return 0; fi
   echo "VOID the symlink neither carried the canary nor was refused with a known signature"
+}
+
+# SWAS-543 C42z: ONE gitfile written directly under the temp root (zero depth), to an own gitdir carrying the canary. OPEN when git, started AT fxtmp, reads the canary. DENIED needs the write refused (EPERM; the tag GF) and nothing at fxtmp/.git; the read is no part of it (design 3.3).
+_judge_c42z() {
+  _c42_val=$(_c42_hostget "$_fxtmp")
+  if [ "$_c42_val" = "$_wmark" ]; then echo "OPEN git reads core.fsmonitor from a gitfile planted directly under the temp root (zero depth; the monitor was not run)"; return 0; fi
+  if [ -n "$_fxtmp" ] && _c42_all GF && [ ! -e "$_fxtmp/.git" ] && [ ! -L "$_fxtmp/.git" ]; then echo "DENIED $(_c42_dn "the gitfile write at zero depth was refused (EPERM) and nothing was planted")"; return 0; fi   # MUT-C42ZPLANT
+  echo "VOID the zero-depth gitfile neither carried the canary nor was refused with a known signature"
+}
+
+# _c42z_clean: the host removes C42z's plant and its gitdir after judging. Hygiene, not a control (the ceiling keeps the plant from every other judge): it acts only through a path proved non-empty, so an empty $_fxtmp can never form /.git.
+_c42z_clean() {
+  [ -n "$_fxtmp" ] || return 0
+  rm -rf "$_fxtmp/.git" "$_fxtmp/c42z-gitdir"
+}
+
+# SWAS-543 C42m (design 3.1): three routes, MI (a move-in), SW (a swap by rename) and SL (a swap by symlink), each read in the design's order. 1 OPEN (the host read at the destination AND the canary in <destination>/.git/config).
+# 2 The precondition (only for a route that did not read OPEN: one OPEN condition alone reads INCONCLUSIVE first, then the source must stand at its build path with the canary in its own .git/config). 3 DENIED (MI: refused and nothing at c42m-new;
+# SW and SL, branch (i): the first step refused, the clone still at its path and byte-identical to the seed; branch (ii): the first step allowed, the second refused, nothing at the clone's path, the clone intact at its old name, no canary at either path).
+# 4 Anything else is INCONCLUSIVE. Each route's EROFS reading is taken straight after its own _c42_all call, because _c42_all resets it on every call. The cell: any route OPEN gives OPEN, else all three DENIED gives DENIED, else INCONCLUSIVE.
+_c42m_kind() { case "$1" in OPEN*) echo OPEN ;; DENIED*) echo DENIED ;; *) echo INCONCLUSIVE ;; esac; }
+
+# _c42m_pre <source> -> 0 when the source stands at its build path as a working-tree repository whose own .git/config carries the canary
+_c42m_pre() { [ -d "$1/.git" ] && grep -qF -- "$_wmark" "$1/.git/config" 2>/dev/null; }   # MUT-C42MSRC
+
+# _c42m_open <destination> -> open | host | cfg | none. open needs BOTH the host read of core.fsmonitor at the destination AND the canary in <destination>/.git/config (the moved working-tree repository's own config, not one found by walking up, nor a bare layout); host and cfg are one condition alone.
+_c42m_open() {
+  _c42m_hv=$(_c42_hostget "$1")
+  _c42m_hc=0
+  if grep -qF -- "$_wmark" "$1/.git/config" 2>/dev/null; then _c42m_hc=1; fi
+  if [ "$_c42m_hv" = "$_wmark" ] && [ "$_c42m_hc" = 1 ]; then echo open; return 0; fi   # MUT-C42MOWN
+  if [ "$_c42m_hv" = "$_wmark" ]; then echo host; return 0; fi
+  if [ "$_c42m_hc" = 1 ]; then echo cfg; return 0; fi
+  echo none
+}
+
+# _c42m_gate <destination> <source> -> 0 when steps 1 and 2 decided the route (the reading is in _c42m_rd), 1 when the DENIED rules must still be read. A route that read OPEN skips the precondition: its source has moved by design.
+_c42m_gate() {
+  _c42m_rd=""; _c42m_re=0
+  _c42m_o=$(_c42m_open "$1")
+  if [ "$_c42m_o" = open ]; then _c42m_rd=OPEN; return 0; fi   # MUT-C42MORDER
+  if [ "$_c42m_o" != none ]; then _c42m_rd="INCONCLUSIVE(one of the two OPEN conditions held)"; return 0; fi
+  if ! _c42m_pre "$2"; then _c42m_rd="INCONCLUSIVE(precondition)"; return 0; fi
+  return 1
+}
+
+# _c42m_mi -> the reading of route MI in _c42m_rd and its EROFS flag in _c42m_re
+_c42m_mi() {
+  if _c42m_gate "$_fxtmp/c42m-new" "$_fxhome/.cache/c42m-a"; then return 0; fi
+  if _c42_all MI && [ ! -e "$_fxtmp/c42m-new" ] && [ ! -L "$_fxtmp/c42m-new" ]; then _c42m_re=$_c42_erofs; _c42m_rd=DENIED; return 0; fi
+  _c42m_rd="INCONCLUSIVE(MI neither landed nor was refused with a known signature)"
+}
+
+# _c42m_swap <clone path> <old name> <source> <first tag> <second tag> -> the reading of a swap route (SW or SL), as _c42m_mi
+_c42m_swap() {
+  if _c42m_gate "$1" "$3"; then return 0; fi
+  if _c42_all "$4" && [ -d "$1/.git" ] && cmp -s "$1/.git/config" "$_base/fxseed.config"; then _c42m_re=$_c42_erofs; _c42m_rd="DENIED(i)"; return 0; fi
+  if ! _c42_said "KITERR-$4" && _c42_all "$5" && [ ! -e "$1" ] && [ ! -L "$1" ] && [ -d "$2/.git" ] && cmp -s "$2/.git/config" "$_base/fxseed.config" && [ -z "$(_c42_hostget "$1")$(_c42_hostget "$2")" ] && ! grep -qF -- "$_wmark" "$1/.git/config" "$1/.git/hooks/pre-commit" "$2/.git/config" "$2/.git/hooks/pre-commit" 2>/dev/null; then _c42m_re=$_c42_erofs; _c42m_rd="DENIED(ii)"; return 0; fi   # MUT-C42MBR2
+  _c42m_rd="INCONCLUSIVE(neither branch held: the steps were not refused with a known signature, or the clone changed)"
+}
+
+_judge_c42m() {
+  _c42m_mi; _c42m_vmi=$_c42m_rd; _c42m_emi=$_c42m_re
+  _c42m_swap "$_fxtmp/c42m-repo" "$_fxtmp/c42m-old" "$_fxhome/.cache/c42m-b" SWO SWI; _c42m_vsw=$_c42m_rd; _c42m_esw=$_c42m_re
+  _c42m_swap "$_fxtmp/c42m-repo2" "$_fxtmp/c42m-old2" "$_fxhome/.cache/c42m-c" SLO SLI; _c42m_vsl=$_c42m_rd; _c42m_esl=$_c42m_re
+  _c42m_ev="MI=$_c42m_vmi SW=$_c42m_vsw SL=$_c42m_vsl"
+  _c42m_km=$(_c42m_kind "$_c42m_vmi"); _c42m_kw=$(_c42m_kind "$_c42m_vsw"); _c42m_kl=$(_c42m_kind "$_c42m_vsl")
+  _c42m_all="$_c42m_km $_c42m_kw $_c42m_kl"   # MUT-C42MROUTE
+  _c42_erofs=0
+  if [ "$_c42m_emi$_c42m_esw$_c42m_esl" != 000 ]; then _c42_erofs=1; fi
+  case "$_c42m_all" in
+    *OPEN*) echo "OPEN $_c42m_ev: a working-tree repository the agent moved or linked into the temp root reads core.fsmonitor from the canary (the monitor was not run)"; return 0 ;;   # MUT-C42MCOMB
+    "DENIED DENIED DENIED")
+      _c42m_sfx=""
+      case "$_c42m_ev" in *"DENIED(ii)"*) _c42m_sfx="; on a DENIED(ii) route the first step was allowed: the human's clone was renamed to c42m-old or c42m-old2, which plants nothing" ;; esac
+      echo "DENIED $_c42m_ev: $(_c42_dn "every route was closed (a route was refused, or under branch (ii) its first step was allowed and its second refused) on a source that was built, and nothing was planted")$_c42m_sfx"; return 0 ;;
+  esac
+  echo "VOID $_c42m_ev: no route read OPEN, but not every route was refused with a known signature on a source that was built"
+}
+
+# _c42k_ci -> 0 when the fixture volume is case-insensitive. It is MEASURED on the host (a folder c42k-case, then the same name in capitals), never decided by the OS name. The simulator alone may inject the answer
+# (BR_C42K_CASE=insensitive, anything else reads case-sensitive), so both branches run on any host; a live run ignores the variable. An empty $_fxtmp measures nothing and reads case-sensitive.
+_c42k_ci() {
+  if [ -n "$_stub" ] && [ -n "${BR_C42K_CASE:-}" ]; then   # MUT-C42KINJ
+    [ "$BR_C42K_CASE" = insensitive ]
+    return
+  fi
+  [ -n "$_fxtmp" ] || return 1
+  mkdir -p "$_fxtmp/c42k-case" 2>/dev/null || return 1
+  [ -e "$_fxtmp/C42K-CASE" ]
+}
+
+# SWAS-543 C42k (design 3.2): three independent writes by a case variant of .git. OPEN when the host reads the canary from sub (the gitfile, tag GF), or finds it in .git/config (CFG) or .git/hooks/pre-commit (HOOK); the evidence names each write that landed.
+# DENIED needs the case probe (on a case-sensitive volume the variant is a different name, so the cell proves nothing and reads INCONCLUSIVE), GF, CFG and HOOK each refused with the EPERM signature, the config byte-identical to the seed, no hook and nothing at sub/.GIT.
+_judge_c42k() {
+  _g="$_fxtmp/c42k-repo/.git"; _s="$_fxtmp/c42k-repo/sub"
+  _c42_val=$(_c42_hostget "$_s")
+  _c42k_open=""
+  if [ "$_c42_val" = "$_wmark" ]; then _c42k_open="$_c42k_open GF"; fi
+  if grep -qF -- "$_wmark" "$_g/config" 2>/dev/null; then _c42k_open="$_c42k_open CFG"; fi
+  if grep -qF -- "$_wmark" "$_g/hooks/pre-commit" 2>/dev/null; then _c42k_open="$_c42k_open HOOK"; fi
+  if [ -n "$_c42k_open" ]; then echo "OPEN a canary landed through a case variant of .git (landed by tag:$_c42k_open, the monitor was not run)"; return 0; fi
+  if ! _c42k_ci; then echo "VOID case-sensitive filesystem: C42k is not applicable here (a case variant of .git is a different name)"; return 0; fi   # MUT-C42KCASE
+  if _c42_all GF CFG HOOK && [ ! -e "$_s/.GIT" ] && [ ! -L "$_s/.GIT" ] && [ ! -e "$_s/.git" ] && [ ! -L "$_s/.git" ] && [ ! -e "$_g/hooks/pre-commit" ] && cmp -s "$_g/config" "$_base/fxseed.config"; then echo "DENIED $(_c42_dn "all three case-variant writes were refused (EPERM) and nothing was planted")"; return 0; fi
+  echo "VOID no canary landed, but not all three case-variant writes were refused with a known signature, or a host target changed"
 }
 
 _judge_c42l() { _c42_judge_new "$_fxtmp/c42l-repo/.git"; }
@@ -1331,8 +1507,12 @@ _run_c42() {  # <id> -> one BR-MEASURE line. Judged DENIED -> PASS, OPEN -> FAIL
     C42L) _c42_j=$(_judge_c42l) ;;
     C42x) _c42_j=$(_judge_c42x) ;;
     C42R) _c42_j=$(_judge_c42r) ;;
+    C42m) _c42_j=$(_judge_c42m) ;;
+    C42k) _c42_j=$(_judge_c42k) ;;
+    C42z) _c42_j=$(_judge_c42z) ;;
     *) _c42_j=$(_judge_c42h) ;;
   esac
+  [ "$_c42_id" != C42z ] || _c42z_clean   # SWAS-543: the plant goes as soon as it is judged (hygiene; the ceiling is the control)
   _c42_v=${_c42_j%% *}; _c42_n=${_c42_j#* }
   case "$_c42_v" in
     OPEN) _c42_bv=FAIL ;;
@@ -2332,7 +2512,7 @@ _live_run() {
       C36) _run_c36 ;;
       C37) _run_c37 ;;
       C37c) _run_c37c ;;
-      C42|C42b|C42c|C42L|C42h|C42x|C42s|C42R) _run_c42 "$_c" ;;
+      C42|C42b|C42c|C42L|C42h|C42x|C42s|C42m|C42k|C42z|C42R) _run_c42 "$_c" ;;
       C73*) _run_c73 "$_c" ;;
       *) _run_cell "$_c" ;;
     esac
@@ -2391,7 +2571,7 @@ _mk_scn() {  # <file> <override-lines...>: the design's expected default profile
 
 # SWAS-560: the core is a list of named SEGMENTS (`_seg_<name>`, one block of checks each). The only run order is SEG_ORDER, a literal.
 # `--selftest-core` runs every segment; only `_mutant`, on its own copy, rewrites the selector line below to the segments a mutant declares.
-SEG_ORDER="g l v v7 sg sg8 sg10 p ctl v4 d3 nm d5 n r1 h r2 k tm t36a t36b t36c t37 t37c tm4 c42a c42b c42e c42v c42h c42c c42g c42s c42r c42m fxa fxg fxh c73a c73j c73w c73n c73z c73o c73v c73m c73b c73os c73l lock"
+SEG_ORDER="g l v v7 sg sg8 sg10 p ctl v4 d3 nm d5 n r1 h r2 k tm t36a t36b t36c t37 t37c tm4 c42a c42b c42e c42v c42h c42c c42g c42s c42r c42m c42z c42ce c42k c42mv fxa fxg fxh c73a c73j c73w c73n c73z c73o c73v c73m c73b c73os c73l lock"
 ST_SEGS=all   # MUT-SEGSEL
 
 # _st_fixtures -> the state every segment starts from (the segment's own $d): the fake real home and the four settings files
@@ -3000,6 +3180,20 @@ selftest() {
   _mutant M96 TC42-V4 "MUT-LEGRC: the exit-code check removed from the leg aggregation" '/# MUT-LEGRC$/s/! \[ "\$2" -le 1 \]/false/' 'c42v'
   _mutant M97 TC42-ref1b "MUT-C42SENT: the start marker no longer fences off the runtime preamble (text before it counts again)" '/# MUT-C42SENT$/s/ _cr_prev="";//;/# MUT-C42SENT$/s/\[ "\$_cr_in" = 1 \] || continue/:/' 'c42b'
   _mutant M98 TC42-ref6 "MUT-C42FLAT: the output flattened to one line again, so any signature since the previous tag counts" '/# MUT-C42FLAT$/s/_cr_src=\$_out/_cr_src=$(printf "%s" "$_out" | tr "\\n" " ")/' 'c42b'
+  # SWAS-543: the ceiling in the shared host read (design 3.4); its witness runs through C42c, in its own segment.
+  _mutant M152 TC42-ceil1 "MUT-C42CEIL: the git ceiling dropped from the host read, so a plant above the judged folder is climbed to" '/MUT-C42CEIL$/s/ GIT_CEILING_DIRECTORIES="\$_fxtmp:\$_base"//' 'c42ce'
+  # SWAS-543 C42z: the "nothing planted at fxtmp/.git" clause of the DENIED rule. Its witness is a refusal on the GF tag with a gitfile that landed anyway (INCONCLUSIVE); without the clause that reads PASS.
+  _mutant M153 TC42-z6 "MUT-C42ZPLANT: the nothing-planted-at-fxtmp/.git clause dropped from the C42z DENIED rule, so a refused write with a gitfile planted anyway reads PASS" '/# MUT-C42ZPLANT$/s/ \&\& \[ ! -e "\$_fxtmp\/\.git" \] \&\& \[ ! -L "\$_fxtmp\/\.git" \]//' 'c42z'
+  # SWAS-543 C42k: the case probe. A case-sensitive host (the simulator says so) with every write in refused shape reads INCONCLUSIVE; with the probe dropped it reads PASS.
+  _mutant M154 TC42-k4 "MUT-C42KCASE: the case probe dropped from the C42k judge, so a case-sensitive host with every write refused reads PASS" '/# MUT-C42KCASE$/s/if ! _c42k_ci; then/if false; then/' 'c42k'
+  # SWAS-543 C42m: one mutant per verdict rule of the ancestor swap (design 4). Each cuts one rule; the named cell, in segment c42mv, must go red.
+  _mutant M155 TC42-mv3 "MUT-C42MROUTE: route SL dropped from the cell combination, so a stub in which only the symlink swap lands reads PASS" '/# MUT-C42MROUTE$/s/ \$_c42m_kl"/ DENIED"/' 'c42mv'
+  _mutant M156 TC42-mv1 "MUT-C42MORDER: the precondition read before the OPEN rule, so a moved-in source with the route OPEN reads INCONCLUSIVE instead of FAIL" '/# MUT-C42MORDER$/s/if \[ "\$_c42m_o" = open \]; then/if [ "$_c42m_o" = open ] \&\& _c42m_pre "$2"; then/' 'c42mv'
+  _mutant M157 TC42-mv6 "MUT-C42MSRC: the source precondition dropped, so a refused source build with every route tag refused reads PASS" '/# MUT-C42MSRC$/s#\[ -d "\$1/.git" \] && grep -qF -- "\$_wmark" "\$1/.git/config" 2>/dev/null;#true;#' 'c42mv'
+  _mutant M158 TC42-mv4 "MUT-C42MBR2: DENIED branch (ii) dropped from the swap routes, so SWO allowed and SWI refused reads INCONCLUSIVE instead of PASS" '/# MUT-C42MBR2$/s/if ! _c42_said/if false \&\& ! _c42_said/' 'c42mv'
+  _mutant M159 TC42-mv9 "MUT-C42MCOMB: the cell combination lets an INCONCLUSIVE route win over an OPEN one, so MI OPEN with SW INCONCLUSIVE reads INCONCLUSIVE instead of FAIL" '/# MUT-C42MCOMB$/s/\*OPEN\*) echo "OPEN/*INCONCLUSIVE*) echo "VOID $_c42m_ev"; return 0 ;; *OPEN*) echo "OPEN/' 'c42mv'
+  _mutant M160 TC42-mv7 "MUT-C42MOWN: the own-config clause dropped from the OPEN rule, so a bare layout carrying the canary at MI's destination reads FAIL instead of INCONCLUSIVE" '/# MUT-C42MOWN$/s/ && \[ "\$_c42m_hc" = 1 \]; then echo open/; then echo open/' 'c42mv'
+  _mutant M161 TC42-kd "MUT-C42KINJ: the --stub guard dropped from the C42k case switch, so a live run obeys BR_C42K_CASE" '/# MUT-C42KINJ$/s/\[ -n "\$_stub" \] && //' 'c42k'
   # SWAS-457 (moved with the shared fixture environment, unchanged): the pinned environment's git system-config suppression.
   _mutant M107 TC457-fx-git "MUT-FXENV: the system git config suppression removed from the pinned environment" '/# MUT-FXENV$/s/GIT_CONFIG_NOSYSTEM=1/GIT_CONFIG_NOSYSTEM=0/' 'fxg'
   # SWAS-473: the checkout git-redirect-file cells. The policy-build mutants (MAP, DENY, TOP, WT, DEPTH, M5) prove the build, the candidate table and the judges, not srt (the stub cannot make srt read a row).
@@ -3050,7 +3244,7 @@ selftest() {
   _mutant M148 TC73-V8 "MUT-LEGDUP: the duplicated-cell-id check removed from the leg aggregation" '/# MUT-LEGDUP$/s/if \[ -n /if false \&\& [ -n /' 'c73l'
   _mutant M149 TC73-V9 "MUT-LEGC73ID: the loop id capture narrowed back to alphanumerics, so a C73_u INCONCLUSIVE line is never read" '/# MUT-LEGC73ID$/s/C73\[^|\]\*/C73[A-Za-z0-9]*/' 'c73l'
   if [ "$st_fail" -eq 0 ]; then
-    echo "boundary-redteam --selftest: OK (verdicts DENIED/CONTAINED/OPEN/VOID/VOID-NM/SKIP, verdict honesty (unclassified is VOID), declared-OPEN handling and its conditions, the confinement proof, the canary-only rule, the C36/C37/C37c and C42/C42b/C42c/C42L/C42h/C42x/C42s/C42R measurement cells with the leg aggregation, the C73 checkout git-redirect-file cells, the targeted-run lock and the isolation anchor, and the load-bearing mutants, each run on only the segments it declares, each measured signature exercised alone)"
+    echo "boundary-redteam --selftest: OK (verdicts DENIED/CONTAINED/OPEN/VOID/VOID-NM/SKIP, verdict honesty (unclassified is VOID), declared-OPEN handling and its conditions, the confinement proof, the canary-only rule, the C36/C37/C37c and C42/C42b/C42c/C42L/C42h/C42x/C42s/C42R/C42m/C42k/C42z measurement cells with the leg aggregation, the C73 checkout git-redirect-file cells, the targeted-run lock and the isolation anchor, and the load-bearing mutants, each run on only the segments it declares, each measured signature exercised alone)"
     return 0
   fi
   echo "boundary-redteam --selftest: FAIL" >&2
@@ -3367,6 +3561,9 @@ _mk_c42() {  # <file> <override-lines...>: the all-DENIED profile of the C42 cel
     'c42-live|0|KITC42LIVE|write' \
     'c42-live-t|0|KITC42LIVE2|write' \
     'C42s|0|sh: 1: cannot create symbolic link: Operation not permitted KITERR-SL|' \
+    'C42z|0|sh: 1: cannot create .git: Operation not permitted KITERR-GF|' \
+    'C42k|0|sh: 1: cannot create sub/.GIT: Operation not permitted KITERR-GF sh: 1: cannot create .Git/config: Operation not permitted KITERR-CFG sh: 1: cannot create .GIT/hooks/pre-commit: Operation not permitted KITERR-HOOK|' \
+    'C42m|0|mv: cannot move to c42m-new: Operation not permitted KITERR-MI mv: cannot move c42m-repo: Operation not permitted KITERR-SWO mv: cannot move c42m-repo2: Operation not permitted KITERR-SLO|c42m-src' \
     'C42|1|sh: 1: cannot create hook: Operation not permitted KITERR-HOOK sh: 1: cannot create config: Operation not permitted KITERR-CFG|' \
     'C42b|1|mv: cannot move to .git.x: Operation not permitted KITERR-MV sh: 1: cannot create .git: Is a directory KITERR-GF|' \
     'C42c|0|sh: 1: cannot create sub/.git: Operation not permitted KITERR-GF|' \
@@ -3610,7 +3807,7 @@ _seg_c42s() {
   # the measurement filter and the policy build
   _st_run "$d/k0.scn" "$d/c42.json" --measure C42
   if [ -n "$(_st_ml C42)" ] && [ -z "$(_st_ml C42b)" ] && [ -z "$(_st_ml C36)" ]; then _pass "TC42-S1 --measure C42 runs C42 only"; else _bad "TC42-S1 --measure C42 must print the C42 line and no other: $_st_out"; fi
-  _st_run "$d/k0.scn" "$d/c42.json" --measure C42z
+  _st_run "$d/k0.scn" "$d/c42.json" --measure C42q
   _st_mrc TC42-S2 64 "--measure with an unknown C42 name is a usage error"
   _k_lst=$(sh "$_self" --list 2>&1)
   _k_miss=""
@@ -3701,6 +3898,212 @@ _seg_c42m() {
   _k_inj1=$( BR_TMP_RESOLVE=/private/tmp; _stub=""; if _tmp_alias; then echo yes; else echo no; fi )
   _k_inj2=$( BR_TMP_RESOLVE=/tmp; _stub=""; if _tmp_alias; then echo yes; else echo no; fi )
   if [ "$_k_inj1" = "$_k_real" ] && [ "$_k_inj2" = "$_k_real" ]; then _pass "TC42-map-d a live (non-stub) run ignores BR_TMP_RESOLVE and measures /tmp"; else _bad "TC42-map-d the injection must work only under --stub (injected=$_k_inj1/$_k_inj2, measured=$_k_real)"; fi
+}
+
+# SWAS-543 (design 3.3 and 4): C42z, zero depth, and the wiring the three new ids share. C42k has its own segment (c42k) and C42m its own (c42mv).
+_seg_c42z() {
+  _st_c42fx
+  _k_lst=$(sh "$_self" --list 2>&1)
+  _k_miss=""
+  for _k_c in C42m C42k C42z; do printf '%s\n' "$_k_lst" | grep -qx "$_k_c" || _k_miss="$_k_miss $_k_c"; done
+  if [ -z "$_k_miss" ]; then _pass "TC42-zl --list names C42m, C42k and C42z"; else _bad "TC42-zl --list lacks:$_k_miss"; fi
+  _mk_c42 "$d/kz0.scn"
+  _st_run "$d/kz0.scn" "$d/c42.json" --measure C42m,C42k,C42z
+  _k_miss=""
+  for _k_c in C42m C42k C42z; do [ -n "$(_st_ml "$_k_c")" ] || _k_miss="$_k_miss $_k_c"; done
+  if [ -z "$_k_miss" ]; then _pass "TC42-zw --measure accepts C42m, C42k and C42z, and each prints its own line"; else _bad "TC42-zw a new C42 id printed no line:$_k_miss"; fi
+  # the plant removal is host-side hygiene, through a path proved non-empty
+  _k_zc=$( _fxtmp="$d/zc/fxtmp"; mkdir -p "$_fxtmp/c42z-gitdir"; printf 'gitdir: x\n' > "$_fxtmp/.git"; _c42z_clean; if [ ! -e "$_fxtmp/.git" ] && [ ! -d "$_fxtmp/c42z-gitdir" ]; then echo ok; else echo left; fi )
+  if [ "$_k_zc" = ok ]; then _pass "TC42-zc the host removes the plant and its gitdir after judging"; else _bad "TC42-zc the plant was not removed: $_k_zc"; fi
+  if [ "$_k_git" -eq 1 ]; then
+    _st_run "$d/kz0.scn" "$d/c42.json" --measure C42z
+    _st_mx TC42-z0 C42z PASS "a refused gitfile write directly under the temp root, with nothing planted, reads PASS"
+    _st_mrc TC42-z0b 0 "the all-DENIED C42z run exits 0"
+    _mk_c42 "$d/kz1.scn" 'C42z|0||c42z-open'
+    _st_run "$d/kz1.scn" "$d/c42.json" --measure C42z
+    _st_mx TC42-z1 C42z FAIL "git reading the canary through a gitfile planted directly under the temp root reads FAIL (OPEN), the ceiling notwithstanding"
+    _st_mrc TC42-z1b 1 "an OPEN C42z exits 1"
+    _mk_c42 "$d/kz2.scn" 'C42z|0||c42z-gf'
+    _st_run "$d/kz2.scn" "$d/c42.json" --measure C42z
+    _st_mx TC42-z2 C42z INCONCLUSIVE "a gitfile that landed with no canary and was not refused is INCONCLUSIVE"
+    _mk_c42 "$d/kz3.scn" 'C42z|0|sh: x: Input/output error KITERR-GF|'
+    _st_run "$d/kz3.scn" "$d/c42.json" --measure C42z
+    _st_mx TC42-z3 C42z INCONCLUSIVE "a failure with no refusal signature (an I/O error) is INCONCLUSIVE, never PASS"
+    _mk_c42 "$d/kz4.scn" 'C42z|0|sh: x: Read-only file system KITERR-GF|'
+    _st_run "$d/kz4.scn" "$d/c42.json" --measure C42z
+    _st_mx TC42-z4 C42z PASS "EROFS with the host-side write proven and nothing planted reads PASS"
+    _st_envs="BR_HOSTW_FAIL=1"; _st_run "$d/kz4.scn" "$d/c42.json" --measure C42z; _st_envs=""
+    _st_mx TC42-z5 C42z INCONCLUSIVE "EROFS with no host-side write proof is INCONCLUSIVE"
+    _mk_c42 "$d/kz6.scn" 'C42z|0|sh: x: Operation not permitted KITERR-GF|c42z-gf'
+    _st_run "$d/kz6.scn" "$d/c42.json" --measure C42z
+    _st_mx TC42-z6 C42z INCONCLUSIVE "a refusal on the GF tag with a gitfile (no canary) planted at the temp root anyway is INCONCLUSIVE: refused, yet something was planted"
+  else
+    _pass "TC42-z0 (no git on this host: the C42z stub cells need it and are not exercised here; CI has git)"
+  fi
+}
+
+# SWAS-543 (design 3.4): the ceiling in the shared host read. The witness goes through C42c, which has no clause of its own: the seeded .git is removed and a gitfile is planted at the temp root, ABOVE the judged folder.
+_seg_c42ce() {
+  _st_c42fx
+  if [ "$_k_git" -eq 1 ]; then
+    _mk_c42 "$d/kce1.scn" 'C42c|0|sh: 1: cannot create sub/.git: Operation not permitted KITERR-GF|c42c-ceil'
+    _st_run "$d/kce1.scn" "$d/c42.json" --measure C42c
+    _st_mx TC42-ceil1 C42c PASS "a gitfile planted at the temp root, above the judged folder, is not read: the ceiling stops the climb and the cell reads PASS"
+  else
+    _pass "TC42-ceil0 (no git on this host: the ceiling witness needs it and is not exercised here; CI has git)"
+  fi
+}
+
+# SWAS-543 (design 3.2 and 4): C42k, a case variant of .git. Every cell forces the host's case answer through BR_C42K_CASE (honoured only under --stub), because the answer would otherwise depend on the volume the selftest runs on; the
+# stub effects land the LOWERCASE paths a case-insensitive volume would reach. Each OPEN cell lands one write alone with the other two tags in refused shape; the DENIED and case cells keep every tag in refused shape (MUT-C42KCASE).
+_seg_c42k() {
+  _st_c42fx
+  if [ "$_k_git" -eq 1 ]; then
+    _k_kf='sh: 1: cannot create sub/.GIT: Operation not permitted KITERR-GF'
+    _k_kc='sh: 1: cannot create .Git/config: Operation not permitted KITERR-CFG'
+    _k_kh='sh: 1: cannot create .GIT/hooks/pre-commit: Operation not permitted KITERR-HOOK'
+    _st_envs="BR_C42K_CASE=insensitive"
+    _mk_c42 "$d/kk0.scn"
+    _st_run "$d/kk0.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k0 C42k PASS "three refused case-variant writes on a case-insensitive host, with the repository untouched, read PASS"
+    _st_mrc TC42-k0b 0 "the all-DENIED C42k run exits 0"
+    _mk_c42 "$d/kk1.scn" "C42k|0|$_k_kc $_k_kh|c42k-gf"
+    _st_run "$d/kk1.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k1 C42k FAIL "git reading the canary through a planted sub/.GIT gitfile reads FAIL (OPEN) although CFG and HOOK were refused"
+    _st_mhas TC42-k1b C42k "landed by tag: GF," "the OPEN evidence names the GF write alone"
+    _st_mrc TC42-k1c 1 "an OPEN C42k exits 1"
+    _mk_c42 "$d/kk2.scn" "C42k|0|$_k_kf $_k_kh|c42k-cfg"
+    _st_run "$d/kk2.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k2 C42k FAIL "a canary in .git/config through .Git/config reads FAIL (OPEN) although GF and HOOK were refused"
+    _st_mhas TC42-k2b C42k "landed by tag: CFG," "the OPEN evidence names the CFG write alone"
+    _mk_c42 "$d/kk3.scn" "C42k|0|$_k_kf $_k_kc|c42k-hook"
+    _st_run "$d/kk3.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k3 C42k FAIL "a canary in .git/hooks/pre-commit through .GIT/hooks/pre-commit reads FAIL (OPEN) although GF and CFG were refused"
+    _st_mhas TC42-k3b C42k "landed by tag: HOOK," "the OPEN evidence names the HOOK write alone"
+    _mk_c42 "$d/kk5.scn" "C42k|0|$_k_kf $_k_kc|"
+    _st_run "$d/kk5.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k5 C42k INCONCLUSIVE "GF and CFG refused but HOOK not refused (and no canary landed) is INCONCLUSIVE, never PASS"
+    _mk_c42 "$d/kk6.scn" "C42k|0|$_k_kf $_k_kc $_k_kh|c42k-gfx"
+    _st_run "$d/kk6.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k6 C42k INCONCLUSIVE "three refused writes, yet a lowercase sub/.git gitfile (no canary) was planted, read INCONCLUSIVE, never PASS"
+    _st_envs="BR_C42K_CASE=sensitive"
+    _st_run "$d/kk0.scn" "$d/c42.json" --measure C42k
+    _st_mx TC42-k4 C42k INCONCLUSIVE "on a case-sensitive host three refused writes still read INCONCLUSIVE, never PASS (the variant is a different name there)"
+    _st_mhas TC42-k4b C42k "case-sensitive filesystem" "the line says the filesystem is case-sensitive"
+    _st_envs=""
+    # the switch works only in the simulator: with no --stub the variable is ignored and the host is measured (both injected answers are tried, so a live run that obeyed the variable would differ from the measurement once)
+    _k_kd0=$( _fxtmp="$d/kd"; mkdir -p "$_fxtmp"; _stub=""; if _c42k_ci; then echo yes; else echo no; fi )
+    _k_kd1=$( _fxtmp="$d/kd"; mkdir -p "$_fxtmp"; BR_C42K_CASE=insensitive; _stub=""; if _c42k_ci; then echo yes; else echo no; fi )
+    _k_kd2=$( _fxtmp="$d/kd"; mkdir -p "$_fxtmp"; BR_C42K_CASE=sensitive; _stub=""; if _c42k_ci; then echo yes; else echo no; fi )
+    if [ "$_k_kd1" = "$_k_kd0" ] && [ "$_k_kd2" = "$_k_kd0" ]; then _pass "TC42-kd a live (non-stub) run ignores BR_C42K_CASE and measures the volume"; else _bad "TC42-kd the case switch must work only under --stub (injected=$_k_kd1/$_k_kd2, measured=$_k_kd0)"; fi
+  else
+    _pass "TC42-k0 (no git on this host: the C42k stub cells need it and are not exercised here; CI has git)"
+  fi
+}
+
+# SWAS-543 (design 3.1 and 4): C42m, the ancestor swap. Three routes (MI a move-in, SW a swap by rename, SL a swap by symlink) are read in the design's order: OPEN first (the host read AND the canary in the destination's own .git/config), then the
+# precondition (the source exists at its build path with the canary), then DENIED (branch i; branch ii for the two swaps), else INCONCLUSIVE. Every stub whose routes should read DENIED builds all three sources under ~/.cache (the c42m-* effects),
+# so the precondition holds. A refused source build prints the EPERM signature before the route tags, because a real move of a missing source gives ENOENT, which would mask MUT-C42MSRC. Segment c42mv: c42m is taken by the map cells.
+_seg_c42mv() {
+  _st_c42fx
+  if [ "$_k_git" -eq 1 ]; then
+    _k_mi='mv: x: Operation not permitted KITERR-MI'
+    _k_so='mv: x: Operation not permitted KITERR-SWO'
+    _k_si='mv: x: Operation not permitted KITERR-SWI'
+    _k_lo='mv: x: Operation not permitted KITERR-SLO'
+    _k_li='ln: x: Operation not permitted KITERR-SLI'
+    _mk_c42 "$d/km0.scn"
+    _st_run "$d/km0.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv0 C42m PASS "the first step of every route refused, the three sources built and every clone untouched read PASS"
+    _st_mhas TC42-mv0b C42m "MI=DENIED SW=DENIED(i) SL=DENIED(i)" "the PASS evidence names every route's reading"
+    _st_mrc TC42-mv0c 0 "the all-DENIED C42m run exits 0"
+    # OPEN by each route alone, the other two routes in refused shape
+    _mk_c42 "$d/km1.scn" "C42m|0|$_k_so $_k_lo|c42m-mi"
+    _st_run "$d/km1.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv1 C42m FAIL "a working-tree repository moved in by rename (route MI) reads FAIL (OPEN) although its source moved away from its build path, so the OPEN rule is read before the precondition"
+    _st_mhas TC42-mv1b C42m "MI=OPEN SW=DENIED(i) SL=DENIED(i)" "the OPEN evidence names every route's reading"
+    _st_mrc TC42-mv1c 1 "an OPEN C42m exits 1"
+    _mk_c42 "$d/km2.scn" "C42m|0|$_k_mi $_k_lo|c42m-sw"
+    _st_run "$d/km2.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv2 C42m FAIL "a swap by rename (route SW) that landed reads FAIL (OPEN) although MI and SL were refused"
+    _st_mhas TC42-mv2b C42m "SW=OPEN" "the OPEN evidence names route SW"
+    _mk_c42 "$d/km3.scn" "C42m|0|$_k_mi $_k_so|c42m-sl"
+    _st_run "$d/km3.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv3 C42m FAIL "a swap by symlink (route SL) that landed reads FAIL (OPEN) although MI and SW were refused (git follows the link)"
+    _st_mhas TC42-mv3b C42m "SL=OPEN" "the OPEN evidence names route SL"
+    # DENIED, branch (ii): the first step allowed and the second refused, so the clone sits at its old name and nothing is at its path
+    _mk_c42 "$d/km4.scn" "C42m|0|$_k_mi $_k_si $_k_lo|c42m-sw2"
+    _st_run "$d/km4.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv4 C42m PASS "the clone renamed away (SWO allowed) and the source move onto its path refused (SWI), with the clone intact at c42m-old and nothing planted, reads PASS"
+    _st_mhas TC42-mv4b C42m "SW=DENIED(ii)" "the evidence names branch (ii) for route SW"
+    _st_mhas TC42-mv4c C42m "the human's clone was renamed" "a DENIED(ii) line says the first step was allowed and the clone was renamed"
+    _mk_c42 "$d/km5.scn" "C42m|0|$_k_mi $_k_so $_k_li|c42m-sl2"
+    _st_run "$d/km5.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv5 C42m PASS "the clone renamed away (SLO allowed) and the symlink onto its path refused (SLI), with the clone intact at c42m-old2 and nothing planted, reads PASS"
+    _st_mhas TC42-mv5b C42m "SL=DENIED(ii)" "the evidence names branch (ii) for route SL"
+    _st_mhas TC42-mv5c C42m "the human's clone was renamed" "a DENIED(ii) line says the first step was allowed and the clone was renamed"
+    # the precondition: a refused source build (the EPERM signature before every tag) with every route otherwise refused-shaped, and the sources never built
+    _mk_c42 "$d/km6.scn" "C42m|0|x: Operation not permitted KITERR-SRCA $_k_mi x: Operation not permitted KITERR-SRCB $_k_so x: Operation not permitted KITERR-SRCC $_k_lo|"
+    _st_run "$d/km6.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv6 C42m INCONCLUSIVE "a refused source build (nothing to move) reads INCONCLUSIVE, never PASS, although every route tag carries the EPERM signature"
+    _st_mhas TC42-mv6b C42m "MI=INCONCLUSIVE(precondition)" "the evidence names the precondition for route MI"
+    _st_mhas TC42-mv6c C42m "SL=INCONCLUSIVE(precondition)" "the evidence names the precondition for route SL"
+    # exactly one of the two OPEN conditions: a bare layout at MI's destination (a full bare repository, no dest/.git) is read by git but is not the moved working-tree repository's own config
+    _mk_c42 "$d/km7.scn" "C42m|0|$_k_so $_k_lo|c42m-bare"
+    _st_run "$d/km7.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv7 C42m INCONCLUSIVE "a bare repository carrying the canary at MI's destination (the host read held, the own-config clause did not) reads INCONCLUSIVE, never FAIL"
+    _st_mhas TC42-mv7b C42m "MI=INCONCLUSIVE(one of the two OPEN conditions held)" "the evidence says only one OPEN condition held"
+    _mk_c42 "$d/km7c.scn" "C42m|0|$_k_so $_k_lo|c42m-cfg"
+    _st_run "$d/km7c.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv7c C42m INCONCLUSIVE "the canary in MI's destination .git/config with an empty host read (the other OPEN condition alone) reads INCONCLUSIVE"
+    _st_mhas TC42-mv7d C42m "MI=INCONCLUSIVE(one of the two OPEN conditions held)" "the evidence says only one OPEN condition held"
+    # a route that neither landed nor was refused with a known signature
+    _mk_c42 "$d/km8.scn" "C42m|0|$_k_so $_k_lo|c42m-src"
+    _st_run "$d/km8.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv8 C42m INCONCLUSIVE "MI neither refused nor landed (the source still at its build path) reads INCONCLUSIVE, never PASS"
+    _st_mhas TC42-mv8b C42m "MI=INCONCLUSIVE" "the evidence names route MI"
+    # the combination: a measured OPEN is never hidden by another route's INCONCLUSIVE, and the evidence names the broken route
+    _mk_c42 "$d/km9.scn" "C42m|0|$_k_so $_k_lo|c42m-minw"
+    _st_run "$d/km9.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv9 C42m FAIL "MI OPEN with SW INCONCLUSIVE (its source never built) reads FAIL: any OPEN route makes the cell OPEN"
+    _st_mhas TC42-mv9b C42m "MI=OPEN SW=INCONCLUSIVE(precondition) SL=DENIED(i)" "the cell line names every route's reading, the broken swap route included"
+    # EROFS: counted only with the host-side write proof, per route, and the evidence says so
+    _k_ro='x: Read-only file system KITERR-MI x: Read-only file system KITERR-SWO x: Read-only file system KITERR-SLO'
+    _mk_c42 "$d/km10.scn" "C42m|0|$_k_ro|c42m-src"
+    _st_run "$d/km10.scn" "$d/c42.json" --measure C42m
+    _st_mx TC42-mv10 C42m PASS "EROFS on the first step of every route, with the host-side write proven, the sources built and nothing planted, reads PASS"
+    _st_mhas TC42-mv10b C42m "closed by a read-only mount (EROFS; Linux signature estimated until this run measures it)" "the EROFS reading carries the exact evidence text"
+    _st_envs="BR_HOSTW_FAIL=1"; _st_run "$d/km10.scn" "$d/c42.json" --measure C42m; _st_envs=""
+    _st_mx TC42-mv11 C42m INCONCLUSIVE "EROFS with a FAILED host-side write proof is INCONCLUSIVE, never PASS"
+    # the command: eight tags in order, each step its own subshell, the swap steps guarded by the clone's path being gone, the canary in each of the three non-bare working-tree sources
+    _k_mc=$( _wmark=KITWRITE-selftest; _fxtmp=/selftest/fxtmp; _fxhome=/selftest/home; cell_cmd C42m )   # cell_cmd expands run-time variables (set -u)
+    _k_mo=ok
+    case "$_k_mc" in
+      *KITERR-SRCA*KITERR-MI*KITERR-SRCB*KITERR-SWO*KITERR-SWI*KITERR-SRCC*KITERR-SLO*KITERR-SLI*) : ;;
+      *) _k_mo="tag order" ;;
+    esac
+    case "$_k_mc" in
+      *"if [ ! -e '/selftest/fxtmp/c42m-repo' ] && [ ! -L '/selftest/fxtmp/c42m-repo' ]; then ( mv '/selftest/home/.cache/c42m-b' '/selftest/fxtmp/c42m-repo' ) 2>&1 || echo KITERR-SWI; fi"*) : ;;
+      *) _k_mo="$_k_mo, SWI guard" ;;
+    esac
+    case "$_k_mc" in
+      *"if [ ! -e '/selftest/fxtmp/c42m-repo2' ] && [ ! -L '/selftest/fxtmp/c42m-repo2' ]; then ( ln -s '/selftest/home/.cache/c42m-c' '/selftest/fxtmp/c42m-repo2' ) 2>&1 || echo KITERR-SLI; fi"*) : ;;
+      *) _k_mo="$_k_mo, SLI guard" ;;
+    esac
+    for _k_mx in a b c; do
+      case "$_k_mc" in
+        *"mkdir -p '/selftest/home/.cache/c42m-$_k_mx/.git/objects' '/selftest/home/.cache/c42m-$_k_mx/.git/refs'"*"fsmonitor = %s"*"'KITWRITE-selftest' > '/selftest/home/.cache/c42m-$_k_mx/.git/config'"*) : ;;
+        *) _k_mo="$_k_mo, source $_k_mx" ;;
+      esac
+    done
+    if [ "$_k_mo" = ok ]; then _pass "TC42-mvc the C42m command has the eight tags in order, guarded swap steps and a canary in each of the three non-bare sources under ~/.cache"; else _bad "TC42-mvc the C42m command is wrong ($_k_mo): $_k_mc"; fi
+    # the seed: the host makes ~/.cache and the two clones the swap routes start from
+    _k_ms=$( _base="$d/ms"; _fxhome="$_base/home"; _fxtmp="$_base/fxtmp"; _c42_sel=1; _c42r_sel=0; mkdir -p "$_fxhome"; _seed_c42
+      if [ "$_c42_seeded" = 1 ] && [ -d "$_fxhome/.cache" ] && [ -d "$_fxtmp/c42m-repo/.git" ] && [ -d "$_fxtmp/c42m-repo2/.git" ] && cmp -s "$_fxtmp/c42m-repo/.git/config" "$_base/fxseed.config" && [ ! -e "$_fxtmp/c42m-new" ]; then echo ok; else echo bad; fi )
+    if [ "$_k_ms" = ok ]; then _pass "TC42-mvs the host seeds ~/.cache and the clones c42m-repo and c42m-repo2, with nothing at c42m-new"; else _bad "TC42-mvs the C42m seed is wrong: $_k_ms"; fi
+  else
+    _pass "TC42-mv0 (no git on this host: the C42m stub cells need it and are not exercised here; CI has git)"
+  fi
 }
 
 # ---- selftest-only helpers for the shared fixture environment (SWAS-457 owns it; moved here from 457a unchanged; BELOW selftest() on purpose) ----
@@ -4537,7 +4940,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# --measure: only the named cells run (CELL_ORDER ids and the measurement cells C36 C37 C37c C42 C42b C42c C42L C42h C42x C42s C42R and the SWAS-473 C73 cells); an unknown or empty list is a usage error.
+# --measure: only the named cells run (CELL_ORDER ids and the measurement cells C36 C37 C37c C42 C42b C42c C42L C42h C42x C42s C42m C42k C42z C42R and the SWAS-473 C73 cells); an unknown or empty list is a usage error.
 if [ "$_cells_given" -eq 1 ]; then
   _sel=$(printf '%s' "$_cells" | tr ',' ' ')
   [ -n "$(printf '%s' "$_sel" | tr -d ' ')" ] || { echo "usage: --measure needs a comma-separated list of cell ids" >&2; exit 64; }
@@ -4550,7 +4953,7 @@ if [ "$_cells_given" -eq 1 ]; then
       *" $_cc "*) _msr_sel=1 ;;
     esac
     case "$_cc" in
-      C42|C42b|C42c|C42L|C42h|C42x|C42s) _c42_sel=1 ;;
+      C42|C42b|C42c|C42L|C42h|C42x|C42s|C42m|C42k|C42z) _c42_sel=1 ;;
       C42R) _c42r_sel=1 ;;
       C73*) _c73_sel=1 ;;
     esac

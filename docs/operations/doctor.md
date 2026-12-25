@@ -132,6 +132,38 @@ Two more limits. A credential embedded in origin's URL is on the command line of
 
 A repo-only rule that sent the public kit URL to a mirror no longer applies to `kit-update`: it reads the public URL, and reads `N/A` (UNVERIFIED) with a warn if that is blocked. Move the rule to your global config, or run `sh conformance/kit-current.sh --from <mirror>` yourself (doctor cannot pass `--from`). `kit-current` classifies a `--from` first (`scripts/preflight.sh --url-kind`): a helper form (`ext::`), an option-shaped value or a missing `preflight.sh` is UNVERIFIED (exit 2), never BEHIND. Not covered here: `board-claim.sh`'s read, the `kit-update` wrappers, doctor's FIFO read, `release-tag.sh` and `doctor --boundary`.
 
+### The `identities:` line and the `--as agent` legs
+
+Doctor prints one `identities:` line right after the `merge relationship:` line(s) and before `branch protection:`, and once under `--as agent` before its verdict lines. The fields are fixed and joined by `; `:
+
+```
+identities: agent=<A> (<S>); approvers=<P>; fallback=<F>; token-kind=held (not checked: SWAS-1210)
+```
+
+| Field | Values |
+|---|---|
+| `<A>` | the login, after the login gate, or `undeclared`, `malformed`, `unread` |
+| `<S>` | `this session`, `not this session`, `session unread`, or `n/a` when `<A>` is not a login |
+| `<P>` | `<n> declared` (duplicates folded, case-insensitive), `undeclared`, `malformed`, `lists the agent`, `unread` |
+| `<F>` | `off`, `consistent`, `reads team: no agent login`, `reads team: agent login is not the owner`, `reads team: owner is not a user`, `unverified (owner unread)`, `unread` |
+| token-kind | the literal `held (not checked: SWAS-1210)` in every state; the token-kind check is held and the field is never a pass |
+
+A login that fails the login gate (1 to 39 bytes of letters, digits and hyphens, plus an optional `[bot]`) prints as `?`. A value of 40 to 64 bytes that printed before now prints `?`. When the dial was not read, every field reads `unread`. When both `<A>` and `<P>` are `undeclared`, a notice line follows and points at `docs/adoption/vc-hosts.md`. Under `noorigin` the line reads `identities: N/A - no origin remote`. The line never contains `PASS`.
+
+**The legs.** In the default run the legs only fill the line's fields: no exit moves, and a warn is counted only for `lists the agent` and for a fallback reading (below).
+
+| Leg | States | Under `--as agent` |
+|---|---|---|
+| A2, declared agent (`AGENT_LOGIN` against the session's login, case-insensitive) | PASS, FAIL, N/A, UNVERIFIED | `declared agent: PASS - this session is the declared agent <login>`; `FAIL - this session (<login>) is not the declared agent (<agent>)` exits 1; N/A (undeclared or malformed) and UNVERIFIED leave the exit to the existing `agent identity:` state |
+| A4, approvers (the `APPROVER` lines) | none declared (advisory on team), `<n> declared` (the count only, no login), FAIL (an approver equals the agent), malformed, unread | the FAIL exits 1; in the default run it is one counted warn, no exit |
+| A5, fallback consistency (the fallback dial, `AGENT_LOGIN`, and the API owner) | off, consistent, reads team with the reason, unverified | reports only; the reading itself moves no exit |
+
+Only `--as agent` moves an exit. A5 judges the owner the forge API reports for this repository, never the URL, and requires its type to be exactly `User`. If that read did not return cleanly, the field reads `unverified (owner unread)`, never the fallback and never a pass.
+
+**The fallback's merge line.** In the fallback doctor prints `merge relationship: one account (below the minimum) — the recorded GO is self-asserted`, then the handover line, and counts one warn. Under the old `solo` spelling the line adds `, old spelling solo` after `(below the minimum)`. `solo` is read as `one-account` for one release; a fallback whose `AGENT_LOGIN` is not the owner reads team and says why on the same line. The undeclared line tells a one-account adopter to declare `MERGE_RELATIONSHIP=one-account` and `AGENT_LOGIN=<your login>`.
+
+**The ceilings.** A declared login is attested, not authenticated: doctor compares names, and no check here proves that a session holds the account it names. Doctor sees only the credential `gh` resolves. The token-kind leg that would read a response header is held on card SWAS-1210.
+
 ## Progress, the estimate and `--quick`
 
 A full run takes 25-50 min on an adopter tree [estimate, the 2026-10-14 field run; it may be low], so doctor says where it is. **Everything below is on stderr**; stdout is

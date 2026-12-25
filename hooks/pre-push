@@ -59,6 +59,65 @@ if [ "$#" -ne 1 ] || [ "${1:-}" != "--selftest" ]; then   # the selftest is exac
   fi
 fi
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=.
+# SWAS-1488 E2/E5: under a trust pin KIT_GUARD_CORE is ignored (the variable names code this hook would source). The pin is read through the tree's own core, in a subshell;
+# a core that cannot be read or loaded is a doubt, and a doubt ignores the variable too (fail closed). No pin and a readable core: exactly as before.
+# Sec round 3 F10: the variable is honoured only on POSITIVE proof of "no pin": _guard_pin_active returns 1 for "definitely no pin" and 2 for "could not tell", and the subshell prints a sentinel only for rc 1.
+# Errata 3 (R1-7): "no pin" is first decided WITHOUT the tree's core (_kit_pin_state, below): the passwd home, a SHA-256 tool and no file at
+# <home>/.sparkwright/trust/<sha of the physical top>/pin. With no pin file (or no way to place one: kit-trust could not have written it) the variable is
+# honoured exactly as before this slice, core or no core. Only a pin file sends the variable to the core's probe above; a pin with no readable core drops it.
+_kit_pin_home() { # prints the passwd home (absolute tools only); rc 1 when none is usable
+  _kph_u=$(/usr/bin/id -un 2>/dev/null) || return 1
+  _kph_h=''
+  if [ -x /usr/bin/getent ]; then
+    _kph_l=$(/usr/bin/getent passwd "$_kph_u" 2>/dev/null) || _kph_l=''
+    _kph_h=$(printf '%s\n' "$_kph_l" | { IFS=: read -r _kph_a _kph_b _kph_c _kph_d _kph_e _kph_f _kph_g; printf '%s' "$_kph_f"; })
+  fi
+  if [ -z "$_kph_h" ] && [ -x /usr/bin/dscl ]; then
+    _kph_l=$(/usr/bin/dscl . -read "/Users/$_kph_u" NFSHomeDirectory 2>/dev/null) || _kph_l=''
+    _kph_l=${_kph_l#*:}
+    while :; do
+      case $_kph_l in
+        ' '*) _kph_l=${_kph_l#?} ;;
+        *) break ;;
+      esac
+    done
+    _kph_h=$_kph_l
+  fi
+  if [ -z "$_kph_h" ] && [ -r /etc/passwd ]; then
+    while IFS=: read -r _kph_a _kph_b _kph_c _kph_d _kph_e _kph_f _kph_g; do
+      if [ "$_kph_a" = "$_kph_u" ]; then _kph_h=$_kph_f; break; fi
+    done < /etc/passwd
+  fi
+  case $_kph_h in /?*) : ;; *) return 1 ;; esac
+  [ -d "$_kph_h" ] || return 1
+  printf '%s' "$_kph_h"
+}
+_kit_pin_state() { # <top> — prints `present` when a pin file (or a link, even a dangling one) is at the key's pin path, else `none` (also when it cannot be placed)
+  _kps_p=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || { printf none; return 0; }
+  _kps_h=$(_kit_pin_home) || { printf none; return 0; }
+  _kps_k=''
+  if [ -x /usr/bin/shasum ]; then
+    _kps_k=$(printf '%s' "$_kps_p" | /usr/bin/shasum -a 256 2>/dev/null) || _kps_k=''
+  elif [ -x /usr/bin/sha256sum ]; then
+    _kps_k=$(printf '%s' "$_kps_p" | /usr/bin/sha256sum 2>/dev/null) || _kps_k=''
+  elif [ -x /sbin/sha256 ]; then
+    _kps_k=$(printf '%s' "$_kps_p" | /sbin/sha256 -q 2>/dev/null) || _kps_k=''
+  fi
+  _kps_k=${_kps_k%% *}
+  case $_kps_k in ''|*[!0123456789abcdef]*) printf none; return 0 ;; esac
+  [ "${#_kps_k}" -eq 64 ] || { printf none; return 0; }
+  if [ -e "$_kps_h/.sparkwright/trust/$_kps_k/pin" ] || [ -L "$_kps_h/.sparkwright/trust/$_kps_k/pin" ]; then printf present; return 0; fi   # MUT-1488-PPFILE
+  printf none
+}
+if [ -n "${KIT_GUARD_CORE:-}" ] && [ "$(_kit_pin_state "$ROOT")" = present ]; then   # MUT-1488-PPSTATE
+  _kit_probe=''
+  if [ -r "$ROOT/.claude/hooks/guard-core.sh" ]; then
+    _kit_probe=$( ( [ -r "$ROOT/.claude/hooks/guard-core.sh" ] && . "$ROOT/.claude/hooks/guard-core.sh" >/dev/null 2>&1 || exit 0
+      _kit_r=0; _guard_pin_active "$ROOT" >/dev/null 2>&1 || _kit_r=$?
+      if [ "$_kit_r" = 1 ]; then printf 'kit-no-pin-proved'; fi ) 2>/dev/null ) || _kit_probe=''
+  fi
+  if [ "$_kit_probe" != kit-no-pin-proved ]; then KIT_GUARD_CORE=''; fi
+fi
 CORE="${KIT_GUARD_CORE:-$ROOT/.claude/hooks/guard-core.sh}"
 refuse_no_core() { # reason — refuse the push and name the recovery (never a bypass)
   # printf, NEVER echo: on dash (Linux CI's /bin/sh) and bash-as-/bin/sh, echo expands

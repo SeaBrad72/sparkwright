@@ -1066,6 +1066,7 @@ EOF
     mkdir -p "$1/scripts" "$1/docs"
     cp "$ROOT/scripts/publish-public.sh" "$1/scripts/publish-public.sh"
     cp "$ROOT/scripts/adopter-export.sh" "$1/scripts/adopter-export.sh"
+    cp "$ROOT/scripts/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.sh"   # adopter-export loads the library from beside itself (SWAS-1291)
     # the kit export-ignores CHANGELOG.md too; this copy of the script holds the TEST tokens as literals
     # (it is the machinery under test, not a shipped fixture), so it must not be exported into the scan.
     printf 'CHANGELOG.md export-ignore\nscripts/publish-public.sh export-ignore\n' > "$1/.gitattributes"

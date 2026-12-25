@@ -44,7 +44,7 @@
 # the credential and finds the result already set.
 #
 # Usage (internal — called by tracker-read.sh, not a human CLI):
-#   tracker-jira.sh get-issue <base_url> <flavour> <project> <id>
+#   tracker-jira.sh get-issue [--scope <label>] <base_url> <flavour> <project> <id>   (with --scope, one more line: in-scope<TAB>yes|no, rc 2 if labels is unreadable)
 #   tracker-jira.sh permissions <base_url> <flavour> <project>
 #   tracker-jira.sh required-fields <base_url> <flavour> <project> <issuetype>   (rc 3 type absent, 4 ambiguous, 2 unverified)
 #   tracker-jira.sh transition-fields <base_url> <flavour> <issue-key>   (a card's transitions' required screen fields; GET-only)
@@ -53,8 +53,9 @@
 #   tracker-jira.sh rank <base_url> <flavour> <project> <KEY> before|after <ANCHOR>   (move a card in the Rank order; success is HTTP 204 only)
 #   tracker-jira.sh transition ...  rc 5 = the tracker refused (HTTP 400); stderr names the screen's required fields
 #   tracker-jira.sh status-ids <base_url> <flavour> <project>
-#   tracker-jira.sh list-in-states <base_url> <flavour> <project> <cap> <statusid>...
-#   tracker-jira.sh list-ranked <base_url> <flavour> <project> [<limit>]   (open cards in Rank order: KEY<TAB>STATUS per line, no re-sort)
+#   tracker-jira.sh list-in-states [--scope <label>] <base_url> <flavour> <project> <cap> <statusid>...
+#   tracker-jira.sh list-ranked [--scope <label>] <base_url> <flavour> <project> [<limit>]   (open cards in Rank order: KEY<TAB>STATUS per line, no re-sort)
+#     (SWAS-1228: --scope <label>, only on these three ops and only right after the op name, narrows to cards carrying that label)
 #   tracker-jira.sh contract-read <base_url> <flavour> status|field|myself|project <KEY>|project-statuses <KEY>|
 #     project-workflows <projectId> <issueTypeId>...|probe|server-info|epic-model|whoami [--short]|perms <KEY> [--short]|
 #     visibility <KEY>
@@ -534,6 +535,13 @@ _tj_gi_assignee_present() {
 
 # --- T2/T3: get-issue — S-4 id<->project match, H-5 status-id grammar, sanitised refusals -------
 tj_get_issue() {
+  # SWAS-1228: an optional leading `--scope <label>` pair asks whether the card carries the repo's scope label (one more
+  # output line, `in-scope`); absent, the request and the output are exactly what they were.
+  _gi_scope=""
+  if [ "${1:-}" = --scope ]; then
+    _tj_scope_check "${2:-}" || return 1
+    _gi_scope=$2; shift 2
+  fi
   _base=$1; _flavour=$2; _project=$3; _id=$4
   # S-4: client-side id<->project match BEFORE any request. T3ac step 0a (L-1): shared with every
   # other caller via _tj_id_ok, closing the AB-07 leading-zero differential the inline copy missed.
@@ -541,13 +549,27 @@ tj_get_issue() {
   _tj_require_jq || return $?
   # T3b step 0b: the request itself runs inside `_tj_rundir_run`'s own private run dir, so a
   # signal mid-call cleans up `jira_curl_authed`'s _resp_tmp/_hdr_tmp instead of leaking them.
-  _tj_rundir_run _tj_gi_body "$_base" "$_flavour" "$_project" "$_id"
+  _tj_rundir_run _tj_gi_body "$_base" "$_flavour" "$_project" "$_id" "$_gi_scope"
+}
+
+# _tj_gi_scope_line <body> <scope|empty>: SWAS-1228 — with a scope, prints `in-scope<TAB>yes` or `in-scope<TAB>no`, computed in jq so
+# the label list never leaves this function; a missing or malformed `labels` field is `unverified` (rc 2), never `no`. With no
+# scope it prints nothing and returns 0.
+_tj_gi_scope_line() {
+  [ -n "$2" ] || return 0
+  _gsl=$(printf '%s' "$1" | jq -r --arg s "$2" \
+    'if ((.fields | type) == "object") and ((.fields.labels | type) == "array") and all(.fields.labels[]; type == "string") then (if any(.fields.labels[]; . == $s) then "yes" else "no" end) else "unverified" end' 2>/dev/null) || _gsl=unverified
+  case "$_gsl" in
+    yes|no) printf 'in-scope\t%s\n' "$_gsl" ;;
+    *) echo "unverified: jira response labels field failed the expected shape" >&2; return 2 ;;
+  esac
 }
 
 _tj_gi_body() {
-  _base=$1; _flavour=$2; _project=$3; _id=$4
+  _base=$1; _flavour=$2; _project=$3; _id=$4; _gi_sc=${5:-}
   _rb=$(_tj_rest_base "$_flavour")
-  _body=$(jira_curl_authed GET "$_base$_rb/issue/$_id?fields=status,project,assignee") || return $?
+  _gi_fields=status,project,assignee; [ -z "$_gi_sc" ] || _gi_fields=$_gi_fields,labels
+  _body=$(jira_curl_authed GET "$_base$_rb/issue/$_id?fields=$_gi_fields") || return $?
   _key=$(printf '%s' "$_body" | jq -r '.key // empty' 2>/dev/null || true)
   _rproj=$(printf '%s' "$_body" | jq -r '.fields.project.key // empty' 2>/dev/null || true)
   # S-4 (after): response key + project must equal the request. FIXED sentence (H-5/S-6): never
@@ -579,14 +601,18 @@ _tj_gi_body() {
   fi
   # M-2: also emit the tracker's own status NAME — the neutral reader resolves it to a §4.1 token
   # through the PINNED CONF's own state.* map (never through an environment variable).
-  _statusname=$(printf '%s' "$_body" | jq -r '.fields.status.name // empty' 2>/dev/null || true)
+  # SWAS-1238: the name is printed only when it passes the status-name rule (`sname_ok`), else an empty value
+  # (never `?`: a real status may be named `?`); the reader then ends unverified, never on a default state.
+  _statusname=$(printf '%s' "$_body" | jq -r "$(_tj_sname_def)"'.fields.status.name | select(sname_ok)' 2>/dev/null || true)
   # T3ac legs 1/4: only the assignee-present boolean ever leaves _tj_gi_assignee_present.
   _assigneepresent=$(_tj_gi_assignee_present "$_body") \
     || { echo "unverified: jira response assignee field failed the expected shape" >&2; return 2; }
+  _gi_scline=$(_tj_gi_scope_line "$_body" "$_gi_sc") || return $?
   printf 'key\t%s\n' "$_key"
   printf 'status-id\t%s\n' "$_statusid"
   printf 'status-name\t%s\n' "$_statusname"
   printf 'assignee-present\t%s\n' "$_assigneepresent"
+  [ -z "$_gi_scline" ] || printf '%s\n' "$_gi_scline"
   return 0
 }
 
@@ -1046,12 +1072,14 @@ _tj_sa_run_loop() {
 _tj_status_pairs_ok() {
   _tsp_pairs=$1
   _tsp_out=""; _tsp_fail=0; _tsp_seen=""; _tsp_tab=$(printf '\t')
+  # SWAS-1238: the seen-list delimits with the unit separator (0x1F), which no name that passes `sname_ok`
+  # can hold, so a name holding a semicolon and an id can never fake a same-id conflict.
+  _tsp_us=$(printf '\037')
   # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
   _tsp_oldifs=$IFS; IFS='
 '
-  # F-6/m-3: defence in depth — id/name are already grammar-locked (by the caller's jq shape
-  # check) to charsets with no glob metacharacter; `set -f` suspends pathname expansion on this
-  # unquoted word-split regardless.
+  # F-6/m-3: a name may now hold a glob metacharacter (`*`, `?`, `[`), so `set -f` is load-bearing
+  # here: it suspends pathname expansion on this unquoted word-split.
   set -f
   for _tsp_line in $_tsp_pairs; do
     _tsp_id=${_tsp_line%%"$_tsp_tab"*}
@@ -1060,9 +1088,9 @@ _tj_status_pairs_ok() {
       _tsp_fail=1
     else
       case "$_tsp_seen" in
-        *" ${_tsp_id}=${_tsp_name};"*) : ;;
-        *" ${_tsp_id}="*) _tsp_fail=1 ;;
-        *) _tsp_seen="${_tsp_seen} ${_tsp_id}=${_tsp_name};" ;;
+        *"${_tsp_us}${_tsp_id}=${_tsp_name}${_tsp_us}"*) : ;;
+        *"${_tsp_us}${_tsp_id}="*) _tsp_fail=1 ;;
+        *) _tsp_seen="${_tsp_seen}${_tsp_us}${_tsp_id}=${_tsp_name}${_tsp_us}" ;;
       esac
       _tsp_out="${_tsp_out}${_tsp_id}${_tsp_tab}${_tsp_name}
 "
@@ -1089,15 +1117,16 @@ _tj_si_body() {
   _base=$1; _flavour=$2; _project=$3
   _rb=$(_tj_rest_base "$_flavour")
   _body=$(jira_curl_authed GET "$_base$_rb/project/$_project/statuses") || return $?
-  if ! printf '%s' "$_body" | jq -e -s 'length==1 and (.[0] | type=="array" and all(.[]; (.statuses|type)=="array" and all(.statuses[]; (.name|type)=="string" and (.name|test("\\A[A-Za-z0-9 _'"'"'-]{1,60}\\z")) and (.id|type)=="string" and (.id|test("\\A[1-9][0-9]*\\z")))))' >/dev/null 2>&1; then
+  if ! printf '%s' "$_body" | jq -e -s 'length==1 and (.[0] | type=="array" and all(.[]; (.statuses|type)=="array" and all(.statuses[]; (.name|type)=="string" and (.id|type)=="string" and (.id|test("\\A[1-9][0-9]*\\z")))))' >/dev/null 2>&1; then
     echo "unverified: statuses response failed the expected shape" >&2
     return 2
   fi
-  # F-5/m-2: the name grammar (length + character class) is enforced ABOVE, in jq, on the raw
-  # object — so checked == emitted holds BY CONSTRUCTION here: every pair this extraction yields
-  # already satisfied that grammar before extraction ever ran. Relies on jq 1.6+ for @tsv's own
-  # escaping.
-  _pairs=$(printf '%s' "$_body" | jq -r -s '.[0][].statuses[] | [.id,.name] | @tsv' 2>/dev/null) || {
+  # SWAS-1238: the shape check above judges the id and the types only. A status whose name fails the
+  # status-name rule (`sname_ok`) can never equal a valid conf value, so it is filtered out here; the rest of
+  # the catalogue is kept. The pair is joined with a tab (`join`, not `@tsv`, which would double a backslash);
+  # a tab, CR or LF can never appear in a name that passes `sname_ok`. An all-filtered catalogue ends in the
+  # "no statuses" refusal below.
+  _pairs=$(printf '%s' "$_body" | jq -r -s "$(_tj_sname_def)"'.[0][].statuses[] | select(.name | sname_ok) | [.id,.name] | join("\t")' 2>/dev/null) || {
     echo "unverified: statuses response could not be formatted" >&2
     return 2
   }
@@ -1126,7 +1155,7 @@ _tj_si_body() {
 # TRACKER-CONTRACT-HONEST-TIER: the resource set is `status|field|myself` (no extra argument), `project <KEY>`,
 # `project-statuses <KEY>` and `project-workflows <projectId> <issueTypeId>...` — every one scoped to THIS project.
 # The site-wide `workflow` read is GONE (deprecated upstream, and a site-wide body says nothing about this project).
-# project* print closed-grammar lines only (jq-computed; names pass the printable-ASCII check, else `?`):
+# project* print closed-grammar lines only (jq-computed; a status name passes the status-name rule `sname_ok`, any other name the printable-ASCII check, else `?`):
 #   project           style<TAB>next-gen|classic / id<TAB><digits>
 #   project-statuses  type<TAB><issueTypeId> ... / status<TAB><id><TAB><name> ... (union over types, by numeric id)
 #   project-workflows wf<TAB><workflow><TAB><transition><TAB><toStatusId><TAB>enforced|not (sorted, unique)
@@ -1433,14 +1462,14 @@ _tj_cr_project() {
 # _tj_cr_pstatuses <url>: the issue-type ids and the union of the type-scoped statuses, by numeric id.
 _tj_cr_pstatuses() {
   _cs_body=$(jira_curl_authed GET "$1") || return $?
-  _cs_out=$(printf '%s' "$_cs_body" | jq -r "$(_tj_cm_defs)"'
+  _cs_out=$(printf '%s' "$_cs_body" | jq -r "$(_tj_cm_defs)$(_tj_sname_def)"'
     def okid: (.id | type) == "string" and (.id | digs);
     if (type != "array") or length == 0 then error("KIT-SHAPE") else . end
     | map(if (type != "object") or (okid | not) or ((.statuses | type) != "array") then error("KIT-SHAPE") else . end) as $t
     | [$t[].statuses[] | if (type != "object") or (okid | not) or ((.name | type) != "string") then error("KIT-SHAPE") else {id, name} end] | unique as $s
     | if ($s | length) == 0 or (($s | map(.id) | unique | length) != ($s | length)) then error("KIT-SHAPE") else . end
     | ($t | map(.id) | unique | sort_by(tonumber)[] | "type\t\(.)"),
-      ($s | sort_by(.id | tonumber)[] | "status\t\(.id)\t\(.name | if sok then . else "?" end)")' 2>/dev/null) \
+      ($s | sort_by(.id | tonumber)[] | "status\t\(.id)\t\(.name | if sname_ok then . else "?" end)")' 2>/dev/null) \
     || { echo "unverified: project statuses response failed the expected shape" >&2; return 2; }
   printf '%s\n' "$_cs_out"
 }
@@ -1515,6 +1544,12 @@ _tj_cr_wf_one() {
 # T2c0 item-8 pattern) — an empty result with rc 0 is the legal empty list, distinguished from a
 # refusal by rc alone (never by the presence of output).
 tj_list_in_states() {
+  # SWAS-1228: an optional leading `--scope <label>` pair adds ` AND labels = "<label>"` right after the project clause.
+  _lis_scope=""
+  if [ "${1:-}" = --scope ]; then
+    _tj_scope_check "${2:-}" || return 1
+    _lis_scope=$2; shift 2
+  fi
   _lis_base=$1; _lis_flavour=$2; _lis_project=$3; _lis_cap=$4; shift 4
   [ $# -ge 1 ] || { echo "refused: list-in-states requires at least one status id" >&2; return 1; }
   _lis_ids=""
@@ -1528,7 +1563,8 @@ tj_list_in_states() {
     datacenter) _lis_url="$_lis_base$_lis_rb/search" ;;
     *)          _lis_url="$_lis_base$_lis_rb/search/jql" ;;
   esac
-  _lis_jql="project = \"$_lis_project\" AND status in ($_lis_ids) ORDER BY key ASC"
+  _lis_sc=""; [ -z "$_lis_scope" ] || _lis_sc=" AND labels = \"$_lis_scope\""
+  _lis_jql="project = \"$_lis_project\"$_lis_sc AND status in ($_lis_ids) ORDER BY key ASC"
   _lis_out=$(_tj_search_all "$_lis_flavour" "$_lis_project" "$_lis_url" "$_lis_jql" "$_lis_cap" '["key"]') || return $?
   # fix1 F1: capture the keys FIRST so a failing jq is caught here, not hidden behind sort's own rc.
   _lis_keys=$(printf '%s' "$_lis_out" | jq -r '.key' 2>/dev/null) \
@@ -1546,6 +1582,16 @@ _tj_label_ok() {
     ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-]*) return 1 ;;
   esac
   [ "${#1}" -le 64 ]
+}
+
+# _tj_scope_check <label>: SWAS-1228 — the grammar of a `--scope` value (the conf's scope.label grammar): the label grammar above and no
+# leading hyphen (list-ranked reads a lone `-` as "no label"). One fixed sentence, rc 1, before any request; the value is never echoed.
+_tj_scope_check() {
+  _tj_label_ok "$1" || { echo "refused: --scope must be 1 to 64 characters of letters, digits, underscore, dot, colon or hyphen, and must not start with a hyphen" >&2; return 1; }
+  case "$1" in
+    -*) echo "refused: --scope must be 1 to 64 characters of letters, digits, underscore, dot, colon or hyphen, and must not start with a hyphen" >&2; return 1 ;;
+  esac
+  return 0
 }
 
 # _tj_lr_check <limit> <label|-> <summary-word>: the list-ranked argument grammar, one fixed sentence each, rc 1 before any request.
@@ -1566,13 +1612,20 @@ _tj_lr_check() {
 # [AND labels = "<L>"] ORDER BY Rank ASC` through the same `_tj_search_all` paging as list-in-states (which is untouched: it
 # keeps its pinned key order). Prints `KEY<TAB>STATUS` (a third `SUMMARY` column only with the word `summary`), one per line, in
 # the order the tracker returned: NO re-sort. KEY is the grammar-checked key `_tj_search_all` already vouched for. STATUS is the
-# status name only when it is 1..32 characters of letters, digits, space, underscore or hyphen, else `?`. The summary is the one
+# status name only when it passes the status-name rule (`sname_ok`: 1..60 code points, no control or direction character, no space at either end), else `?`. The summary is the one
 # free text ever printed, and only on request: TAB, CR and LF become spaces, every byte passes the ONE sanitiser `show` uses
 # (`_tj_san_def`), `##` prints as `#?`, and it is cut at 120 characters with `...` (S-6: the sanitiser cleans bytes, it cannot make text trustworthy).
 # The limit is digits only, default 5000, at most 5000 (the ceiling); more open cards than the limit is a truncation and refuses
 # (rc 2), never a silent short list (the search cap is limit + 1, because reaching the cap refuses). `board list` always reads
 # at the ceiling and slices for display, so a partial list is never this op's answer.
 tj_list_ranked() {
+  # SWAS-1228: an optional leading `--scope <label>` pair adds ` AND labels = "<label>"` right after the project clause, before
+  # the label clause below when both are given.
+  _lr_scope=""
+  if [ "${1:-}" = --scope ]; then
+    _tj_scope_check "${2:-}" || return 1
+    _lr_scope=$2; shift 2
+  fi
   { [ $# -ge 3 ] && [ $# -le 6 ]; } || { echo "refused: list-ranked requires base flavour project and an optional limit, label and summary" >&2; return 1; }
   _lr_base=$1; _lr_flavour=$2; _lr_project=$3; _lr_limit=${4-5000}; _lr_label=${5--}; _lr_sum=${6-}
   _tj_lr_check "$_lr_limit" "$_lr_label" "$_lr_sum" || return 1
@@ -1581,15 +1634,16 @@ tj_list_ranked() {
     *)          _lr_url="$_lr_base$(_tj_rest_base "$_lr_flavour")/search/jql" ;;
   esac
   _lr_and=""; [ "$_lr_label" = - ] || _lr_and=" AND labels = \"$_lr_label\""
-  _lr_jql="project = \"$_lr_project\" AND statusCategory != Done$_lr_and ORDER BY Rank ASC"
+  _lr_sc=""; [ -z "$_lr_scope" ] || _lr_sc=" AND labels = \"$_lr_scope\""
+  _lr_jql="project = \"$_lr_project\"$_lr_sc AND statusCategory != Done$_lr_and ORDER BY Rank ASC"
   _lr_fields='["key","status"]'; _lr_sm=0
   [ -z "$_lr_sum" ] || { _lr_fields='["key","status","summary"]'; _lr_sm=1; }
   _lr_out=$(_tj_search_all "$_lr_flavour" "$_lr_project" "$_lr_url" "$_lr_jql" "$((_lr_limit + 1))" "$_lr_fields") || return $?
   # capture first, so a failing jq is caught here and not hidden behind the print (the list-in-states fix1 F1 lesson)
-  _lr_lines=$(printf '%s' "$_lr_out" | jq -r --argjson sm "$_lr_sm" "$(_tj_san_def)"'
+  _lr_lines=$(printf '%s' "$_lr_out" | jq -r --argjson sm "$_lr_sm" "$(_tj_san_def)$(_tj_sname_def)"'
     def summ: (.fields.summary? // null) | if type == "string" then gsub("[\t\r\n]"; " ") | sanitise | gsub("##"; "#?") | if length > 120 then .[:120] + "..." else . end else "" end;
     [.key, ((.fields.status.name? // null)
-    | if type == "string" and test("\\A[A-Za-z0-9 _-]{1,32}\\z") then . else "?" end)] + (if $sm == 1 then [summ] else [] end) | @tsv' 2>/dev/null) \
+    | if sname_ok then gsub("##"; "#?") else "?" end)] + (if $sm == 1 then [summ] else [] end) | join("\t")' 2>/dev/null) \
     || { echo "unverified: could not extract the ranked list" >&2; return 2; }
   [ -z "$_lr_lines" ] || printf '%s\n' "$_lr_lines" 2>/dev/null \
     || { echo "unverified: could not deliver the ranked list" >&2; return 2; }
@@ -2060,7 +2114,12 @@ _tj_trs_fetch() {
 
 # _tj_trs_list <body>: `<transition-id>\t<to.id>\t<to.name>` per transition (the fields are not projected here).
 _tj_trs_list() {
-  printf '%s' "$1" | jq -r '.transitions[]? | [.id, .to.id, .to.name] | @tsv' 2>/dev/null
+  # SWAS-1238: only a transition whose two ids are plain numbers (never a string holding a tab or a newline) and
+  # whose destination name passes `sname_ok` is listed; `join`, not `@tsv`, so a backslash in a name stays one.
+  printf '%s' "$1" | jq -r "$(_tj_sname_def)"'.transitions[]?
+    | ((.id | tostring) as $i | (.to.id | tostring) as $t | .to.name as $n
+      | select(($i | test("\\A[1-9][0-9]*\\z")) and ($t | test("\\A[1-9][0-9]*\\z")) and ($n | sname_ok))
+      | [$i, $t, $n] | join("\t"))' 2>/dev/null
 }
 
 # _tj_tr_refused <raw-transitions-body> <transition-id> <state>: the ONE rc-5 sentence (design §15a) for a POST
@@ -2080,7 +2139,7 @@ _tj_tr_refused() {
   else
     _trf_mid="its screen requires: $_trf_list"
   fi
-  echo "refused: jira refused the transition to '$3'; $_trf_mid; a workflow validator may also require a field the screen does not report - the kit does not fill transition screens: set it in Jira, or give it a default in the workflow" >&2
+  printf "refused: jira refused the transition to '%s'; %s; a workflow validator may also require a field the screen does not report - the kit does not fill transition screens: set it in Jira, or give it a default in the workflow\n" "$3" "$_trf_mid" >&2
 }
 
 # _tj_tr_post <url> <bodyfile> <raw-transitions-body> <transition-id> <state>: the transition POST. Always
@@ -2113,24 +2172,26 @@ _tj_tr_post() {
 tj_transition() {
   _base=$1; _flavour=$2; _project=$3; _id=$4; _target=$5
   _tj_id_ok "$_project" "$_id" || { echo "refused: id does not match project (grammar)" >&2; return 1; }
-  # LOW-1: the disallowed-byte set now ALSO covers newline/CR/other control bytes (the previous
-  # filter caught only `"`, `\` and tab — a newline-bearing target was echoed verbatim into the
-  # refusal sentences below, an injected-log-line shape demonstrated at fix round). A sanitised
-  # display copy (printable ASCII only, truncated) is used in every echoed sentence from here on,
-  # never the raw value, so even a byte this filter somehow missed cannot reach a terminal/log raw.
-  _tab=$(printf '\t')
-  case "$_target" in
-    *'"'*|*'\'*|*"$_tab"*) echo "refused: target state name carries a disallowed byte" >&2; return 1 ;;
-  esac
-  _tj_target_clean=$(printf '%s' "$_target" | tr -d '[:cntrl:]')
+  # LOW-1: a newline-bearing target was once echoed verbatim into the refusal sentences below (an
+  # injected-log-line shape demonstrated at fix round). SWAS-1238: a target may be any status name that
+  # passes `sname_ok` (a quote, a backslash and the rest of the printable set included), so the byte
+  # filter is now two checks. First, a control-byte refusal in the C locale (a belt: any byte below 32,
+  # or DEL, in the raw value). Second, `sname_ok` itself (one to 60 characters, no direction or
+  # invisible character, no space at either end). The display copy is the validated name; it is safe
+  # to print only because every sentence below prints it as a `printf` argument, never through `echo`.
+  _tj_target_clean=$(printf '%s' "$_target" | LC_ALL=C tr -d '\001-\037\177')
   if [ "$_tj_target_clean" != "$_target" ]; then
     echo "refused: target state name carries a disallowed byte" >&2
     return 1
   fi
-  # A sanitised, LENGTH-BOUNDED display copy for the echoed sentences below — never the raw value —
-  # so even a control byte this filter somehow missed cannot land in a terminal/log verbatim (LOW-1).
-  _tj_target_disp=$(printf '%s' "$_target" | cut -c1-40)
   _tj_require_jq || return $?
+  jq -n -e --arg t "$_target" "$(_tj_sname_def)"'$t | sname_ok' >/dev/null 2>&1 \
+    || { echo "refused: target state name is not a valid status name" >&2; return 1; }
+  # SWAS-1238 review 3: a name that does not survive a byte-exact jq round trip (invalid UTF-8) is refused
+  # with the same sentence; jq would otherwise replace the bad byte and match a different name.
+  [ "$(jq -nr --arg t "$_target" '$t')" = "$_target" ] \
+    || { echo "refused: target state name is not a valid status name" >&2; return 1; }
+  _tj_target_disp=$_target
   _tj_rundir_run _tj_tr_body "$_base" "$_flavour" "$_project" "$_id" "$_target" "$_tj_target_disp"
 }
 
@@ -2142,6 +2203,13 @@ _tj_tr_body() {
   # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
   _oldifs=$IFS; IFS='
 '
+  # SWAS-1238: a status name may now hold `*`, `?` or `[`, so the unquoted word-split below must not glob.
+  # `set -f` is restored to the CALLER'S OWN noglob state (saved from `$-`), as `tj_label_counts` does.
+  case $- in
+    *f*) _tr_noglob=1 ;;
+    *) _tr_noglob=0 ;;
+  esac
+  set -f
   for _line in $_list; do
     IFS="$_oldifs"  # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
     _lt=${_line#*	}; _lt=${_lt#*	}
@@ -2155,12 +2223,13 @@ _tj_tr_body() {
 '
   done
   IFS=$_oldifs  # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
+  [ "$_tr_noglob" -eq 1 ] || set +f
   if [ "$_n" -eq 0 ]; then
-    echo "refused: no available transition to status '$_tj_target_disp'" >&2
+    printf "refused: no available transition to status '%s'\n" "$_tj_target_disp" >&2
     return 1
   fi
   if [ "$_n" -gt 1 ]; then
-    echo "refused: '$_tj_target_disp' is an AMBIGUOUS target (multiple distinct destination status ids) — refusing to guess" >&2
+    printf "refused: '%s' is an AMBIGUOUS target (multiple distinct destination status ids) — refusing to guess\n" "$_tj_target_disp" >&2
     return 1
   fi
   _rb=$(_tj_rest_base "$_flavour")
@@ -2389,6 +2458,20 @@ _tj_san_def() {
   printf '%s' 'def sanitise: explode | map(if (. < 32 and . != 9 and . != 10) or . == 127 or (. >= 128 and . <= 159) or (. >= 8234 and . <= 8238) or (. >= 8294 and . <= 8297) or . == 1564 or (. >= 8203 and . <= 8207) or . == 8232 or . == 8233 or (. >= 8288 and . <= 8292) or . == 65279 or (. >= 917504 and . <= 917631) then 63 else . end) | implode;'
 }
 
+# _tj_sname_def: the jq definition `sname_ok`, the code-point twin of the conf's status-name rule (tracker-conf.sh,
+# `check-status`): a string of 1 to 60 code points; none below 32, none equal to 127 or in 128-159; none in 8232-8238 or
+# 8294-8297; none equal to 8206, 8207, 1564, 8203, 8288, 65279 or 173; and no space code point (32, 160, 5760, 8192-8202,
+# 8239, 8287, 12288) first or last. A non-string is not ok. Every status name this adapter reads or prints is judged by it.
+_tj_sname_def() {
+  printf '%s' 'def sname_ok: type == "string" and (explode as $c
+    | ($c | length) as $n
+    | $n >= 1 and $n <= 60
+      and all($c[]; . > 31 and . != 127 and (. < 128 or . > 159) and (. < 8232 or . > 8238) and (. < 8294 or . > 8297)
+        and . != 8206 and . != 8207 and . != 1564 and . != 8203 and . != 8288 and . != 65279 and . != 173)
+      and all($c[0], $c[-1]; (. == 32 or . == 160 or . == 5760 or (. >= 8192 and . <= 8202) or . == 8239 or . == 8287 or . == 12288) | not));
+'
+}
+
 # _tj_show_prog: the `show` projection - header lines, the framed description, the framed comments, then ONE sanitiser
 # and the caps. Needs --arg smap/rmap (a field mapping each) and --argjson ncm (how many comments).
 _tj_show_prog() {
@@ -2465,6 +2548,56 @@ _tj_show_body() {
   fi
   printf '%s' "$_sh_resp" | jq -r --arg smap "$_smap" --arg rmap "$_rmap" --argjson ncm "$_ncm" "$(_tj_adf_defs)$(_tj_show_prog)" 2>/dev/null \
     || { echo "unverified: show response failed the expected shape" >&2; return 2; }
+}
+
+# --- open-items (SWAS-1409) -------------------------------------------------------------------------------
+# `open-items` answers ONE question for `board.sh release --stale` under land.keep_open=on: how many unticked checklist
+# items the card's description holds, and whether it carries the kit-keep-open label. The count is computed INSIDE jq and
+# only `unticked<TAB><digits>` and `keep-open<TAB>yes|no` leave this function - never a byte of card text (card text is
+# written by anyone with board access). It does NOT use `show`'s rendering: that writes ordered-list items as `1. [ ] x`
+# and does not walk unknown containers (panel, table, expand), so a `[ ]` there would be missed (lens seat L1).
+# ADF: every taskItem with state TODO, plus every line (split at hardBreak) of every paragraph/heading, at any depth,
+# that matches the line grammar below. A wiki string: every line that matches it. Over-counting is the safe direction.
+_tj_oi_prog() {
+  printf '%s' 'def ln: test("^\\s*([-*#]+\\s+|[0-9]+[.)]\\s+)?\\[ \\]");
+def ptext: [(.content? // [])[]? | if (.type? == "text") then ((.text | strings) // "") elif (.type? == "hardBreak") then "\n" else ([.. | objects | select(.type? == "text") | ((.text | strings) // "")] | join("")) end] | join("");
+def lines: gsub("\r\n"; "\n") | split("\n") | map(select(ln)) | length;
+(.fields | if type == "object" then . else error("KIT-SHAPE") end) as $f
+| ($f.labels // [] | if type == "array" and all(type == "string") then . else error("KIT-SHAPE") end) as $labels
+| ($f.description) as $d
+| (if $d == null then 0
+   elif ($d | type) == "string" then ($d | lines)
+   elif ($d | type) == "object" then
+     ([$d | .. | objects | select(.type? == "taskItem" and (.attrs.state? == "TODO"))] | length)
+     + ([$d | .. | objects | select(.type? == "paragraph" or .type? == "heading") | ptext | lines] | add // 0)
+   else error("KIT-SHAPE") end) as $n
+| "unticked\t\($n)\nkeep-open\t\(if any($labels[]; . == "kit-keep-open") then "yes" else "no" end)"'
+}
+
+# tj_open_items <base> <flavour> <project> <KEY>: prints the two lines above. The key is checked against the pinned project
+# before the request and the response's key/project must equal it (S-4). rc 0 read, 1 refused, 2 unverified.
+tj_open_items() {
+  [ $# -eq 4 ] || { echo "refused: open-items requires <base> <flavour> <project> <KEY>" >&2; return 1; }
+  _tj_project_ok "$3" || { echo "refused: project failed the project grammar" >&2; return 1; }
+  _tj_id_ok "$3" "$4" || { echo "refused: id does not match project (grammar)" >&2; return 1; }
+  _tj_require_jq || return $?
+  _tj_rundir_run _tj_oi_body "$1" "$2" "$3" "$4"
+}
+
+_tj_oi_body() {
+  _base=$1; _flavour=$2; _project=$3; _id=$4
+  _oi_resp=$(jira_curl_authed GET "$_base$(_tj_rest_base "$_flavour")/issue/$_id?fields=project,description,labels") || return $?
+  printf '%s' "$_oi_resp" | jq -e 'type == "object"' >/dev/null 2>&1 \
+    || { echo "unverified: open-items response failed the expected shape" >&2; return 2; }
+  _oi_key=$(printf '%s' "$_oi_resp" | jq -r '.key // empty' 2>/dev/null || true)
+  _oi_proj=$(printf '%s' "$_oi_resp" | jq -r '.fields.project.key // empty' 2>/dev/null || true)
+  if [ "$_oi_key" != "$_id" ] || [ "$_oi_proj" != "$_project" ]; then
+    echo "refused: jira response key/project did not match the request" >&2
+    return 1
+  fi
+  _oi_out=$(printf '%s' "$_oi_resp" | jq -r "$(_tj_oi_prog)" 2>/dev/null) \
+    || { echo "unverified: open-items response failed the expected shape" >&2; return 2; }
+  printf '%s\n' "$_oi_out"
 }
 
 # tj_edit_meta <base> <flavour> <project> <KEY>: prints `edit<TAB><fieldId><TAB><schema.type><TAB><name><TAB><values>` for
@@ -3321,6 +3454,12 @@ case "\$KIT_TJ_FIXTURE" in
   gf-edit)                       write_ok; write_body "\$FIXDIR/cloud-getfields-edit.json" ;;
   show-good)                     write_ok; write_body "\$FIXDIR/cloud-show-good.json" ;;
   show-dc)                       write_ok; write_body "\$FIXDIR/dc-show-good.json" ;;
+  oi-wiki)                       write_ok; write_body "\$FIXDIR/dc-oi-wiki.json" ;;
+  oi-adf)                        write_ok; write_body "\$FIXDIR/cloud-oi-adf.json" ;;
+  oi-null)                       write_ok; write_body "\$FIXDIR/cloud-oi-null.json" ;;
+  oi-notobj)                     write_ok; write_body "\$FIXDIR/cloud-oi-notobj.json" ;;
+  oi-labelstr)                   write_ok; write_body "\$FIXDIR/cloud-oi-labelstr.json" ;;
+  oi-descarr)                    write_ok; write_body "\$FIXDIR/cloud-oi-descarr.json" ;;
   show-foreign)                  write_ok; write_body "\$FIXDIR/cloud-show-foreign.json" ;;
   show-moved)                    write_ok; write_body "\$FIXDIR/cloud-show-moved.json" ;;
   show-parent)                   write_ok; write_body "\$FIXDIR/cloud-show-parent.json" ;;
@@ -3417,6 +3556,7 @@ SHIMEOF
   _tj_st_comment
   _tj_st_rank
   _tj_st_list_ranked
+  _tj_st_status_charset
   _tj_st_list_view
   _tj_st_showedit
   _tj_st_status_ids
@@ -3442,6 +3582,7 @@ SHIMEOF
   _tj_st_ps4
   _tj_st_anon
   _tj_st_anon_callers
+  _tj_st_scope
 
   rm -rf "$tmpd"; trap - EXIT INT TERM
   [ "$sfail" -eq 0 ] && { echo "OK: tracker-jira selftest"; return 0; } || { echo "FAIL: tracker-jira selftest"; return 1; }
@@ -4160,18 +4301,18 @@ _tj_st_writes() {
   : > "$argvlog"
   rc=0
   err=$(tj_transition https://ex.atlassian.net cloud AB AB-7 'In"Progress' 2>&1 >/dev/null) || rc=$?
-  if [ "$rc" -eq 1 ] && [ ! -s "$argvlog" ] && printf '%s' "$err" | grep -q "target state name carries a disallowed byte"; then
-    echo "PASS: selftest — a quote-bearing transition target is refused pre-request, rc 1, zero requests (T2-Q5)"
+  if [ "$rc" -eq 1 ] && [ -s "$argvlog" ] && [ "$err" = "$(printf "refused: no available transition to status '%s'" 'In"Progress')" ]; then
+    echo "PASS: selftest — a quote-bearing transition target is admitted: the transition list is read, none matches, rc 1, the name printed byte for byte (T2-Q5 / SWAS-1238)"
   else
-    echo "FAIL: selftest — a quote-bearing transition target was not cleanly refused (rc=$rc reqs=$([ -s "$argvlog" ] && echo yes || echo no) err='$err')"; sfail=1
+    echo "FAIL: selftest — a quote-bearing transition target did not give rc 1, a read list and the exact no-transition sentence (rc=$rc reqs=$([ -s "$argvlog" ] && echo yes || echo no) err='$err')"; sfail=1
   fi
   : > "$argvlog"
   rc=0
   err=$(tj_transition https://ex.atlassian.net cloud AB AB-7 'In\Progress' 2>&1 >/dev/null) || rc=$?
-  if [ "$rc" -eq 1 ] && [ ! -s "$argvlog" ] && printf '%s' "$err" | grep -q "target state name carries a disallowed byte"; then
-    echo "PASS: selftest — a backslash-bearing transition target is refused pre-request, rc 1, zero requests (T2-Q5)"
+  if [ "$rc" -eq 1 ] && [ -s "$argvlog" ] && [ "$err" = "$(printf "refused: no available transition to status '%s'" 'In\Progress')" ]; then
+    echo "PASS: selftest — a backslash-bearing transition target is admitted: the transition list is read, none matches, rc 1, the name printed byte for byte (T2-Q5 / SWAS-1238)"
   else
-    echo "FAIL: selftest — a backslash-bearing transition target was not cleanly refused (rc=$rc reqs=$([ -s "$argvlog" ] && echo yes || echo no) err='$err')"; sfail=1
+    echo "FAIL: selftest — a backslash-bearing transition target did not give rc 1, a read list and the exact no-transition sentence (rc=$rc reqs=$([ -s "$argvlog" ] && echo yes || echo no) err='$err')"; sfail=1
   fi
   : > "$argvlog"
   rc=0
@@ -5192,6 +5333,62 @@ comment four
     echo "FAIL: selftest — show/foreign-key (rc=$se_rc out='$se_out' err='$se_err')"; sfail=1
   fi
 
+  # --- open-items (SWAS-1409): the count is computed in jq; only the two lines leave; never card text ---
+  # _sev_oi <flavour> <key>: tj_open_items with the project fixed to AB; se_rc / se_out / se_err
+  _sev_oi() {
+    se_rc=0
+    tj_open_items "$se_url" "$1" AB "$2" >"$tmpd/se.out" 2>"$tmpd/se.err" || se_rc=$?
+    se_out=$(cat "$tmpd/se.out"); se_err=$(cat "$tmpd/se.err")
+  }
+  _sev_reset; _tj_fx oi-wiki; _sev_oi datacenter AB-9
+  if [ "$se_rc" -eq 0 ] && [ "$se_out" = "$(printf 'unticked\t3\nkeep-open\tno')" ] && ! _sev_has SENTINELWORD && [ "$(_sev_reqs)" = 1 ]; then
+    echo "PASS: selftest — open-items/wiki: '- [ ]', '# [ ]' and '1. [ ]' lines count, '[x]' and a mid-line '[ ]' do not (3); one GET; no card text printed"
+  else
+    echo "FAIL: selftest — open-items/wiki (rc=$se_rc out='$se_out' reqs=$(_sev_reqs))"; sfail=1
+  fi
+  _sev_reset; _tj_fx oi-adf; _sev_oi cloud AB-9
+  if [ "$se_rc" -eq 0 ] && [ "$se_out" = "$(printf 'unticked\t8\nkeep-open\tyes')" ] && ! _sev_has SENTINELWORD; then
+    echo "PASS: selftest — open-items/adf: 2 TODO taskItems + a TODO in a taskList nested in a panel + an orderedList '[ ]' + a panel '[ ]' + a table-cell '[ ]' + two hardBreak lines = 8 (DONE and '[x]' not counted); kit-keep-open -> yes; no card text printed"
+  else
+    echo "FAIL: selftest — open-items/adf (rc=$se_rc out='$se_out')"; sfail=1
+  fi
+  _sev_reset; _tj_fx oi-null; _sev_oi cloud AB-9
+  if [ "$se_rc" -eq 0 ] && [ "$se_out" = "$(printf 'unticked\t0\nkeep-open\tno')" ]; then
+    echo "PASS: selftest — open-items/null: a null description is 0; the unprefixed label 'keep-open' is not the kit's -> no"
+  else
+    echo "FAIL: selftest — open-items/null (rc=$se_rc out='$se_out')"; sfail=1
+  fi
+  _sev_reset; _tj_fx show-foreign; _sev_oi cloud AB-9
+  if [ "$se_rc" -eq 1 ] && [ -z "$se_out" ] && [ "$se_err" = "refused: jira response key/project did not match the request" ]; then
+    echo "PASS: selftest — open-items/foreign-key: another key's response is refused with the fixed sentence (S-4), rc 1, nothing printed"
+  else
+    echo "FAIL: selftest — open-items/foreign-key (rc=$se_rc out='$se_out' err='$se_err')"; sfail=1
+  fi
+  _sev_reset; _tj_fx oi-notobj; _sev_oi cloud AB-9
+  if [ "$se_rc" -eq 2 ] && [ -z "$se_out" ]; then
+    echo "PASS: selftest — open-items/not-object: a response that is not a JSON object is unverified (rc 2), nothing printed"
+  else
+    echo "FAIL: selftest — open-items/not-object (rc=$se_rc out='$se_out')"; sfail=1
+  fi
+  # the jq KIT-SHAPE branches: labels that are not an array of strings, and a description that is neither null, a string nor an object
+  se_shape=""
+  for se_fx in oi-labelstr oi-descarr; do
+    _sev_reset; _tj_fx "$se_fx"; _sev_oi cloud AB-9
+    se_shape="$se_shape$se_fx=$se_rc:${#se_out} "
+  done
+  if [ "$se_shape" = "oi-labelstr=2:0 oi-descarr=2:0 " ]; then
+    echo "PASS: selftest — open-items/shape: a string labels field and an array description are each unverified (rc 2), nothing printed"
+  else
+    echo "FAIL: selftest — open-items/shape ($se_shape)"; sfail=1
+  fi
+  _sev_reset; _tj_fx oi-wiki; se_bad=0
+  for se_k in AB-07 XY-1 'AB-1;x' ''; do _sev_oi cloud "$se_k"; [ "$se_rc" -eq 1 ] || se_bad=1; done
+  if [ "$se_bad" -eq 0 ] && [ "$(_sev_reqs)" = 0 ]; then
+    echo "PASS: selftest — open-items/arg-refusals: AB-07, XY-1, AB-1;x and an empty key refuse rc 1 with zero requests"
+  else
+    echo "FAIL: selftest — open-items/arg-refusals (bad=$se_bad reqs=$(_sev_reqs))"; sfail=1
+  fi
+
   # --- show 5. argument refusals: rc 1 and ZERO requests (leading zero, another project, a metacharacter, a bad mapping) ---
   _sev_reset; _tj_fx show-good; se_bad=0
   for se_k in AB-07 XY-1 'AB-1;x' AB-123456789012345678901234567890 ''; do
@@ -5651,7 +5848,8 @@ _tj_st_rank() {
 }
 
 # _tj_st_list_ranked: BOARD-RANK-VERB design D2 — the `list-ranked` op. The fixture returns its keys in NON-key order, so a
-# re-sort would show; one status carries a control byte, one is 33 characters, one carries a quote, one is absent: all print `?`.
+# re-sort would show; one status carries a control byte and one is absent: both print `?`. SWAS-1238: a 33-character status and one
+# carrying a quote are valid status names now and print as written.
 _tj_st_list_ranked() {
   lr_url="https://ex.atlassian.net"
   lr_tab=$(printf '\t')
@@ -5659,8 +5857,8 @@ _tj_st_list_ranked() {
 AB-2${lr_tab}In Progress
 AB-30${lr_tab}?
 AB-1${lr_tab}Ready_for-QA 2
-AB-4${lr_tab}?
-AB-5${lr_tab}?
+AB-4${lr_tab}ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg
+AB-5${lr_tab}Won\"t Do
 AB-6${lr_tab}?"
 
   # --- 1. order preserved (no re-sort), statuses allowlisted, no summary text, exact JQL, rc 0 ---
@@ -5679,9 +5877,9 @@ AB-6${lr_tab}?"
     echo "FAIL: selftest — list-ranked/order (rc=$lr_rc jql=$lr_jql out='$lr_out' err='$(cat "$tmpd/lr.err" 2>/dev/null)')"; sfail=1
   fi
 
-  # --- 2. status hygiene and no free text: a control byte, 33 characters, a quote and a missing status each print `?`; the summary never appears ---
+  # --- 2. status hygiene and no free text: a control byte and a missing status each print `?` (a 33-character and a quoted status print as written); the summary never appears ---
   if ! printf '%s' "$lr_out" | grep -q -e TOPSECRET && ! printf '%s' "$lr_out" | grep -q -e Review; then
-    echo "PASS: selftest — list-ranked/hygiene: a status with a control byte (and the 33-character, quoted and absent ones) prints '?'; the card summary is never printed"
+    echo "PASS: selftest — list-ranked/hygiene: a status with a control byte (and the absent one) prints '?'; the card summary is never printed"
   else
     echo "FAIL: selftest — list-ranked/hygiene (out='$lr_out')"; sfail=1
   fi
@@ -5722,6 +5920,245 @@ AB-6${lr_tab}?"
     echo "FAIL: selftest — list-ranked/args (bad=$lr_bad)"; sfail=1
   fi
   _tj_fx cloud-issue-good
+}
+
+# _tj_st_status_charset (SWAS-1229, SWAS-1238): a status name may be any printable name (the `sname_ok` rule). One cell per kind
+# of name for the `status-ids` catalogue and for `list-ranked`'s status column, and one for a transition target; a control byte
+# is dropped from the catalogue (rc 0, the other pair printed) or prints `?` (list-ranked).
+_sc_ok() { if [ "$2" -eq 1 ]; then printf 'PASS: selftest — status-charset/%s\n' "$1"; else printf 'FAIL: selftest — status-charset/%s (%s)\n' "$1" "$3"; sfail=1; fi; }
+# _sc_si <label> <name> <mode:1|2|0>: a catalogue of In Progress plus <name>; 1 = admitted: rc 0 and both pairs printed; 2 = dropped: rc 0
+# and only the In Progress pair printed; 0 = refused: rc 2 and nothing printed
+_sc_si() {
+  jq -nc --arg n "$2" '[{id: "10000", name: "Task", statuses: [{id: "3", name: "In Progress"}, {id: "10005", name: $n}]}]' > "$tmpd/.body-tmp"
+  _tj_fx body-tmp; sc_rc=0
+  tj_status_ids https://ex.atlassian.net cloud AB > "$tmpd/sc.out" 2>/dev/null || sc_rc=$?
+  sc_want=$(printf '3\tIn Progress\n10005\t%s' "$2")
+  sc_ok=0
+  if [ "$3" -eq 1 ]; then
+    [ "$sc_rc" -eq 0 ] && [ "$(cat "$tmpd/sc.out")" = "$sc_want" ] && sc_ok=1
+  elif [ "$3" -eq 2 ]; then
+    # dropped (SWAS-1238, D13): rc 0, the failing status filtered out, only the good pair printed
+    [ "$sc_rc" -eq 0 ] && [ "$(cat "$tmpd/sc.out")" = "$(printf '3\tIn Progress')" ] && sc_ok=1
+  else
+    [ "$sc_rc" -eq 2 ] && [ ! -s "$tmpd/sc.out" ] && sc_ok=1
+  fi
+  _sc_ok "status-ids/$1" "$sc_ok" "rc=$sc_rc out=$(cat "$tmpd/sc.out")"
+}
+# _sc_lr <label> <name> <printed>: one open card whose status is <name>; list-ranked prints <printed> in the status column
+_sc_lr() {
+  jq -nc --arg n "$2" '{isLast: true, issues: [{key: "AB-1", fields: {status: {name: $n}}}]}' > "$tmpd/.body-tmp"
+  _tj_fx body-tmp; sc_rc=0
+  tj_list_ranked https://ex.atlassian.net cloud AB > "$tmpd/sc.out" 2>/dev/null || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq 0 ] && [ "$(cat "$tmpd/sc.out")" = "$(printf 'AB-1\t%s' "$3")" ] && sc_ok=1
+  _sc_ok "list-ranked/$1" "$sc_ok" "rc=$sc_rc out=$(cat "$tmpd/sc.out")"
+}
+# _sc_pair <label> <name>: the name is admitted by status-ids (both pairs printed) and printed as written by list-ranked
+_sc_pair() {
+  _sc_si "$1 is admitted" "$2" 1
+  _sc_lr "$1 prints as written" "$2" "$2"
+}
+# _sc_tr <label> <name>: a transition to <name> is matched BY ITS NUMERIC to.id (the POST carries id 31, never the name) and reaches the
+# POST (rc 5 from the fixture's 400)
+_sc_tr() {
+  jq -nc --arg n "$2" '{transitions: [{id: "31", name: "Go", to: {id: "7", name: $n}}]}' > "$tmpd/.cm-body"
+  : > "$tmpd/.methods"; _tj_fx move-fields-400-tmp
+  sc_rc=0; tj_transition https://ex.atlassian.net cloud AB AB-7 "$2" >/dev/null 2>"$tmpd/sc.err" || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq 5 ] && [ "$(grep -c '^POST$' "$tmpd/.methods")" -eq 1 ] && [ "$(jq -r '.transition.id' "$tmpd/.lastbody")" = 31 ] && sc_ok=1
+  _sc_ok "transition/$1 matches its transition by id and reaches the POST (rc 5 from the fixture's 400)" "$sc_ok" "rc=$sc_rc"
+}
+# _sc_a13 <label> <name>: an escape-shaped target with no matching transition, and the same name as a matching target through the 400 fixture:
+# each sentence holds the name byte for byte, no ESC byte, on ONE uncut line (the name only ever travels as a printf argument)
+_sc_a13() {
+  _tj_fx move-good
+  sc_rc=0; tj_transition https://ex.atlassian.net cloud AB AB-7 "$2" >/dev/null 2>"$tmpd/sc.err" || sc_rc=$?
+  sc_err=$(cat "$tmpd/sc.err"); sc_w13=$(printf "refused: no available transition to status '%s'" "$2")
+  sc_ok=0; [ "$sc_rc" -eq 1 ] && [ "$sc_err" = "$sc_w13" ] && ! printf '%s' "$sc_err" | grep -q "$(printf '\033')" && sc_ok=1
+  _sc_ok "A13/$1 no available transition: the name is printed byte for byte, no ESC, line not cut" "$sc_ok" "rc=$sc_rc err=$sc_err"
+  jq -nc --arg n "$2" '{transitions: [{id: "31", name: "Go", to: {id: "7", name: $n}}]}' > "$tmpd/.cm-body"
+  _tj_fx move-fields-400-tmp
+  sc_rc=0; tj_transition https://ex.atlassian.net cloud AB AB-7 "$2" >/dev/null 2>"$tmpd/sc.err" || sc_rc=$?
+  sc_err=$(cat "$tmpd/sc.err"); sc_pre="refused: jira refused the transition to '$2'; "
+  sc_ok=0
+  case "$sc_err" in
+    "$sc_pre"*"or give it a default in the workflow") [ "$sc_rc" -eq 5 ] && ! printf '%s' "$sc_err" | grep -q "$(printf '\033')" && [ "$(printf '%s\n' "$sc_err" | wc -l | tr -d ' ')" -eq 1 ] && sc_ok=1 ;;
+  esac
+  _sc_ok "A13/$1 jira refused the transition: the name is printed byte for byte, no ESC, one uncut line" "$sc_ok" "rc=$sc_rc err=$sc_err"
+}
+# _sc_cat <label> <want-rc> <want-stdout>: the catalogue already written to .body-tmp, read through status-ids
+_sc_cat() {
+  _tj_fx body-tmp; sc_rc=0
+  tj_status_ids https://ex.atlassian.net cloud AB > "$tmpd/sc.out" 2>"$tmpd/sc.err" || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq "$2" ] && [ "$(cat "$tmpd/sc.out")" = "$3" ] && sc_ok=1
+  _sc_ok "catalogue/$1" "$sc_ok" "rc=$sc_rc out=$(cat "$tmpd/sc.out")"
+}
+# _sc_par <label> <name>: the adapter's `sname_ok` and the conf's `check-status` agree on <name> (both admit it or both refuse it).
+# Invalid UTF-8 cannot be probed here: jq reads an argument as UTF-8 and repairs a bad byte, so that class is held by the conf's own cells.
+_sc_par() {
+  sc_jr=0; jq -n -e --arg t "$2" "$(_tj_sname_def)"'$t | sname_ok' >/dev/null 2>&1 || sc_jr=$?
+  sc_cr=0; sh "$sc_conf" check-status "$2" >/dev/null 2>&1 || sc_cr=$?
+  sc_ok=0
+  if [ "$sc_jr" -eq 0 ] && [ "$sc_cr" -eq 0 ]; then sc_ok=1; fi
+  if [ "$sc_jr" -eq 1 ] && [ "$sc_cr" -eq 1 ]; then sc_ok=1; fi
+  _sc_ok "parity/$1 sname_ok and check-status agree" "$sc_ok" "sname_ok rc=$sc_jr check-status rc=$sc_cr"
+}
+_sc_parity() {
+  sc_conf="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/tracker-conf.sh"
+  _sc_par "A1 ampersand" 'R&D'
+  _sc_par "A2 colon" 'Blocked: Vendor'
+  _sc_par "A3 apostrophe" "Won't Do"
+  _sc_par "A4 double quote" 'Say "Done"'
+  _sc_par "A5 backslash" 'QA\Dev'
+  _sc_par "A6 dollar" 'Fix $HOME'
+  _sc_par "A7 backtick" 'Run `id`'
+  _sc_par "A8 inner space" 'In Progress'
+  _sc_par "A9 accent" 'Terminé'
+  _sc_par "A9 CJK" '完了'
+  _sc_par "A9 ZWJ emoji" "$(printf '\360\237\221\250\342\200\215\360\237\221\251')"
+  _sc_par "A10 pipe" 'A|B'
+  _sc_par "A10 glob" 'QA*'
+  _sc_par "A11 60 ASCII" "$(printf '%060d' 0 | tr 0 x)"
+  _sc_par "A11 60 accented" "$sc_e60"
+  _sc_par "D1 BEL" "$(printf 'Do\007ne')"
+  _sc_par "D1 ESC" "$(printf 'Do\033ne')"
+  _sc_par "D2 newline" "$(printf 'Do\nne')"
+  _sc_par "D3 tab" "$(printf 'Do\tne')"
+  _sc_par "D4 carriage return" "$(printf 'Done\r')"
+  _sc_par "D5 DEL" "$(printf 'Do\177ne')"
+  _sc_par "D6 C1" "$(printf 'Do\302\233ne')"
+  _sc_par "D7 override" "$(printf 'Do\342\200\256ne')"
+  _sc_par "D7 isolate" "$(printf 'Do\342\201\246ne')"
+  _sc_par "D7 line separator" "$(printf 'Do\342\200\250ne')"
+  _sc_par "D7 direction mark" "$(printf 'Do\342\200\217ne')"
+  _sc_par "D9 leading space" ' Done'
+  _sc_par "D9 trailing space" 'Done '
+  _sc_par "D9 empty" ''
+  _sc_par "D10 61 ASCII" "$(printf '%061d' 0 | tr 0 x)"
+  _sc_par "D10 61 accented" "${sc_e60}é"
+  _sc_par "D11 zero-width space" "$(printf 'Do\342\200\213ne')"
+  _sc_par "D11 word joiner" "$(printf 'Do\342\201\240ne')"
+  _sc_par "D11 byte-order mark" "$(printf 'Do\357\273\277ne')"
+  _sc_par "D11 soft hyphen" "$(printf 'Do\302\255ne')"
+  _sc_par "D12 trailing no-break space" "$(printf 'Done\302\240')"
+  _sc_par "D12 leading ideographic space" "$(printf '\343\200\200Done')"
+}
+_tj_st_status_charset() {
+  sc_e60=""; sc_i=0
+  while [ "$sc_i" -lt 60 ]; do sc_e60="${sc_e60}é"; sc_i=$((sc_i + 1)); done
+  _sc_si "a slash is admitted" "QA/Review" 1
+  _sc_si "an open parenthesis is admitted" "Review (Dev" 1
+  _sc_si "a close parenthesis is admitted" "Review Dev)" 1
+  _sc_si "a period is admitted" "v2.1 Done" 1
+  _sc_si "an apostrophe stays admitted" "Won't Do" 1
+  _sc_si "a double quote is admitted" 'Done"x' 1
+  _sc_si "a backslash is admitted" 'Done\x' 1
+  _sc_si "a control byte is dropped, the other pair printed" "$(printf 'Do\007ne')" 2
+  _sc_si "an ampersand is admitted" 'R&D' 1
+  _sc_lr "a slash prints as written" "QA/Review" "QA/Review"
+  _sc_lr "an open parenthesis prints as written" "Review (Dev" "Review (Dev"
+  _sc_lr "a close parenthesis prints as written" "Review Dev)" "Review Dev)"
+  _sc_lr "a period prints as written" "v2.1 Done" "v2.1 Done"
+  _sc_lr "a double quote prints as written" 'Done"x' 'Done"x'
+  _sc_lr "a backslash prints as written" 'Done\x' 'Done\x'
+  _sc_lr "a control byte prints ?" "$(printf 'Do\007ne')" "?"
+  _sc_lr "an ampersand prints as written" 'R&D' 'R&D'
+  _sc_lr "a double hash prints as #? (no log-command shape)" '##[error]x' '#?[error]x'
+  # SWAS-1238 A2-A11: the rest of the printable names, through the catalogue and list-ranked
+  _sc_pair "A2 a colon (Blocked: Vendor)" 'Blocked: Vendor'
+  _sc_pair "A4 double quotes (Say \"Done\")" 'Say "Done"'
+  _sc_pair "A5 a backslash (QA\\Dev)" 'QA\Dev'
+  _sc_pair "A6 a dollar (Fix \$HOME, no expansion)" 'Fix $HOME'
+  _sc_pair "A7 a backtick (no command substitution)" 'Run `id`'
+  _sc_pair "A9 an accent (Terminé)" 'Terminé'
+  _sc_pair "A9 CJK (完了)" '完了'
+  _sc_pair "A9 an emoji sequence joined with ZWJ" "$(printf '\360\237\221\250\342\200\215\360\237\221\251')"
+  _sc_pair "A10 a pipe (A|B)" 'A|B'
+  _sc_pair "A10 glob characters (QA*)" 'QA*'
+  _sc_pair "A11 60 ASCII characters" "$(printf '%060d' 0 | tr 0 x)"
+  _sc_pair "A11 60 accented characters (120 bytes)" "$sc_e60"
+  # a name is dropped from the catalogue (rc 0, the other pairs printed) for each class the rule refuses; a bound of 61 is one of them
+  _sc_si "D10 a 61-character name is dropped" "$(printf '%061d' 0 | tr 0 x)" 2
+  _sc_si "D9 a trailing space is dropped" 'Done ' 2
+  _sc_si "D11 a zero-width space is dropped" "$(printf 'Do\342\200\213ne')" 2
+  _sc_lr "D6 a C1 control prints ?" "$(printf 'Do\302\233ne')" "?"
+  _sc_lr "D7 a bidi override prints ?" "$(printf 'Do\342\200\256ne')" "?"
+  _sc_lr "D10 a 61-character name prints ?" "$(printf '%061d' 0 | tr 0 x)" "?"
+  # D13: the catalogue filter, three cases
+  sc_bidi=$(printf 'In\342\200\256Progress')
+  jq -nc --arg b "$sc_bidi" '[{id: "10000", name: "Task", statuses: [{id: "3", name: "In Progress"}, {id: "10005", name: "R&D"}, {id: "10006", name: $b}]}]' > "$tmpd/.body-tmp"
+  _sc_cat "D13 a failing name is filtered out and the other two pairs are printed (rc 0)" 0 "$(printf '3\tIn Progress\n10005\tR&D')"
+  jq -nc --arg b "$sc_bidi" '[{id: "10000", name: "Task", statuses: [{id: "3", name: $b}]}]' > "$tmpd/.body-tmp"
+  _sc_cat "D13 a catalogue whose only name fails is the no-statuses refusal (rc 2, nothing printed)" 2 ""
+  [ "$(cat "$tmpd/sc.err")" = "unverified: the project has no statuses" ] && sc_ok=1 || sc_ok=0
+  _sc_ok "catalogue/D13 the no-statuses refusal keeps its fixed sentence" "$sc_ok" "err=$(cat "$tmpd/sc.err")"
+  # SWAS-1229's control-byte cell, restated for the 1238 rule: a status whose name holds a control byte is never printed; when it is the
+  # catalogue's only status the catalogue is refused (rc 2, nothing printed, the same fixed sentence), and beside a good status it is dropped
+  jq -nc --arg b "$(printf 'Do\007ne')" '[{id: "10000", name: "Task", statuses: [{id: "3", name: $b}]}]' > "$tmpd/.body-tmp"
+  _sc_cat "SWAS-1229 a catalogue whose only name holds a control byte is refused (rc 2, nothing printed)" 2 ""
+  [ "$(cat "$tmpd/sc.err")" = "unverified: the project has no statuses" ] && sc_ok=1 || sc_ok=0
+  _sc_ok "catalogue/SWAS-1229 the control-byte refusal keeps the fixed no-statuses sentence" "$sc_ok" "err=$(cat "$tmpd/sc.err")"
+  jq -nc --arg b "$sc_bidi" '[{id: "10000", name: "Task", statuses: [{id: "3", name: "In Progress"}]}, {id: "10001", name: "Bug", statuses: [{id: "3", name: $b}]}]' > "$tmpd/.body-tmp"
+  _sc_cat "D13 one id under two names, one failing: the failing name is dropped and the id keeps its valid name (rc 0)" 0 "$(printf '3\tIn Progress')"
+  # transitions: a target of each kind matches its transition BY ID and reaches the POST; the SWAS-1229 cell stays
+  jq -c '.transitions[1].to.name = "In Review (QA/Dev) v2.1"' "$fixdir/transitions-with-fields.json" > "$tmpd/.cm-body"
+  : > "$tmpd/.methods"; _tj_fx move-fields-400-tmp
+  sc_rc=0; tj_transition https://ex.atlassian.net cloud AB AB-7 "In Review (QA/Dev) v2.1" >/dev/null 2>"$tmpd/sc.err" || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq 5 ] && [ "$(grep -c '^POST$' "$tmpd/.methods")" -eq 1 ] && sc_ok=1
+  _sc_ok "transition: a target name holding / ( ) and . matches its transition and reaches the POST (rc 5 from the fixture's 400)" "$sc_ok" "rc=$sc_rc"
+  _sc_tr "A1 an ampersand" 'R&D'
+  _sc_tr "A4 double quotes" 'Say "Done"'
+  _sc_tr "A5 a backslash (QA\\Dev)" 'QA\Dev'
+  _sc_tr "A6 a dollar" 'Fix $HOME'
+  _sc_tr "A7 a backtick" 'Run `id`'
+  _sc_tr "A9 an accent" 'Terminé'
+  _sc_tr "A10 a pipe" 'A|B'
+  _sc_tr "A10 a glob character" 'QA*'
+  _sc_tr "A11 60 accented characters" "$sc_e60"
+  _sc_a13 "an ESC-shaped target" '\033[2J'
+  _sc_a13 "a cut-shaped target" 'X\cY'
+  # D: a target the rule refuses is refused rc 1 BEFORE any request
+  : > "$argvlog"; sc_rc=0
+  tj_transition https://ex.atlassian.net cloud AB AB-7 "$(printf 'Do\342\200\256ne')" >/dev/null 2>&1 || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq 1 ] && [ ! -s "$argvlog" ] && sc_ok=1
+  _sc_ok "transition: a target holding a bidi override is refused rc 1 before any request" "$sc_ok" "rc=$sc_rc"
+  # a lone high byte (invalid UTF-8) does not survive the jq round trip: refused with the fixed sentence, no request
+  : > "$argvlog"; sc_rc=0
+  tj_transition https://ex.atlassian.net cloud AB AB-7 "$(printf 'Do\233ne')" >/dev/null 2>"$tmpd/sc.err" || sc_rc=$?
+  sc_ok=0
+  [ "$sc_rc" -eq 1 ] && [ ! -s "$argvlog" ] && [ "$(cat "$tmpd/sc.err")" = "refused: target state name is not a valid status name" ] && sc_ok=1
+  _sc_ok "transition: a target holding a lone 0x9B byte is refused rc 1 with the fixed sentence before any request" "$sc_ok" "rc=$sc_rc err=$(cat "$tmpd/sc.err")"
+  # D14: a transition whose id or to.id is not a plain number is dropped, never matched
+  jq -nc '{transitions: [{id: "1\n2", to: {id: "3", name: "In Progress"}}, {id: "12", to: {id: "x", name: "Done"}}, {id: "13", to: {id: "5", name: "Review"}}]}' > "$tmpd/.cm-body"
+  : > "$tmpd/.methods"; _tj_fx move-fields-400-tmp
+  sc_rc=0; sc_out=$(tj_transitions https://ex.atlassian.net cloud AB AB-7 2>/dev/null) || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq 0 ] && [ "$sc_out" = "$(printf '13\t5\tReview')" ] && sc_ok=1
+  _sc_ok "transitions/D14 an id holding a newline and a to.id that is not a number are dropped, the good transition listed" "$sc_ok" "rc=$sc_rc out=$sc_out"
+  sc_ok=1
+  for sc_tgt in "In Progress" "Done"; do
+    sc_rc=0; tj_transition https://ex.atlassian.net cloud AB AB-7 "$sc_tgt" >/dev/null 2>"$tmpd/sc.err" || sc_rc=$?
+    [ "$sc_rc" -eq 1 ] && [ "$(grep -c '^POST$' "$tmpd/.methods")" -eq 0 ] || sc_ok=0
+  done
+  _sc_ok "transition/D14 a target whose transition carries a bad id is never matched and never POSTed (rc 1)" "$sc_ok" "rc=$sc_rc"
+  # U11: a name holding a glob character does not glob against files in the working directory. The planted file is named exactly as the
+  # listing line for the transition (id, to.id, name with the star replaced), so an unguarded word split would swap the line for the file name
+  sc_gd="$tmpd/globdir"; mkdir -p "$sc_gd"; : > "$sc_gd/$(printf '31\t7\tQAx')"
+  jq -nc '{transitions: [{id: "31", name: "Go", to: {id: "7", name: "QA*"}}]}' > "$tmpd/.cm-body"
+  : > "$tmpd/.methods"; _tj_fx move-fields-400-tmp
+  sc_rc=0; ( cd "$sc_gd" && tj_transition https://ex.atlassian.net cloud AB AB-7 'QA*' >/dev/null 2>&1 ) || sc_rc=$?
+  sc_ok=0; [ "$sc_rc" -eq 5 ] && [ "$(grep -c '^POST$' "$tmpd/.methods")" -eq 1 ] && sc_ok=1
+  _sc_ok "transition/A10 a star in a target name does not glob against a file in the working directory (rc 5, one POST)" "$sc_ok" "rc=$sc_rc"
+  rm -rf "$sc_gd"
+  _sc_parity
+  _sc_pstatuses
+  _tj_fx cloud-issue-good
+}
+# E5: the project-statuses projection prints a status name through `sname_ok`, so a name the conf can hold is printed as written, not `?`
+_sc_pstatuses() {
+  jq -nc --arg bel "$(printf 'Do\007ne')" '[{id: "10000", name: "Task", statuses: [{id: "3", name: "In Progress"}, {id: "10005", name: "Terminé"}, {id: "10006", name: "QA|Review"}, {id: "10007", name: $bel}, {id: "10008", name: "QA\\Dev"}]}]' > "$tmpd/.body-tmp"
+  _tj_fx body-tmp; sc_rc=0
+  tj_contract_read https://ex.atlassian.net cloud project-statuses AB > "$tmpd/sc.out" 2>/dev/null || sc_rc=$?
+  sc_want=$(printf 'type\t10000\nstatus\t3\tIn Progress\nstatus\t10005\tTermin\303\251\nstatus\t10006\tQA|Review\nstatus\t10007\t?\nstatus\t10008\t%s' 'QA\Dev')
+  sc_ok=0; [ "$sc_rc" -eq 0 ] && [ "$(cat "$tmpd/sc.out")" = "$sc_want" ] && sc_ok=1
+  _sc_ok "project-statuses/E5 Terminé, QA|Review and QA\\Dev print as written, a control-byte name prints ?" "$sc_ok" "rc=$sc_rc out=$(cat "$tmpd/sc.out")"
 }
 
 # _tj_st_list_view (SWAS-659): the ceiling, the label filter and the opt-in summary column of `list-ranked`.
@@ -5835,9 +6272,9 @@ _lv_summary2() {
     {key: "AB-9", fields: {status: {name: "To Do"}, summary: "###vso[x"}}]}' > "$tmpd/.body-tmp"
   _tj_fx body-tmp; lv_rc=0
   tj_list_ranked "$lv_url" cloud AB 5000 - summary > "$tmpd/lv.out" 2>/dev/null || lv_rc=$?
-  lv_want=$(printf 'AB-1\tTo Do\tz?w\nAB-2\tTo Do\t--- end ---\nAB-3\tTo Do\t498 open cards (complete).\nAB-4\tTo Do\tAB-99 Done\nAB-5\tTo Do\t#?[error]x\nAB-6\tTo Do\t%s\360\237\230\200...\nAB-7\tTo Do\t%s\nAB-8\tTo Do\t\nAB-9\tTo Do\t#?#vso[x' "$lv_x119" 'a\\b')
+  lv_want=$(printf 'AB-1\tTo Do\tz?w\nAB-2\tTo Do\t--- end ---\nAB-3\tTo Do\t498 open cards (complete).\nAB-4\tTo Do\tAB-99 Done\nAB-5\tTo Do\t#?[error]x\nAB-6\tTo Do\t%s\360\237\230\200...\nAB-7\tTo Do\t%s\nAB-8\tTo Do\t\nAB-9\tTo Do\t#?#vso[x' "$lv_x119" 'a\b')
   lv_ok=0; [ "$lv_rc" -eq 0 ] && [ "$(cat "$tmpd/lv.out")" = "$lv_want" ] && lv_ok=1
-  _lv_ok "summary-forged: U+200B, a literal '--- end ---', a forged footer, a forged KEY, '##[' (neutralised), 119 characters then an emoji cut at exactly 120, a backslash (doubled by @tsv) and a non-string value (empty) each stay inside their own KEY-led line" "$lv_ok" "rc=$lv_rc out=$(cat "$tmpd/lv.out")"
+  _lv_ok "summary-forged: U+200B, a literal '--- end ---', a forged footer, a forged KEY, '##[' (neutralised), 119 characters then an emoji cut at exactly 120, a backslash (one backslash, as joined: SWAS-1238 U9 moved the row from @tsv to join) and a non-string value (empty) each stay inside their own KEY-led line" "$lv_ok" "rc=$lv_rc out=$(cat "$tmpd/lv.out")"
 }
 _lv_incomplete() {
   lv_ok=1
@@ -5879,16 +6316,17 @@ _tj_st_status_ids() {
     echo "FAIL: selftest — status-ids (DC) did not match ops/status-ids-dc.out or used the wrong REST base (rc=$rc)"; sfail=1
   fi
 
-  # --- T2a leg 3: a hostile status name (quote + ESC) -> rc 2, stdout empty, no ESC on stderr ---
+  # --- T2a leg 3 (SWAS-1238, D13): a hostile status name (quote + ESC) next to a good one -> the hostile one is DROPPED
+  # (it can never equal a valid conf value), rc 0, only the good pair printed, no ESC on stdout or stderr ---
   _tj_fx status-ids-hostile-name
   rc=0
   leg3err="$tmpd/.leg3err"
   out=$(tj_status_ids https://ex.atlassian.net cloud AB 2>"$leg3err") || rc=$?
   err=$(cat "$leg3err" 2>/dev/null || true)
-  if [ "$rc" -eq 2 ] && [ -z "$out" ] && ! printf '%s' "$err" | grep -q "$(printf '\033')"; then
-    echo "PASS: selftest — a hostile status name (quote/ESC) yields rc 2, empty stdout, no ESC on stderr (T2a leg 3)"
+  if [ "$rc" -eq 0 ] && [ "$out" = "$(printf '3\tIn Progress')" ] && ! printf '%s%s' "$out" "$err" | grep -q "$(printf '\033')"; then
+    echo "PASS: selftest — a hostile status name (quote/ESC) is dropped from the catalogue, rc 0, the good pair printed, no ESC on stdout or stderr (T2a leg 3 / D13)"
   else
-    echo "FAIL: selftest — a hostile status name was not cleanly refused (rc=$rc out='$out')"; sfail=1
+    echo "FAIL: selftest — a hostile status name was not dropped cleanly (rc=$rc out='$out')"; sfail=1
   fi
 
   # --- T2a leg 4: an error-object body -> rc 2, stdout empty, refused BY THE SHAPE CHECK
@@ -6107,20 +6545,20 @@ SORTFAULTEOF
     && echo "PASS: selftest — a failing final sort refuses, rc 2, empty stdout, the fixed sentence, whole-file stderr compare (T2c0 item 8 / T2a seat L-3)" \
     || { echo "FAIL: selftest — a failing sort was not refused cleanly (rc=$rc out='$out' err='$err')"; sfail=1; }
 
-  # --- fix1 F-3a: a 61-char status name -> rc 2, empty stdout (I-4: the name-length check existed
-  # with NO test proving it — delete/restore verified separately, see the evidence log) ---
+  # --- fix1 F-3a (SWAS-1238, D13): a 61-char status name next to a good one -> the 61-char name is dropped, rc 0,
+  # only the good pair printed (the 60 bound is still enforced: the name never reaches the output) ---
   _tj_fx status-ids-name-61
   rc=0
   out=$(tj_status_ids https://ex.atlassian.net cloud AB 2>/dev/null) || rc=$?
-  [ "$rc" -eq 2 ] && [ -z "$out" ] && echo "PASS: selftest — a 61-char status name yields rc 2, empty stdout (fix1 F-3a)" \
-    || { echo "FAIL: selftest — a 61-char status name was not refused (rc=$rc out='$out')"; sfail=1; }
+  [ "$rc" -eq 0 ] && [ "$out" = "$(printf '3\tIn Progress')" ] && echo "PASS: selftest — a 61-char status name is dropped from the catalogue, rc 0, the good pair printed (fix1 F-3a / D13)" \
+    || { echo "FAIL: selftest — a 61-char status name was not dropped (rc=$rc out='$out')"; sfail=1; }
 
-  # --- fix1 F-3b: an empty status name -> rc 2, empty stdout (I-4: existed with NO test) ---
+  # --- fix1 F-3b (SWAS-1238, D13): an empty status name next to a good one -> dropped, rc 0, the good pair printed ---
   _tj_fx status-ids-empty-name
   rc=0
   out=$(tj_status_ids https://ex.atlassian.net cloud AB 2>/dev/null) || rc=$?
-  [ "$rc" -eq 2 ] && [ -z "$out" ] && echo "PASS: selftest — an empty status name yields rc 2, empty stdout (fix1 F-3b)" \
-    || { echo "FAIL: selftest — an empty status name was not refused (rc=$rc out='$out')"; sfail=1; }
+  [ "$rc" -eq 0 ] && [ "$out" = "$(printf '3\tIn Progress')" ] && echo "PASS: selftest — an empty status name is dropped from the catalogue, rc 0, the good pair printed (fix1 F-3b / D13)" \
+    || { echo "FAIL: selftest — an empty status name was not dropped (rc=$rc out='$out')"; sfail=1; }
 
   # --- fix1 F-3c: an apostrophe in a status name ("Won't Do") -> accepted, name present verbatim
   # in stdout (the apostrophe-strip exists so the grammar check ignores it; I-4: existed with NO
@@ -6186,7 +6624,10 @@ SORTFAULTEOF
   } >> "$_tj_locale_check"
   rc=0
   out=$(LC_ALL=en_US.UTF-8 sh "$_tj_locale_check" "$shim" https://ex.atlassian.net cloud AB 2>/dev/null) || rc=$?
-  f4_sh_ok=0; [ "$rc" -eq 2 ] && [ -z "$out" ] && f4_sh_ok=1
+  # SWAS-1238: 'Dóne' is a valid status name now (non-ASCII is admitted), so the fresh process must ADMIT it exactly as
+  # a C-locale process does: rc 0 and both pairs printed, byte for byte. The name grammar is jq code points, never the locale.
+  f4_want=$(printf '3\tIn Progress\n10005\tD\303\263ne')
+  f4_sh_ok=0; [ "$rc" -eq 0 ] && [ "$out" = "$f4_want" ] && f4_sh_ok=1
   # T2b2 0d: this leg used to FAIL THE WHOLE SELFTEST on a host with no `dash` binary — follow
   # conformance/prepush-lane.sh:650's own pattern (`command -v dash`; absent -> an UNVERIFIED/SKIP
   # note, never a hard FAIL). Proved the detection itself (not just read it): the SAME expression,
@@ -6201,7 +6642,7 @@ SORTFAULTEOF
   if command -v dash >/dev/null 2>&1; then
     rc=0
     out=$(LC_ALL=en_US.UTF-8 dash "$_tj_locale_check" "$shim" https://ex.atlassian.net cloud AB 2>/dev/null) || rc=$?
-    f4_dash_ok=0; [ "$rc" -eq 2 ] && [ -z "$out" ] && f4_dash_ok=1
+    f4_dash_ok=0; [ "$rc" -eq 0 ] && [ "$out" = "$f4_want" ] && f4_dash_ok=1
   else
     f4_dash_ok=1
     f4_dash_note=" (dash arm SKIPPED — UNVERIFIED: no dash on PATH; the lane never substitutes the operator's shell — install dash to verify: brew install dash)"
@@ -6218,9 +6659,9 @@ SORTFAULTEOF
     f4_locale_note=" (locale UNVERIFIED — en_US.UTF-8 not in \`locale -a\`)"
   fi
   if [ "$f4_sh_ok" -eq 1 ] && [ "$f4_dash_ok" -eq 1 ]; then
-    echo "PASS: selftest — a non-ASCII name ('Dóne') yields rc 2 under LC_ALL=en_US.UTF-8 on a fresh sh process${f4_dash_note}${f4_locale_note} (fix1 F-4 / T2b2 0d)"
+    echo "PASS: selftest — a non-ASCII name ('Dóne') is admitted, both pairs printed, under LC_ALL=en_US.UTF-8 on a fresh sh process${f4_dash_note}${f4_locale_note} (fix1 F-4 / T2b2 0d / SWAS-1238)"
   else
-    echo "FAIL: selftest — a non-ASCII name ('Dóne') was not refused under LC_ALL=en_US.UTF-8 (sh_ok=$f4_sh_ok dash_ok=$f4_dash_ok)"; sfail=1
+    echo "FAIL: selftest — a non-ASCII name ('Dóne') was not admitted under LC_ALL=en_US.UTF-8 (sh_ok=$f4_sh_ok dash_ok=$f4_dash_ok)"; sfail=1
   fi
 
   # --- T2c0 item 6 (T2a seat L-1): `_tj_project_ok`'s collation-proof shape, same fresh-process
@@ -10257,6 +10698,163 @@ _tj_st_anon_callers() {
   _an_cli_run "cli/argv-wins: with _TJ_FLAVOUR=datacenter exported and argv cloud, the request still goes out" 'curl exit' 'no flavour' datacenter cloud
 }
 
+# --- SWAS-1228: the per-repo scope (`--scope <label>` on get-issue, list-in-states, list-ranked) ------------------------------
+# _tj_sc_jql <label> <want-jql> <cmd...>: run one list op against an empty search page; the JQL it POSTed must equal <want-jql>
+# byte for byte (the unscoped literals pin today's strings, the scoped ones pin the clause and its place). The JQL is kept in
+# $_sj_got for the placement leg.
+_tj_sc_jql() {
+  _sj_label=$1; _sj_want=$2; shift 2
+  _tj_fx list-zero-issues
+  : > "$argvlog"; rm -f "$tmpd/.lastbody"; _sj_rc=0
+  "$@" >/dev/null 2>"$tmpd/.sj.err" || _sj_rc=$?
+  _sj_got=$(jq -r '.jql // empty' "$tmpd/.lastbody" 2>/dev/null || true)
+  if [ "$_sj_got" = "$_sj_want" ]; then
+    echo "PASS: selftest — $_sj_label"
+  else
+    echo "FAIL: selftest — $_sj_label (rc=$_sj_rc jql='$_sj_got' want='$_sj_want')"; sfail=1
+  fi
+}
+
+# _tj_sc_order <label> <jql> <scope>: the scope clause sits before ORDER BY, and nothing about labels follows it (the
+# list-ranked label clause is the one exception and is judged by its own exact-string leg).
+_tj_sc_order() {
+  _so_pre=${2%% ORDER BY *}; _so_post=${2#* ORDER BY }
+  _so_pat="labels = \"$3\""
+  _so_ok=0
+  case "$_so_pre" in
+    *"$_so_pat"*) _so_ok=1 ;;
+  esac
+  case "$_so_post" in
+    *labels*) _so_ok=0 ;;
+  esac
+  if [ "$_so_ok" -eq 1 ]; then
+    echo "PASS: selftest — $1"
+  else
+    echo "FAIL: selftest — $1 (jql='$2')"; sfail=1
+  fi
+}
+
+# _tj_sc_cli <label> <op> <op-args-after-flavour...>: the PRODUCTION dispatch, a real subprocess of this file, with the scope pair right
+# after the op name. The host is unroutable (.invalid), so the request fails at curl: `curl exit` on stderr proves the flavour (the
+# fifth word) reached the primitive and a request went out; `no flavour` would mean the scoped dispatch arm read the wrong word.
+# Hand mutant: the scoped arm passes "$@" (flavour read from the third word, `pilot`) and both legs go red.
+_tj_sc_cli() {
+  _sk_label=$1; _sk_op=$2; shift 2
+  _sk_rc=0
+  sh "$0" "$_sk_op" --scope pilot https://198.51.100.1.invalid cloud "$@" >/dev/null 2>"$tmpd/.sk.err" || _sk_rc=$?
+  if grep -q 'curl exit' "$tmpd/.sk.err" && ! grep -q 'no flavour' "$tmpd/.sk.err"; then
+    echo "PASS: selftest — $_sk_label"
+  else
+    echo "FAIL: selftest — $_sk_label (rc=$_sk_rc err='$(cat "$tmpd/.sk.err")')"; sfail=1
+  fi
+}
+
+# _tj_sc_refused <label> <cmd...>: a bad --scope is refused with the one fixed sentence, rc 1, empty stdout, no request sent.
+_tj_sc_refused() {
+  _sr_label=$1; shift
+  : > "$argvlog"; _sr_rc=0
+  "$@" >"$tmpd/.sr.out" 2>"$tmpd/.sr.err" || _sr_rc=$?
+  if [ "$_sr_rc" -eq 1 ] && [ ! -s "$argvlog" ] && [ ! -s "$tmpd/.sr.out" ] && [ "$(cat "$tmpd/.sr.err")" = "$_sc_sentence" ]; then
+    echo "PASS: selftest — $_sr_label"
+  else
+    echo "FAIL: selftest — $_sr_label (rc=$_sr_rc dispatched=$([ -s "$argvlog" ] && echo yes || echo no) err='$(cat "$tmpd/.sr.err")')"; sfail=1
+  fi
+}
+
+# _tj_sc_gi <label> <jq-filter> <want-rc> <yes|no|unverified>: a scoped get-issue (scope `pilot`) against cloud-issue-good with the
+# filter applied to its body. yes/no: rc 0, the four unscoped lines unchanged ($tmpd/.sc.base), the one `in-scope` line fifth, and
+# the label list (`other`) printed nowhere. unverified: rc 2, nothing on stdout, the one fixed sentence.
+_tj_sc_gi() {
+  _sg_label=$1
+  jq -c "$2" "$fixdir/cloud-issue-good.json" > "$tmpd/.body-tmp"
+  _tj_fx body-tmp
+  : > "$argvlog"; _sg_rc=0
+  tj_get_issue --scope pilot "$_sc_ab" cloud AB AB-7 >"$tmpd/.sg.out" 2>"$tmpd/.sg.err" || _sg_rc=$?
+  _sg_chk=0
+  if [ "$_sg_rc" -eq "$3" ] && [ "$4" = unverified ]; then
+    if [ ! -s "$tmpd/.sg.out" ] && [ "$(cat "$tmpd/.sg.err")" = "unverified: jira response labels field failed the expected shape" ]; then _sg_chk=1; fi
+  elif [ "$_sg_rc" -eq "$3" ]; then
+    _sg_want=$(printf 'in-scope\t%s' "$4")
+    if [ "$(sed -n '5p' "$tmpd/.sg.out")" = "$_sg_want" ] && [ "$(wc -l < "$tmpd/.sg.out" | tr -d ' ')" = 5 ] \
+       && [ "$(sed -n '1,4p' "$tmpd/.sg.out")" = "$(cat "$tmpd/.sc.base")" ] && ! grep -q 'other' "$tmpd/.sg.out"; then _sg_chk=1; fi
+  fi
+  if [ "$_sg_chk" -eq 1 ]; then
+    echo "PASS: selftest — $_sg_label"
+  else
+    echo "FAIL: selftest — $_sg_label (rc=$_sg_rc out='$(cat "$tmpd/.sg.out")' err='$(cat "$tmpd/.sg.err")')"; sfail=1
+  fi
+}
+
+# _tj_st_scope: SWAS-1228. Hand mutants (each turns the named leg red): put the scope clause after ORDER BY (the exact-JQL and
+# placement legs); emit the clause or any extra byte with no scope (the unscoped literals); drop the leading-hyphen rule or the
+# whole check from one op (the refusal legs); print `yes` for a missing or malformed labels field (the unverified legs); print the
+# label list (the no-label-list check inside each yes/no leg); always request labels (the unscoped URL leg).
+_tj_st_scope() {
+  _sc_ab=https://ex.atlassian.net
+  _sc_sentence='refused: --scope must be 1 to 64 characters of letters, digits, underscore, dot, colon or hyphen, and must not start with a hyphen'
+  _sc_5=aaaaa
+  _sc_long=$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5$_sc_5
+  _sc_64=${_sc_long%a}
+
+  # the JQL of the two list ops: unscoped is today's literal; scoped adds the clause right after the project clause
+  _tj_sc_jql "list-in-states, no scope: the JQL is today's literal, byte for byte (SWAS-1228)" \
+    'project = "AB" AND status in (3,4) ORDER BY key ASC' tj_list_in_states "$_sc_ab" cloud AB 100 3 4
+  _tj_sc_jql "list-in-states, --scope pilot: the clause follows the project clause (SWAS-1228)" \
+    'project = "AB" AND labels = "pilot" AND status in (3,4) ORDER BY key ASC' tj_list_in_states --scope pilot "$_sc_ab" cloud AB 100 3 4
+  _tj_sc_order "list-in-states, --scope pilot: the scope clause sits before ORDER BY and nothing about labels follows it (SWAS-1228)" "$_sj_got" pilot
+  _tj_sc_jql "list-ranked, no scope, no label: the JQL is today's literal (SWAS-1228)" \
+    'project = "AB" AND statusCategory != Done ORDER BY Rank ASC' tj_list_ranked "$_sc_ab" cloud AB
+  _tj_sc_jql "list-ranked, no scope, label parked: the JQL is today's literal (SWAS-1228)" \
+    'project = "AB" AND statusCategory != Done AND labels = "parked" ORDER BY Rank ASC' tj_list_ranked "$_sc_ab" cloud AB 5000 parked
+  _tj_sc_jql "list-ranked, --scope pilot: the clause follows the project clause (SWAS-1228)" \
+    'project = "AB" AND labels = "pilot" AND statusCategory != Done ORDER BY Rank ASC' tj_list_ranked --scope pilot "$_sc_ab" cloud AB
+  _tj_sc_order "list-ranked, --scope pilot: the scope clause sits before ORDER BY and nothing about labels follows it (SWAS-1228)" "$_sj_got" pilot
+  _tj_sc_jql "list-ranked, --scope pilot and label parked: scope first, then the label (SWAS-1228)" \
+    'project = "AB" AND labels = "pilot" AND statusCategory != Done AND labels = "parked" ORDER BY Rank ASC' tj_list_ranked --scope pilot "$_sc_ab" cloud AB 5000 parked
+  _tj_sc_jql "list-ranked, --scope of 64 characters: the longest scope is carried whole (SWAS-1228)" \
+    "project = \"AB\" AND labels = \"$_sc_64\" AND statusCategory != Done ORDER BY Rank ASC" tj_list_ranked --scope "$_sc_64" "$_sc_ab" cloud AB
+
+  # a bad scope is refused before any request, on each of the three ops
+  for _sc_v in 'a"b' 'a b' 'a\b' '-x' '-' '' "$_sc_long"; do
+    _tj_sc_refused "get-issue --scope '$_sc_v': refused, rc 1, the one sentence, no request (SWAS-1228)" tj_get_issue --scope "$_sc_v" "$_sc_ab" cloud AB AB-7
+    _tj_sc_refused "list-in-states --scope '$_sc_v': refused, rc 1, the one sentence, no request (SWAS-1228)" tj_list_in_states --scope "$_sc_v" "$_sc_ab" cloud AB 100 3
+    _tj_sc_refused "list-ranked --scope '$_sc_v': refused, rc 1, the one sentence, no request (SWAS-1228)" tj_list_ranked --scope "$_sc_v" "$_sc_ab" cloud AB
+  done
+  _tj_sc_refused "get-issue --scope with no value: refused, rc 1, no request (SWAS-1228)" tj_get_issue --scope
+  _tj_sc_refused "list-in-states --scope with no value: refused, rc 1, no request (SWAS-1228)" tj_list_in_states --scope
+  _tj_sc_refused "list-ranked --scope with no value: refused, rc 1, no request (SWAS-1228)" tj_list_ranked --scope
+
+  # get-issue: unscoped, the request and the output are today's; scoped, one more field and one more line
+  _tj_fx cloud-issue-good; : > "$argvlog"; _sg_rc=0
+  tj_get_issue "$_sc_ab" cloud AB AB-7 >"$tmpd/.sc.base" 2>/dev/null || _sg_rc=$?
+  _sg_url=$(cat "$tmpd/.lasturl" 2>/dev/null || true)
+  if [ "$_sg_rc" -eq 0 ] && [ "$_sg_url" = "$_sc_ab/rest/api/3/issue/AB-7?fields=status,project,assignee" ] \
+     && [ "$(wc -l < "$tmpd/.sc.base" | tr -d ' ')" = 4 ] && ! grep -q 'in-scope' "$tmpd/.sc.base" \
+     && [ "$(sed -n '1p' "$tmpd/.sc.base")" = "$(printf 'key\tAB-7')" ] && [ "$(sed -n '4p' "$tmpd/.sc.base")" = "$(printf 'assignee-present\tfalse')" ]; then
+    echo "PASS: selftest — get-issue without --scope: the request asks for status,project,assignee and the output is the four lines, no in-scope (SWAS-1228)"
+  else
+    echo "FAIL: selftest — get-issue without --scope changed (rc=$_sg_rc url='$_sg_url' out='$(cat "$tmpd/.sc.base")')"; sfail=1
+  fi
+  _tj_sc_gi "get-issue --scope pilot, labels [other, pilot]: in-scope yes, four lines unchanged, no label list (SWAS-1228)" '.fields.labels = ["other","pilot"]' 0 yes
+  _sg_url=$(cat "$tmpd/.lasturl" 2>/dev/null || true)
+  if [ "$_sg_url" = "$_sc_ab/rest/api/3/issue/AB-7?fields=status,project,assignee,labels" ]; then
+    echo "PASS: selftest — get-issue --scope: the request adds labels to its fields (SWAS-1228)"
+  else
+    echo "FAIL: selftest — get-issue --scope requested '$_sg_url'"; sfail=1
+  fi
+  _tj_sc_gi "get-issue --scope pilot, labels [other]: in-scope no, no label list (SWAS-1228)" '.fields.labels = ["other"]' 0 no
+  _tj_sc_gi "get-issue --scope pilot, labels []: in-scope no (SWAS-1228)" '.fields.labels = []' 0 no
+  _tj_sc_gi "get-issue --scope pilot, no labels field: unverified rc 2, never yes or no (SWAS-1228)" 'del(.fields.labels)' 2 unverified
+  _tj_sc_gi "get-issue --scope pilot, labels null: unverified rc 2 (SWAS-1228)" '.fields.labels = null' 2 unverified
+  _tj_sc_gi "get-issue --scope pilot, labels a string: unverified rc 2 (SWAS-1228)" '.fields.labels = "pilot"' 2 unverified
+  _tj_sc_gi "get-issue --scope pilot, labels with a non-string member: unverified rc 2 (SWAS-1228)" '.fields.labels = ["pilot", 5]' 2 unverified
+
+  # the production CLI dispatch with the scope pair after the op name: the flavour is the fifth word and the request goes out
+  _tj_sc_cli "cli/scoped get-issue: the flavour after --scope reaches the primitive and the request goes out, not 'no flavour' (SWAS-1228)" get-issue AB AB-7
+  _tj_sc_cli "cli/scoped list-ranked: the flavour after --scope reaches the primitive and the request goes out, not 'no flavour' (SWAS-1228)" list-ranked AB
+  _tj_sc_cli "cli/scoped list-in-states: the flavour after --scope reaches the primitive and the request goes out, not 'no flavour' (SWAS-1228)" list-in-states AB 100 3
+}
+
 # _tj_cli_flavour ARGS...: TRACKER-ANON-200-REJECT D2 — every verb that makes a request is `<verb> <base_url> <flavour> ...`, so
 # the flavour is the third word. It is validated (cloud|datacenter) and set ONCE here, for the primitive to read; any other
 # value leaves it unset and the primitive then refuses with rc 1 before a request. Never inferred from the URL.
@@ -10269,8 +10867,17 @@ _tj_cli_flavour() {
 }
 
 # --- CLI -----------------------------------------------------------------------------------------
-_tj_cli_flavour "$@"
-_tj_cli_cred_resolve "$@"
+# SWAS-1228: get-issue, list-in-states and list-ranked take an optional `--scope <label>` pair right after the op name. The flavour
+# and the base url are then the fourth and fifth words, so the two pre-dispatch steps are handed the argv without the pair;
+# every other argv takes the first arm, exactly as before.
+case "${1:-}:${2:-}" in
+  get-issue:--scope|list-in-states:--scope|list-ranked:--scope)
+    _tj_cli_flavour "$1" "${4:-}" "${5:-}"
+    _tj_cli_cred_resolve "$1" "${4:-}" ;;
+  *)
+    _tj_cli_flavour "$@"
+    _tj_cli_cred_resolve "$@" ;;
+esac
 case "${1:-}" in
   --selftest) _tj_selftest; exit $? ;;
   get-issue) shift; tj_get_issue "$@"; exit $? ;;
@@ -10280,6 +10887,7 @@ case "${1:-}" in
   create) shift; tj_create "$@"; exit $? ;;
   comment) shift; tj_comment "$@"; exit $? ;;
   show) shift; tj_show "$@"; exit $? ;;
+  open-items) shift; tj_open_items "$@"; exit $? ;;
   edit-meta) shift; tj_edit_meta "$@"; exit $? ;;
   edit) shift; tj_edit "$@"; exit $? ;;
   create-meta) shift; tj_create_meta "$@"; exit $? ;;

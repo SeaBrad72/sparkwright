@@ -29,6 +29,8 @@
 #                                             defaults this way.
 #   tracker-conf.sh check-create <token> <value> — the create.<token>=<value> grammar applied to a pair
 #                                             not in the conf (board.sh --field); rc 0 / rc 1 + sentence
+#   tracker-conf.sh check-status <name>    — the state.* status-name grammar applied to one name not in
+#                                             the conf (tracker-read.sh); rc 0 silent / rc 1 + sentence
 #   tracker-conf.sh --selftest             — run the fixture battery (CI-safe, no filesystem
 #                                             state outside a temp dir)
 set -eu
@@ -157,6 +159,47 @@ _tc_create_value_ok() {
   return 0
 }
 
+# _tc_status_name_ok <key> <value>: SWAS-1238 — the ONE status-name rule (a `state.*` value, and
+# `check-status` for tracker-read.sh). A name is one printable line: no control byte (tab, CR and DEL
+# included), no space of any kind at either end, not empty, at most 60 CHARACTERS (code points, not
+# bytes). Every other ASCII byte is a name like any other (`& : " \ $ #` and the backtick included);
+# non-ASCII is admitted when it is valid UTF-8 (checked with `iconv`, called only when a byte 0x80 or
+# above is present) and holds no C1 control, line/paragraph separator, bidirectional control, direction
+# mark or invisible character. Sets $_tc_reason (one sentence per refusal class; the value is never
+# echoed) and returns 1 on refusal. Each byte-level command carries its own LC_ALL=C (the bd_mv_cell
+# pattern in board.sh); a grep that cannot run (rc 2) is a refusal, never a pass.
+_tc_status_name_ok() {
+  _ns_k=$1; _ns_v=$2
+  _ns_d=$(_tc_disp "$_ns_k")
+  [ -n "$_ns_v" ] || { _tc_reason="refused: $_ns_d must not be empty"; return 1; }
+  if [ "$(printf '%s' "$_ns_v" | LC_ALL=C tr -d '\040-\176\200-\377' | wc -c | tr -d ' ')" != 0 ]; then
+    _tc_reason="refused: $_ns_d must not hold a control byte, tab or carriage return (one printable line only)"; return 1
+  fi
+  case "$_ns_v" in
+    ' '*|*' ') _tc_reason="refused: $_ns_d must not start or end with a space (inner spaces are fine) - fix: remove the space at the start or end of the name"; return 1 ;;
+  esac
+  if [ "$(printf '%s' "$_ns_v" | LC_ALL=C tr -d '\000-\177' | wc -c | tr -d ' ')" != 0 ]; then
+    command -v iconv >/dev/null 2>&1 || { _tc_reason="refused: $_ns_d holds a non-ASCII character and this machine has no iconv to check it is valid UTF-8 - fix: install iconv or use an ASCII name"; return 1; }
+    printf '%s' "$_ns_v" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || { _tc_reason="refused: $_ns_d is not valid UTF-8 - fix: save the conf as UTF-8"; return 1; }
+    # C1 controls, U+2028-U+202E, U+2066-U+2069, the direction marks U+200E/U+200F/U+061C and the
+    # invisible U+200B/U+2060/U+FEFF/U+00AD (the bd_mv_cell deny set plus the invisible four).
+    _ns_c1=$(printf '\302[\200-\237]'); _ns_ls=$(printf '\342\200[\250-\256]'); _ns_iso=$(printf '\342\201[\246-\251]')
+    _ns_dm=$(printf '\342\200[\216\217]'); _ns_al=$(printf '\330\234')
+    _ns_inv=$(printf '\342\200\213|\342\201\240|\357\273\277|\302\255')
+    _ns_rc=0
+    printf '%s' "$_ns_v" | LC_ALL=C grep -Eq -e "$_ns_c1" -e "$_ns_ls" -e "$_ns_iso" -e "$_ns_dm" -e "$_ns_al" -e "$_ns_inv" || _ns_rc=$?
+    [ "$_ns_rc" = 1 ] || { _tc_reason="refused: $_ns_d holds a refused Unicode character (a C1 control, a line or bidirectional control, a direction mark or an invisible character) - fix: remove it"; return 1; }
+    # a Unicode space (U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000) at either end
+    _ns_sp=$(printf '\302\240|\341\232\200|\342\200[\200-\212\257]|\342\201\237|\343\200\200')
+    _ns_rc=0
+    printf '%s' "$_ns_v" | LC_ALL=C grep -Eq -e "^($_ns_sp)" -e "($_ns_sp)\$" || _ns_rc=$?
+    [ "$_ns_rc" = 1 ] || { _tc_reason="refused: $_ns_d must not start or end with a space (inner spaces are fine) - fix: remove the space at the start or end of the name"; return 1; }
+  fi
+  _ns_n=$(printf '%s' "$_ns_v" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' ')
+  [ "$_ns_n" -le 60 ] || { _tc_reason="refused: $_ns_d must be at most 60 characters (got $_ns_n)"; return 1; }
+  return 0
+}
+
 # _tc_validate_line <key> <value>: sets $_tc_reason on failure, returns 1. Fail-closed default:
 # an unknown key refuses.
 _tc_validate_line() {
@@ -194,30 +237,16 @@ _tc_validate_line() {
     state.*)
       # security M-4/L-2: the state NAME is a closed set (design §4.1's eight tokens) — a typo like
       # `state.doen` must refuse, not silently become "an unmapped kit state is legal" (that clause
-      # covers an OMITTED state, never a misspelled one). The VALUE is bounded ASCII, no quote/
-      # backslash/control byte (it rides into a printed table and, later, a tracker API call).
+      # covers an OMITTED state, never a misspelled one). The VALUE is a status name: any printable
+      # name of 1-60 characters (SWAS-1238, _tc_status_name_ok). It rides only into exact compares,
+      # ids and quoted or printf-printed sentences, never into JQL, a JSON body or an eval.
       _sn=${_k#state.}
       # shellcheck disable=SC2194  # deliberate closed-set membership idiom (case " list " in *" $x "*)
       case " backlog ready in-progress in-review released done blocked cancelled " in
         *" $_sn "*) : ;;
         *) _tc_reason="refused: $(_tc_disp "$_k") names an unknown kit state '$(_tc_disp "$_sn")' (must be one of: backlog ready in-progress in-review released done blocked cancelled)"; return 1 ;;
       esac
-      case "$_v" in
-        '') _tc_reason="refused: $(_tc_disp "$_k") must not be empty"; return 1 ;;
-      esac
-      # security L-7: `'` (apostrophe) is ADMITTED in the value only — a default Jira Cloud status
-      # name is literally "Won't Do", and refusing it would be a real adopter blocker for zero safety
-      # gain: S-8 resolves state names to ids server-side BEFORE any JQL is built, so this value never
-      # reaches a raw query. `"`, `\`, control bytes and the length bound stay refused. Tested by
-      # STRIPPING apostrophes into a throwaway copy before the charset check, rather than adding `'`
-      # into the bracket expression literally (a literal `'` inside a case pattern is a shell quoting
-      # hazard, not just a grammar one) — the original `$_v` is what is stored and returned by `get`.
-      _sv_noapos=$(printf '%s' "$_v" | tr -d "'")
-      case "$_sv_noapos" in
-        *[!A-Za-z0-9" "_-]*) _tc_reason="refused: $(_tc_disp "$_k") must match ^[A-Za-z0-9 '_-]{1,40}\$ (no double-quote/backslash/control byte) - got '$(_tc_disp "$_v")'"; return 1 ;;
-      esac
-      _sl=${#_v}
-      [ "$_sl" -le 40 ] || { _tc_reason="refused: $(_tc_disp "$_k") must be at most 40 characters (got $_sl)"; return 1; } ;;
+      _tc_status_name_ok "$_k" "$_v" || return 1 ;;
     field.*)
       # security M-4: the field NAME is bounded ASCII; the VALUE is a CLOSED set (never an arbitrary
       # bareword) — customfield_NNNNN | label:<lowercase prefix> | none | description ("description"
@@ -291,6 +320,24 @@ _tc_validate_line() {
         *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@._+-]*) _tc_reason="refused: as.agent must match ^[A-Za-z0-9@._+-]+\$ (no space, quote or control byte) - got '$(_tc_disp "$_v")'"; return 1 ;;
       esac
       [ "${#_v}" -le 254 ] || { _tc_reason="refused: as.agent must be at most 254 bytes (got ${#_v})"; return 1; } ;;
+    scope.label)
+      # SWAS-1228: the one label that scopes this repo to its own cards on a shared Jira project. The
+      # grammar is the adapter's label grammar (_tj_label_ok, tracker-jira.sh) plus no leading `-`
+      # (list-ranked reads a lone `-` as "no label"). No quote, backslash or space, so the value cannot
+      # break out of a quoted JQL value. The backend=jira rule is checked in _tc_validate_file.
+      case "$_v" in
+        '') _tc_reason="refused: scope.label must not be empty (omit the key to read the whole project)"; return 1 ;;
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-]*) _tc_reason="refused: scope.label must match ^[A-Za-z0-9_.:-]{1,64}\$ (no space, quote, backslash or control byte) - got '$(_tc_disp "$_v")'"; return 1 ;;
+        -*) _tc_reason="refused: scope.label must not start with '-' (a lone '-' reads as no label) - got '$(_tc_disp "$_v")'"; return 1 ;;
+      esac
+      [ "${#_v}" -le 64 ] || { _tc_reason="refused: scope.label must be at most 64 bytes (got ${#_v})"; return 1; } ;;
+    land.keep_open)
+      # SWAS-1409 (errata E1): opt-in. `on` makes `board.sh release --stale` (and so land/actuate) leave a card with
+      # unticked checklist items, or the kit-keep-open label, at state.ready; absent or `off` is today's close to Done.
+      case "$_v" in
+        on|off) : ;;
+        *) _tc_reason="refused: land.keep_open must be 'on' or 'off' - got '$(_tc_disp "$_v")'"; return 1 ;;
+      esac ;;
     *)
       _tc_reason="refused: unknown key '$(_tc_disp "$_k")' (see docs/architecture/2026-09-19-tracker-backed-governance-design.md section 5 for the supported grammar) - fix: remove it or use a supported key"
       return 1 ;;
@@ -356,6 +403,7 @@ _tc_validate_file() {
   # security M-4/L-6 core-key requirement: version/backend/base_url/project must each appear
   # exactly once; an EMPTY state map is still legal ( --existing).
   _saw_version=0; _saw_backend=0; _saw_base_url=0; _saw_project=0
+  _saw_scope=0; _saw_keepopen=0; _backend_val=''
   while IFS= read -r _line || [ -n "$_line" ]; do
     case "$_line" in
       ''|'#'*) continue ;;
@@ -364,14 +412,20 @@ _tc_validate_file() {
       *=*) _k=${_line%%=*}; _v=${_line#*=} ;;
       *) _tc_reason="refused: malformed line (expected key=value): '$(_tc_disp "$_line")'"; return 1 ;;
     esac
-    # security L-6: an inline `# comment` after a value is admitted (design §5's own example uses
-    # one) — strip it here, ONE place, before any grammar check sees the value. Only a `#` preceded
+    # security L-6: an inline `# comment` after a value is admitted on the non-`state.*` keys — strip
+    # it here, ONE place, before any grammar check sees the value. Only a `#` preceded
     # by whitespace counts as a comment lead-in (a bare `#` glued to the value is data, not prose).
-    case "$_v" in
-      *' #'*|*"$(printf '\t')#"*) _v=$(printf '%s' "$_v" | sed -E 's/[ 	]+#.*$//') ;;
+    # SWAS-1238: NOT on a `state.*` line — there the value is the whole text after `=` (a status can
+    # be named `Fix #2`); the bare validate form prints a NOTE for a value that would once have been cut.
+    case "$_k" in
+      state.*) : ;;
+      *)
+        case "$_v" in
+          *' #'*|*"$(printf '\t')#"*) _v=$(printf '%s' "$_v" | sed -E 's/[ 	]+#.*$//') ;;
+        esac ;;
     esac
     # shellcheck disable=SC2194  # deliberate closed-set membership idiom (case " list " in *" $x "*)
-    case " version backend base_url flavour auth project list_cap proxy ca_file cloud_id create.issuetype as.agent " in
+    case " version backend base_url flavour auth project list_cap proxy ca_file cloud_id create.issuetype as.agent scope.label land.keep_open " in
       *" $_k "*)
         case "$_tc_seen" in
           *" $_k "*) _tc_reason="refused: $_k is set more than once (a duplicate singleton key can silently repoint the pin - remove all but one)"; return 1 ;;
@@ -379,9 +433,11 @@ _tc_validate_file() {
         _tc_seen="$_tc_seen$_k "
         case "$_k" in
           version) _saw_version=1 ;;
-          backend) _saw_backend=1 ;;
+          backend) _saw_backend=1; _backend_val=$_v ;;
           base_url) _saw_base_url=1 ;;
           project) _saw_project=1 ;;
+          scope.label) _saw_scope=1 ;;
+          land.keep_open) _saw_keepopen=1 ;;
         esac ;;
     esac
     # T3b step 0a item 1 / T10-harden-A C3: field.<x>'s own singleton + cross-key duplicate-VALUE
@@ -399,7 +455,34 @@ _tc_validate_file() {
   [ "$_saw_backend" -eq 1 ]  || { _tc_reason="refused: backend is required and was not set"; return 1; }
   [ "$_saw_base_url" -eq 1 ] || { _tc_reason="refused: base_url is required and was not set"; return 1; }
   [ "$_saw_project" -eq 1 ]  || { _tc_reason="refused: project is required and was not set"; return 1; }
+  # SWAS-1228: no other adapter would honour the scope, so the key is refused unless backend=jira.
+  if [ "$_saw_scope" -eq 1 ] && [ "$_backend_val" != jira ]; then
+    _tc_reason="refused: scope.label is honoured only by backend=jira (got backend '$(_tc_disp "$_backend_val")') - remove the key or use backend=jira"; return 1
+  fi
+  # SWAS-1409: only the jira write adapter reads land.keep_open.
+  if [ "$_saw_keepopen" -eq 1 ] && [ "$_backend_val" != jira ]; then
+    _tc_reason="refused: land.keep_open is honoured only by backend=jira (got backend '$(_tc_disp "$_backend_val")') - remove the key or use backend=jira"; return 1
+  fi
   return 0
+}
+
+# _tc_note_state_hash: SWAS-1238 (design U1b, change 5b) — after a successful validate, one stderr NOTE per
+# `state.*` value that holds a space or tab followed by `#`: that text was once cut as an inline comment and is
+# now part of the status name. Names the key, never the value; prints nothing else and never changes the exit
+# code. Called by the bare validate form ONLY: `get`, `get-all` and `get-prefix` must stay silent on stderr
+# (adopter-tracker-gates.yml captures `get backend` with 2>&1 into the value).
+_tc_note_state_hash() {
+  _nh_tab=$(printf '\t')
+  while IFS="$_nh_tab" read -r _nh_k _nh_v; do
+    case "$_nh_k" in
+      state.*)
+        case "$_nh_v" in
+          *' #'*|*"$_nh_tab#"*) printf 'NOTE: %s holds a space or tab followed by #: an inline comment on a state line is now part of the status name; move the comment to its own line\n' "$(_tc_disp "$_nh_k")" >&2 ;;
+        esac ;;
+    esac
+  done <<EOF_NH
+$_tc_kv
+EOF_NH
 }
 
 # --- selftest ----------------------------------------------------------------------------------
@@ -525,6 +608,30 @@ EOF
   gaa=$(sh "$0" get as.agent "$ok" 2>/dev/null || true)
   [ "$gaa" = "a.b+c@ex.co" ] && echo "PASS: selftest — as.agent=a.b+c@ex.co parses and reads back (SWAS-196)" \
     || { echo "FAIL: selftest — as.agent was rejected or mis-read (got '$gaa')"; sfail=1; }
+  # SWAS-1228: scope.label (jira only, once) reads back as written; a conf without it is unchanged
+  # (get refuses with "no such key", rc 1, and the whole conf still parses).
+  sc_ok="$tmpd/scope-ok.conf"
+  printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nscope.label=Pilot-a.b:c_1  # this repo\n' > "$sc_ok"
+  sc_got=$(sh "$0" get scope.label "$sc_ok" 2>/dev/null || true)
+  [ "$sc_got" = "Pilot-a.b:c_1" ] && echo "PASS: selftest — scope.label=Pilot-a.b:c_1 parses and reads back (SWAS-1228)" \
+    || { echo "FAIL: selftest — scope.label was rejected or mis-read (got '$sc_got')"; sfail=1; }
+  sc_abs_rc=0
+  sc_abs_out=$(sh "$0" get scope.label "$ok" 2>/dev/null) || sc_abs_rc=$?
+  if [ "$sc_abs_rc" -eq 1 ] && [ -z "$sc_abs_out" ] && sh "$0" "$ok" >/dev/null 2>&1; then
+    echo "PASS: selftest — a conf without scope.label still parses and get scope.label is the absent-key refusal, rc 1 (SWAS-1228)"
+  else
+    echo "FAIL: selftest — a conf without scope.label changed (rc=$sc_abs_rc out='$sc_abs_out') (SWAS-1228)"; sfail=1
+  fi
+  # SWAS-1409: land.keep_open=on (jira) parses and reads back; the inline comment is stripped.
+  ko_ok="$tmpd/keepopen-ok.conf"
+  printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nland.keep_open=on  # opt in\n' > "$ko_ok"
+  ko_got=$(sh "$0" get land.keep_open "$ko_ok" 2>/dev/null || true)
+  [ "$ko_got" = on ] && echo "PASS: selftest — land.keep_open=on parses and reads back (SWAS-1409)" \
+    || { echo "FAIL: selftest — land.keep_open was rejected or mis-read (got '$ko_got')"; sfail=1; }
+  printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nland.keep_open=off\n' > "$ko_ok"
+  ko_got=$(sh "$0" get land.keep_open "$ko_ok" 2>/dev/null || true)
+  [ "$ko_got" = off ] && echo "PASS: selftest — land.keep_open=off parses and reads back (SWAS-1409)" \
+    || { echo "FAIL: selftest — land.keep_open=off was rejected or mis-read (got '$ko_got')"; sfail=1; }
   # BOARD-CREATE-HONOURS-FIELD-MAP: create.issuetype admits a name with a space and reads back as written.
   cit_ok="$tmpd/cit-ok.conf"
   printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\ncreate.issuetype=Sub Task_2-x  # the type\n' > "$cit_ok"
@@ -554,6 +661,60 @@ EOF
   gc=$(sh "$0" get state.cancelled "$ok" 2>/dev/null || true)
   [ "$gc" = "Won't Do" ] && echo "PASS: selftest — state.cancelled=Won't Do parses (L-7: apostrophe admitted)" \
     || { echo "FAIL: selftest — state.cancelled=Won't Do was rejected or mis-read (got '$gc')"; sfail=1; }
+  # SWAS-1229: a state value may also hold `/`, `(`, `)` and `.` — one cell per character; each parses and reads back as written.
+  _sv_allow() {  # <label> <value>
+    printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nstate.in-review=%s\n' "$2" > "$tmpd/sv-allow.conf"
+    sv_got=$(sh "$0" get state.in-review "$tmpd/sv-allow.conf" 2>/dev/null || true)
+    [ "$sv_got" = "$2" ] && echo "PASS: selftest — state.in-review admits $1 ('$2') and reads it back (SWAS-1229)" \
+      || { echo "FAIL: selftest — state.in-review with $1 was rejected or mis-read (got '$sv_got')"; sfail=1; }
+  }
+  _sv_allow "a slash" "QA/Review"
+  _sv_allow "an open parenthesis" "Review (Dev"
+  _sv_allow "a close parenthesis" "Review Dev)"
+  _sv_allow "a period" "v2.1 Done"
+  _sv_allow "a slash, both parentheses and a period together" "In Review (Dev/QA v2.1)"
+  # SWAS-1238: a status name is any printable name of 1-60 characters. Each cell loads, and `get` returns
+  # the exact bytes (A1-A12). A quote, a backslash and an ampersand were refused before (flipped cells).
+  _sv_allow "A1 an ampersand (was: a character outside the set)" "R&D"
+  _sv_allow "A2 a colon" "Blocked: Vendor"
+  _sv_allow "A4 a double quote" 'Say "Done"'
+  _sv_allow "A4 a double quote with shell text (was: state value carries a quote)" 'Done"; DROP TABLE x --'
+  _sv_allow "A5 a backslash (was: L-7 boundary)" "QA\\Dev"
+  # shellcheck disable=SC2016  # deliberate: the value holds a literal dollar sign, never expanded
+  _sv_allow "A6 a dollar sign (proves no expansion)" 'Fix $HOME'
+  _sv_allow "A7 a backtick pair (proves no command substitution)" "Run $(printf '\140')id$(printf '\140')"
+  _sv_allow "A9 a non-ASCII letter (valid UTF-8)" "$(printf 'Term\303\251')"
+  _sv_allow "A9 CJK characters" "$(printf '\345\256\214\344\272\206')"
+  _sv_allow "A9 an emoji sequence joined with ZWJ" "$(printf '\360\237\221\250\342\200\215\360\237\221\251\342\200\215\360\237\221\247')"
+  _sv_allow "A10 a pipe" 'A|B'
+  _sv_allow "A10 a glob star" 'QA*'
+  _sv_allow "A11 60 ASCII characters (the bound)" "$(printf 'a%.0s' $(seq 1 60))"
+  _sv_allow "A11 60 two-byte characters (120 bytes: the bound counts characters)" "$(printf '\303\251%.0s' $(seq 1 60))"
+  _sv_allow "E1-allow 60 copies of e-acute (re-pointed from the old over-40 cell)" "$(printf '\303\251%.0s' $(seq 1 60))"
+  _sv_allow "A12 an inline hash (a state value is not comment-stripped, Q4 option b)" 'Fix #2'
+  # SWAS-1238 A14: the bare validate form exits 0 with ONE NOTE naming the key (never the value); `get`
+  # on the same conf prints the whole value on stdout and nothing on stderr.
+  a14="$tmpd/a14.conf"
+  printf 'version=1\nbackend=jira\nbase_url=https://ex.atlassian.net\nproject=AB\nstate.done=Fix #2\n' > "$a14"
+  a14_rc=0
+  a14_err=$(sh "$0" "$a14" 2>&1 >/dev/null) || a14_rc=$?
+  a14_lines=$(printf '%s\n' "$a14_err" | wc -l | tr -d ' ')
+  case "$a14_err" in
+    'NOTE: state.done '*) a14_note=1 ;;
+    *) a14_note=0 ;;
+  esac
+  if [ "$a14_rc" -eq 0 ] && [ "$a14_lines" -eq 1 ] && [ "$a14_note" -eq 1 ]; then
+    echo "PASS: selftest — A14 the bare validate form exits 0 with one NOTE naming state.done (SWAS-1238)"
+  else
+    echo "FAIL: selftest — A14 validate rc=$a14_rc lines=$a14_lines err='$a14_err' (want rc 0 and one NOTE naming state.done)"; sfail=1
+  fi
+  a14_grc=0
+  a14_gout=$(sh "$0" get state.done "$a14" 2>"$tmpd/a14-get.err") || a14_grc=$?
+  if [ "$a14_grc" -eq 0 ] && [ "$a14_gout" = "Fix #2" ] && [ ! -s "$tmpd/a14-get.err" ]; then
+    echo "PASS: selftest — A14 get state.done prints 'Fix #2' with an empty stderr (SWAS-1238)"
+  else
+    echo "FAIL: selftest — A14 get rc=$a14_grc out='$a14_gout' (want 'Fix #2', rc 0, empty stderr)"; sfail=1
+  fi
 
   # --- load-bearing negatives — each a distinct mutant; every refusal must differ from every other ---
   n=0
@@ -632,13 +793,101 @@ base_url=https://b.example.com"
   # security M-4/L-2: a state name outside the closed §4.1 set (a typo) must refuse.
   _assert_refused "unknown state name" "$_base
 state.doen=Done"
-  # security M-4: a quote/backslash in a state value must refuse (it rides into a printed table and,
-  # later, a tracker API call).
-  _assert_refused "state value carries a quote" "$_base
-state.done=Done\"; DROP TABLE x --"
-  # security L-7: the apostrophe carve-out is narrow — a double-quote or backslash must STILL refuse.
-  _assert_refused "state value carries a backslash (L-7 boundary)" "$_base
-state.done=Done\\\\evil"
+  # SWAS-1238 (errata E4): the status-name rule prints ONE sentence per refusal class and never echoes the
+  # value, so `_assert_refused` (whose assert-differs check needs every sentence distinct) keeps ONE cell
+  # per distinct sentence. Every other member of a class goes through `_assert_refused_as`, which asserts
+  # the refusal AND the exact expected sentence, outside `_neg_n` and the assert-differs check.
+  ra_n=0
+  _assert_refused_as() {  # <label> <conf-body> <expected sentence>
+    ra_n=$((ra_n + 1))
+    ra_f="$tmpd/refas-$ra_n.conf"
+    printf '%s\n' "$2" > "$ra_f"
+    ra_rc=0
+    ra_out=$(sh "$0" "$ra_f" 2>&1 >/dev/null) || ra_rc=$?
+    if [ "$ra_rc" -eq 1 ] && [ "$ra_out" = "$3" ]; then
+      echo "PASS: selftest — '$1' refused with its own sentence: $ra_out"
+    else
+      echo "FAIL: selftest — '$1' (rc=$ra_rc) was not refused with the expected sentence (got '$ra_out', want '$3')"; sfail=1
+    fi
+  }
+  sn_ctl="refused: state.done must not hold a control byte, tab or carriage return (one printable line only)"
+  sn_sp="refused: state.done must not start or end with a space (inner spaces are fine) - fix: remove the space at the start or end of the name"
+  sn_uni="refused: state.done holds a refused Unicode character (a C1 control, a line or bidirectional control, a direction mark or an invisible character) - fix: remove it"
+  sn_len="refused: state.done must be at most 60 characters (got 61)"
+  # one `_assert_refused` cell per distinct sentence (the BEL cell below is the control-byte one)
+  _assert_refused "D9 an empty state value" "$_base
+state.done="
+  _assert_refused "D9 a state value with a leading space" "$_base
+state.done= Fix"
+  _assert_refused "D8 a state value that is not valid UTF-8 (a bare 0xFF)" "$_base
+state.done=Do$(printf '\377')ne"
+  _assert_refused "D6 a state value with a C1 control (U+009B)" "$_base
+state.done=Do$(printf '\302\233')ne"
+  _assert_refused "E1-deny a state value of 61 ASCII characters" "$_base
+state.done=$(printf 'a%.0s' $(seq 1 61))"
+  _assert_refused "D2 a state value that runs onto a second line" "$_base
+state.done=Fix
+nope"
+  # the remaining members of each class: the refusal AND its exact sentence
+  _assert_refused_as "D1 a state value with ESC" "$_base
+state.done=Do$(printf '\033')ne" "$sn_ctl"
+  _assert_refused_as "D3 a state value with a tab" "$_base
+state.done=Do$(printf '\t')ne" "$sn_ctl"
+  _assert_refused_as "D4 a state value ending in a carriage return" "$_base
+state.done=Done$(printf '\r')" "$sn_ctl"
+  _assert_refused_as "D5 a state value with DEL" "$_base
+state.done=Do$(printf '\177')ne" "$sn_ctl"
+  _assert_refused_as "D7 a state value with U+202E (bidi override)" "$_base
+state.done=Do$(printf '\342\200\256')ne" "$sn_uni"
+  _assert_refused_as "D7 a state value with U+2066 (bidi isolate)" "$_base
+state.done=Do$(printf '\342\201\246')ne" "$sn_uni"
+  _assert_refused_as "D7 a state value with U+2028 (line separator)" "$_base
+state.done=Do$(printf '\342\200\250')ne" "$sn_uni"
+  _assert_refused_as "D7 a state value with U+200F (direction mark)" "$_base
+state.done=Do$(printf '\342\200\217')ne" "$sn_uni"
+  _assert_refused_as "D9 a state value with a trailing space" "$_base
+state.done=Fix " "$sn_sp"
+  _assert_refused_as "D10 a state value of 61 two-byte characters" "$_base
+state.done=$(printf '\303\251%.0s' $(seq 1 61))" "$sn_len"
+  _assert_refused_as "D11 a state value with U+200B (zero-width space)" "$_base
+state.done=Do$(printf '\342\200\213')ne" "$sn_uni"
+  _assert_refused_as "D11 a state value with U+2060 (word joiner)" "$_base
+state.done=Do$(printf '\342\201\240')ne" "$sn_uni"
+  _assert_refused_as "D11 a state value with U+FEFF (byte-order mark)" "$_base
+state.done=Do$(printf '\357\273\277')ne" "$sn_uni"
+  _assert_refused_as "D11 a state value with U+00AD (soft hyphen)" "$_base
+state.done=Do$(printf '\302\255')ne" "$sn_uni"
+  _assert_refused_as "D12 a state value ending in U+00A0 (no-break space)" "$_base
+state.done=Done$(printf '\302\240')" "$sn_sp"
+  _assert_refused_as "D12 a state value starting with U+3000 (ideographic space)" "$_base
+state.done=$(printf '\343\200\200')Done" "$sn_sp"
+  # SWAS-1238 review 6: with no `iconv` on PATH, a non-ASCII name is refused (fail closed) with its own sentence.
+  # The scratch PATH holds symlinks to the few tools the check-status path needs (cut is one: `_tc_disp` uses it).
+  ni_dir="$tmpd/noiconv-bin"; mkdir -p "$ni_dir"; ni_sh=''
+  for ni_t in sh tr wc grep cut; do
+    ni_p=$(command -v "$ni_t" 2>/dev/null || true)
+    case "$ni_p" in
+      /*) ln -s "$ni_p" "$ni_dir/$ni_t" ;;
+    esac
+    if [ "$ni_t" = sh ]; then ni_sh=$ni_p; fi
+  done
+  ni_has=0
+  ( PATH="$ni_dir"; export PATH; command -v iconv >/dev/null 2>&1 ) && ni_has=1
+  if [ "$ni_has" -eq 1 ] || [ -z "$ni_sh" ]; then
+    echo "SKIP: selftest — no-iconv cell: this box still finds iconv (or no sh path) with a scratch PATH"
+  else
+    ni_rc=0
+    ni_err=$(PATH="$ni_dir" "$ni_sh" "$0" check-status "$(printf 'Term\303\251')" 2>&1 >/dev/null) || ni_rc=$?
+    ni_want="refused: status name holds a non-ASCII character and this machine has no iconv to check it is valid UTF-8 - fix: install iconv or use an ASCII name"
+    if [ "$ni_rc" -eq 1 ] && [ "$ni_err" = "$ni_want" ]; then
+      echo "PASS: selftest — a non-ASCII name with no iconv on PATH is refused rc 1 with the no-iconv sentence (SWAS-1238)"
+    else
+      echo "FAIL: selftest — no-iconv cell rc=$ni_rc err='$ni_err' (want rc 1 and '$ni_want')"; sfail=1
+    fi
+  fi
+  # SWAS-1229: widening the set keeps a control byte refused (a BEL here), each with its own sentence.
+  _assert_refused "state value carries a control byte (SWAS-1229 boundary)" "$_base
+state.done=Do$(printf '\007')ne"
   # security M-4: the field VALUE is a closed set — an arbitrary bareword must refuse.
   _assert_refused "field value not in the closed set" "$_base
 field.risk=arbitrary-bareword"
@@ -686,6 +935,41 @@ b@ex.co"
 as.agent="
   _assert_refused "as.agent over 254 bytes" "$_base
 as.agent=$(printf 'a%.0s' $(seq 1 250))@ex.co"
+  # SWAS-1228: scope.label — a singleton, jira only, in the label grammar with no leading `-`; each
+  # rule refuses with its OWN sentence (hand mutant for each: drop that one rule and the cell goes red).
+  _assert_refused "scope.label repeated" "$_base
+scope.label=a
+scope.label=b"
+  _assert_refused "scope.label on another backend" "version=1
+backend=md
+base_url=https://ex.atlassian.net
+project=AB
+scope.label=a"
+  _assert_refused "scope.label carries a quote" "$_base
+scope.label=a\"b"
+  _assert_refused "scope.label carries a space" "$_base
+scope.label=a b"
+  _assert_refused "scope.label carries a backslash" "$_base
+scope.label=a\\b"
+  _assert_refused "scope.label has a leading dash" "$_base
+scope.label=-a"
+  _assert_refused "scope.label is a lone dash" "$_base
+scope.label=-"
+  _assert_refused "scope.label over 64 bytes" "$_base
+scope.label=$(printf 'a%.0s' $(seq 1 65))"
+  # SWAS-1409: land.keep_open - on|off only, a singleton, jira only.
+  _assert_refused "land.keep_open is neither on nor off" "$_base
+land.keep_open=maybe"
+  _assert_refused "land.keep_open repeated" "$_base
+land.keep_open=on
+land.keep_open=off"
+  _assert_refused "land.keep_open on another backend" "version=1
+backend=md
+base_url=https://ex.atlassian.net
+project=AB
+land.keep_open=on"
+  _assert_refused "scope.label empty" "$_base
+scope.label="
   # TRACKER-REQUIRED-FIELDS-DISCOVERY: create.<token> — each rule refuses with its OWN sentence.
   _assert_refused "create token starts with a digit" "$_base
 create.1abc=x"
@@ -1009,9 +1293,16 @@ EOF_KV
     [ $# -eq 3 ] || { echo "usage: tracker-conf.sh check-create <token> <value>" >&2; exit 2; }
     if _tc_create_token_ok "create.$2" && _tc_create_value_ok "create.$2" "$3"; then exit 0; fi
     _tc_say_refusal "$_tc_reason"; exit 1 ;;
+  check-status)
+    # SWAS-1238: the ONE status-name grammar, offered to a caller that checks a name that is not in the conf
+    # (tracker-read.sh's tr_valid_statusname). The name is ONE quoted argument, so a leading `-` is inert.
+    # rc 0 ok (silent); rc 1 + the refusal sentence on stderr.
+    [ $# -eq 2 ] || { echo "usage: tracker-conf.sh check-status <name>" >&2; exit 2; }
+    if _tc_status_name_ok "status name" "$2"; then exit 0; fi
+    _tc_say_refusal "$_tc_reason"; exit 1 ;;
   '')
-    echo "usage: tracker-conf.sh <conf-file> | get <key> <conf-file> | get-all <key> <conf-file> | get-prefix <prefix> <conf-file> | check-create <token> <value> | --selftest" >&2; exit 2 ;;
+    echo "usage: tracker-conf.sh <conf-file> | get <key> <conf-file> | get-all <key> <conf-file> | get-prefix <prefix> <conf-file> | check-create <token> <value> | check-status <name> | --selftest" >&2; exit 2 ;;
   *)
-    [ $# -eq 1 ] || { echo "usage: tracker-conf.sh <conf-file> | get <key> <conf-file> | get-all <key> <conf-file> | get-prefix <prefix> <conf-file> | check-create <token> <value> | --selftest" >&2; exit 2; }
-    if _tc_validate_file "$1"; then exit 0; else _tc_say_refusal "$_tc_reason"; exit 1; fi ;;
+    [ $# -eq 1 ] || { echo "usage: tracker-conf.sh <conf-file> | get <key> <conf-file> | get-all <key> <conf-file> | get-prefix <prefix> <conf-file> | check-create <token> <value> | check-status <name> | --selftest" >&2; exit 2; }
+    if _tc_validate_file "$1"; then _tc_note_state_hash; exit 0; else _tc_say_refusal "$_tc_reason"; exit 1; fi ;;
 esac

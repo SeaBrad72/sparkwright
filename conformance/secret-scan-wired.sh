@@ -8,6 +8,11 @@
 #                  ci.ymls, conformance/incept-manifests/*.txt, scripts/new-profile.sh) has been
 #                  swapped from `gitleaks dir` (working-tree-only) to `gitleaks git` (full history)
 #                  — a byte lock, so a partial swap or a regression back to `dir` is caught.
+#                  Kit-self (N/A on an adopter export), check_rows also holds the kit ci.yml's
+#                  gate-secret-scan step to its whole invocation tail (--redact, the report
+#                  path, the scope, `|| gl_rc=$?`), the call to scripts/gitleaks-rows.sh and
+#                  `exit "$gl_rc"`, and that script to the rows jq (SWAS-1479, errata E1-E3).
+#                  --selftest also runs that script on a fixture report (no value printed).
 #                  Gitleaks-INDEPENDENT (pure grep), so it is portable and runs in the offline
 #                  aggregate (conformance/verify.sh --require) and the non-vacuity sweep.
 #   --selftest     the WIRING checker's OWN logic over runtime fixtures (POS + load-bearing NEG).
@@ -68,6 +73,17 @@ DRIFT_FILE="${KIT_DRIFT_FILE:-.github/workflows/drift-watch.yml}"
 # SWAS-833: the sweep's gitleaks invocation as drift-watch.yml carries it, a fixed-string fragment (the
 # same bytes drift-watch-wired.sh pins whole): the redacted report, the all-refs scope, the captured code.
 SWEEP_INV='gitleaks git . --no-banner --redact --report-format json --report-path "$GL_RPT" --log-opts="--full-history --all" || gl_rc=$?'
+# SWAS-1479: the kit ci.yml's gate-secret-scan step writes the redacted report and prints the sweep's rows,
+# so a red names its cause. Fixed-string fragments check_rows requires in that step (comment-stripped).
+# Errata E2: the whole invocation tail, so dropping --redact or swallowing the code (|| true) reds too.
+ROWS_INV='--no-banner --redact --report-format json --report-path "$GL_RPT" --log-opts="$GL_SCOPE" || gl_rc=$?'
+ROWS_JQ='[.RuleID, .Commit, .File, (.StartLine|tostring), .Fingerprint]'
+# Errata E1: with `|| gl_rc=$?` the step's red rests on this line; without it a finding goes green.
+ROWS_EXIT='exit "$gl_rc"'
+# Errata E3: the rows print lives in one kit-only script (ci.yml's size limit); the step calls it, and
+# ROWS_JQ is required in the script, not the step.
+ROWS_CALL='sh scripts/gitleaks-rows.sh "$GL_RPT"'
+ROWS_SCRIPT="${KIT_ROWS_SCRIPT:-scripts/gitleaks-rows.sh}"
 
 # The parity surface (design §3 / plan Task 2): every site that must run `gitleaks git .`, never
 # `gitleaks dir .`. Two buckets — files carrying the LITERAL invocation, and the incept manifests
@@ -151,6 +167,7 @@ _scope_shape_ok() {
     { match($0, /^ */); ind = RLENGTH }
     inrun && ind > rind { if (index($0, "${{")) bad = 1; next }
     { inrun = 0 }
+    $0 ~ /^    runs-on:/ { inenv = 0; next }   # SWAS-1423: the JOB-level runs-on (indent 4, never a step line) carries the runner expression; GitHub reads it as a label, no shell sees it
     $0 ~ /^ *(- )?run:/ { rind = ind; inrun = 1; if (index($0, "${{")) bad = 1; next }
     $0 ~ /^ *env:[ \t]*$/ { eind = ind; inenv = 1; next }
     inenv && ind > eind { if (index($0, "${{") && $0 !~ /^ +[A-Za-z_][A-Za-z0-9_]*: +[$][{][{][^}]*[}][}] *$/) bad = 1; next }
@@ -316,6 +333,32 @@ check_sweep() {
   fi
   echo "FAIL: $_sw has no 'secret-scan-sweep' job with fetch-depth: 0, id: gate-secret-scan, the pinned GL_VER=$GL_VER, its sha256sum -c line and the all-refs invocation -- branches without a PR would go unscanned"
   return 1
+}
+
+# check_rows [ci-file] [script] -> 0 iff the kit ci.yml's gate-secret-scan step carries the whole invocation
+# tail ($ROWS_INV: --redact, the JSON report path, the scope and the captured code; errata E2), the call
+# $ROWS_CALL (errata E3) and `exit "$gl_rc"` (errata E1), AND the rows script carries the rows jq, so a red
+# names its cause (SWAS-1479). Kit-self (N/A on an adopter export, when no ci-file is given): the profile
+# CIs an adopter carries print no rows, and the script is export-ignored.
+check_rows() {
+  _rw=${1:-$CI_FILE}; _rs=${2:-$ROWS_SCRIPT}
+  if [ -z "${1:-}" ] && ! _is_kit_tree; then echo "N/A: the finding-rows print is a kit-self check (the kit's own ci.yml)"; return 0; fi
+  [ -f "$_rw" ] || { echo "FAIL: $_rw not found (the kit's gate-secret-scan step lives there)"; return 1; }
+  _rwf=0
+  _rwb=$(_step_block "$(sed 's/#.*//' "$_rw")")
+  if [ -z "$_rwb" ] || ! printf '%s\n' "$_rwb" | grep -Fq -e "$ROWS_INV" \
+    || ! printf '%s\n' "$_rwb" | grep -Fq -e "$ROWS_CALL" \
+    || ! printf '%s\n' "$_rwb" | grep -Fq -e "$ROWS_EXIT"; then
+    echo "FAIL: $_rw's gate-secret-scan step lacks the invocation tail ($ROWS_INV), the call ($ROWS_CALL) or '$ROWS_EXIT' -- a secret-scan red would not name its cause, or a finding would go green"
+    _rwf=1
+  fi
+  if [ ! -f "$_rs" ] || ! sed 's/#.*//' "$_rs" | grep -Fq -e "$ROWS_JQ"; then
+    echo "FAIL: $_rs is missing or lacks the rows jq ($ROWS_JQ) -- the finding rows would not print"
+    _rwf=1
+  fi
+  [ "$_rwf" = 0 ] || return 1
+  echo "OK: $_rw's gate-secret-scan step carries the redacted, report-writing, code-capturing invocation, calls $_rs (which carries the rows jq) and exits with gitleaks' code"
+  return 0
 }
 
 # check_ignore_not_shipped [repo-dir] -> 0 iff the gitleaks ignore file is NOT in `git archive HEAD` (what an
@@ -684,6 +727,8 @@ selftest() {
   _sn "$d/neg-inbody.yml" "outside the step's env:" "an 'X: \${{ ... }}' line inside the run body (looks like an env entry)"
   sed 's/^        run: |$/        run: ${{ github.event.pull_request.title }}/' "$d/pos.yml" > "$d/neg-oneline.yml"
   _sn "$d/neg-oneline.yml" "outside the step's env:" "a one-line 'run: \${{ ... }}'"
+  { cat "$d/pos.yml"; printf '          runs-on: ${{ github.event.pull_request.title }}\n'; } > "$d/neg-inbodyrunson.yml"  # SWAS-1423: only the job-level runs-on (indent 4) is exempt
+  _sn "$d/neg-inbodyrunson.yml" "outside the step's env:" "a 'runs-on: \${{ ... }}' line inside the run body (the job-level exemption is indent-exact)"
   sed '/not resolvable/s/exit 1; }/exit 0; }/' "$d/pos.yml" > "$d/neg-exit0.yml"
   _sn "$d/neg-exit0.yml" "exact fail-closed PR-base refusal" "base refusal exit 1 changed to exit 0"
   grep -vF 'git rev-parse -q --verify' "$d/pos.yml" > "$d/neg-nobase.yml"
@@ -729,6 +774,69 @@ selftest() {
   if check_sweep "$d/sweep-badver.yml" >/dev/null 2>&1; then echo "selftest FAIL: sweep with a changed GL_VER pin passed"; sf=1; else echo "selftest PASS: sweep with a changed GL_VER pin -> FAIL"; fi
   sed 's/|| gl_rc=\$?/|| true/' "$d/sweep.yml" > "$d/sweep-notrc.yml"
   if check_sweep "$d/sweep-notrc.yml" >/dev/null 2>&1; then echo "selftest FAIL: sweep that swallows gitleaks' code passed"; sf=1; else echo "selftest PASS: sweep that swallows gitleaks' code -> FAIL"; fi
+
+  # --- the kit ci.yml's finding rows (SWAS-1479): fixtures in $d, a file arg, so they bite on ANY tree ---
+  printf 'jobs:\n  secret-scan:\n    steps:\n      - name: Secret scan\n        id: gate-secret-scan\n        run: |\n          GL_RPT="$RUNNER_TEMP/gitleaks.json"\n          gl_rc=0\n          /tmp/gitleaks git . %s\n          [ "$gl_rc" -eq 0 ] || [ ! -s "$GL_RPT" ] || %s\n          exit "$gl_rc"\n' "$ROWS_INV" "$ROWS_CALL" > "$d/rows.yml"
+  printf '#!/bin/sh\njq -r %s "$1" | sed %s\n' "'.[:20][] | $ROWS_JQ | @tsv'" "'s/^/  /'" > "$d/rows-script.sh"
+  _rw_t() { # <pass|fail> <ci-fixture> <script-fixture> <label>
+    if check_rows "$2" "$3" >/dev/null 2>&1; then _r=0; else _r=1; fi
+    if [ "$1" = pass ] && [ "$_r" -eq 0 ]; then echo "selftest PASS: $4 -> PASS"
+    elif [ "$1" = fail ] && [ "$_r" -ne 0 ]; then echo "selftest PASS: $4 -> FAIL"
+    else echo "selftest FAIL: $4 (expected $1, rc=$_r)"; sf=1; fi
+  }
+  _rw_t pass "$d/rows.yml" "$d/rows-script.sh" "rows wired (invocation tail + call + exit code; rows jq in the script)"
+  sed 's/ --report-path "\$GL_RPT"//' "$d/rows.yml" > "$d/rows-nopath.yml"
+  _rw_t fail "$d/rows-nopath.yml" "$d/rows-script.sh" "rows step without --report-path"
+  grep -vF -e "$ROWS_EXIT" "$d/rows.yml" > "$d/rows-noexit.yml"
+  _rw_t fail "$d/rows-noexit.yml" "$d/rows-script.sh" "rows step without '$ROWS_EXIT'"
+  sed 's/ --redact//' "$d/rows.yml" > "$d/rows-noredact.yml"
+  _rw_t fail "$d/rows-noredact.yml" "$d/rows-script.sh" "rows step without --redact"
+  sed 's/|| gl_rc=\$?/|| true/' "$d/rows.yml" > "$d/rows-norc.yml"
+  _rw_t fail "$d/rows-norc.yml" "$d/rows-script.sh" "rows step that swallows gitleaks' code (|| true)"
+  grep -vF -e "$ROWS_CALL" "$d/rows.yml" > "$d/rows-nocall.yml"
+  _rw_t fail "$d/rows-nocall.yml" "$d/rows-script.sh" "rows step without the call ($ROWS_CALL)"
+  grep -vF -e "$ROWS_JQ" "$d/rows-script.sh" > "$d/rows-script-nojq.sh"
+  _rw_t fail "$d/rows.yml" "$d/rows-script-nojq.sh" "rows script without the rows jq"
+  _rw_t fail "$d/rows.yml" "$d/no-such-script.sh" "rows script absent"
+
+  # --- the real scripts/gitleaks-rows.sh on fixture reports (errata E3 item 5) ---
+  _rsh="$(dirname "$0")/../scripts/gitleaks-rows.sh"
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "selftest N/A: gitleaks-rows.sh cells need jq, which is not on PATH"
+  elif [ ! -f "$_rsh" ] && ! _is_kit_tree; then
+    echo "selftest N/A: scripts/gitleaks-rows.sh is kit-only (export-ignored) and absent on this tree"
+  elif [ ! -f "$_rsh" ]; then
+    echo "selftest FAIL: $_rsh is missing on the kit tree"; sf=1
+  else
+    # A stand-in git on PATH records every call, so the cells see which commits reach git.
+    mkdir -p "$d/fakebin"
+    { printf '#!/bin/sh\n'; printf 'echo "$*" >> %s\n' "'$d/gitcalls'"; } > "$d/fakebin/git"
+    chmod +x "$d/fakebin/git"
+    # The fake value is assembled at runtime so no whole secret-shaped line sits in this source.
+    _fv=$(printf '%s%s' 'FAKEVALUE' '1479xyz'); _fc=0123456789abcdef0123456789abcdef01234567; _tab=$(printf '\t')
+    printf '[{"RuleID":"test-rule","Commit":"%s","File":"src/app.sh","StartLine":12,"Fingerprint":"%s:src/app.sh:test-rule:12","Sec%s":"%s","Match":"%s","Line":"x %s"}]\n' \
+      "$_fc" "$_fc" 'ret' "$_fv" "$_fv" "$_fv" > "$d/rpt.json"
+    rm -f "$d/gitcalls"
+    if _ro=$(PATH="$d/fakebin:$PATH" sh "$_rsh" "$d/rpt.json" 2>&1); then _rr=0; else _rr=$?; fi
+    _row="  test-rule${_tab}${_fc}${_tab}src/app.sh${_tab}12${_tab}${_fc}:src/app.sh:test-rule:12"
+    if [ "$_rr" -eq 0 ] && printf '%s\n' "$_ro" | grep -Fxq -e "$_row"; then
+      echo "selftest PASS: gitleaks-rows.sh prints the indented rule, commit, file, line and fingerprint row"
+    else echo "selftest FAIL: gitleaks-rows.sh did not print the expected row (rc=$_rr)"; sf=1; fi
+    if printf '%s\n' "$_ro" | grep -Fq -e "$_fv"; then
+      echo "selftest FAIL: gitleaks-rows.sh printed the Secret/Match/Line value"; sf=1
+    else echo "selftest PASS: gitleaks-rows.sh prints no Secret, Match or Line value"; fi
+    if [ -f "$d/gitcalls" ] && grep -Fq -e "$_fc" "$d/gitcalls"; then
+      echo "selftest PASS: gitleaks-rows.sh asks git for the refs of a 40-hex commit"
+    else echo "selftest FAIL: gitleaks-rows.sh did not ask git for the refs of a 40-hex commit"; sf=1; fi
+    if PATH="$d/fakebin:$PATH" sh "$_rsh" "$d/no-such-report.json" >/dev/null 2>&1; then
+      echo "selftest FAIL: gitleaks-rows.sh exited 0 on a missing report"; sf=1
+    else echo "selftest PASS: gitleaks-rows.sh exits nonzero on a missing report"; fi
+    printf '[{"RuleID":"test-rule","Commit":"zz-not-a-commit;x","File":"a","StartLine":1,"Fingerprint":"f"}]\n' > "$d/rpt-bad.json"
+    rm -f "$d/gitcalls"
+    if PATH="$d/fakebin:$PATH" sh "$_rsh" "$d/rpt-bad.json" >/dev/null 2>&1 && [ ! -f "$d/gitcalls" ]; then
+      echo "selftest PASS: gitleaks-rows.sh skips a non-hex commit id (git is never called)"
+    else echo "selftest FAIL: gitleaks-rows.sh passed a non-hex commit id to git, or failed"; sf=1; fi
+  fi
 
   # --- the ignore-file shape lock (§2.3) and the not-shipped lock (§2.4 a) ---
   _fp=0123456789abcdef0123456789abcdef01234567; _new="$_fp:scripts/x.sh:generic-api-key:12"
@@ -1110,6 +1218,7 @@ case "${1:-}" in
     _rc=0
     check_wired "$CI_FILE" || _rc=1
     check_sweep || _rc=1
+    check_rows || _rc=1
     check_parity || _rc=1
     check_gitleaks_toml || _rc=1
     check_gitleaksignore || _rc=1

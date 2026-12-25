@@ -1,6 +1,6 @@
 #!/bin/sh
 # What it changes: nothing directly — a pure router that dispatches (via exec) to the named
-# subcommand's script (doctor/postmortem/explain/status/resume/start/board/lease/prepush/new/adopt/team); `lease` is
+# subcommand's script (doctor/postmortem/explain/status/resume/start/board/lease/prepush/new/adopt/team/one-account/ready); `lease` is
 # checkout-lease.sh, the main-checkout custody verb (its writes are its own);
 # every effect belongs to that subcommand. `status` is board-claim.sh's read-only who-holds-what
 # view; `resume` is slice-resume.sh, which is read-only by contract; `start` is start.sh, the
@@ -13,11 +13,362 @@
 # new <dest-dir>) — its writes are its own, and it never writes inside the kit checkout; `adopt` is
 # adopt.sh, which composes one reviewed patch for an existing repository, covering the guard files and the brownfield files incept
 # stamps, into a file outside that repository — it never applies the patch; `team` is
-# solo-to-team.sh, which moves a solo project to team (or adds people to a team) by editing up to three files — its writes are its own.
+# solo-to-team.sh, which moves a solo project to team (or adds people to a team) by editing up to three files — its writes are its own; `one-account` is one-account.sh, which declares the one-account fallback only at a person's terminal and behind a typed confirmation, by writing .kit/dials.conf and the CLAUDE.md Governance value — its writes are its own, and it never calls the forge; `contribute` is contribute.sh, which in a team's clone
+# (contributor mode) adds two local-only lines to that clone's git exclude file and writes nothing in an adopted repo;
+# `ready` is pr-ready.sh, which marks your own green Draft PR ready (phase 1) and confirms the post-ready run (--verify, phase 2,
+# read-only) — its one write is the forge's draft flag; it writes no git ref, tree or note; `ready <n>` alone (exactly one argument, all digits)
+# is contrib-ready.sh (contributor mode; its writes are the PR body's kit block and the draft flag), and its exit codes are its own, not pr-ready.sh's;
+# `contrib brief` is contrib-brief.sh (contributor mode; its writes are the brief pair under the per-repo root, and `--check` writes nothing);
+# `contrib <inbox|refresh|reply>` is contrib-inbox.sh / contrib-reply.sh (contributor mode, SWAS-1335 Gap 4): `inbox` reads the forge and the clone and prints the work waiting on you, `refresh <n>` re-renders
+# one PR's kit block, `reply <n> <name> [--in-reply-to <id>]` is contrib-reply.sh (it receives the argv after `reply`); each sub-verb enters through sw_route_a_enter, and any other or missing
+# `contrib` sub-verb prints one usage line and exits 2 without dispatching (`contribute` is a different verb, contribute.sh);
+# `evidence` is contrib-evidence.sh, read-only toward the clone, the outbox, the PR and the ledger (contributor mode only); its one write is the scan's private report under $TMPDIR.
+# Route-A hardening (SWAS-1295 task T27, design docs/architecture/2026-12-05-contributor-mode-p3b-design-errata.md E6, E8, E11):
+# sw_route_a_enter is the ONE entry hook an agent-run route-A verb's arm calls before it execs (evidence, ready, contrib inbox/refresh/
+# reply/brief); it changes only this process's environment (and so its exec'd tree): no system git config, hooksPath and fsmonitor off, a
+# clean PATH, and for `contrib brief` no replace objects and no lazy fetch. `--selftest` writes only inside its own mktemp dir.
 # Guardrails: no privileges of its own; empty/-h/--help prints usage and exits 2; an unknown subcommand
-# exits 2 without dispatching; all behavior is delegated to the subcommand it execs.
+# exits 2 without dispatching; all behavior is delegated to the subcommand it execs. The hardening sets no sentinel variable (E11 rule 2).
 set -eu
+SW_SELF=$0
+
+# ---- route-A hardening (T27) ---------------------------------------------------------------------------------------------------------
+# A route-A verb is an agent-run kit verb that runs OUTSIDE the sandbox with the forge credential (E6). Its arm below calls
+#   sw_route_a_enter "$@"        (the original argv, BEFORE the shift) on the SAME line as the arm, e.g. one line per verb:
+#   contrib) sw_route_a_enter "$@"; shift; exec sh "$here/<script>" "$@" ;;
+# (the static cell sw_cell_arms reads this file and fails on an evidence/ready/contrib arm line that lacks the call). It is called once per
+# process tree, at the entry; the exec'd verb never calls it again (a second call would meet the first one's GIT_CONFIG_COUNT and refuse).
+# The git calls INSIDE a verb take --no-textconv --no-ext-diff themselves (every git log/diff, and gitleaks --log-opts): an environment
+# variable cannot carry that, so each verb's own script owns it and its own static cell checks it.
+SW_SYSTEM_DIRS=/usr/bin:/bin:/usr/sbin:/sbin
+SW_TOOL_HOMES='/opt/homebrew/bin /usr/local/bin /home/linuxbrew/.linuxbrew/bin'
+SW_PINNED_TOOLS='gh gitleaks jq'
+
+# sw_path_ok <PATH text> — succeeds only for a non-empty list of absolute entries, none empty, relative or dot-like, none a shim or
+# version-manager directory (a name holding "shims", or a volta, aqua, proto, mise, asdf, pyenv, rbenv, nodenv, rtx or .kit-guard directory).
+sw_path_ok() (
+  case "$1" in ''|:*|*:|*::*) exit 1 ;; esac
+  IFS=:
+  set -f
+  for _swd in $1; do
+    case "$_swd" in /*) ;; *) exit 1 ;; esac
+    case "$_swd" in
+      */.|*/./*|*/..|*/../*) exit 1 ;;
+      *shims*|*.kit-guard*|*volta*|*aqua*|*proto|*/proto/*|*/.proto/*|*mise*|*asdf*|*pyenv*|*rbenv*|*nodenv*|*/rtx/*|*/.rtx/*) exit 1 ;;
+    esac
+  done
+  exit 0
+)
+
+# sw_clean_path — prints the clean PATH: the system directories first, then (only for a pinned tool that no system directory holds)
+# the one well-known install directory that holds it. It never reads the caller's PATH, so no shim directory can come through it.
+sw_clean_path() {
+  _swc=$SW_SYSTEM_DIRS
+  for _swt in $SW_PINNED_TOOLS; do
+    if [ -x /usr/bin/"$_swt" ] || [ -x /bin/"$_swt" ]; then continue; fi
+    for _swh in $SW_TOOL_HOMES; do
+      if [ -x "$_swh/$_swt" ] && [ ! -d "$_swh/$_swt" ]; then
+        case ":$_swc:" in *":$_swh:"*) ;; *) _swc="$_swc:$_swh" ;; esac
+        break
+      fi
+    done
+  done
+  printf '%s\n' "$_swc"   # MUT-SHIM
+}
+
+# sw_route_a_enter <verb> [<sub>] — the hook. It REFUSES (exit 1) when GIT_CONFIG_COUNT is set at all, or GIT_CONFIG_PARAMETERS is non-empty:
+# appending to a count someone else set would keep every key they planted (filter.x.clean, includeIf, core.sshCommand) in this tree, and
+# the kit cannot judge them; refusing is the stricter, simpler rule, and only a caller that meant to set one has a reason to. Otherwise
+# it exports: GIT_CONFIG_NOSYSTEM=1; GIT_CONFIG_COUNT=2 with core.hooksPath=/dev/null and core.fsmonitor=false (command scope, so they
+# beat the clone's own config); a clean PATH; and for `contrib brief` also GIT_NO_REPLACE_OBJECTS=1 and GIT_NO_LAZY_FETCH=1. No sentinel.
+sw_route_a_enter() {
+  if [ "${GIT_CONFIG_COUNT+set}" = set ] || [ -n "${GIT_CONFIG_PARAMETERS:-}" ]; then
+    echo "sparkwright: refused: GIT_CONFIG_COUNT or GIT_CONFIG_PARAMETERS is already set; a route-A verb runs only with the kit's own git config" >&2
+    exit 1
+  fi
+  _swp=$(sw_clean_path)
+  if ! sw_path_ok "$_swp"; then
+    echo "sparkwright: refused: the clean PATH failed its own check" >&2
+    exit 1
+  fi
+  PATH=$_swp
+  GIT_CONFIG_NOSYSTEM=1
+  GIT_CONFIG_COUNT=2   # MUT-HOOKS
+  GIT_CONFIG_KEY_0=core.hooksPath
+  GIT_CONFIG_VALUE_0=/dev/null
+  GIT_CONFIG_KEY_1=core.fsmonitor
+  GIT_CONFIG_VALUE_1=false
+  export PATH GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
+  unset GIT_EXTERNAL_DIFF
+  case "${1:-} ${2:-}" in
+    "contrib brief")
+      GIT_NO_REPLACE_OBJECTS=1
+      GIT_NO_LAZY_FETCH=1
+      export GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH ;;
+  esac
+}
+
+# `evidence`, `contrib <brief|inbox|refresh|reply>` (SWAS-1339, SWAS-1335), and `ready <n>` alone, run before anything is looked up on the caller's PATH: shell builtins and an absolute shell only (sw_route_a_enter
+# above is builtins only too), so a relative PATH entry in a team clone cannot plant a dirname or sh that runs outside the verb's own pin.
+# `ready` is split by argument shape (SWAS-1331 O1): exactly one argument, made only of digits, is the contributor form (contrib-ready.sh); every other
+# shape (`<PR> --head <40-hex> [--verify]`, --selftest, --help, 12x, none, two arguments, -12) falls out of this case to the unchanged `ready)` arm below.
+case "${1:-}" in
+  evidence) sw_route_a_enter "$@"; shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/contrib-evidence.sh" "$@" ;;
+  contrib) case "${2:-}" in brief) sw_route_a_enter "$@"; shift; shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/contrib-brief.sh" "$@" ;; inbox|refresh) sw_route_a_enter "$@"; shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/contrib-inbox.sh" "$@" ;; reply) sw_route_a_enter "$@"; shift; shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/contrib-reply.sh" "$@" ;; *) echo "usage: sparkwright contrib brief [--check] | contrib inbox | contrib refresh <n> | contrib reply <n> <name>" >&2; exit 2 ;; esac ;;   # MUT-CONTRIB
+  ready) case "$#:${2:-}" in 2:*[!0-9]*|2:) ;; 2:*) sw_route_a_enter "$@"; shift; case $0 in */*) _ev=${0%/*} ;; *) _ev=. ;; esac; exec /bin/sh "$_ev/contrib-ready.sh" "$@" ;; esac ;;   # MUT-DPROUTE
+esac
 here=$(dirname "$0")
+
+# ---- selftest (cells and mutants for the hardening) ----------------------------------------------------------------------------------
+sw_bad() { echo "sparkwright selftest: FAIL: $1" >&2; exit 1; }
+
+sw_st_setup() {
+  SW_ST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sparkwright-selftest.XXXXXX") || exit 1
+  trap 'rm -rf "$SW_ST_DIR"' EXIT
+}
+
+# the clean PATH holds no planted shim or volta directory, passes its own check, and keeps the system directories
+sw_cell_clean_path() {
+  d=$SW_ST_DIR/cp
+  mkdir -p "$d/.kit-guard/shims" "$d/.volta/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$d/.kit-guard/shims/gh"
+  chmod +x "$d/.kit-guard/shims/gh"
+  PATH="$d/.kit-guard/shims:$d/.volta/bin:$PATH"
+  out=$(sw_clean_path)
+  case "$out" in *"$d"*) sw_bad "the clean PATH holds a planted shim directory: $out" ;; esac
+  sw_path_ok "$out" || sw_bad "the clean PATH fails its own check: $out"
+  case ":$out:" in *:/usr/bin:*) ;; *) sw_bad "the clean PATH lost /usr/bin: $out" ;; esac
+}
+
+# the PATH check refuses empty, relative, dot, shim and version-manager entries and admits a plain system list
+sw_cell_path_ok() {
+  for p in '' . 'a/b' '/usr/bin:' ':/usr/bin' '/usr/bin::/bin' '/usr/bin:.' '/usr/bin:rel' '/usr/bin:/x/..' \
+    '/x/.kit-guard/shims:/usr/bin' '/usr/bin:/h/.asdf/shims' '/h/.volta/bin:/usr/bin' '/usr/bin:/h/.proto/bin' \
+    '/usr/bin:/h/.local/share/aquaproj-aqua/bin' '/usr/bin:/h/.local/share/mise/shims'; do
+    if sw_path_ok "$p"; then sw_bad "the PATH check admitted '$p'"; fi
+  done
+  sw_path_ok /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin || sw_bad "the PATH check refused a plain system list"
+}
+
+# the exported variables carry exactly the E6 list, and the entry exports no brief-only variable for another verb
+sw_cell_env() {
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH
+  sw_route_a_enter contrib inbox
+  [ "$GIT_CONFIG_NOSYSTEM" = 1 ] || sw_bad "GIT_CONFIG_NOSYSTEM is not 1"
+  [ "$GIT_CONFIG_COUNT" = 2 ] || sw_bad "GIT_CONFIG_COUNT is not 2"
+  [ "$GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0" = core.hooksPath=/dev/null ] || sw_bad "entry 0 is not core.hooksPath=/dev/null"
+  [ "$GIT_CONFIG_KEY_1=$GIT_CONFIG_VALUE_1" = core.fsmonitor=false ] || sw_bad "entry 1 is not core.fsmonitor=false"
+  sw_path_ok "$PATH" || sw_bad "PATH after the entry fails its check: $PATH"
+  [ -z "${GIT_NO_REPLACE_OBJECTS:-}${GIT_NO_LAZY_FETCH:-}" ] || sw_bad "a non-brief verb got the brief-only variables"
+  env | grep -q '^GIT_CONFIG_COUNT=2$' || sw_bad "GIT_CONFIG_COUNT is not exported"
+}
+
+# an inherited GIT_CONFIG_COUNT or GIT_CONFIG_PARAMETERS refuses the entry
+sw_cell_refuse() {
+  if (GIT_CONFIG_COUNT=1; export GIT_CONFIG_COUNT; sw_route_a_enter evidence) 2>/dev/null; then sw_bad "an inherited GIT_CONFIG_COUNT was admitted"; fi
+  if (GIT_CONFIG_COUNT=; export GIT_CONFIG_COUNT; sw_route_a_enter evidence) 2>/dev/null; then sw_bad "an empty inherited GIT_CONFIG_COUNT was admitted"; fi
+  if (GIT_CONFIG_PARAMETERS='inherited'; export GIT_CONFIG_PARAMETERS; sw_route_a_enter ready) 2>/dev/null; then sw_bad "an inherited GIT_CONFIG_PARAMETERS was admitted"; fi
+}
+
+# `contrib brief` (and only it) gets no replace objects and no lazy fetch
+sw_cell_brief() {
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH
+  sw_route_a_enter contrib brief --check
+  [ "${GIT_NO_REPLACE_OBJECTS:-}" = 1 ] || sw_bad "contrib brief lacks GIT_NO_REPLACE_OBJECTS=1"
+  [ "${GIT_NO_LAZY_FETCH:-}" = 1 ] || sw_bad "contrib brief lacks GIT_NO_LAZY_FETCH=1"
+  if (unset GIT_CONFIG_COUNT GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH; sw_route_a_enter contrib reply 5 /x; [ -n "${GIT_NO_REPLACE_OBJECTS:-}" ]); then
+    sw_bad "contrib reply got the brief-only variables"
+  fi
+}
+
+# E11 rule 2: the entry adds no variable beyond the E6 list (no sentinel of any kind)
+sw_cell_no_sentinel() {
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH
+  env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort >"$SW_ST_DIR/names-before"
+  sw_route_a_enter contrib brief
+  env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort >"$SW_ST_DIR/names-after"
+  allowed=' PATH GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH '
+  for n in $(comm -13 "$SW_ST_DIR/names-before" "$SW_ST_DIR/names-after"); do
+    case "$allowed" in *" $n "*) ;; *) sw_bad "the entry exported a variable outside the E6 list: $n" ;; esac
+  done
+}
+
+# a core.hooksPath hook and a core.fsmonitor command planted in the clone's own config do not run under the entry (a control run proves the hook fires without it)
+sw_cell_hooks() {
+  g=$(command -v git) || sw_bad "git is not on PATH"
+  r=$SW_ST_DIR/hk
+  mkdir -p "$r/.hooks"
+  "$g" init -q "$r"
+  printf '#!/bin/sh\n: >"%s/hook-ran"\n' "$r" >"$r/.hooks/pre-commit"
+  printf '#!/bin/sh\n: >"%s/fsm-ran"\n' "$r" >"$r/fsm.sh"
+  chmod +x "$r/.hooks/pre-commit" "$r/fsm.sh"
+  "$g" -C "$r" config core.hooksPath "$r/.hooks"
+  "$g" -C "$r" config core.fsmonitor "$r/fsm.sh"
+  GIT_CONFIG_GLOBAL=/dev/null
+  GIT_AUTHOR_NAME=t; GIT_AUTHOR_EMAIL=t@example.invalid; GIT_COMMITTER_NAME=t; GIT_COMMITTER_EMAIL=t@example.invalid
+  export GIT_CONFIG_GLOBAL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+  (
+    sw_route_a_enter contrib inbox
+    printf 'x\n' >"$r/f"
+    "$g" -C "$r" add f || sw_bad "git add failed under the entry"
+    "$g" -C "$r" status --porcelain >/dev/null || sw_bad "git status failed under the entry"
+    "$g" -C "$r" commit -q -m a || sw_bad "git commit failed under the entry"
+    [ "$("$g" -C "$r" config --get core.hooksPath)" = /dev/null ] || sw_bad "the effective core.hooksPath is not /dev/null"
+    [ "$("$g" -C "$r" config --get core.fsmonitor)" = false ] || sw_bad "the effective core.fsmonitor is not false"
+  ) || sw_bad "the hardened git block failed"
+  [ ! -e "$r/hook-ran" ] || sw_bad "a planted core.hooksPath pre-commit hook ran under the entry"
+  [ ! -e "$r/fsm-ran" ] || sw_bad "a planted core.fsmonitor command ran under the entry"
+  printf 'y\n' >"$r/f"
+  "$g" -C "$r" add f || sw_bad "control: git add failed"
+  "$g" -C "$r" commit -q -m b || sw_bad "control: git commit failed"
+  [ -e "$r/hook-ran" ] || sw_bad "control: the planted hook did not fire without the entry, so the cell proves nothing"
+}
+
+# static: every evidence/ready/contrib arm line in this file calls the entry hook (zero arms today; binds when a verb's slice adds its arm)
+sw_cell_arms() {
+  while IFS= read -r l; do
+    case "$l" in
+      "  evidence)"*|"  ready)"*|"  contrib)"*)
+        case "$l" in *sw_route_a_enter*) ;; *) sw_bad "a route-A arm lacks the hardening call: $l" ;; esac ;;
+    esac
+  done <"$SW_SELF"
+}
+
+# the Architect's ruling on the catch-up merge: `ready` enters like every other route-A verb (every mode), so pr-ready's own selftest must stay green under the entry's environment
+sw_cell_ready_selftest() {
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+  (
+    sw_route_a_enter ready
+    sh "${SW_KIT_SCRIPTS:-${SW_SELF%/*}}/pr-ready.sh" --selftest >"$SW_ST_DIR/ready.out" 2>&1   # a mutant copy runs from the temp dir, so sw_mutant names the real scripts dir
+  ) || { tail -n 5 "$SW_ST_DIR/ready.out" >&2; sw_bad "pr-ready.sh --selftest failed under the route-A entry"; }
+}
+
+# DP: a router copy beside stub scripts that print their argv and GIT_CONFIG_COUNT; marker files show whether a stub ran
+sw_dp_setup() {
+  dp=$SW_ST_DIR/dp
+  rm -rf "$dp"
+  mkdir -p "$dp"
+  cp "$SW_SELF" "$dp/sparkwright"
+  printf '#!/bin/sh\n: >"%s/inbox-ran"\nprintf "%%s\\n" "$*"\nprintf "%%s\\n" "${GIT_CONFIG_COUNT:-unset}"\n' "$dp" >"$dp/contrib-inbox.sh"
+  printf '#!/bin/sh\n: >"%s/reply-ran"\nprintf "%%s\\n" "$*"\nprintf "%%s\\n" "${GIT_CONFIG_COUNT:-unset}"\n' "$dp" >"$dp/contrib-reply.sh"
+  printf '#!/bin/sh\n: >"%s/contribute-ran"\nprintf "%%s\\n" "$*"\n' "$dp" >"$dp/contribute.sh"
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+}
+
+# DP-1: `contrib inbox --all` and `contrib refresh 7` reach the inbox stub with the sub-verb first, under the entry (GIT_CONFIG_COUNT=2)
+sw_cell_dp_inbox() {
+  sw_dp_setup
+  out=$(sh "$dp/sparkwright" contrib inbox --all) || sw_bad "contrib inbox --all failed"
+  [ "$out" = "$(printf 'inbox --all\n2')" ] || sw_bad "contrib inbox --all did not reach the inbox stub as 'inbox --all' under the entry: $out"
+  out=$(sh "$dp/sparkwright" contrib refresh 7) || sw_bad "contrib refresh 7 failed"
+  [ "$out" = "$(printf 'refresh 7\n2')" ] || sw_bad "contrib refresh 7 did not reach the inbox stub as 'refresh 7' under the entry: $out"
+}
+
+# DP-2: `contribute` reaches contribute.sh, never the inbox
+sw_cell_dp_contribute() {
+  sw_dp_setup
+  out=$(sh "$dp/sparkwright" contribute x) || sw_bad "contribute x failed"
+  [ "$out" = x ] || sw_bad "contribute did not reach the contribute stub: $out"
+  [ -e "$dp/contribute-ran" ] || sw_bad "the contribute stub did not run"
+  [ ! -e "$dp/inbox-ran" ] || sw_bad "contribute reached the inbox stub"
+}
+
+# DP-3: `contrib` alone and `contrib bogus` exit 2 and never run the inbox stub
+sw_cell_dp_bad() {
+  sw_dp_setup
+  if sh "$dp/sparkwright" contrib >/dev/null 2>&1; then rc=0; else rc=$?; fi
+  [ "$rc" = 2 ] || sw_bad "contrib alone exited $rc, not 2"
+  if sh "$dp/sparkwright" contrib bogus >/dev/null 2>&1; then rc=0; else rc=$?; fi
+  [ "$rc" = 2 ] || sw_bad "contrib bogus exited $rc, not 2"
+  [ ! -e "$dp/inbox-ran" ] || sw_bad "the inbox stub ran for a missing or unknown sub-verb"
+}
+
+# D-0: a scratch copy of this file beside stub verb scripts, so a cell runs the real router and sees which script it reaches
+sw_contrib_fixture() {
+  cd_d=$SW_ST_DIR/$1
+  mkdir -p "$cd_d"
+  cp "$SW_SELF" "$cd_d/sparkwright"
+  printf '#!/bin/sh\nprintf "STUB-BRIEF argv=[%%s] nr=[%%s] lazy=[%%s] cnt=[%%s]\\n" "$*" "${GIT_NO_REPLACE_OBJECTS:-}" "${GIT_NO_LAZY_FETCH:-}" "${GIT_CONFIG_COUNT:-}"\n: >"%s/brief-ran"\n' "$cd_d" >"$cd_d/contrib-brief.sh"
+  printf '#!/bin/sh\nprintf "STUB-CONTRIBUTE argv=[%%s]\\n" "$*"\n' >"$cd_d/contribute.sh"
+}
+
+# D-1: `contrib brief ...` reaches contrib-brief.sh with the rest of the argv, after the route-A entry (the brief-only variables and the git config count are set)
+sw_cell_contrib_route() {
+  sw_contrib_fixture d1
+  out=$(unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH; sh "$cd_d/sparkwright" contrib brief --check 2>&1) || sw_bad "contrib brief --check did not exit 0: $out"
+  [ "$out" = 'STUB-BRIEF argv=[--check] nr=[1] lazy=[1] cnt=[2]' ] || sw_bad "contrib brief did not reach contrib-brief.sh through the route-A entry: $out"
+  out=$(unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH; sh "$cd_d/sparkwright" contrib brief 2>&1) || sw_bad "contrib brief did not exit 0: $out"
+  [ "$out" = 'STUB-BRIEF argv=[] nr=[1] lazy=[1] cnt=[2]' ] || sw_bad "bare contrib brief did not reach contrib-brief.sh with no argument: $out"
+}
+
+# D-2: `contribute` still reaches its own arm (whole-word match: the new `contrib` arm does not take it)
+sw_cell_contribute_arm() {
+  sw_contrib_fixture d2
+  out=$(unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS; sh "$cd_d/sparkwright" contribute init /x 2>&1) || sw_bad "contribute did not exit 0: $out"
+  [ "$out" = 'STUB-CONTRIBUTE argv=[init /x]' ] || sw_bad "contribute did not reach contribute.sh: $out"
+  [ ! -e "$cd_d/brief-ran" ] || sw_bad "contribute ran contrib-brief.sh"
+}
+
+# D-3: `contrib` alone, and `contrib` with an unknown sub-verb, print one usage line on stderr, exit 2 and exec nothing
+sw_cell_contrib_usage() {
+  sw_contrib_fixture d3
+  for args in '' 'nosuch' 'inbox2' 'brief2'; do
+    rc=0
+    # shellcheck disable=SC2086
+    out=$(unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS; sh "$cd_d/sparkwright" contrib $args 2>"$cd_d/err") || rc=$?
+    [ "$rc" = 2 ] || sw_bad "contrib '$args' exited $rc, not 2"
+    [ -z "$out" ] || sw_bad "contrib '$args' wrote to stdout: $out"
+    [ "$(wc -l <"$cd_d/err" | tr -d ' ')" = 1 ] || sw_bad "contrib '$args' did not print exactly one usage line"
+    [ "$(cat "$cd_d/err")" = 'usage: sparkwright contrib brief [--check] | contrib inbox | contrib refresh <n> | contrib reply <n> <name>' ] || sw_bad "contrib '$args' did not print the arm's own usage line"
+    [ ! -e "$cd_d/brief-ran" ] || sw_bad "contrib '$args' ran contrib-brief.sh"
+  done
+}
+
+# DP-4: `contrib reply 5 note.md` reaches the reply stub with argv '5 note.md' (no `reply` word), under the entry (GIT_CONFIG_COUNT=2); the inbox stub does not run
+sw_cell_dp_reply() {
+  sw_dp_setup
+  out=$(sh "$dp/sparkwright" contrib reply 5 note.md) || sw_bad "contrib reply 5 note.md failed"
+  [ "$out" = "$(printf '5 note.md\n2')" ] || sw_bad "contrib reply 5 note.md did not reach the reply stub as '5 note.md' under the entry: $out"
+  [ -e "$dp/reply-ran" ] || sw_bad "the reply stub did not run"
+  [ ! -e "$dp/inbox-ran" ] || sw_bad "contrib reply reached the inbox stub"
+}
+
+sw_cells() {
+  bad=0
+  for c in clean_path path_ok env refuse brief no_sentinel hooks arms ready_selftest dp_inbox dp_contribute dp_bad dp_reply contrib_route contribute_arm contrib_usage; do
+    if ( "sw_cell_$c" ) 2>"$SW_ST_DIR/err"; then echo "ok   cell $c"; else echo "FAIL cell $c" >&2; cat "$SW_ST_DIR/err" >&2; bad=1; fi
+  done
+  return "$bad"
+}
+
+# sw_mutant <name> <sed expression> — a copy of this file with one line changed must make the cells fail
+sw_mutant() {
+  m=$SW_ST_DIR/mut-$1.sh
+  sed "$2" "$SW_SELF" >"$m"
+  if cmp -s "$SW_SELF" "$m"; then echo "FAIL mutant $1: the sed changed nothing" >&2; return 1; fi
+  if SW_KIT_SCRIPTS=${SW_SELF%/*} sh "$m" --selftest-cells >/dev/null 2>&1; then echo "FAIL mutant $1 survived" >&2; return 1; fi
+  echo "ok   mutant $1 killed"
+}
+
+sw_selftest() {
+  sw_st_setup
+  sw_cells || exit 1
+  bad=0
+  # mutant 1 (E11): the clean PATH keeps the caller's PATH, shim directory included
+  sw_mutant shim 's|"[$]_swc"   # MUT-SHIM|"$_swc:$PATH"   # MUT-SHIM|' || bad=1
+  # mutant 2: the entry sets a count of 0, so the clone's own hooksPath and fsmonitor stand
+  sw_mutant hooks 's|COUNT[=]2   # MUT-HOOKS|COUNT=0   # MUT-HOOKS|' || bad=1
+  # mutant 3 (D-1): the `contrib` arm's brief sub-verb drops its sw_route_a_enter call
+  sw_mutant contrib 's|\(brief[)] \)sw_route_a_enter "[$]@"; \(.*MUT-CONTRIB\)|\1\2|' || bad=1
+  # mutant 4 (SWAS-1335): the `contrib` arm's inbox/refresh sub-verbs drop their sw_route_a_enter call (killed by DP-1: the stub sees no GIT_CONFIG_COUNT)
+  sw_mutant contribhook 's|refresh[)] sw_route_a_enter "[$]@"; |refresh) |' || bad=1
+  # mutant 5 (SWAS-1335 PR B): the `contrib` arm's reply sub-verb drops its sw_route_a_enter call (killed by DP-4: the stub sees no GIT_CONFIG_COUNT)
+  sw_mutant replyhook 's|reply[)] sw_route_a_enter "[$]@"; |reply) |' || bad=1
+  [ "$bad" = 0 ] || exit 1
+  echo "sparkwright selftest: all cells ok, all five mutants killed"
+}
+
 case "${1:-}" in
   doctor) shift; exec sh "$here/doctor.sh" "$@" ;;
   postmortem) shift; exec sh "$here/postmortem.sh" "$@" ;;
@@ -31,6 +382,11 @@ case "${1:-}" in
   new) shift; exec sh "$here/new.sh" "$@" ;;
   adopt) shift; exec sh "$here/adopt.sh" "$@" ;;
   team) shift; exec sh "$here/solo-to-team.sh" "$@" ;;
-  ""|-h|--help) echo "usage: sparkwright <command>; commands: doctor, postmortem, explain, status, resume, start, board, lease, prepush, new, adopt, team" >&2; exit 2 ;;
-  *) echo "sparkwright: unknown command '$1'; commands: doctor, postmortem, explain, status, resume, start, board, lease, prepush, new, adopt, team" >&2; exit 2 ;;
+  one-account) shift; exec sh "$here/one-account.sh" "$@" ;;
+  contribute) shift; exec sh "$here/contribute.sh" "$@" ;;
+  ready) sw_route_a_enter "$@"; shift; exec sh "$here/pr-ready.sh" "$@" ;;
+  --selftest) sw_selftest ;;
+  --selftest-cells) sw_st_setup; sw_cells ;;
+  ""|-h|--help) echo "usage: sparkwright <command>; commands: doctor, postmortem, explain, status, resume, start, board, lease, prepush, new, adopt, team, one-account, contribute, ready, evidence" >&2; echo "contrib <brief|inbox|refresh|reply>: contributor mode (contrib-brief.sh, contrib-inbox.sh, contrib-reply.sh); not in the list above because its arm takes a sub-verb, outside the route lock's grammar (conformance/sparkwright-verbs.sh)" >&2; echo "ready <n>: contributor mode (contrib-ready.sh); ready <PR> --head <40-hex> [--verify]: the kit's own repo (pr-ready.sh); their exit codes differ" >&2; exit 2 ;;
+  *) echo "sparkwright: unknown command '$1'; commands: doctor, postmortem, explain, status, resume, start, board, lease, prepush, new, adopt, team, one-account, contribute, ready, evidence; contrib <brief|inbox|refresh|reply>" >&2; exit 2 ;;
 esac

@@ -769,7 +769,7 @@ EOF
 }
 
 # _seam_record_row_token <line-no> <token> -> rc0 iff <token> is a legal row flag (state=/claimed=/
-# outcome-recorded=/blocked-by-open=/dor-*), setting the CALLER's _srl_have_state=1 when it is the
+# outcome-recorded=/blocked-by-open=/in-scope=yes|no (SWAS-1228)/dor-*), setting the CALLER's _srl_have_state=1 when it is the
 # state= token. Split OUT of _seam_record_row_line (below) so each of the two stays under the
 # 50-line guideline — the per-token grammar is its own self-contained decision.
 _seam_record_row_token() {
@@ -786,6 +786,8 @@ _seam_record_row_token() {
     # T6a leg7/leg8/§3f/F-9: forward-compat tokens, booleans ONLY, never `n/a`/`maybe`.
     outcome-recorded=yes|outcome-recorded=no) ;;
     blocked-by-open=yes|blocked-by-open=no) ;;
+    # SWAS-1228: written only under a conf with scope.label; exactly yes|no, any other value falls to the unknown-token refusal.
+    in-scope=yes|in-scope=no) ;;
     dor-*)
       # L-c: split on the FIRST `=` only (never a glob `*=yes`/`*=no` tail match).
       _srt_dorname=${_srt_tok%%=*}
@@ -1305,7 +1307,7 @@ _seam_tracker_row_flag() {
   # unconditional-of-the-board rc1 for an unimplemented flag): an unrecognised flag name is always
   # refused, whatever the record says.
   case "$_strf_flag" in
-    claimed|dor-acceptance|dor-metric|dor-size|dor-risk|outcome-recorded|blocked-by-open|pr-bound|mine) ;;
+    claimed|dor-acceptance|dor-metric|dor-size|dor-risk|outcome-recorded|blocked-by-open|in-scope|pr-bound|mine) ;;
     *) return 1 ;;
   esac
   # T89s item3: leg11 is pinned by THIS load-rc check (or the wrapper's clear of the _SRV_*

@@ -240,6 +240,8 @@ _GHT_CP_TIMEOUT='(^|[^A-Za-z0-9_./-])timeout([[:space:]]+-[A-Za-z-]+)*[[:space:]
 _GHT_CP_EXEC='(^|[^A-Za-z0-9_./-])exec[[:space:]]+gh[[:space:]]'
 _GHT_EXEMPT='scripts/gh-tls.sh|the library itself: its one probe call is the pin, so it cannot source itself
 scripts/new-profile.sh|prints doc text that names gh; it makes no gh call
+scripts/kit-mode-lib.sh|a sourced library: its gh calls are read-only probes run in the environment of the verb that loads it, and a TLS failure there makes the probe answer unverified, so the verb refuses (fail closed, never a silent write)
+scripts/start.sh|prints the Draft-first next step, which names gh pr create, as echo text; it makes no gh call (its claim reaches GitHub through board.sh)
 scripts/kit-guard|holds gh only as deny-cell strings for the guard battery; it makes no gh call
 conformance/agent-autonomy.sh|names gh only in allow and deny cell text; it makes no gh call
 conformance/tool-coverage.sh|names gh only in fixture and pattern text; it makes no gh call

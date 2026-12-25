@@ -86,9 +86,18 @@ OBL_DEFAULT_STUB_PATTERN='\[(summary|threat|why|boundary [0-9]|planned/done|data
 OBL_KIT_FINGERPRINT_1='Sparkwright — an agentic SDLC kit'
 OBL_KIT_FINGERPRINT_2='adopter writes their own from `templates/THREAT-MODEL-TEMPLATE.md`'
 
-# obl_changeset [--changed FILE]: newline-delimited changed paths. Modelled on promotion-readiness.sh's
-# derivation. The two derivations have now CONVERGED — do not re-introduce a divergence without reading
-# both notes:
+# obl_changeset [--changed FILE | --trunk NAME]: newline-delimited changed paths. Modelled on
+# promotion-readiness.sh's derivation. The two derivations have now CONVERGED — do not re-introduce a
+# divergence without reading both notes. The BASE LADDER (SWAS-1258) is one of the things kept the same:
+#   --trunk NAME given and non-empty -> `merge-base HEAD refs/remotes/origin/NAME`, else
+#                                       `merge-base HEAD refs/heads/NAME`; FULL REFS ONLY (a tag of the same
+#                                       name cannot shadow it) and NO fallback to main — an unresolved name
+#                                       is a derive failure. A name starting with `-`, or one that fails
+#                                       `git check-ref-format --branch`, is refused (also a derive failure).
+#   --trunk absent or empty          -> the ladder as it always was: origin/main, else main.
+# `--changed FILE` wins over --trunk (the listing is the change-set). Nothing here reads KIT_TRUNK from the
+# environment: the value arrives as an ARGUMENT, so a stray variable cannot decide a class (REV-I1).
+# Where else the two derivations converged:
 #   (a) the derive-FAILURE-vs-empty-diff split (below) — promotion-readiness.sh adopted it in the T2
 #       slice (its no-base branch used to be a WORKTREE-vs-HEAD diff, which one dirty ordinary file made
 #       fail-OPEN); it now sets CHANGED_READ_FAIL when no base resolves, exactly as this does;
@@ -102,9 +111,10 @@ OBL_KIT_FINGERPRINT_2='adopter writes their own from `templates/THREAT-MODEL-TEM
 # that an argument reorder (`diff "$base"...HEAD --name-only -z`) silently drops `--no-renames` while
 # looking harmless in review. That reorder is one of the measured evasions on the boarded row.
 # The derive-FAILURE split:
-#  - a valid base RESOLVES (merge-base HEAD origin/main, else HEAD main) and the diff is empty
+#  - a valid base RESOLVES (the ladder above: --trunk's full refs, or with no --trunk origin/main then
+#    main) and the diff is empty
 #    -> empty change-set, OBL_DERIVE_FAIL stays 0 -> 'none'/N-A (correct: nothing changed);
-#  - NO base resolves, OR any git step errors -> OBL_DERIVE_FAIL=1 so the caller fails CLOSED
+#  - NO base resolves, OR any git step errors, OR --trunk is refused -> OBL_DERIVE_FAIL=1 so the caller fails CLOSED
 #    (routes to 'uncertain' -> requires the record). We never collapse failure into empty via
 #    `|| echo HEAD` / `|| true` (the old fail-open). This is promotion-readiness.sh's CHANGED_READ_FAIL
 #    + its `CHANGED_READ_FAIL` fail-safe-to-highest-class (referenced BY NAME, never by line number — an
@@ -115,7 +125,27 @@ OBL_KIT_FINGERPRINT_2='adopter writes their own from `templates/THREAT-MODEL-TEM
 obl_changeset() {
   OBL_DERIVE_FAIL=0
   if [ "${1:-}" = "--changed" ]; then cat "$2"; return 0; fi
-  base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || true)"
+  _oc_trunk=""
+  if [ "${1:-}" = "--trunk" ]; then _oc_trunk="${2:-}"; fi
+  if [ -n "$_oc_trunk" ]; then
+    # THE TRUNK LADDER (SWAS-1258) — the same rule promotion-readiness.sh's base derivation carries, kept the
+    # same by hand under CHANGESET-DERIVATION-LOCK and pinned by the paired cells in obl_selftest. The name is
+    # refused if it starts with `-` (it could be read as an option) or fails git's own branch grammar; the
+    # base is then the FULL ref, remote first and local second, so a tag named like the branch cannot shadow
+    # it; and an unresolved name is a derive failure — there is NO fallback to main, so a wrong trunk can
+    # never quietly grade against another branch. The refused value is printed with control bytes stripped.
+    if [ "${_oc_trunk#-}" != "$_oc_trunk" ] || [ "${_oc_trunk#*@\{}" != "$_oc_trunk" ] || ! git check-ref-format --branch "$_oc_trunk" >/dev/null 2>&1; then
+      _oc_show="$(printf '%s' "$_oc_trunk" | LC_ALL=C tr -d '\000-\037\177' || true)"
+      printf "obligation: --trunk '%s' is refused: it is not a branch name per git check-ref-format --branch (a derive failure; the record is required)\n" "$_oc_show" >&2
+      OBL_DERIVE_FAIL=1; return 0
+    fi
+    base="$(git merge-base HEAD "refs/remotes/origin/$_oc_trunk" 2>/dev/null || git merge-base HEAD "refs/heads/$_oc_trunk" 2>/dev/null || true)"
+    if [ -z "$base" ]; then
+      printf "obligation: --trunk: the trunk '%s' did not resolve as refs/remotes/origin/%s or refs/heads/%s (a derive failure; the record is required)\n" "$_oc_trunk" "$_oc_trunk" "$_oc_trunk" >&2
+    fi
+  else
+    base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || true)"
+  fi
   if [ -z "$base" ]; then OBL_DERIVE_FAIL=1; return 0; fi
   # PATH QUOTING (HITL-4 F1 — a silent fail-open on every obligation). Under git's default
   # core.quotePath=true a path with any non-ASCII byte is emitted WRAPPED IN DOUBLE QUOTES with octal
@@ -325,7 +355,7 @@ _obl_need_value() {
 }
 
 # obligation_gate --name N --surface-globs G --record R --template-marker T [--stub-pattern P]
-#                 [--exclude-globs X] -- [--changed F|--root D|--force-uncertain]
+#                 [--exclude-globs X] -- [--changed F|--root D|--force-uncertain] [--trunk NAME]
 # The bracketed fixture flags (--changed/--root/--force-uncertain) are honored ONLY under KIT_OBL_TEST=1
 # (set by --selftest). The production entrypoint (verify.sh: no args) parses-but-ignores them, so an
 # ARGUMENT alone cannot redirect the gate at /dev/null or a dummy record dir (M1).
@@ -341,7 +371,7 @@ _obl_need_value() {
 # one who can edit the check could. Replacing the env flag with an argument-borne token is BOARDED
 # (`OBLIGATION-TESTMODE-ENV-FLAG`) — this repo already banked "use arguments, not env" as a security ruling.
 obligation_gate() {
-  name=""; globs=""; record=""; tmpl=""; stubpat=""; excl=""; changed=""; root="."; force=""
+  name=""; globs=""; record=""; tmpl=""; stubpat=""; excl=""; changed=""; root="."; force=""; trunk=""
   # TWO RULES guard the six GATE-DEFINING arguments (--name/--surface-globs/--record/--template-marker/
   # --stub-pattern/--exclude-globs). Each wrapper (threat-/uat-/a11y-obligation.sh) writes its own
   # definition, then emits `--`, then forwards "$@".
@@ -369,6 +399,12 @@ obligation_gate() {
   # The sentinel fences ONLY these six. `--changed`/`--root`/`--force-uncertain` MUST survive it — every
   # wrapper forwards "$@" after its own `--`, so ending argument parsing there would kill every fixture
   # flag and red LEG 1 of all three wrapper selftests.
+  # `--trunk NAME` (SWAS-1258) is NEITHER of those groups, and it is stated here so nobody has to infer it:
+  # it is NOT test-gated (unlike the fixture flags — CI passes it in PRODUCTION) and NOT fenced by the `--`
+  # sentinel (the wrapper forwards a caller's `--trunk` after it, which is the whole route). It is not
+  # gate-DEFINING either: it only names the base the change-set is diffed against, it cannot disable a
+  # surface or a record, and an unresolvable or malformed name is a derive FAILURE (the record is required),
+  # never a pass. Unlike the six it is last-wins: the last `--trunk` given is the one used.
   _seen_name=0; _seen_globs=0; _seen_record=0; _seen_tmpl=0; _seen_stub=0; _seen_excl=0
   _defs_done=0   # flipped by the `--` sentinel: past it, the six above are a caller's, not the check's
   _bad_arg=""    # a gate-defining argument that DISABLES what it defines -> refuse (see the FAIL below)
@@ -431,6 +467,12 @@ obligation_gate() {
     --root) _obl_need_value --root $# || return 1
             if [ "$_testmode" = 1 ]; then root="$2"; fi; shift 2;;
     --force-uncertain) if [ "$_testmode" = 1 ]; then force="--force-uncertain"; fi; shift;;
+    # --trunk takes a value, so it opens with the same arity guard as every other two-argument branch. The
+    # value is NOT validated here: obl_changeset owns the refusal (a derive failure that routes to the
+    # record), so a bad name reaches the one place that also publishes OBL_DERIVE_FAIL. An EMPTY value means
+    # absent (today's ladder) — the shape CI passes on an event with no repository context.
+    --trunk) _obl_need_value --trunk $# || return 1
+             trunk="$2"; shift 2;;
     *) shift;; esac; done
   # A SURFACE THAT DEFINES NO GLOB IS THE MOST COMPLETE FAIL-OPEN THIS ENGINE HAS: it matches nothing, so
   # obl_detect reads 'none' and EVERY change-set is a blanket N/A with no record ever required. MEASURED
@@ -478,7 +520,9 @@ obligation_gate() {
   _out="$(
     cs="$(mktemp)"; trap 'rm -f "$cs"' EXIT
     OBL_DERIVE_FAIL=0
-    if [ -n "$changed" ]; then cat "$changed" > "$cs"; else obl_changeset > "$cs"; fi
+    # shellcheck disable=SC2086 # the trunk expansion yields TWO words when set and NONE when
+    # empty - that word-splitting is the point (an empty trunk must pass no flag at all, so the old ladder runs).
+    if [ -n "$changed" ]; then cat "$changed" > "$cs"; else obl_changeset ${trunk:+--trunk "$trunk"} > "$cs"; fi
     _f="$force"; [ "${OBL_DERIVE_FAIL:-0}" = 1 ] && _f="--force-uncertain"
     printf '%s %s\n' "${OBL_DERIVE_FAIL:-0}" "$(obl_detect "$globs" "$cs" "$_f" "$excl")"
   )"
@@ -1127,6 +1171,230 @@ obl_selftest() {
   else
     echo "OBL SELFTEST FAIL: could not build a newline-in-filename fixture — the derive-failure leg did not run (do NOT read this as a pass)"; rc=1
   fi
+
+  # ---- THE TRUNK LADDER (SWAS-1258): cells T1-T12 + T4b + E3b, and embedded mutants M1-M4b + M9. The paired
+  # twin of promotion-readiness-wired.sh's cells (CHANGESET-DERIVATION-LOCK keeps the two ladders the same BY
+  # HAND, and these paired cells are what notices if they drift). Every cell runs in a REAL git fixture and
+  # WITHOUT --changed, because --changed bypasses the ladder entirely. The fixture's own change is README.md —
+  # ORDINARY and NON-EMPTY — so a wrong base that yields an empty set (or a derive failure) reads DIFFERENTLY
+  # from the right one: the right answer is the one-path set [README.md], never merely "not an error".
+  # Each cell asserts the engine's own state (OBL_DERIVE_FAIL, the derived paths, the stderr line) and, where
+  # it matters, the gate verdict a CI caller would see. Trunk branch `trunk`; origin is a bare repo.
+  _trk_w="$_t/trunk-w"; _trk_o="$_t/trunk-origin.git"; _trk_dir="$_trk_w"; _trk_lib=""; _trk_kt=""; _trk_lib0="$0"
+  mkdir -p "$_trk_w"
+  git init -q --bare "$_trk_o" >/dev/null 2>&1
+  git -C "$_trk_w" init -q >/dev/null 2>&1
+  git -C "$_trk_w" config user.email obl@test.local
+  git -C "$_trk_w" config user.name obl-test
+  : > "$_trk_w/seed.txt"; git -C "$_trk_w" add seed.txt; git -C "$_trk_w" commit -qm seed >/dev/null 2>&1
+  git -C "$_trk_w" branch -M trunk >/dev/null 2>&1
+  git -C "$_trk_w" remote add origin "$_trk_o" >/dev/null 2>&1
+  git -C "$_trk_w" branch 'rel+1' trunk >/dev/null 2>&1
+  git -C "$_trk_w" push -q origin trunk 'rel+1' >/dev/null 2>&1
+  git -C "$_trk_w" checkout -q -b feat >/dev/null 2>&1
+  printf 'x\n' > "$_trk_w/README.md"; git -C "$_trk_w" add README.md; git -C "$_trk_w" commit -qm change >/dev/null 2>&1
+  # _trk_cs ARGS...: run obl_changeset in the fixture (or, with _trk_lib set, in a copy of the lib that was
+  # sourced first) and publish _trk_f (OBL_DERIVE_FAIL), _trk_s (the derived paths, '|'-joined) and _trk_e (stderr).
+  # _trk_kt, when set, is exported as KIT_TRUNK inside the run — cell E3b, "nothing reads the environment".
+  # The three result files are removed first and a missing one reads 'nofile', so a mutated copy that fails
+  # to even load can never be mistaken for the PREVIOUS cell's answer.
+  _trk_cs() {
+    rm -f "$_t/trk.set" "$_t/trk.err" "$_t/trk.fail"
+    ( if [ -n "$_trk_lib" ]; then
+        OBL_LIB_SOURCED=yes
+        # shellcheck disable=SC1090 # the copy to source is the mutant, resolved at run time
+        . "$_trk_lib"
+      fi
+      if [ -n "$_trk_kt" ]; then KIT_TRUNK="$_trk_kt"; export KIT_TRUNK; fi
+      cd "$_trk_dir" || exit 1
+      OBL_DERIVE_FAIL=0
+      obl_changeset "$@" > "$_t/trk.set" 2> "$_t/trk.err"
+      printf '%s' "${OBL_DERIVE_FAIL:-0}" > "$_t/trk.fail" ) || true
+    _trk_f="$(cat "$_t/trk.fail" 2>/dev/null || echo nofile)"
+    _trk_s="$(tr '\n' '|' 2>/dev/null < "$_t/trk.set" || echo nofile)"
+    _trk_e="$(cat "$_t/trk.err" 2>/dev/null || true)"
+  }
+  # _trk_gate ARGS...: the same, through obligation_gate, publishing the exit code _trk_rc and the output _trk_out.
+  _trk_gate() {
+    # shellcheck disable=SC1090 # the copy to source is the mutant, resolved at run time
+    _trk_out="$( if [ -n "$_trk_lib" ]; then OBL_LIB_SOURCED=yes; . "$_trk_lib"; fi
+                 if [ -n "$_trk_kt" ]; then KIT_TRUNK="$_trk_kt"; export KIT_TRUNK; fi
+                 cd "$_trk_dir" && obligation_gate --name t --surface-globs '*auth*' --record NOSUCH.md \
+                   --template-marker T --root "$_trk_dir" "$@" 2>&1 )" && _trk_rc=0 || _trk_rc=$?
+  }
+  # _trk_want LABEL WANT-FAIL WANT-PATHS: the last _trk_cs run must have exactly that state.
+  _trk_want() {
+    if [ "$_trk_f" != "$2" ] || [ "$_trk_s" != "$3" ]; then
+      echo "OBL SELFTEST FAIL: trunk cell $1 — derive-fail '$_trk_f' with change-set [$_trk_s], wanted '$2' with [$3]"; rc=1
+    fi
+  }
+  # _trk_err LABEL SUBSTRING: the last _trk_cs run's stderr must carry that text.
+  _trk_err() {
+    case "$_trk_e" in
+      *"$2"*) ;;
+      *) echo "OBL SELFTEST FAIL: trunk cell $1 — stderr did not carry '$2' (it said: $_trk_e)"; rc=1 ;;
+    esac
+  }
+  # _trk_verdict LABEL KIND: the last _trk_gate run must be na (N/A, exit 0), derive (the could-not-derive NOTE
+  # then the record required, exit 1) or fail (the record required on a really-derived change-set, exit 1).
+  _trk_verdict() {
+    case "$2" in
+      na) _trk_wrc=0; _trk_wtxt='N/A:' ;;
+      derive) _trk_wrc=1; _trk_wtxt='could not derive the t change-set' ;;
+      *) _trk_wrc=1; _trk_wtxt='FAIL: change touches a t surface' ;;
+    esac
+    case "$_trk_out" in
+      *"$_trk_wtxt"*) ;;
+      *) echo "OBL SELFTEST FAIL: trunk cell $1 (gate) — wanted a verdict carrying '$_trk_wtxt' (exit $_trk_wrc), got exit $_trk_rc: $_trk_out"; rc=1; return 0 ;;
+    esac
+    [ "$_trk_rc" = "$_trk_wrc" ] || { echo "OBL SELFTEST FAIL: trunk cell $1 (gate) — exit $_trk_rc, wanted $_trk_wrc: $_trk_out"; rc=1; }
+  }
+  # _trk_mut LABEL SED WANT-FAIL WANT-PATHS WANT-ERR ARGS...: apply SED to a COPY of this file and re-run the
+  # cell's obl_changeset call against the copy. The mutant is KILLED iff the copy's answer differs from the
+  # CLEAN answer (WANT-FAIL / WANT-PATHS, and — when WANT-ERR is non-empty — a stderr carrying WANT-ERR).
+  # The cmp -s guard is the vacuity guard: a sed that changed nothing proves nothing, so it REDs instead.
+  _trk_mut() {
+    _trk_ml="$1"; _trk_ms="$2"; _trk_mf="$3"; _trk_mp="$4"; _trk_me="$5"; shift 5
+    sed "$_trk_ms" "$_trk_lib0" > "$_t/trk.lib.mut"
+    if cmp -s "$_trk_lib0" "$_t/trk.lib.mut"; then
+      echo "OBL SELFTEST FAIL: trunk mutant [$_trk_ml] — the mutation matched NOTHING (leg unbound)"; rc=1; return 0
+    fi
+    _trk_lib="$_t/trk.lib.mut"; _trk_cs "$@"; _trk_lib=""
+    _trk_alive=0
+    if [ "$_trk_f" = "$_trk_mf" ] && [ "$_trk_s" = "$_trk_mp" ]; then
+      _trk_alive=1
+      if [ -n "$_trk_me" ]; then
+        case "$_trk_e" in
+          *"$_trk_me"*) _trk_alive=1 ;;
+          *) _trk_alive=0 ;;
+        esac
+      fi
+    fi
+    if [ "$_trk_alive" = 1 ]; then
+      echo "OBL SELFTEST FAIL: trunk mutant [$_trk_ml] SURVIVED — the copy still gives the clean answer, so the paired cell cannot see this mutation"; rc=1
+    fi
+  }
+  # PREMISE: the fixture really has the refs every cell below assumes (a cell that ran on a broken fixture
+  # would pass for the wrong reason).
+  if ! git -C "$_trk_w" rev-parse -q --verify refs/remotes/origin/trunk >/dev/null 2>&1 \
+     || ! git -C "$_trk_w" rev-parse -q --verify 'refs/remotes/origin/rel+1' >/dev/null 2>&1 \
+     || ! git -C "$_trk_w" rev-parse -q --verify refs/heads/trunk >/dev/null 2>&1; then
+    echo "OBL SELFTEST FAIL: the trunk fixture is missing refs/remotes/origin/trunk, refs/remotes/origin/rel+1 or refs/heads/trunk — every trunk cell below would run on nothing"; rc=1
+  fi
+  # T1 — the positive anchor: --trunk trunk on an ordinary change derives exactly [README.md]; the gate reads N/A.
+  _trk_cs --trunk trunk; _trk_want "T1 (--trunk trunk, an ordinary change)" 0 'README.md|'
+  _trk_gate --trunk trunk; _trk_verdict "T1" na
+  # M1 (killed by T1): the --trunk read is dropped, so the ladder runs as if no flag was given -> no base here.
+  _trk_mut "M1: the --trunk read dropped" 's@_oc_trunk="${2:-}"@_oc_trunk=""@' 0 'README.md|' '' --trunk trunk
+  # M9 (killed by T1's gate half): obligation_gate stops passing the trunk on to obl_changeset. The wrapper
+  # selftests' E5 legs read the same thing through the real entry points.
+  sed 's@obl_changeset ${trunk:+--trunk "$trunk"} > "$cs"@obl_changeset > "$cs"@' "$_trk_lib0" > "$_t/trk.lib.mut"
+  if cmp -s "$_trk_lib0" "$_t/trk.lib.mut"; then
+    echo "OBL SELFTEST FAIL: trunk mutant [M9: obligation_gate drops --trunk] — the mutation matched NOTHING (leg unbound)"; rc=1
+  else
+    _trk_lib="$_t/trk.lib.mut"; _trk_gate --trunk trunk; _trk_lib=""
+    case "$_trk_out" in
+      "N/A:"*) echo "OBL SELFTEST FAIL: trunk mutant [M9: obligation_gate drops --trunk] SURVIVED — the gate still read N/A with --trunk trunk, so T1's gate half cannot see the plumbing"; rc=1 ;;
+    esac
+  fi
+  # T2 — no flag on a repo whose trunk is not main: the unchanged fail-safe (no base -> derive failure -> record required).
+  _trk_cs; _trk_want "T2 (no flag, trunk is not main)" 1 ''
+  _trk_gate; _trk_verdict "T2" derive
+  # T5 — an EMPTY value means absent: the same as no flag, through both entry points.
+  _trk_cs --trunk ''; _trk_want "T5 (--trunk with an empty value)" 1 ''
+  _trk_gate --trunk ''; _trk_verdict "T5" derive
+  # E3b — KIT_TRUNK in the ENVIRONMENT, no flag: nothing reads it, so the answer is T2's.
+  _trk_kt=trunk; _trk_cs; _trk_want "E3b (KIT_TRUNK=trunk in the environment, no flag)" 1 ''
+  _trk_gate; _trk_verdict "E3b" derive
+  _trk_kt=""
+  # T4 — a name git cannot take, or one that looks like an option, is REFUSED (a derive failure) and the
+  # refusal is said on stderr, naming git's own rule. M3 drops the refusal: the unresolved-name path still
+  # yields the same (1, '') — so ONLY the stderr text can tell the two apart, which is why M3 carries it.
+  _trk_cs --trunk -x; _trk_want "T4 (--trunk -x)" 1 ''
+  _trk_err "T4 (--trunk -x)" "obligation: --trunk"; _trk_err "T4 (--trunk -x)" "git check-ref-format --branch"
+  _trk_cs --trunk 'a..b'; _trk_want "T4 (--trunk a..b)" 1 ''
+  _trk_err "T4 (--trunk a..b)" "obligation: --trunk"; _trk_err "T4 (--trunk a..b)" "git check-ref-format --branch"
+  _trk_cs --trunk '@{-1}'; _trk_want "T4 (--trunk @{-1}, which check-ref-format would expand)" 1 ''
+  _trk_err "T4 (--trunk @{-1})" "obligation: --trunk"; _trk_err "T4 (--trunk @{-1})" "git check-ref-format --branch"
+  _trk_mut "M3: the whole refusal dropped" \
+    's~^    if \[ "${_oc_trunk#-}" != .*; then$~    if false; then~' \
+    1 '' 'git check-ref-format --branch' --trunk -x
+  _trk_mut "M3b: the @{ clause dropped" \
+    's~ || \[ "${_oc_trunk#\*@\\{}" != "$_oc_trunk" \]~~' \
+    1 '' 'git check-ref-format --branch' --trunk '@{-1}'
+  # T4b — a VALID branch name that a narrow charset would refuse (`+`): it resolves and classifies, so the
+  # refusal is git's grammar and nothing narrower.
+  _trk_cs --trunk 'rel+1'; _trk_want "T4b (--trunk rel+1, a valid branch name)" 0 'README.md|'
+  # T3 + T6 — a `main` branch exists beside the trunk. T3: a name that does not resolve is a derive failure
+  # with NO fallback to main (a fallback would print [README.md]); T6: with no flag the ladder is today's.
+  git -C "$_trk_w" branch main trunk >/dev/null 2>&1
+  _trk_cs --trunk nosuch; _trk_want "T3 (--trunk nosuch, a main branch present)" 1 ''
+  _trk_err "T3 (--trunk nosuch)" "the trunk 'nosuch' did not resolve"
+  _trk_mut "M2: an unresolved --trunk falls back to main" \
+    '/refs\/heads\/$_oc_trunk/ s@ || true)"@ || git merge-base HEAD main 2>/dev/null || true)"@' \
+    1 '' '' --trunk nosuch
+  _trk_cs; _trk_want "T6 (no flag, trunk is main — the kit's own shape)" 0 'README.md|'
+  git -C "$_trk_w" branch -q -D main >/dev/null 2>&1
+  # T8 — a TAG named origin/trunk sits on HEAD, so the SHORT name origin/trunk would resolve to the tag
+  # (git tries refs/tags before refs/remotes) and diff HEAD against itself. The full ref reads the remote branch.
+  git -C "$_trk_w" tag origin/trunk >/dev/null 2>&1
+  if [ "$(git -C "$_trk_w" rev-parse -q --verify origin/trunk 2>/dev/null || true)" != "$(git -C "$_trk_w" rev-parse HEAD)" ]; then
+    echo "OBL SELFTEST FAIL: T8's premise failed — the short name origin/trunk does not resolve to the tag on HEAD, so the cell would run on nothing"; rc=1
+  fi
+  _trk_cs --trunk trunk; _trk_want "T8 (a tag named origin/trunk on HEAD)" 0 'README.md|'
+  _trk_mut "M4: the short name origin/NAME on the remote rung" \
+    '/merge-base HEAD "refs\/remotes\/origin\/$_oc_trunk"/ s@"refs/remotes/origin/$_oc_trunk"@"origin/$_oc_trunk"@' \
+    0 'README.md|' '' --trunk trunk
+  git -C "$_trk_w" tag -d origin/trunk >/dev/null 2>&1
+  # T8b — no remote ref, a local branch `trunk`, and a TAG `trunk` on HEAD: the short local name would
+  # resolve to the tag; the full refs/heads/trunk reads the branch.
+  git -C "$_trk_w" update-ref -d refs/remotes/origin/trunk >/dev/null 2>&1
+  git -C "$_trk_w" tag trunk >/dev/null 2>&1
+  if [ "$(git -C "$_trk_w" rev-parse -q --verify trunk 2>/dev/null || true)" != "$(git -C "$_trk_w" rev-parse HEAD)" ]; then
+    echo "OBL SELFTEST FAIL: T8b's premise failed — the short name trunk does not resolve to the tag on HEAD, so the cell would run on nothing"; rc=1
+  fi
+  _trk_cs --trunk trunk; _trk_want "T8b (no remote ref; a local branch trunk and a tag trunk on HEAD)" 0 'README.md|'
+  _trk_mut "M4b: the short name NAME on the local rung" \
+    '/merge-base HEAD "refs\/heads\/$_oc_trunk"/ s@"refs/heads/$_oc_trunk"@"$_oc_trunk"@' \
+    0 'README.md|' '' --trunk trunk
+  git -C "$_trk_w" tag -d trunk >/dev/null 2>&1
+  git -C "$_trk_w" fetch -q origin >/dev/null 2>&1
+  # T9 — --trunk names a branch that already CONTAINS HEAD: the diff is empty. A derive that SUCCEEDED, so
+  # no failure flag, and the gate reads N/A (disclosed in the design: safe only while that branch is protected).
+  git -C "$_trk_w" branch ahead feat >/dev/null 2>&1
+  git -C "$_trk_w" push -q origin ahead >/dev/null 2>&1
+  _trk_cs --trunk ahead; _trk_want "T9 (--trunk names a branch containing HEAD)" 0 ''
+  _trk_gate --trunk ahead; _trk_verdict "T9" na
+  # T11 — HEAD is a PR MERGE COMMIT over the trunk: the change-set is the PR's own, [README.md].
+  git -C "$_trk_w" checkout -q -b prm trunk >/dev/null 2>&1
+  git -C "$_trk_w" merge -q --no-ff -m prmerge feat >/dev/null 2>&1
+  _trk_cs --trunk trunk; _trk_want "T11 (HEAD is a PR merge commit)" 0 'README.md|'
+  git -C "$_trk_w" checkout -q feat >/dev/null 2>&1
+  # T7 — no downgrade: a change that touches a sensitive path is still derived in full, and the gate still demands the record.
+  git -C "$_trk_w" checkout -q -b feat2 feat >/dev/null 2>&1
+  mkdir -p "$_trk_w/src/auth"; printf 'y\n' > "$_trk_w/src/auth/login.js"
+  git -C "$_trk_w" add src/auth/login.js >/dev/null 2>&1; git -C "$_trk_w" commit -qm sensitive >/dev/null 2>&1
+  _trk_cs --trunk trunk; _trk_want "T7 (a sensitive change under --trunk)" 0 'README.md|src/auth/login.js|'
+  _trk_gate --trunk trunk; _trk_verdict "T7" fail
+  git -C "$_trk_w" checkout -q feat >/dev/null 2>&1
+  # T12 — a SHALLOW clone: the merge base is not reachable, so the derive fails CLOSED (a shallow history
+  # that quietly diffed against the wrong ancestor would be the fail-open this cell exists to rule out).
+  git clone -q --depth 1 --no-single-branch "file://$_trk_w" "$_t/trunk-shallow" >/dev/null 2>&1
+  if [ ! -f "$_t/trunk-shallow/.git/shallow" ]; then
+    echo "OBL SELFTEST FAIL: T12's premise failed — the clone is not shallow, so the cell would run on nothing"; rc=1
+  else
+    _trk_dir="$_t/trunk-shallow"
+    _trk_cs --trunk trunk; _trk_want "T12 (a shallow clone)" 1 ''
+    _trk_gate --trunk trunk; _trk_verdict "T12" derive
+    _trk_dir="$_trk_w"
+  fi
+  # T10 — --trunk names a branch with neither a remote ref nor a local branch: a derive failure that SAYS so,
+  # and the gate requires the record.
+  git -C "$_trk_w" update-ref -d refs/remotes/origin/trunk >/dev/null 2>&1
+  git -C "$_trk_w" branch -q -D trunk >/dev/null 2>&1
+  _trk_cs --trunk trunk; _trk_want "T10 (--trunk trunk, no remote ref and no local branch)" 1 ''
+  _trk_err "T10" "the trunk 'trunk' did not resolve"
+  _trk_gate --trunk trunk; _trk_verdict "T10" derive
 
   # ---- RECORD-FLOOR (OBLIGATION-RECORD-FLOOR). Before the floor, obl_is_placeholder treated ANY readable
   # file carrying no placeholder signal as filled — so `touch THREAT-MODEL.md` satisfied every obligation
@@ -1835,7 +2103,7 @@ TEST-PLAN THREAT-MODEL TRACKER-SETUP UAT-SIGNOFF'
       || { echo "OBL SELFTEST FAIL: $_rt-TEMPLATE.md is $_c non-blank lines banner-stripped — a record filled from it cannot clear the floor of $OBL_MIN_SUBSTANCE_LINES"; rc=1; }
   done
 
-  [ "$rc" = 0 ] && echo "OK (obligation-lib engine: detect none/triggered/uncertain; exclusions before inclusions, per-path, real-view-template-still-triggers, degenerate-list-excludes-nothing, fail-safe outranks both; gate absent/placeholder/filled/none/derive-fail; derivation follows a rename (a git mv OFF a sensitive path still triggers) and every value-less two-argument flag is refused with a verdict rather than dying mid-parse; record-floor empty/one-line/floor-1/on-floor/heading-less/setext; diagnostic attribution floor/heading/template/unreadable+marker/bad-pattern, the pattern probe proven to run BEFORE every record signal; floor calibrated against the shipped templates; stub-pattern default-unchanged/custom-vocabulary/below-threshold/dash-leading/malformed-ERE-fail-closed/empty-refused/replaces-not-ors; gate-defining args first-wins AND '--'-sentinel-fenced for record/surface-globs/stub-pattern/exclude-globs/name/template-marker, each with its liveness pair, each discard announced without echoing the value; a surface defining no usable glob and an exclusion matching every path both refused rather than read as a blanket N/A; Signal 1 ignores CODE MARKUP — bare token denies, the same token in a single- and a double-backtick span and in a backtick- and a tilde-fenced block does not, blockquotes are NOT excluded so the banner still fires, the stripper falls back to the raw record when it cannot run, and all 25 shipped templates that carry a placeholder signal still read unfilled under a named-set + count lock)"
+  [ "$rc" = 0 ] && echo "OK (obligation-lib engine: detect none/triggered/uncertain; exclusions before inclusions, per-path, real-view-template-still-triggers, degenerate-list-excludes-nothing, fail-safe outranks both; gate absent/placeholder/filled/none/derive-fail; derivation follows a rename (a git mv OFF a sensitive path still triggers) and every value-less two-argument flag is refused with a verdict rather than dying mid-parse; record-floor empty/one-line/floor-1/on-floor/heading-less/setext; diagnostic attribution floor/heading/template/unreadable+marker/bad-pattern, the pattern probe proven to run BEFORE every record signal; floor calibrated against the shipped templates; stub-pattern default-unchanged/custom-vocabulary/below-threshold/dash-leading/malformed-ERE-fail-closed/empty-refused/replaces-not-ors; gate-defining args first-wins AND '--'-sentinel-fenced for record/surface-globs/stub-pattern/exclude-globs/name/template-marker, each with its liveness pair, each discard announced without echoing the value; a surface defining no usable glob and an exclusion matching every path both refused rather than read as a blanket N/A; Signal 1 ignores CODE MARKUP — bare token denies, the same token in a single- and a double-backtick span and in a backtick- and a tilde-fenced block does not, blockquotes are NOT excluded so the banner still fires, the stripper falls back to the raw record when it cannot run, and all 25 shipped templates that carry a placeholder signal still read unfilled under a named-set + count lock; the --trunk ladder derives the right change-set in a real git fixture without --changed (cells T1-T12, T4b, E3b: full refs only, no fallback to main, a malformed or unresolved name is a derive failure, a shallow clone fails closed, KIT_TRUNK in the environment is ignored) and its mutants M1/M2/M3/M4/M4b/M9 are each killed on a copy)"
   return $rc
 }
 

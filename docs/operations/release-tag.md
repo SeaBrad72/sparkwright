@@ -47,10 +47,7 @@ on the identical tree, so a human watching `main` re-runs a question already ans
 contrast, isn't re-asking — it is refusing to act on a definitively red answer, which is a different and
 useful thing.
 
-**Honest ceiling:** `main` can differ from the PR head if another PR merged in between and branch
-protection did not require up-to-date branches. That is the one case where the post-merge run is
-genuinely informative — and the right fix is to **require branches be up to date before merging** (which
-tests the merged tree *pre*-merge), not to have a human watch CI afterwards.
+**Honest ceiling:** With `strict` on (the default), main can differ from the PR head only when another merge landed between. With `LAND_BEHIND=disjoint` the kit chooses the other side of that trade on purpose: a behind head whose files do not overlap main's lands without a pre-merge test of the merged tree, and main's post-merge run is the integration check. `release-tag.sh` refuses only a completed red run, so the ceremony waits for main CI green before the tag; that wait is conduct.
 
 ## Default: guarded-manual (what the kit does)
 

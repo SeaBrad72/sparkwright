@@ -15,7 +15,8 @@ set -eu
 REF_RATIFICATION="profiles/ratification.yml"  # CP-9 §13 gate; RATIFY-PARITY: the single stack-neutral source
 REF_ADOPTER_GATES="profiles/adopter-gates.yml"  # B6 board/loop gates; the single stack-neutral source
 REF_ADOPTER_TRACKER_GATES="profiles/adopter-tracker-gates.yml"  # TBG-TRUSTED-JOB; pull_request_target, contents: read
-KIT_WORKFLOWS=".github/workflows"                         # the workflows the kit itself runs
+REF_IDENTITY_OWNER="profiles/adopter-identity-owner.yml"  # SWAS-1084 identity-owner gate; pull_request + pull_request_review, contents: read
+KIT_WORKFLOWS=".github/workflows"                        # the workflows the kit itself runs
 
 # has_uses <workflow>: 0 if uses_scan counts a `uses` key outside block bodies (plain form or one of the refused spellings it lists), 1 if none, 2 if the scan itself failed (S6).
 has_uses() { _hs=$(uses_scan "$1") || return 2; _hu=$(printf '%s\n' "$_hs" | sed -n 's/^C //p'); [ "${_hu#* }" -gt 0 ]; }
@@ -324,7 +325,7 @@ if [ "${1:-}" = "--selftest" ]; then
   self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
   mkdir -p "$lc/tree/profiles/a" "$lc/tree/.github/workflows"
   printf 'jobs:\n  x:\n    steps:\n      - uses: actions/checkout@%s  # v4\n' "$pin_yf" > "$lc/tree/profiles/a/ci.yml"
-  for rf in ratification adopter-gates adopter-tracker-gates; do cp "$lc/tree/profiles/a/ci.yml" "$lc/tree/profiles/$rf.yml"; done
+  for rf in ratification adopter-gates adopter-tracker-gates adopter-identity-owner; do cp "$lc/tree/profiles/a/ci.yml" "$lc/tree/profiles/$rf.yml"; done
   if (cd "$lc/tree" && sh "$self" >/dev/null 2>&1); then echo "PASS: selftest — AP15 control: the scratch tree with no dot-named workflow is clean"; else echo "FAIL: selftest — AP15 control: the scratch tree is not clean"; sfail=1; fi
   tn=0
   for dn in .evil.yml .yml; do
@@ -358,6 +359,8 @@ check_target "$REF_ADOPTER_GATES" 1 || rc=1
 # 1d) TBG-TRUSTED-JOB: the tracker-backed trusted job, base-defined `pull_request_target` — strict,
 # same reasoning as 1b/1c (it holds a tracker credential).
 check_target "$REF_ADOPTER_TRACKER_GATES" 1 || rc=1
+# 1e) SWAS-1084 PR 5b: the identity-owner gate, an adopter-installed workflow that re-runs on pull_request_review — strict, same as 1b-1d.
+check_target "$REF_IDENTITY_OWNER" 1 || rc=1
 # 2) the kit's OWN workflows (broadened in H4b): every actually-run workflow pins its actions
 if [ -d "$KIT_WORKFLOWS" ]; then
   for wf in "$KIT_WORKFLOWS"/*.yml "$KIT_WORKFLOWS"/*.yaml "$KIT_WORKFLOWS"/.*.yml "$KIT_WORKFLOWS"/.*.yaml "$KIT_WORKFLOWS"/.yml "$KIT_WORKFLOWS"/.yaml; do  # dot-named files too (SWAS-554 S5, S9): a plain * skips them, and .*.yml needs a name
@@ -375,7 +378,7 @@ for _op in docs/operations/release-tag.github.yml docs/operations/sod-gate.githu
   [ -f "$_op" ] && ops="$ops $_op"
 done
 # shellcheck disable=SC2086
-check_labels "$REF_RATIFICATION" "$REF_ADOPTER_GATES" "$REF_ADOPTER_TRACKER_GATES" $lf $kw $ops || rc=1
+check_labels "$REF_RATIFICATION" "$REF_ADOPTER_GATES" "$REF_ADOPTER_TRACKER_GATES" "$REF_IDENTITY_OWNER" $lf $kw $ops || rc=1
 if [ "$rc" -eq 0 ]; then
   echo "OK: every uses: in the kit's own workflows + the whole profile fleet is SHA-pinned"
   exit 0

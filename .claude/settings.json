@@ -231,6 +231,17 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -r \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard-post.sh\" ] && sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard-post.sh\" || exit 0"
+          }
+        ]
+      }
     ]
   }
 }

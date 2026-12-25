@@ -44,6 +44,7 @@
 #
 # Usage:
 #   sh scripts/ci-classify-changes.sh <listing-file>   # prints docs_only=true|false ; exit 0
+#   sh scripts/ci-classify-changes.sh --records-only <listing-file>   # prints records_only=true|false ; exit 0 (SWAS-1421: true only when every path is under docs/reviews/, docs/plans/ or docs/architecture/)
 #   sh scripts/ci-classify-changes.sh --release-pending <event> <listing-file> <tags-file> <version-file>   # prints release_pending=true|false then release_pending_reason=<token>
 #   sh scripts/ci-classify-changes.sh --drift-green <runs.json> <jobs.json>   # prints drift_green=true|false then drift_green_reason=<token>[ run=<id>]
 #   sh scripts/ci-classify-changes.sh --selftest
@@ -109,6 +110,9 @@ classify() {
 #                         that can READ a `.md` ran on the PR in conformance-docs; the checks that
 #                         cannot already answered on the last fully-graded main. Its base case is that
 #                         a push with no merged PR, and every code merge, run the full suite.
+#   records-only-induction — (SWAS-1421 E1) every heavy shard was `skipped`, `conformance-docs` was `skipped`
+#                         (the PR changed only the three record folders), and `records-checks`, `docs-links`
+#                         and the `conformance` aggregator all succeeded. Same weaker, induction-grade authorisation.
 # PG_NEEDED is a CONSTANT, deliberately: it mirrors the `conformance` aggregator's `needs:` list, and
 # a drift between the two is caught by the boarded AGGREGATOR-NEEDS-LOCK, not by a parse of ci.yml
 # from a script that must stay pure. `conformance-docs` is NOT in it — the aggregator IS, and the
@@ -135,7 +139,7 @@ _pg_conc() { printf '%s\n' "$_pgmap" | awk -F'\t' -v n="$1" '$1 == n || index($1
 #   $1 runs.json   {"workflow_runs":[…]} or an array; $2 jobs.json {"jobs":[…]} or an array
 #   $3 head-sha    the 40-hex commit; $4 head-branch (never empty); $5 repo owner/name (head repo must equal it)
 #   $6 workflow    the workflow FILE path (default .github/workflows/ci.yml)
-# Prints `evidence=ok reason=all-shards|docs-only-induction run=<id>` or `evidence=no reason=<token>` (the
+# Prints `evidence=ok reason=all-shards|docs-only-induction|records-only-induction run=<id>` or `evidence=no reason=<token>` (the
 # token carries ` run=<id>` once a run was selected). Always rc 0: the VERDICT is the output.
 _he_no() { echo "evidence=no reason=$1${2:+ run=$2}"; }
 head_evidence() {
@@ -183,7 +187,17 @@ head_evidence() {
   if [ "$_sk" = 1 ] && [ "$(_pg_conc changes)" = success ]; then
     _d=$(_pg_conc conformance-docs)
     [ -n "$_d" ]         || { _he_no docs-induction-no-docs-job "$_hid"; return 0; }
+    # SWAS-1421 E1: a records-only PR skips conformance-docs and runs records-checks instead.
+    if [ "$_d" = skipped ]; then
+      [ "$(_pg_conc records-checks)" = success ] || { _he_no records-induction-records-job-not-success "$_hid"; return 0; }
+      { [ "$(_pg_conc docs-links)" = success ] && [ "$(_pg_conc conformance)" = success ]; } \
+        || { _he_no records-induction-support-not-success "$_hid"; return 0; }
+      echo "evidence=ok reason=records-only-induction run=$_hid"
+      return 0
+    fi
     [ "$_d" = success ]  || { _he_no docs-induction-docs-job-not-success "$_hid"; return 0; }
+    # both paths ran: the aggregator's paired-skip rule makes that run red, so the evidence refuses it too
+    [ "$(_pg_conc records-checks)" != success ] || { _he_no induction-both-paths-ran "$_hid"; return 0; }
     { [ "$(_pg_conc docs-links)" = success ] && [ "$(_pg_conc conformance)" = success ]; } \
       || { _he_no docs-induction-support-not-success "$_hid"; return 0; }
     echo "evidence=ok reason=docs-only-induction run=$_hid"
@@ -320,6 +334,35 @@ export_ignored_only() {
 
   # THE ONLY PATH THAT EMITS true. Reached only when every single line resolved export-ignored.
   echo "export_ignored_only=true"
+  return 0
+}
+
+# records_only — the records-only predicate (SWAS-1421). `true` is EARNED: the listing was readable, non-empty and EVERY line is a path
+# under one of the three record folders by name (docs/reviews/, docs/plans/, docs/architecture/), a literal prefix with at least one
+# character after the slash. A pure `case` match: no git, no check-attr (the GO'd scope is these three folders, not "anything export-ignored").
+# Fail closed: an empty, unreadable or absent listing, any other path, a prefix lookalike (docs/plansX/), a leading `/` or `./`, and any
+# path holding `..` all give false. Prints ONE line, `records_only=true|false`. Always rc 0.
+records_only() {
+  _rf=${1:-}
+  if [ -z "$_rf" ] || [ ! -r "$_rf" ] || [ ! -s "$_rf" ]; then
+    echo "records_only=false"
+    return 0
+  fi
+  _rn=0
+  while IFS= read -r _rp || [ -n "$_rp" ]; do
+    [ -n "$_rp" ] || continue
+    case "$_rp" in
+      /*|./*|*..*) echo "records_only=false"; return 0 ;;
+      # E4: a git control file (.gitattributes, .gitignore, .gitmodules, ...) anywhere in the path is never a record. Any path segment that starts with .git counts.
+      */.git*|.git*) echo "records_only=false"; return 0 ;;
+      docs/reviews/?*|docs/plans/?*|docs/architecture/?*) _rn=$((_rn + 1)) ;;
+      *) echo "records_only=false"; return 0 ;;
+    esac
+  done < "$_rf"
+  # A listing of blank lines only matched nothing: unknown, so false.
+  [ "$_rn" -gt 0 ] || { echo "records_only=false"; return 0; }
+  # THE ONLY PATH THAT EMITS true. Reached only when at least one line matched and every non-blank line matched a record-folder prefix.
+  echo "records_only=true"
   return 0
 }
 
@@ -489,6 +532,7 @@ selftest() {
   selftest_pg || st=1
   selftest_he || st=1
   selftest_eio || st=1
+  selftest_ro || st=1
   selftest_a1 || st=1
   selftest_rp || st=1
   selftest_dg || st=1
@@ -553,6 +597,10 @@ selftest_pg() {
   _reset;                                   _case r1-all-shards-success "$OK_ALL"
   # shellcheck disable=SC2046,SC2086   # word-splitting the name=conclusion listing IS the fixture builder
   _reset; _mkjobs "$p/jobs" $J_DOCS;        _case r2-docs-only-induction "$OK_IND"
+  # SWAS-1421 E1 (PG-R1): a records-only run (conformance-docs skipped, records-checks green) is push-graded too
+  # shellcheck disable=SC2046,SC2086   # word-splitting the name=conclusion listing IS the fixture builder
+  _reset; _j=$(printf '%s' "$J_DOCS" | sed 's/conformance-docs=success/conformance-docs=skipped/'); _mkjobs "$p/jobs" $_j records-checks=success
+  _case pg-r1-records-only-induction "push_graded=true graded_pr=7 graded_head=$H graded_run=900 reason=records-only-induction"
 
   # --- (−) the PR association ---
   _reset; echo '[]' > "$p/pulls";           _case zero-pulls          "push_graded=false reason=no-merged-pr"
@@ -723,6 +771,15 @@ selftest_he() {
   _hcase HE4b-run-on-another-branch         "$(_hrun 900 1 completed success "$H" '.github/workflows/ci.yml' '"head_branch":"feat/other","head_repository":{"full_name":"acme/kit"},"event":"pull_request","pull_requests":[]')" "$HJ_LIGHT" "evidence=no reason=no-graded-run"
   _hcase HE5-decoy-workflow-path            "$(_hrun 950 9 completed success "$H" .github/workflows/other.yml)" "$HJ_LIGHT" "evidence=no reason=no-graded-run"
   _hcase HE6-docs-only-induction-ok         "$OKR" "$HJ_DOCS" "evidence=ok reason=docs-only-induction run=900"
+  # SWAS-1421 E1: the records-only-induction path (conformance-docs skipped, records-checks the graded job)
+  HJ_REC="$(printf '%s' "$HJ_DOCS" | sed 's/conformance-docs=success/conformance-docs=skipped/') records-checks=success"
+  _hcase HE-R1-records-only-induction-ok    "$OKR" "$HJ_REC" "evidence=ok reason=records-only-induction run=900"
+  _hcase HE-R2-records-job-absent           "$OKR" "$(printf '%s' "$HJ_REC" | sed 's/ records-checks=success//')" "evidence=no reason=records-induction-records-job-not-success run=900"
+  _hcase HE-R3-records-job-red              "$OKR" "$(printf '%s' "$HJ_REC" | sed 's/records-checks=success/records-checks=failure/')" "evidence=no reason=records-induction-records-job-not-success run=900"
+  _hcase HE-R4-heavy-shard-ran              "$OKR" "$(printf '%s' "$HJ_REC" | sed 's/cf-doctor=skipped/cf-doctor=success/')" "evidence=no reason=needed-job-not-success:conformance-core run=900"
+  _hcase HE-R5-docs-only-unchanged          "$OKR" "$HJ_DOCS" "evidence=ok reason=docs-only-induction run=900"
+  _hcase HE-R6-records-docs-links-red       "$OKR" "$(printf '%s' "$HJ_REC" | sed 's/docs-links=success/docs-links=failure/')" "evidence=no reason=records-induction-support-not-success run=900"
+  _hcase HE-R7-both-paths-ran               "$OKR" "$(printf '%s' "$HJ_REC" | sed 's/conformance-docs=skipped/conformance-docs=success/')" "evidence=no reason=induction-both-paths-ran run=900"
   _hcase HE7-needed-shard-skipped           "$OKR" "$(printf '%s' "$HJ_LIGHT" | sed 's/cf-doctor=success/cf-doctor=skipped/')" "evidence=no reason=needed-job-not-success:cf-doctor run=900"
   _hcase HE8-fork-head                      "$(_hrun 900 1 completed success "$H" '.github/workflows/ci.yml' '"head_branch":"feat/x","head_repository":{"full_name":"forker/kit"},"event":"pull_request","pull_requests":[]')" "$HJ_LIGHT" "evidence=no reason=no-graded-run"
   _hcase HE10a-matrix-leg-name-accepted     "$OKR" "$(printf '%s' "$HJ_LIGHT" | sed 's/conformance=success/conformance~(light)=success/')" "evidence=ok reason=all-shards run=900"
@@ -817,6 +874,54 @@ EOF
   rm -rf "$e"
   [ "$est" = 0 ] && echo "ci-classify-changes --export-ignored-only selftest: OK" || { echo "ci-classify-changes --export-ignored-only selftest: FAIL" >&2; return 1; }
   return "$est"
+}
+
+# ── selftest_ro : records_only()'s teeth (SWAS-1421, cells RO1-RO7). A wrong `false` costs the two docs legs' minutes; a wrong `true` SKIPS
+#    THE DOCS LEGS on a change that can reach a shipped file. Pure case match, so no temp repo is needed.
+selftest_ro() {
+  rost=0; ro=$(mktemp -d)
+  _rowant() { # _rowant <cell> <true|false> <lines...>
+    _ron=$1; _roexp=$2; shift 2
+    printf '%s\n' "$@" > "$ro/$_ron"
+    _rogot=$(records_only "$ro/$_ron")
+    if [ "$_rogot" = "records_only=$_roexp" ]; then printf 'PASS: ro %-38s -> %s\n' "$_ron" "$_rogot"
+    else printf 'FAIL: ro %-38s -> %s (want records_only=%s)\n' "$_ron" "$_rogot" "$_roexp"; rost=1; fi
+  }
+  RO_OK='docs/reviews/r.md docs/plans/p.md docs/architecture/a.md'
+  # shellcheck disable=SC2086   # RO_OK is deliberately word-split into one path per line
+  _rowant RO1-three-record-folders         true  $RO_OK
+  # shellcheck disable=SC2086
+  _rowant RO2-plus-shipped-docs-file       false $RO_OK 'docs/operations/x.md'
+  _rowant RO3-roadmap-is-not-a-record      false 'docs/ROADMAP-KIT.md'
+  # shellcheck disable=SC2086
+  _rowant RO4-plus-script                  false $RO_OK 'scripts/x.sh'
+  _rowant RO6-prefix-lookalike             false 'docs/plansX/a.md'
+  _rowant RO7-dotdot-escape                false 'docs/plans/../../scripts/x.sh'
+  _rowant RO-leading-dot-slash             false './docs/plans/a.md'
+  _rowant RO-leading-slash                 false '/docs/plans/a.md'
+  _rowant RO-folder-itself                 false 'docs/plans/'
+  # E4: a git control file under a record folder is never a record; any path segment that starts with .git counts
+  _rowant RO-E4a-gitattributes             false 'docs/plans/.gitattributes'
+  _rowant RO-E4b-nested-gitignore          false 'docs/reviews/x/.gitignore'
+  _rowant RO-E4c-gitattributes-substring   true  'docs/plans/a.gitattributes.md'
+  # RO5: an empty listing, an absent path, no argument, and a listing of blank lines are all unknown
+  : > "$ro/empty"
+  _rogot=$(records_only "$ro/empty")
+  if [ "$_rogot" = "records_only=false" ]; then echo "PASS: ro RO5 EMPTY listing                   -> $_rogot"
+  else echo "FAIL: ro RO5 an EMPTY listing classified as $_rogot"; rost=1; fi
+  _rogot=$(records_only "$ro/does-not-exist")
+  if [ "$_rogot" = "records_only=false" ]; then echo "PASS: ro RO5 UNREADABLE listing              -> $_rogot"
+  else echo "FAIL: ro RO5 an UNREADABLE listing classified as $_rogot"; rost=1; fi
+  _rogot=$(records_only "")
+  if [ "$_rogot" = "records_only=false" ]; then echo "PASS: ro RO5 NO argument                     -> $_rogot"
+  else echo "FAIL: ro RO5 a missing argument classified as $_rogot"; rost=1; fi
+  printf '\n\n' > "$ro/blank"
+  _rogot=$(records_only "$ro/blank")
+  if [ "$_rogot" = "records_only=false" ]; then echo "PASS: ro RO5 BLANK-ONLY listing              -> $_rogot"
+  else echo "FAIL: ro RO5 a blank-only listing classified as $_rogot"; rost=1; fi
+  rm -rf "$ro"
+  [ "$rost" = 0 ] && echo "ci-classify-changes --records-only selftest: OK" || { echo "ci-classify-changes --records-only selftest: FAIL" >&2; return 1; }
+  return "$rost"
 }
 
 # ── selftest_a1 : a1_trigger()'s teeth. A wrong `false` skips the A1 proof on a change that can break it; a wrong `true` costs a few runner minutes.
@@ -1012,10 +1117,11 @@ case "${1:-}" in
   --selftest)            selftest; exit $? ;;
   --push-graded)         shift; push_graded "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}"; exit 0 ;;
   --export-ignored-only) shift; export_ignored_only "${1:-}"; exit 0 ;;
+  --records-only)        shift; records_only "${1:-}"; exit 0 ;;
   --a1-trigger)          shift; a1_trigger "${1:-}"; exit 0 ;;
   --head-evidence)       shift; head_evidence "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"; exit 0 ;;
   --release-pending)     shift; release_pending "${1:-}" "${2:-}" "${3:-}" "${4:-}"; exit 0 ;;
   --drift-green)         shift; drift_green "${1:-}" "${2:-}"; exit 0 ;;
-  "")                    echo "usage: ci-classify-changes.sh <listing-file> | --export-ignored-only <listing-file> | --a1-trigger <listing-file> | --head-evidence <runs.json> <jobs.json> <head-sha> <head-branch> <repo> [workflow-path] | --push-graded <pulls.json> <run.json> <jobs.json> <push_tree> <head_tree> <github_sha> <repo> [workflow-path] | --release-pending <event> <listing-file> <tags-file> <version-file> | --drift-green <runs.json> <jobs.json> | --selftest" >&2; exit 2 ;;
+  "")                    echo "usage: ci-classify-changes.sh <listing-file> | --export-ignored-only <listing-file> | --records-only <listing-file> | --a1-trigger <listing-file> | --head-evidence <runs.json> <jobs.json> <head-sha> <head-branch> <repo> [workflow-path] | --push-graded <pulls.json> <run.json> <jobs.json> <push_tree> <head_tree> <github_sha> <repo> [workflow-path] | --release-pending <event> <listing-file> <tags-file> <version-file> | --drift-green <runs.json> <jobs.json> | --selftest" >&2; exit 2 ;;
   *)                     classify "$1"; exit 0 ;;
 esac

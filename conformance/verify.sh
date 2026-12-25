@@ -278,8 +278,9 @@ _vs_ci_shape() {
 }
 
 # ── ROW-SHARDS (SWAS-393, slice S3 of SWAS-314; design 2026-10-24-ci-shaping section 4.2; controls C6, C7, C8) ───────────────
-# `--require --shard <i>/<N> --output-file F` runs the registry rows whose ORDINAL (the 1-based position of the `check` call) mod N
-# is i-1, writes the rows' lines, then a `Shard-rows: i/N <ordinal>:<name>...` line and a `Shard-counts:` line, and records the run
+# `--require --shard <i>/<N> --output-file F` runs the registry rows _vs_shard_of deals to shard i (SWAS-1371: the heavy rows named in VS_HEAVY
+# are dealt first, in snake order across the N shards; every other row keeps its ORDINAL deal: the ordinal, the 1-based position of the `check`
+# call, is dealt mod N), writes the rows' lines, then a `Shard-rows: i/N <ordinal>:<name>...` line and a `Shard-counts:` line, and records the run
 # in SWAS-282's record, whose header gains ` shard=i/N tree=<git write-tree>` (the tree and the working-tree checksum are taken
 # BEFORE the run: the join compares the tree a shard STARTED from). The agent-autonomy row is never run in a shard; it is written
 # JOIN. `--merge [--battery <dir>] <records...>` refuses unless every record is fresh (_vs_record_check, shard mode), graded in
@@ -329,6 +330,34 @@ _rs_usage() {
   if [ "$_ru_sh" = 1 ] && [ "$_ru_chg" = 1 ]; then echo "--shard runs every row: it cannot be combined with --changed"; return 1; fi   # MG:u-shard-changed
   if [ "$_ru_mg" -gt 0 ] && [ "$_ru_chg" = 1 ]; then echo "--merge grades full-run records: it cannot be combined with --changed"; return 1; fi   # MG:u-merge-changed
   if [ "$_ru_sh" = 1 ] && [ "$_ru_req" = 0 ] && [ -z "${CI:-}" ]; then echo "--shard needs --require (a shard record is graded as an enforced run)"; return 1; fi   # MG:u-shard-require
+  return 0
+}
+
+# SWAS-1371 — the heavy rows, heaviest first, dealt apart so no shard carries two of them. Measured row times [M] (main run 48465635688, the
+# design's section 1): promotion-verify 782 s, inception-done-surface 474 s, shellcheck 422 s, promotion-actuate 240 s, ci-gates-selftest 234 s;
+# prepush-lane has no measured full time (it was still running at the cancel). incept-first-run-green is listed with them [E, unmeasured].
+# A FILE-SCOPE ASSIGNMENT: never `${VS_HEAVY:-...}`, never read from the environment (the deal is an argument-free constant of this file).
+VS_HEAVY='prepush-lane promotion-verify inception-done-surface shellcheck promotion-actuate ci-gates-selftest incept-first-run-green'
+
+# _vs_shard_of <ordinal> <name> <N> : prints the 1-based shard that owns the row. Pure: no file read, no environment. A name at 0-based
+# position p of VS_HEAVY goes to shard o+1 when the round r = p / N is even, else to shard N-o (o = p % N): a snake, 1..N then N..1. Any
+# other row keeps ((ordinal - 1) % N) + 1. The shard runner (check) and the merge check (_mg_validate) both call it, so they cannot disagree.
+_vs_shard_of() {
+  _vo_p=0
+  for _vo_h in $VS_HEAVY; do
+    if [ "$_vo_h" = "$2" ]; then if [ $(( (_vo_p / $3) % 2 )) = 0 ]; then echo $(( _vo_p % $3 + 1 )); else echo $(( $3 - _vo_p % $3 )); fi; return 0; fi   # MG:heavy
+    _vo_p=$((_vo_p+1))
+  done
+  echo $(( ($1 - 1) % $3 + 1 ))
+}
+
+# _vs_heavy_check <registry-file> : refuses (rc 1, one line) when a VS_HEAVY name is not a `<n>:<name>` line of the registry, so a renamed
+# row cannot drift silently back to its ordinal deal. The CALLERS run it on a kit tree only (conformance/verify-kitself.rows present), where
+# the list can go stale: an adopter or fixture tree has no such file, so its registry lacks the kit-self heavy row and no sharded run happens there.
+_vs_heavy_check() {
+  for _hc_n in $VS_HEAVY; do
+    if ! grep -Eq "^[0-9]+:$_hc_n\$" "$1"; then echo "VS_HEAVY names $_hc_n, which is not a registry row"; return 1; fi   # MG:heavy-stale
+  done
   return 0
 }
 
@@ -416,6 +445,19 @@ _mg_parse() {
   return 0
 }
 
+# _mg_foreign_row <meta-file> <j> <N> : prints the first `ordinal:name` row of the record's meta file that _vs_shard_of does not deal to shard j
+# (nothing when every row is its own). The ordinals are digits only and the names hold no space (_mg_parse's token grammar).
+_mg_foreign_row() {
+  _fr_l=$(awk -F'\t' '$1 == "row" { print $2 ":" $3 }' "$1")
+  while IFS= read -r _fr_t; do
+    [ -n "$_fr_t" ] || continue
+    if [ "$(_vs_shard_of "${_fr_t%%:*}" "${_fr_t#*:}" "$3")" != "$2" ]; then echo "$_fr_t"; return 0; fi
+  done <<EOF
+$_fr_l
+EOF
+  return 0
+}
+
 # _mg_validate <wd> <head> <self> <dirty> <tree> <registry> <record>... : rc 0 with <wd>/rows (the rebuilt rows, registry order, the
 # battery row as @@JOIN@@) and <wd>/counts (`controls docs unverified nas failed misconfigured ctrl_fail`); else the reason and rc 1.
 _mg_validate() {
@@ -465,8 +507,8 @@ _mg_validate() {
   _mv_i=1
   while [ "$_mv_i" -le "$_mv_k" ]; do
     _mv_c=$(awk -F'\t' '$1 == "shard" { print $2 }' "$_mv_wd/meta.$_mv_i"); _mv_j=${_mv_c%/*}
-    _mv_fr=$(awk -F'\t' -v j="$_mv_j" -v n="$_mv_m" '$1 == "row" && ($2 - 1) % n != j - 1 { print $2 ":" $3; exit }' "$_mv_wd/meta.$_mv_i")
-    if [ -n "$_mv_fr" ]; then echo "the row $_mv_fr is owned by another shard than $_mv_c (its ordinal mod N is not $((_mv_j - 1)))"; return 1; fi   # MG:foreign
+    _mv_fr=$(_mg_foreign_row "$_mv_wd/meta.$_mv_i" "$_mv_j" "$_mv_m")
+    if [ -n "$_mv_fr" ]; then echo "the row $_mv_fr is owned by another shard than $_mv_c (_vs_shard_of deals it elsewhere)"; return 1; fi   # MG:foreign
     _mv_i=$((_mv_i+1))
   done
   LC_ALL=C sort "$_mv_wd/union" > "$_mv_wd/union.s"; LC_ALL=C sort "$_mv_reg" > "$_mv_wd/reg.s"
@@ -540,6 +582,9 @@ EOF
   _mm_tr=$(git write-tree 2>/dev/null) || _mm_tr=none
   if [ -z "$_mm_tr" ]; then _mm_tr=none; fi
   _mg_registry "$_mm_wd/registry"
+  if [ -f conformance/verify-kitself.rows ]; then   # SWAS-1371 E1: the stale-name guard runs on a kit tree only
+    if ! _mm_hv=$(_vs_heavy_check "$_mm_wd/registry"); then echo "verify --merge: REFUSED ($_mm_hv)"; rm -rf "$_mm_wd"; return 2; fi   # MG:heavy-merge
+  fi
   if ! _mm_why=$(_mg_validate "$_mm_wd" "$_mm_hd" "$_mm_sf" "$_mm_dt" "$_mm_tr" "$_mm_wd/registry" "$@"); then
     echo "verify --merge: REFUSED ($_mm_why)"; rm -rf "$_mm_wd"; return 1
   fi
@@ -667,7 +712,8 @@ _vs_write_record() {
     _wr_dirty0=$(git -C "$_wr_root" status --porcelain --untracked-files=all 2>/dev/null | cksum | tr ' ' '-')
     _wr_extra=" shard=$_wr_shard tree=$_wr_tree"
   fi
-  sh "$_SELF" "$@" > "$_wr_cap" 2>&1 &
+  # fd 3 is the writer's own stderr (SWAS-1215): a shard's row-start line reaches the job log live and stays out of the record. Order matters: redirections apply left to right, so 3>&2 must copy the writer's stderr BEFORE 2>&1 points stderr at the capture.
+  _VS_ROWFD=3 sh "$_SELF" "$@" 3>&2 > "$_wr_cap" 2>&1 &
   _wr_pid=$!
   # LOCAL-TERMINAL GAP (review m1): the async child starts with SIGINT ignored (POSIX), so on Ctrl-C only the PARENT's
   # trap fires and it TERMs the child alone; a check the child is running finishes (or is orphaned) before the child
@@ -797,6 +843,7 @@ for _ks_a in "$@"; do
 done
 # SWAS-393: the row shard is an ARGUMENT only (validated by _rs_usage); SHARD_I/SHARD_N stay 0 for a run without --shard.
 SHARD_I=0; SHARD_N=0
+_vs_rowfd=${_VS_ROWFD:-}; unset _VS_ROWFD   # SWAS-1215: set only by the recording parent (_vs_write_record); read once here, never inherited further
 if [ -n "$RS_SPEC" ]; then SHARD_I=${RS_SPEC%/*}; SHARD_N=${RS_SPEC#*/}; fi
 case "$KS_CHANGED" in ''|/*) ;; *) KS_CHANGED="$_KS_ORIG_PWD/$KS_CHANGED" ;; esac
 case "$KS_SUMMARY" in ''|/*) ;; *) KS_SUMMARY="$_KS_ORIG_PWD/$KS_SUMMARY" ;; esac
@@ -967,12 +1014,12 @@ check() {
       echo "verify.sh: registry error — check '$name' declares --kitselftest together with --kitself/--adopter (mutually exclusive)" >&2
       exit 2 ;;
   esac
-  # SWAS-393 (S3) — ROW SHARDS. Every call counts, so the ordinal is the row's position in the registry. A shard runs only the rows whose
-  # ordinal mod N is i-1 and prints nothing for the others; the battery row (agent-autonomy) is never run here — it is written JOIN and
+  # SWAS-393 (S3) — ROW SHARDS. Every call counts, so the ordinal is the row's position in the registry. A shard runs only the rows that
+  # _vs_shard_of deals to it (the heavy rows first, in snake order; every other row by its ordinal mod N) and prints nothing for the others; the battery row (agent-autonomy) is never run here — it is written JOIN and
   # graded by `--merge` through agent-autonomy.sh --join. With no --shard (SHARD_N 0) this block changes nothing.
   _rs_idx=$((_rs_idx+1))
   if [ "$SHARD_N" -gt 0 ]; then
-    if [ $(( (_rs_idx - 1) % SHARD_N )) -ne $((SHARD_I - 1)) ]; then return 0; fi   # MG:select
+    if [ "$(_vs_shard_of "$_rs_idx" "$name" "$SHARD_N")" -ne "$SHARD_I" ]; then return 0; fi   # MG:select
     _rs_rows="$_rs_rows $_rs_idx:$name"
     if [ "$name" = agent-autonomy ]; then line "[$kind]" "$name" "JOIN"; return 0; fi   # MG:joinrow
   fi
@@ -1003,8 +1050,14 @@ check() {
   fi
   # The child's own basename, for the MISCONFIGURED key below. Taken from the ROW, not from $out.
   _base=""; for _a in "$@"; do case "$_a" in conformance/*.sh) _base=${_a##*/}; break ;; esac; done
+  # In a row shard, name each row before its command starts, so a runner killed mid-row leaves the row's name as the job log's last such line: on the recording parent's stderr (fd 3) when recording, else on stderr; never into stdout or the record. A run without --shard prints nothing new.
+  if [ "$SHARD_N" -gt 0 ]; then
+    if [ "$_vs_rowfd" = 3 ]; then { printf 'row starting: %s\n' "$name" >&3; } 2>/dev/null || printf 'row starting: %s\n' "$name" >&2
+    else printf 'row starting: %s\n' "$name" >&2; fi
+  fi   # SWAS-1215
   _rt0=""; [ -z "$KS_TIMING" ] || _rt0=$(date +%s)
-  if out=$("$@" 2>&1); then rc=0; else rc=$?; fi
+  # fd 3 (the writer's stderr, see _vs_write_record) is closed for the row: a leftover background process must not hold the job's stderr pipe open, and a nested verify must not print into the outer log.
+  if out=$("$@" 2>&1 3>&-); then rc=0; else rc=$?; fi
   _rt_secs=0; [ -z "$_rt0" ] || _rt_secs=$(( $(date +%s) - _rt0 ))
   # C6 — a child that self-declared it verified NOTHING here renders N-A, not PASS. Gated on rc = 0
   # EXACTLY, so this branch is structurally unreachable from the FAIL and rc-2/UNVERIFIED arms below:
@@ -1986,7 +2039,8 @@ $_smc_p is sourced by $_smc_f and has no '@all' map line"
   fi
 
   # -- ROW-SHARDS (SWAS-393, slice S3 of SWAS-314; design 2026-10-24-ci-shaping section 4.2; controls C6, C7, C8) -----------
-  # `--require --shard i/N --output-file F` runs the rows whose ordinal mod N is i-1 and records them; `--merge --battery <dir>
+  # `--require --shard i/N --output-file F` runs the rows _vs_shard_of deals to shard i (it deals the VS_HEAVY rows by name first, as a
+  # snake over the shards, and the rest by ordinal mod N, ordinal mod N being i-1) and records them; `--merge --battery <dir>
   # <records...>` refuses unless the records partition the registry exactly, and rebuilds ONE run. Every refusal below has a leg
   # AND a mutant: _mg_mut neutralises the line the SHIPPED function tags `# MG:<tag>`, and the same leg must then fail to prove
   # that line (the bad input is accepted, or refused for another reason). The functions are pure over files and arguments, so
@@ -2213,8 +2267,13 @@ d/three.rec
   # (the decoys are the option's would-be variable names and the internals: all must be overwritten or ignored)
   _sr_run() {  # <script> <args...> : a stub-registry run (a test seam, so it ends UNVERIFIED), decoy environment
     _sr_s=$1; shift
-    ( cd "$_vsd/repo" && env -u CI -u GITHUB_ACTIONS VERIFY_SELFTEST_REGISTRY="$_vsd/sel-registry.sh" VERIFY_SHARD=3/3 SHARD=1/1 SHARDS=3 \
+    ( cd "$_vsd/repo" && env -u CI -u GITHUB_ACTIONS -u _VS_ROWFD VERIFY_SELFTEST_REGISTRY="$_vsd/sel-registry.sh" VERIFY_SHARD=3/3 SHARD=1/1 SHARDS=3 \
         SHARD_N=9 SHARD_I=9 _rs_idx=7 _rs_rows=" 9:decoy" sh "$_sr_s" "$@" 2>&1 ) || true
+  }
+  _sr_run_quiet() {  # <script> <args...> : _sr_run with stderr discarded (the row-start line must not be on stdout)
+    _sr_s=$1; shift
+    ( cd "$_vsd/repo" && env -u CI -u GITHUB_ACTIONS -u _VS_ROWFD VERIFY_SELFTEST_REGISTRY="$_vsd/sel-registry.sh" VERIFY_SHARD=3/3 SHARD=1/1 SHARDS=3 \
+        SHARD_N=9 SHARD_I=9 _rs_idx=7 _rs_rows=" 9:decoy" sh "$_sr_s" "$@" 2>/dev/null ) || true
   }
   _sr_rows() { printf '%s\n' "$1" | grep -E '^  \[(control|doc)\] ' | sed 's/  */ /g'; }
   _sr_sc=$_vsd/repo/conformance/verify.sh
@@ -2232,6 +2291,12 @@ d/three.rec
   printf '%s\n' "$_sr_s1" | grep -qx 'Shard-rows: 1/3 1:r1 4:agent-autonomy 7:r7' || _vs_die "ROW-SHARDS(selection): shard 1/3's Shard-rows line is wrong" "$_sr_s1"
   printf '%s\n' "$_sr_s2" | grep -qx 'Shard-rows: 2/3 2:r2 5:r5' || _vs_die "ROW-SHARDS(selection): shard 2/3's Shard-rows line is wrong" "$_sr_s2"
   printf '%s\n' "$_sr_s1" | grep -qx 'Shard-counts: controls=2 docs=0 unverified=0 nas=0 failed=0 misconfigured=0 ctrl_fail=0' || _vs_die "ROW-SHARDS(selection): shard 1/3's counters are wrong (the battery row is counted by the join, not here)" "$_sr_s1"
+  # SWAS-1215: a shard names each row it runs on stderr (not the JOIN row); a plain run and stdout carry no such line
+  [ "$(printf '%s\n' "$_sr_s1" | grep '^row starting: ')" = "$(printf '%s\n' 'row starting: r1' 'row starting: r7')" ] || _vs_die "ROW-SHARDS(RS-START-1): shard 1/3 did not name exactly rows r1 then r7 (and not the JOIN row)" "$_sr_s1"
+  if printf '%s\n' "$_sr_all" | grep -q '^row starting:'; then _vs_die "ROW-SHARDS(RS-START-2): a plain run printed a row-starting line" "$_sr_all"; fi
+  _sr_q=$(_sr_run_quiet "$_sr_sc" --require --shard 1/3)
+  if printf '%s\n' "$_sr_q" | grep -q '^row starting:'; then _vs_die "ROW-SHARDS(RS-START-3): the row-starting line is on stdout, not stderr" "$_sr_q"; fi
+  [ "$(_sr_rows "$_sr_q")" = "$(printf '%s\n' ' [control] r1 PASS' ' [control] agent-autonomy JOIN' ' [control] r7 PASS')" ] || _vs_die "ROW-SHARDS(RS-START-3): shard 1/3 with stderr discarded did not still render its rows" "$(_sr_rows "$_sr_q")"
   # the mutants of the two selection lines are process-level: a mutated COPY of this script runs the same shards
   _sr_mutmk() {  # <tag> <sed-expr> : write the copy of this script with MG:<tag> edited (it must differ)
     sed "/# MG:$1\$/$2" "$_SELF" > "$_vsd/repo/conformance/verify-mut.sh"
@@ -2244,6 +2309,64 @@ d/three.rec
   _sr_m=$(_sr_run "$_vsd/repo/conformance/verify-mut.sh" --require --shard 2/3)
   [ "$(_sr_rows "$_sr_m")" != "$(_sr_rows "$_sr_s2")" ] || _vs_die "ROW-SHARDS(select): the MUTANT (the wrong rows) rendered shard 2/3's rows — the leg does not prove the selection line"
   rm -f "$_vsd/repo/conformance/verify-mut.sh" "$_vsd/aa-ran"
+
+  # -- SWAS-1371 SB1-SB4: the heavy rows are dealt apart by _vs_shard_of, the one function the runner and the merge share ----------
+  # SB1: for N = 1..4, every row of a registry maps to exactly one shard in 1..N (so the shards partition it). The positive legs run on the REAL
+  # registry and on sb3.ok.reg (every VS_HEAVY name, so the heavy branch is exercised on any tree); the mutant leg runs on sb3.ok.reg alone.
+  : > "$_vsd/sb3.ok.reg"; _sb_k=0
+  for _sb_h in $VS_HEAVY; do _sb_k=$((_sb_k+1)); printf '%s:%s\n' "$_sb_k" "$_sb_h" >> "$_vsd/sb3.ok.reg"; done
+  _sb1() {  # <registry-file> : rc 0 when every row maps into 1..N for N = 1..4; else rc 1 with the reason in _sb1_why
+    for _sb_n in 1 2 3 4; do
+      while IFS=: read -r _sb_o _sb_nm; do
+        _sb_s=$(_vs_shard_of "$_sb_o" "$_sb_nm" "$_sb_n")
+        case "$_sb_s" in
+          ''|*[!0-9]*) _sb1_why="_vs_shard_of printed '$_sb_s' for $_sb_o:$_sb_nm at N=$_sb_n, not one shard number"; return 1 ;;
+        esac
+        if [ "$_sb_s" -lt 1 ] || [ "$_sb_s" -gt "$_sb_n" ]; then _sb1_why="the row $_sb_o:$_sb_nm maps to shard $_sb_s, outside 1..$_sb_n"; return 1; fi
+      done < "$1"
+    done
+    return 0
+  }
+  _sb1 "$_vsd/live.reg" || _vs_die "ROW-SHARDS(SB1): $_sb1_why"
+  _sb1 "$_vsd/sb3.ok.reg" || _vs_die "ROW-SHARDS(SB1): $_sb1_why"
+  # the mutant: the snake's reverse leg is off by one, so a heavy row in an odd round falls to shard N+1 (at N = 1: promotion-verify, shard 2)
+  _ng_m=$(_mg_mut _vs_shard_of heavy 's/\$3 - _vo_p % \$3/$3 - _vo_p % $3 + 1/') || _vs_die "ROW-SHARDS(SB1): no mutant — _vs_shard_of has no line tagged MG:heavy that the edit changes"
+  if ( eval "$_ng_m"; _sb1 "$_vsd/sb3.ok.reg" ); then _vs_die "ROW-SHARDS(SB1): the MUTANT (a shard outside 1..N) still passed — the leg does not prove the range"; fi
+  # SB2: on the real registry, promotion-verify and prepush-lane land on different shards for N = 3 and N = 4 (their ordinals collide mod 3).
+  _sb2() {  # <promotion-verify-ordinal> <prepush-lane-ordinal> : rc 0 when both heavy rows get different shards at N = 3 and N = 4
+    for _sb2_n in 3 4; do
+      if [ "$(_vs_shard_of "$1" promotion-verify "$_sb2_n")" = "$(_vs_shard_of "$2" prepush-lane "$_sb2_n")" ]; then return 1; fi
+    done
+    return 0
+  }
+  # the live leg runs on a kit tree only (as SB3's anchor): an adopter tree's registry need not hold either row
+  if [ -f conformance/verify-kitself.rows ]; then
+    _sb_pv=$(sed -n 's/^\([0-9][0-9]*\):promotion-verify$/\1/p' "$_vsd/live.reg"); _sb_pl=$(sed -n 's/^\([0-9][0-9]*\):prepush-lane$/\1/p' "$_vsd/live.reg")
+    [ -n "$_sb_pv" ] && [ -n "$_sb_pl" ] || _vs_die "ROW-SHARDS(SB2): the kit registry lists no promotion-verify or no prepush-lane row"
+    _sb2 "$_sb_pv" "$_sb_pl" || _vs_die "ROW-SHARDS(SB2): promotion-verify and prepush-lane share a shard at N=3 or N=4"
+  fi
+  # the mutant: the heavy branch's name test never matches, so every row falls to the ordinal deal. It runs on FIXED ordinals that collide under
+  # that deal at both N (1 and 13 are both 1 mod 3 and 1 mod 4), so a live row added or removed elsewhere never moves it.
+  _sb2 1 13 || _vs_die "ROW-SHARDS(SB2): the real _vs_shard_of did not separate ordinals 1 and 13 at N=3 and N=4"
+  _ng_m=$(_mg_mut _vs_shard_of heavy 's/"\$_vo_h" = "\$2"/-z x/') || _vs_die "ROW-SHARDS(SB2): no mutant — _vs_shard_of has no line tagged MG:heavy that the edit changes"
+  if ( eval "$_ng_m"; _sb2 1 13 ); then _vs_die "ROW-SHARDS(SB2): the MUTANT (the heavy deal dropped) still separated the two rows — the leg does not prove that line"; fi
+  # SB3: a VS_HEAVY name that is not a registry row is refused (the fixture lists every VS_HEAVY name but shellcheck)
+  grep -v ':shellcheck$' "$_vsd/sb3.ok.reg" > "$_vsd/sb3.reg"
+  _sb_why=$(_vs_heavy_check "$_vsd/sb3.ok.reg") || _vs_die "ROW-SHARDS(SB3 anchor): a registry holding every VS_HEAVY name was REFUSED ($_sb_why)"
+  if [ -f conformance/verify-kitself.rows ]; then _sb_why=$(_vs_heavy_check "$_vsd/live.reg") || _vs_die "ROW-SHARDS(SB3 anchor): the kit tree's registry lacks a VS_HEAVY name ($_sb_why)"; fi
+  _mg_neg SB3 _vs_heavy_check heavy-stale - 'VS_HEAVY names shellcheck, which is not a registry row' _vs_heavy_check "$_vsd/sb3.reg"
+  # SB4: --merge accepts records dealt by _vs_shard_of and refuses one whose heavy row follows the ordinal deal (MG:foreign)
+  printf '%s\n' 1:alpha 2:prepush-lane 3:promotion-verify 4:agent-autonomy 5:beta > "$_vsd/sb4.reg"
+  _sb4_v() {  # <records...> : _mg_validate against the SB4 registry
+    rm -rf "$_sr_wd"; mkdir "$_sr_wd"
+    _mg_validate "$_sr_wd" "$_fo_hd" "$_fo_sf" "$_fo_dt" "$_sr_t1" "$_vsd/sb4.reg" "$@"
+  }
+  _sr_rec "$_vsd/sb4-a1.rec" 1/2 "$_sr_t1" 1:alpha 2:prepush-lane 5:beta
+  _sr_rec "$_vsd/sb4-a2.rec" 2/2 "$_sr_t1" 3:promotion-verify 4:agent-autonomy
+  _sr_why=$(_sb4_v "$_vsd/sb4-a1.rec" "$_vsd/sb4-a2.rec") || _vs_die "ROW-SHARDS(SB4 anchor): the records dealt by _vs_shard_of were REFUSED" "$_sr_why"
+  _sr_rec "$_vsd/sb4-b1.rec" 1/2 "$_sr_t1" 1:alpha 3:promotion-verify 5:beta
+  _sr_rec "$_vsd/sb4-b2.rec" 2/2 "$_sr_t1" 2:prepush-lane 4:agent-autonomy
+  _mg_neg SB4 _mg_validate foreign - 'owned by another shard' _sb4_v "$_vsd/sb4-b1.rec" "$_vsd/sb4-b2.rec"
 
   # -- end to end in the fixture repo: the writer's shard header, the merge equals one run (C6), the join row (C8) -----
   # The battery stub exists BEFORE the records are written (an untracked file is in the working-tree checksum).
@@ -2281,6 +2404,7 @@ d/three.rec
   printf '%s\n' "$_sr_plain" | grep -Eq '^  \[control\] +agent-autonomy +FAIL$' || _vs_die "ROW-SHARDS(parity): the planted battery row did not render FAIL in the plain run" "$(printf '%s\n' "$_sr_plain" | grep agent-autonomy)"
   rm -f "$_vsd/aa-args"
   _vs_child '' --require --shard 1/2 --output-file "$_vsd/shards/a.rec" --timing-file "$_vsd/shards/a.rec.timing"
+  printf '%s\n' "$_vc_out" | grep -q '^row starting:' || _vs_die "ROW-SHARDS(RS-START-5): a recorded shard printed no row-starting line"
   _vs_child '' --require --shard 2/2 --output-file "$_vsd/shards/b.rec" --timing-file "$_vsd/shards/b.rec.timing"
   [ -f "$_vsd/shards/a.rec" ] && [ -f "$_vsd/shards/b.rec" ] || _vs_die "ROW-SHARDS(writer): a shard run wrote no record"
   _sr_hd=$(git -C "$_vsd/repo" rev-parse HEAD); _sr_tr=$(git -C "$_vsd/repo" write-tree)
@@ -2291,6 +2415,7 @@ d/three.rec
   _sr_why=$(_vs_record_check "$_vsd/shards/a.rec" "$_sr_hd" "$_sr_sf" "$_sr_dt") && _vs_die "ROW-SHARDS(writer): --selftest --from-output would grade a SHARD record as a full run"
   [ "$(cat "$_vsd/shards/a.rec" "$_vsd/shards/b.rec" | grep -Ec '^  \[control\] +agent-autonomy +JOIN$')" = 1 ] || _vs_die "ROW-SHARDS(writer): the battery row is not written JOIN in exactly one record"
   [ ! -f "$_vsd/aa-args" ] || _vs_die "ROW-SHARDS(writer): a shard run executed the battery row (the stub recorded its arguments)"
+  if cat "$_vsd/shards/a.rec" "$_vsd/shards/b.rec" | grep -q '^row starting:'; then _vs_die "ROW-SHARDS(RS-START-4): a shard record holds a row-starting line (it must go to the writer's stderr, outside the record)"; fi
   _vs_child '' --merge "$_vsd/shards/a.rec" "$_vsd/shards/b.rec"
   [ "$_vc_rc" = "$_sr_plain_rc" ] || _vs_die "ROW-SHARDS(parity): the merge exited $_vc_rc, the plain run $_sr_plain_rc"
   if [ "$_vc_out" != "$_sr_plain" ]; then
@@ -2346,6 +2471,24 @@ d/three.rec
   rm -f "$_vsd/t-all.tsv"
   _vs_child '' --merge --timing-file "$_vsd/t-all.tsv" "$_vsd/shards/a.rec" "$_vsd/shards/b.rec"
   [ "$(cut -f1 "$_vsd/t-all.tsv" | LC_ALL=C sort)" = "$(sed 's/^[0-9]*://' "$_vsd/fx.reg" | LC_ALL=C sort)" ] || _vs_die "ROW-SHARDS(timing): the merged timing file does not hold each registry row exactly once"
+  # SB5 (SWAS-1371 E1, end to end): the two CALLERS of _vs_heavy_check. An empty conformance/verify-kitself.rows makes the fixture a kit tree
+  # whose registry lacks every VS_HEAVY name, so a shard and a merge must each refuse (exit 2, one VS_HEAVY line) before any row runs.
+  # Each caller line has a process-level mutant (MG:heavy-shard, MG:heavy-merge): its test is flipped, so the refusal never fires.
+  : > "$_vsd/repo/conformance/verify-kitself.rows"
+  _vs_child '' --require --shard 1/2
+  [ "$_vc_rc" = 2 ] || _vs_die "ROW-SHARDS(SB5): a shard on a kit tree with a stale VS_HEAVY name exited $_vc_rc, not 2" "$_vc_out"
+  printf '%s\n' "$_vc_out" | grep -q 'VS_HEAVY names' || _vs_die "ROW-SHARDS(SB5): the shard refusal does not name VS_HEAVY" "$_vc_out"
+  if printf '%s\n' "$_vc_out" | grep -q 'Conformance verification'; then _vs_die "ROW-SHARDS(SB5): a refused shard started the aggregate"; fi
+  _vs_child '' --merge "$_vsd/shards/a.rec" "$_vsd/shards/b.rec"
+  [ "$_vc_rc" = 2 ] || _vs_die "ROW-SHARDS(SB5): a merge on a kit tree with a stale VS_HEAVY name exited $_vc_rc, not 2" "$_vc_out"
+  printf '%s\n' "$_vc_out" | grep -q 'VS_HEAVY names' || _vs_die "ROW-SHARDS(SB5): the merge refusal does not name VS_HEAVY" "$_vc_out"
+  _sr_mutmk heavy-shard 's/if ! _vh_why=/if _vh_why=/'
+  _sr_m=$(_sr_run "$_vsd/repo/conformance/verify-mut.sh" --require --shard 1/2)
+  if printf '%s\n' "$_sr_m" | grep -q 'VS_HEAVY names'; then _vs_die "ROW-SHARDS(SB5): the MUTANT (the shard's stale check flipped) still refused — the leg does not prove that line"; fi
+  _sr_mutmk heavy-merge 's/if ! _mm_hv=/if _mm_hv=/'
+  _sr_m=$( cd "$_vsd/repo" && env -u CI -u GITHUB_ACTIONS -u VERIFY_SELFTEST_REGISTRY sh "$_vsd/repo/conformance/verify-mut.sh" --merge "$_vsd/shards/a.rec" "$_vsd/shards/b.rec" 2>&1 ) || true
+  if printf '%s\n' "$_sr_m" | grep -q 'VS_HEAVY names'; then _vs_die "ROW-SHARDS(SB5): the MUTANT (the merge's stale check flipped) still refused — the leg does not prove that line"; fi
+  rm -f "$_vsd/repo/conformance/verify-kitself.rows" "$_vsd/repo/conformance/verify-mut.sh"
   rm -rf "$_vsd/shards" "$_vsd/bat" "$_vsd/bat2" "$_vsd/emptybat" "$_sr_wd"
 
   # -- CI-SHAPE: the merged job keeps BOTH steps and they name the SAME record --------------------------------------
@@ -4187,6 +4330,10 @@ agent-autonomy${_si_t}!.kit/*.conf"
                          + SM-HY1 to SM-HY8, SM-HY4b (SWAS-1050 E11, E18): an ordinary listing that names no map, manifest, .kit-source or floor path skips every row by the on-change rule; a map the guard cannot read cleanly, and every other run, goes to the manifest; SM-M1e, SM-M1b (E19): an empty or odd-byte listing runs every row"
   echo "                         + SM RA1-RA4, BODY (SWAS-1050 S2): a '?<path>' line runs its row when the path exists in any form, a '?' glob or '?' on @all runs every row,"
   echo "                         a regular-file docs/ROADMAP-KIT.md meets the kit-tree refusal, and the notice prints the manifest body sha256"
+  echo "                       + ROW-SHARDS SB1-SB5 (SWAS-1371): _vs_shard_of, the one function the shard runner and --merge share, deals the VS_HEAVY rows by name first (SB1: every row"
+  echo "                         maps into 1..N for N = 1..4, mutant: an off-by-one snake leg; SB2: promotion-verify and prepush-lane never share a shard at N = 3 or 4, mutant on fixed"
+  echo "                         ordinals 1 and 13), refuses a stale VS_HEAVY name (SB3), and --merge refuses a heavy row on its ordinal shard (SB4); SB5 drives both callers end to"
+  echo "                         end on a kit-marked fixture (--shard and --merge exit 2 naming VS_HEAVY; each caller line has a mutant that goes red)"
   echo "                       + PRE-FLIGHT: NO COMMITS fails in seconds naming the missing first"
   echo "                         commit, and stays silent on a tree that has history — both probes"
   echo "                         ANCHORED to the pre-flight's OWN sentence, so a failing child's prose"
@@ -4593,6 +4740,13 @@ if [ "$MERGE" = 1 ]; then
   _mg_rc=0; _mg_main || _mg_rc=$?
   if [ "$_mg_rc" != 0 ]; then exit "$_mg_rc"; fi
 fi
+# SWAS-1371 (E1): a row shard refuses a stale VS_HEAVY name before its first row, on a kit tree only (see _vs_heavy_check).
+if [ "$SHARD_N" -gt 0 ] && [ -f conformance/verify-kitself.rows ]; then
+  _vh_reg=$(mktemp "${TMPDIR:-/tmp}/verify-heavy.XXXXXX") || { echo "verify --shard: REFUSED (no scratch file)"; exit 2; }
+  _mg_registry "$_vh_reg"
+  if ! _vh_why=$(_vs_heavy_check "$_vh_reg"); then rm -f "$_vh_reg"; echo "verify --shard: REFUSED ($_vh_why)"; exit 2; fi   # MG:heavy-shard
+  rm -f "$_vh_reg"
+fi
 
 echo "Conformance verification (honest aggregate)"
 echo "-------------------------------------------"
@@ -4955,6 +5109,7 @@ check doc     test-layers-ready sh conformance/test-layers-ready.sh
 check doc     preview-env-ready sh conformance/readiness.sh preview-env-ready
 check doc     agentops-ready  sh conformance/readiness.sh agentops-ready
 check doc     security-policy sh conformance/security-policy.sh
+check doc     builder-tools   sh conformance/builder-tools.sh
 check doc     privacy-ready   sh conformance/readiness.sh privacy-ready
 check doc     feature-flags-ready sh conformance/feature-flags-ready.sh
 check doc     gate-eval-secrets sh conformance/doc-markers.sh gate-eval-secrets

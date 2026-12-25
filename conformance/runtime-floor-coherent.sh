@@ -257,7 +257,7 @@ selftest() {
   if sh "$_sf_root/scripts/adopter-export.sh" "$_sf_veh" >/dev/null 2>&1; then
     printf '999\n' > "$_sf_veh/profiles/typescript-node/scaffold/.nvmrc"
     ( cd "$_sf_veh" && git init -q . ) >/dev/null 2>&1
-    _sf_args="--name f --intent-owner o --stack typescript-node --team solo --backlog md --ci github --harness claude-code --operator-fluency practitioner --mode lean --no-db --noninteractive"
+    _sf_args="--name f --intent-owner o --stack typescript-node --team team --agent-login agent-login --backlog md --ci github --harness claude-code --operator-fluency practitioner --mode lean --no-db --noninteractive"
     # (0a) load-bearing negative — an unmeetable floor must be SURFACED. Under --noninteractive the
     # contract is WARN-AND-PROCEED (scaffold-and-inspect automation is legitimate; the kit's own CI does
     # it constantly), so the assertion is on the WARNING, not on the exit status. A silent proceed — the

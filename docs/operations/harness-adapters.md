@@ -17,7 +17,7 @@ Multi-harness coexistence rule: adapters occupy additive, non-conflicting namesp
 | **history-protection** | Universal `pre-push` hook (force-push / push-to-main) | *(none — universal hook is sufficient)* | `pre-push` presence |
 | **review-roles** | `agent-boundary` gate + branch-protection reference | Native subagents (`reviewer.md`, `security-reviewer.md`) | `conformance/branch-protection.sh` |
 | **mcp-gate** | N/A if no MCP | `mcp-policy` wired (`guard_check_mcp` + `mcp-policy.json`) | `conformance/mcp-policy.sh` |
-| **orchestration** | The four seat definitions present (`orchestrator`, `engineer`, `reviewer`, `security`), each with one `Seat role:` line (`conductor`, `builder`, `reviewer`, `security`); `review-lane` rule 10 reads the record's seat roles against them. Claude Code bindings: `orchestrator` (or the main session), `engineer`, `reviewer`, `security-reviewer` | Harness-native subagent dispatch | `agents/*.agent.md` presence |
+| **orchestration** | The four seat definitions present (`orchestrator`, `engineer`, `reviewer`, `security`), each with one `Seat role:` line (`conductor`, `builder`, `reviewer`, `security`); `review-lane` rule 10 reads the record's seat roles against them. Claude Code bindings: `orchestrator` (or the main session), `engineer`, `builder` (the edit-only profile of the builder seat, no shell tool), `reviewer`, `security-reviewer`. The edit-only profile is natively bound only on Claude Code today; other harnesses keep the brief line as the floor | Harness-native subagent dispatch | `agents/*.agent.md` presence |
 | **model-tiering** | `conformance/model-tiering.sh` present and passing | Harness-native per-seat model selection | `conformance/model-tiering.sh` |
 
 > **The dimension set is CLOSED.** These seven are the whole contract: a key outside them is a **FAIL**, not an extension, because the Kit enforces no floor for it and therefore cannot verify it. Declaring one does not add governance — it only creates an unverifiable claim, so `harness-adapter.sh` rejects the manifest and names the offending keys.
@@ -125,6 +125,47 @@ Each adapter declares its binding in `adapters/<harness>/adapter.json`. The shap
 - **Honest ceiling on the tracked rule.** The two index-side assertions — and *only* those two — are skipped in a tree with **zero** tracked files, which is the real state of a freshly incepted project and of the exported artifact CI validates. (`incept.sh` runs `git init`; it commits only to an orphan `kit-base` branch, leaving the checked-out branch unborn — MEASURED: a valid repo with 0 tracked files.) There, "untracked" is a property of the *tree*, not of the manifest, so asserting it would fail every conformant adopter without catching a bad one. Every rule above them holds **unconditionally**, and they are what confine the path to this tree; the conditional narrows the *claim*, not the confinement.
   - **"Empty index" is never confused with "no git".** If git is absent from `PATH`, or the tree is not a repository at all, the check reports **UNVERIFIED** (exit 2, escalating to FAIL under CI/`--require`) — it does not pass. MEASURED before this was closed: with git removed from `PATH` an untracked `contextFile` returned exit 0, silently. Under-verification must never read as conformance.
 - A `proof.check` is **executed only if it is a bare `conformance/*.sh` path** that exists, optionally followed by exactly **one scoped flag token from a CLOSED kit-owned allowlist** — currently just `--rung1-only` — no shell metacharacters on either token, no `..` traversal, no second token after the flag, and no trailing space with an empty remainder (that shape is rejected, not silently run bare). The allowlist is a **case list, never an open charset**: an earlier `^--[a-z0-9-]+$` charset accepted any syntactically flag-shaped token, including `--selftest` — a lying-native no-op that proves the *script* works, never that the *adapter's claimed dimension* is wired — so the allowlist is closed to flags the Kit itself defines as scoped rungs. `harness-adapter.sh` rejects anything else *before running it*, so a malformed or hostile `check` cannot run and cannot then prove `native`. The flag exists so a proof can stay scoped to exactly the rung/leg the manifest's dimension claims rather than being judged on a wider surface it never asserted. **Both declared consumers of this manifest shape parse it identically** — `harness-adapter.sh`'s `native_proof_ok` and `inception-done.sh`'s command-guard leg mirror the same path/flag split, the same closed allowlist, and the same metachar/`..` rules; each carries a comment naming the other, so a future change to one without the other is a code-review-visible drift, not a silent one. Combined with `adapters/` being control-plane (an unratified adapter change fails the `agent-boundary` gate), adding or changing a `proof.check` is both ratification-gated and value-constrained.
+
+---
+
+## The contributor-mode adapter matrix (SWAS-1295, P3b)
+
+Contributor mode (`../adoption/contributor-mode.md`) runs only on a harness that has a row here. The rows come from design §1 (`../architecture/2026-12-05-contributor-mode-p3b-design.md`). Every cell below is a design expectation or a record still owed. None is measured yet, and each says so.
+
+**What a row names.** The guard's rules for launchers, S5, S6 and C11 are written for one harness's file names. So each harness that supports contributor mode gets one row naming:
+
+- whether it fires a post-call event that carries the call's stdout (the push ledger needs it);
+- the files where it keeps hooks, MCP servers, plugins and language servers;
+- its off-switch for launchers, if it has one;
+- the command name of the harness process (the restart rule walks up to it).
+
+**A harness with no row runs no contributor mode.** The guard's adapter for that harness denies every contributor-mode call. The message names the missing row. The check sits in the adapter, not in the pin, because `contribute init` runs in the person's terminal and cannot know which harness will use the clone. The adapter names its row (`_T15_ROW`). Only the `claude-code` row judges every tool today. A caller with any other row is denied every tool call in contributor mode, and the message names the row [R `guard_check_tool`].
+
+| Harness | Post-call event with stdout | Hook config | MCP server config | Plugin config | LSP config | Off-switch for launchers | Process command (restart rule) |
+|---|---|---|---|---|---|---|---|
+| `claude-code` | `PostToolUse` with the call's stdout. The ledger design relies on it [E]. A cell confirms it before live use [M owed]. The PostToolUse adapter is `.claude/hooks/guard-post.sh`. It confirms ledger lines from a push's `--porcelain` output, and after every tool call it runs the gitlink test. The PreToolUse adapter (`.claude/hooks/guard.sh`) is registered on matcher `*`, so MCP tools reach it [E: a cell confirms the matcher reaches MCP tools; if it does not, the overlay ships `permissions.deny` on `mcp__*`]. A person registers both adapters in the settings layer; the agent never writes it | settings files at every scope: managed policy, user (`~/.claude/settings*.json`), project (`.claude/settings.json`) and local (`.claude/settings.local.json`); also the frontmatter of skill and agent files under `.claude/` | `.mcp.json` in the clone, plus the settings scopes above | every enabled plugin at any scope, with its hooks, MCP servers and LSP servers | the harness's own language servers, and a plugin's | Not known. Whether the harness has a setting that switches off every launcher and keeps the guard's adapters on is [E]. The build records the answer first [M owed]. P5 ratified a fourth exception beside the guard's adapters, the allow-listed MCP servers and a confirmed sign-in helper: Gap 4's SessionStart wrapper, under route A only (errata E10). Contributor mode never loads the team's harness config, so the per-repo launcher opt-in of C11 is retired. A session the guard cannot confirm is denied (P5 §1.4) | The command is `claude` or `claude-code` by basename, or any path that holds `/claude/versions/` [E per platform; read in `guard_check_t18`; a cell per platform is owed]. The adapter walks its ancestors with `/bin/ps -o ppid=,etime=,comm= -p <pid>`, from its parent upward, to the first process whose command matches. It makes at most 24 `ps` calls. A shell between the harness and the hook is skipped |
+| `codex` · `cursor` · `gemini` · `generic` | No hook is shipped for these (floor only). No post-call event is assumed | no row | no row | no row | no row | no row | no row |
+
+**The scheduled inbox check (SWAS-1335, Gap 4).** The kit ships no scheduled inbox check for any harness. A person can schedule `sparkwright contrib inbox` with the harness's own scheduler so review feedback reaches the agent while a session lives. Between sessions nothing runs; the person runs the inbox at session start.
+
+| Harness | Scheduled check |
+|---|---|
+| `claude-code` | none shipped; the person can schedule `sparkwright contrib inbox` with the harness's own scheduler. Any interval is the person's choice [E: not measured here] |
+| `codex` · `cursor` · `gemini` · `generic` | none shipped. The person runs `sparkwright contrib inbox` |
+
+The SessionStart wrapper `scripts/contrib-inbox-wake.sh` exists, but no registration of it is on main [R plan errata E2]. Until one is, "none" also applies at session start on every harness. The review-loop steps are in `../adoption/contributor-mode.md`, section 8.
+
+**What a missing post-call event costs.** On a harness with no event that carries stdout, nothing is ever confirmed in the push ledger. The agent can create a branch and cannot update one. The person pushes updates, and the message says so.
+
+**Open items, all [M owed]** (the design's one rule: an item that comes back open stops the first live rollout until the Architect rules):
+
+- which project files the harness loads hooks and servers from, and any found outside `.claude/**` and `.mcp.json`;
+- every launcher source and key, from the harness's settings and plugin reference;
+- whether the harness's matcher reaches MCP tools (if not, the overlay ships `permissions.deny` on `mcp__*`);
+- whether the harness shows `PostToolUse` output to the person;
+- the harness's own git calls, with the hooks each can run and when (design §6, "the record of H").
+
+Add a row by the same steps as a new adapter (`BYO` above), plus a recipe run (`../adoption/contributor-mode-recipe.md`).
 
 ---
 

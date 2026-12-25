@@ -9,6 +9,1470 @@
 
 selfedit_allowed() { [ "${KIT_GUARD_SELFEDIT:-0}" = "1" ]; }
 
+# === SWAS-1488 (design 2026-12-20-branch-switch-cp-1488-design.md C1, D2; errata E4): the roots an adapter judges from ===
+# CODE root = the adapter's own `_GUARD_HDIR/../..`, always derived, never passed. DATA root = the repository being judged: normally the same
+# directory, but the launcher (scripts/kit-launch.sh) runs the ACCEPTED copy with `--data-root <top>`, and only an adapter whose own PHYSICAL
+# path lies under `<passwd home>/.sparkwright/trust/<64-hex key>/accepted.<sha>/.claude/hooks` honours it (C1). Any other copy ignores the argument.
+# Programs here are run by ABSOLUTE path only (never found through PATH), and only on the honouring path, so the adapters' "no program before
+# the clean PATH" contract holds. Home is the passwd entry, never the environment (D2). No `local`: every name carries a function prefix.
+_guard_pwfield6() {   # <passwd line> -> the home field, rc 1 when the line has fewer than 7 fields
+  case $1 in
+    *:*:*:*:*:*) : ;;
+    *) return 1 ;;
+  esac
+  _gpf_r=${1#*:*:*:*:*:}
+  printf '%s' "${_gpf_r%%:*}"
+}
+_guard_pwhome() {   # prints the passwd home of the current user (getent, then dscl on macOS, then /etc/passwd), rc 1 when none is usable
+  _gph_u=$(/usr/bin/id -un 2>/dev/null) || return 1
+  case $_gph_u in
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  _gph_h=''
+  if [ -x /usr/bin/getent ]; then
+    _gph_x=$(/usr/bin/getent passwd "$_gph_u" 2>/dev/null) || _gph_x=''
+    _gph_h=$(_guard_pwfield6 "$_gph_x") || _gph_h=''
+  fi
+  if [ -z "$_gph_h" ] && [ -x /usr/bin/dscl ]; then
+    _gph_x=$(/usr/bin/dscl . -read "/Users/$_gph_u" NFSHomeDirectory 2>/dev/null) || _gph_x=''
+    _gph_x=${_gph_x#*:}
+    while :; do
+      case $_gph_x in
+        ' '*) _gph_x=${_gph_x#?} ;;
+        *) break ;;
+      esac
+    done
+    _gph_h=$_gph_x
+  fi
+  if [ -z "$_gph_h" ] && [ -r /etc/passwd ]; then
+    while IFS=: read -r _gph_a _gph_b _gph_c _gph_d _gph_e _gph_f _gph_g; do
+      if [ "$_gph_a" = "$_gph_u" ]; then _gph_h=$_gph_f; break; fi
+    done < /etc/passwd
+  fi
+  case $_gph_h in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  [ -d "$_gph_h" ] || return 1
+  printf '%s' "$_gph_h"
+}
+# guard_data_root_pick <hook dir as the adapter knows it> <the --data-root argument, or empty> [<home: the in-process test seam; adapters pass none>]
+# Sets _GUARD_DATA_ROOT and _GUARD_HONOURED ('' or yes). With no argument, or one this copy may not honour, the data root is `<hook dir>/../..`,
+# the exact text the adapters used before. Always returns 0 (the adapters run under `set -e`).
+guard_data_root_pick() {
+  _GUARD_HONOURED=''
+  _GUARD_DATA_ROOT=$1/../..
+  case ${2-} in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  case $1 in
+    */.sparkwright/trust/*/accepted.*/.claude/hooks) : ;;
+    *) return 0 ;;
+  esac
+  _gdr_h=${3-}
+  if [ -z "$_gdr_h" ]; then _gdr_h=$(_guard_pwhome) || return 0; fi
+  _gdr_ph=$(CDPATH='' cd "$_gdr_h" 2>/dev/null && pwd -P) || return 0
+  _gdr_p=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || return 0
+  _gdr_r=${_gdr_p#"$_gdr_ph"/.sparkwright/trust/}
+  [ "$_gdr_r" != "$_gdr_p" ] || return 0
+  _gdr_k=${_gdr_r%%/*}
+  case $_gdr_k in
+    ''|*[!0123456789abcdef]*) return 0 ;;
+  esac
+  [ "${#_gdr_k}" -eq 64 ] || return 0
+  _gdr_r=${_gdr_r#*/}
+  _gdr_m=${_gdr_r%/.claude/hooks}
+  [ "$_gdr_m" != "$_gdr_r" ] || return 0
+  case $_gdr_m in
+    accepted.?*) : ;;
+    *) return 0 ;;
+  esac
+  case $_gdr_m in
+    */*) return 0 ;;
+  esac
+  _GUARD_DATA_ROOT=$2
+  _GUARD_HONOURED=yes
+  return 0
+}
+# guard_launched_has <physical protected root> <session id> [<home: test seam>]: rc 0 when the launcher recorded this session for this repository
+# (`<home>/.sparkwright/trust/<sha256 of the root>/launched`, lines `<session id> <epoch>`). Only the project-registered copy asks, and only to skip
+# its own log and ledger writes; any doubt (no sha tool, no home, no file, a bad id) is rc 1, which keeps the writes. A forged line can drop log lines, never a decision.
+guard_launched_has() {
+  case ${2-} in
+    ''|*[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  case ${1-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _gl_h=${3-}
+  if [ -z "$_gl_h" ]; then _gl_h=$(_guard_pwhome) || return 1; fi
+  _gl_k=''
+  if [ -x /usr/bin/shasum ]; then
+    _gl_k=$(printf '%s' "$1" | /usr/bin/shasum -a 256 2>/dev/null) || return 1
+  elif [ -x /usr/bin/sha256sum ]; then
+    _gl_k=$(printf '%s' "$1" | /usr/bin/sha256sum 2>/dev/null) || return 1
+  elif [ -x /sbin/sha256 ]; then
+    _gl_k=$(printf '%s' "$1" | /sbin/sha256 -q 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  _gl_k=${_gl_k%% *}
+  case $_gl_k in
+    ''|*[!0123456789abcdef]*) return 1 ;;
+  esac
+  _gl_f=$_gl_h/.sparkwright/trust/$_gl_k/launched
+  [ -f "$_gl_f" ] || return 1
+  while IFS=' ' read -r _gl_a _gl_b; do
+    if [ "$_gl_a" = "$2" ]; then return 0; fi
+  done < "$_gl_f"
+  return 1
+}
+# === end SWAS-1488 roots ===
+
+# === SWAS-1488 T3 (design C2, C3, C4, D1, D2, D5; errata E2, E3, E5, E6, Errata 2): the pin gate and the refusals a pin adds ===
+# EVERY refusal here applies ONLY under a pin and never in a dev clone; with no pin the guard is byte-identical to before. "Under a pin" = a pin file exists at
+# `<passwd home>/.sparkwright/trust/<sha256 of the physical top>/pin` (_guard_pin_active), the top being CLAUDE_PROJECT_DIR (or, for kit_dial_mode, the root it reads).
+# THE TEST SEAM (shell variables, never environment): the two variables below are assigned unconditionally HERE, when the core is sourced, so a value in the guard's
+# environment is overwritten before any use. Only a driver that sources the core and then assigns them in-process can set them: _GUARD_PIN_SEAM_HOME replaces the passwd
+# home; _GUARD_PIN_SEAM_DEV=no says "not a dev clone" (every battery fixture sits under a temp root, which 4.1 reads as a dev clone). Neither can be reached by an agent
+# command (the guard's process is not the Bash tool's shell), and an unset seam is today's behaviour.
+_GUARD_PIN_SEAM_HOME=''
+_GUARD_PIN_SEAM_DEV=''
+_GP_TOP=''; _GP_TDIR=''; _GP_MSG=''; _GP_KIND=''; _GP_SCAN=''; _GP_PUSH=0; _GP_RUN=0; _GP_SHAPED_ANY=0; _GP_BARESH=0; _GP_CDOUT=0; _GP_KSH=0; _GP_RO=0; _GP_SUBSEG=0
+_GP_UNPL=0; _GP_CWDSUB=0; _GP_AWKX=0
+# Fix round 10: set from the WHOLE raw command by _guard_cmd_multiq, at the start of each of the two callers (_guard_pin_cmd_denied, _guard_g88_cmd_denied). It starts at 1 (fail closed) so a reader called by anything else sees "multi-segment with a quote".
+_GUARD_MULTIQ=1
+# R1-6 (fix round 4): _guard_pin_active's answer is cached per hook process, keyed on the root asked about and the two test seams (the process judges one call).
+_GP_CK=''; _GP_CRC=''; _GP_CTOP=''; _GP_CTDIR=''
+_guard_pin_home() {   # the passwd home, or the in-process seam
+  if [ -n "$_GUARD_PIN_SEAM_HOME" ]; then printf '%s' "$_GUARD_PIN_SEAM_HOME"; return 0; fi
+  _guard_pwhome
+}
+_guard_pin_sha() {   # stdin -> its SHA-256 as 64 lowercase hex (absolute tools only), rc 1 on any doubt
+  _gps_k=''
+  if [ -x /usr/bin/shasum ]; then
+    _gps_k=$(/usr/bin/shasum -a 256 2>/dev/null) || return 1
+  elif [ -x /usr/bin/sha256sum ]; then
+    _gps_k=$(/usr/bin/sha256sum 2>/dev/null) || return 1
+  elif [ -x /sbin/sha256 ]; then
+    _gps_k=$(/sbin/sha256 -q 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  _gps_k=${_gps_k%% *}
+  case $_gps_k in
+    ''|*[!0123456789abcdef]*) return 1 ;;
+  esac
+  [ "${#_gps_k}" -eq 64 ] || return 1
+  printf '%s' "$_gps_k"
+}
+# 4.1 (the same test as kit-trust.sh kt_is_devclone): a temp-rooted physical path, a real .git directory with no commondir, and a .git/config with no worktree or include text.
+_guard_pin_devclone() {   # <physical top>
+  [ "$_GUARD_PIN_SEAM_DEV" != no ] || return 1
+  case $1 in
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/folders/*/T|/var/folders/*/T/*|/private/var/folders/*/T|/private/var/folders/*/T/*) : ;;
+    *) return 1 ;;
+  esac
+  [ -d "$1/.git" ] && [ ! -L "$1/.git" ] && [ ! -e "$1/.git/commondir" ] || return 1
+  if [ -e "$1/.git/config" ]; then
+    [ -f "$1/.git/config" ] || return 1
+    _gpd_r=0
+    grep -Eiq 'worktree|\[[[:space:]]*include' "$1/.git/config" || _gpd_r=$?
+    [ "$_gpd_r" -eq 1 ] || return 1
+  fi
+  return 0
+}
+# _guard_pin_active [<top>]: rc 0 when this call is under a pin (and not in a dev clone); sets _GP_TOP and _GP_TDIR (the trust directory). A dangling pin link counts as a pin (fail closed).
+#   SWAS-1488 sec round 3 F10: rc 1 = definitely no pin (no root to key on, or no pin file, or a dev clone); rc 2 = COULD NOT TELL (the passwd home or a SHA-256 tool is unusable, or an
+#   explicitly passed root cannot be placed). Existing callers that test only `if _guard_pin_active` read a 2 as "not pinned", exactly as the old rc 1 on those faults; a caller that refuses
+#   under a pin tests the rc (_guard_pin_cmd_denied: a 2 acts as pinned), and a caller that grants something only when there is no pin (hooks/pre-push, promotion-readiness.sh) needs rc 1 exactly.
+#   Fix round 4 (R1-5): an unusable passwd home or SHA tool is rc 1 (kit-trust could not have written a pin there either, so there is none to honour); rc 2 stays for an unplaceable explicit root and
+#   (L2) a pin that exists but is not a regular file (kit-launch and kit-trust require one), which acts as pinned with _GP_TOP and _GP_TDIR set.
+_guard_pin_active() {
+  _gpa_ck="${1-}|${CLAUDE_PROJECT_DIR-}|$_GUARD_PIN_SEAM_HOME|$_GUARD_PIN_SEAM_DEV|${1+x}"
+  if [ -n "$_GP_CRC" ] && [ "$_GP_CK" = "$_gpa_ck" ]; then   # MUT-1488-PINCACHE
+    _GP_TOP=$_GP_CTOP; _GP_TDIR=$_GP_CTDIR
+    return "$_GP_CRC"
+  fi
+  _gpa_rc=0
+  _guard_pin_probe "$@" || _gpa_rc=$?
+  _GP_CK=$_gpa_ck; _GP_CRC=$_gpa_rc; _GP_CTOP=$_GP_TOP; _GP_CTDIR=$_GP_TDIR
+  return "$_gpa_rc"
+}
+_guard_pin_probe() {
+  _GP_TOP=''; _GP_TDIR=''
+  _gpa_t=${1:-${CLAUDE_PROJECT_DIR-}}
+  case $_gpa_t in
+    /?*) : ;;
+    *) if [ -n "${1-}" ]; then return 2; fi; return 1 ;;   # MUT-1488-PINTELL
+  esac
+  _gpa_x=1
+  if [ -n "${1-}" ]; then _gpa_x=2; fi
+  _gpa_t=$(CDPATH='' cd "$_gpa_t" 2>/dev/null && pwd -P) || return "$_gpa_x"
+  _gpa_h=$(_guard_pin_home) || return 1   # MUT-1488-PINHOME
+  _gpa_k=$(printf '%s' "$_gpa_t" | _guard_pin_sha) || return 1
+  _gpa_d=$_gpa_h/.sparkwright/trust/$_gpa_k
+  if [ ! -e "$_gpa_d/pin" ] && [ ! -L "$_gpa_d/pin" ]; then return 1; fi
+  if _guard_pin_devclone "$_gpa_t"; then return 1; fi
+  _GP_TOP=$_gpa_t; _GP_TDIR=$_gpa_d
+  if [ ! -f "$_gpa_d/pin" ]; then return 2; fi   # MUT-1488-PINTYPE
+  return 0
+}
+# _guard_pin_match <prepush|credential>: run the ACCEPTED kit-trust.sh (never the work tree's) `match`. rc 0 when it matches, or kit-trust says there is no pin judgement (exit 3);
+# rc 1 otherwise, with kit-trust's own refusal text in _GP_MSG (newlines, tabs, quotes and backslashes removed so it can ride a deny reason).
+# R1-2 (errata 3): `prepush` is asked by the F15 admission (_gm6_e63_r3ch), which DECLINES on rc 1 and so leaves the push to the rules that judge it without F15; it is no longer a push refusal. `credential` (C3) still refuses a kit-script run.
+_guard_pin_match() {
+  _GP_MSG=''
+  _gpm_s=$_GP_TDIR/accepted/scripts/kit-trust.sh
+  if [ -z "$_GP_TDIR" ] || [ ! -f "$_gpm_s" ]; then   # L1: an empty trust directory is refused by its own test, not by the path it builds not existing   # MUT-1488-TDIR
+    _GP_MSG='the accepted trust record is missing; a person runs: sparkwright trust init'
+    return 1
+  fi
+  _gpm_r=0
+  _GP_MSG=$(/bin/sh "$_gpm_s" match "$1" "$_GP_TOP" 2>&1 >/dev/null) || _gpm_r=$?
+  case $_gpm_r in
+    0|3) return 0 ;;
+  esac
+  _GP_MSG=$(printf '%s' "$_GP_MSG" | tr '\n\r\t' '   ' | tr -d '"\\' | cut -c1-400) || _GP_MSG=''
+  [ -n "$_GP_MSG" ] || _GP_MSG="the $1 files do not match one accepted commit (kit-trust match exit $_gpm_r)"
+  return 1
+}
+# E3: the tree whose copy a comparison trusts. Under a pin it is the accepted set; otherwise the guard's own tree, exactly as before.
+#   L1 (fix round 4): rc 2 (a pin that is no regular file) is read as pinned here: the accepted set is what a comparison trusts, and a missing one only makes the comparison fail. An unplaceable root cannot arise
+#   (no argument is passed), and an unusable home or SHA tool is rc 1 now (R1-5), exactly as before.
+_guard_ref_root() {
+  _grr_rc=0; _guard_pin_active || _grr_rc=$?
+  case $_grr_rc in
+    0|2) printf '%s' "$_GP_TDIR/accepted"; return 0 ;;   # MUT-1488-REFROOT
+  esac
+  printf '%s' "${PROTECTED_ROOT:-}"
+}
+# E3 site G4-ROOTCODE (fix round 4, R1-9): <file> <its path under the tree>: rc 0 when the root's own copy may run (no pin on PROTECTED_ROOT, or its bytes equal the accepted copy); rc 1 under a pin otherwise.
+_guard_ref_same() {
+  _grs_rc=0; _guard_pin_active "${PROTECTED_ROOT:-}" || _grs_rc=$?
+  case $_grs_rc in
+    1) return 0 ;;
+    0) : ;;
+    *) return 1 ;;
+  esac
+  [ -f "$_GP_TDIR/accepted/$2" ] && [ ! -L "$_GP_TDIR/accepted/$2" ] || return 1
+  cmp -s "$1" "$_GP_TDIR/accepted/$2"   # MUT-1488-ROOTCODE
+}
+# C4: under a pin a dial takes the stricter of the work tree's value and the accepted `.kit/dials.conf` value (enforce beats anything else). Needs _GP_TDIR from _guard_pin_active.
+_guard_pin_dial_val() {   # <dial name> <the work tree's value>
+  if [ "$2" = enforce ]; then printf 'enforce'; return 0; fi
+  _gpd_f=$_GP_TDIR/accepted/.kit/dials.conf
+  _gpd_v=''
+  if [ -r "$_gpd_f" ]; then
+    _gpd_g=0
+    _gpd_l=$(grep -E "^[[:space:]]*${1}[[:space:]]*=" "$_gpd_f" 2>/dev/null) || _gpd_g=$?
+    if [ "$_gpd_g" -ge 2 ]; then printf 'enforce'; return 0; fi   # a read error on the accepted file (grep rc 2 or more) reads as the stricter value, never as "no line"
+    _gpd_v=$(printf '%s\n' "$_gpd_l" | tail -n1 \
+      | sed -E "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*//; s/#.*$//; s/[\"']//g; s/[[:space:]].*$//") || _gpd_v=''
+  fi
+  if [ "$_gpd_v" = enforce ]; then printf 'enforce'; return 0; fi   # MUT-1488-DIAL
+  printf '%s' "$2"
+}
+# E2, E5: a kit variable that names code to load (hooks/pre-push takes KIT_GUARD_CORE; promotion-readiness.sh takes KIT_UNION_LIB and KIT_ADAPTERS_DIR; the adapters' roots are arguments, never
+# variables). rc 0 when the command holds one as a whole word, however spelled (assignment, env, export, read-back). Read on the quote-deleted view.
+_guard_pin_envhit() {   # <command>
+  _gpe_v=$(printf '%s' "$1" | tr -d "\"'\\\\") || _guard_fault pin-env-view
+  # ANY whole-word appearance counts (not only NAME=): an export, a read-back, `env -i NAME`, a here-document all reach the same loader. A word edge is a byte outside [A-Za-z0-9_].
+  for _gpe_n in KIT_GUARD_CORE KIT_UNION_LIB KIT_ADAPTERS_DIR KIT_CODE_ROOT KIT_DATA_ROOT; do
+    _gpe_r=0
+    printf '%s' "$_gpe_v" | grep -Eq "(^|[^A-Za-z0-9_])${_gpe_n}([^A-Za-z0-9_]|\$)" || _gpe_r=$?
+    # rc 0 is a hit; rc 2 or more is a grep error, read as a hit (fail closed); only rc 1 is "no match"
+    if [ "$_gpe_r" -ne 1 ]; then return 0; fi   # MUT-1488-ENV
+  done
+  return 1
+}
+# _guard_pin_sametop <path> [git]: rc 0 when the path resolves (a relative one against the pinned top, taken as the working directory) to the physical top, or with `git` to its .git; rc 1 for anything else
+# or anything that cannot be resolved (a $, a glob, a ~, a missing directory). Needs _GP_TOP.
+_guard_pin_sametop() {
+  case $1 in
+    ''|*'$'*|*'*'*|*'?'*|'~'*) return 1 ;;
+  esac
+  case $1 in
+    /*) _gpt_p=$1 ;;
+    *) _gpt_p=$_GP_TOP/$1 ;;
+  esac
+  _gpt_r=$(CDPATH='' cd "$_gpt_p" 2>/dev/null && pwd -P) || return 1
+  if [ "$_gpt_r" = "$_GP_TOP" ]; then return 0; fi
+  if [ "${2-}" = git ] && [ "$_gpt_r" = "$_GP_TOP/.git" ]; then return 0; fi
+  return 1
+}
+# _guard_pin_outpath <a kit-script word>: rc 0 when it names a path outside the pinned top (an absolute path not under it, or any ../).
+_guard_pin_outpath() {
+  case $1 in
+    *../*) return 0 ;;
+  esac
+  case $1 in
+    "$_GP_TOP"/*) return 1 ;;
+    /*) return 0 ;;
+  esac
+  return 1
+}
+# SWAS-1488 sec round 3 F2: <the payload cwd, or empty for the top>. A physical working directory other than the pinned top (or one that cannot be placed, or an empty top) makes a push, a kit-script run
+# or a kit-shell word a `tree` refusal (_GP_CDOUT), because every relative operand then names a file of another tree.
+_guard_pin_cwdout() {
+  if [ -z "$_GP_TOP" ]; then _GP_CDOUT=1; return 0; fi
+  case ${1-} in
+    '') return 0 ;;
+    /*) : ;;
+    *) _GP_CDOUT=1; return 0 ;;
+  esac
+  _gpo_c=$(CDPATH='' cd "$1" 2>/dev/null && pwd -P) || _gpo_c=''
+  if [ "$_gpo_c" = "$_GP_TOP" ]; then return 0; fi
+  # R1-4 (fix round 4): a working directory under the top with no .git between it and the top is the same tree; only a push with no kit-script word is admitted from there (_guard_pin_cmd_denied turns
+  # _GP_CWDSUB into a tree refusal for any run).
+  if _guard_pin_subdir "$_gpo_c"; then _GP_CWDSUB=1; return 0; fi   # MUT-1488-CWDSUB
+  _GP_CDOUT=1   # MUT-1488-CWD
+  return 0
+}
+_guard_pin_subdir() {   # <physical directory>: rc 0 when it is under the pinned top with no .git entry on the way up to the top (the directory itself included)
+  case $1 in
+    "$_GP_TOP"/?*) : ;;
+    *) return 1 ;;
+  esac
+  _gpd_d=$1
+  while [ "$_gpd_d" != "$_GP_TOP" ]; do
+    if [ -e "$_gpd_d/.git" ] || [ -L "$_gpd_d/.git" ]; then return 1; fi
+    _gpd_d=${_gpd_d%/*}
+    case $_gpd_d in
+      "$_GP_TOP"|"$_GP_TOP"/?*) : ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+# F3: one word of a segment, read at ANY position (after env, export, command or builtin). GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR name another tree unless they resolve to the top (or its .git); env -C or
+# --chdir and sudo -D (read while _gpw_dw says an env, sudo or doas word is still open) change the directory. F4: a program-naming variable (git runs its value) keeps a git segment from read-only status.
+_guard_pin_envword() {
+  case $1 in
+    GIT_DIR=*|GIT_WORK_TREE=*|GIT_COMMON_DIR=*) _guard_pin_sametop "${1#*=}" git || _GP_CDOUT=1 ;;   # MUT-1488-GITENV
+    GIT_PAGER=*|PAGER=*|GIT_EXTERNAL_DIFF=*|GIT_SSH_COMMAND=*|GIT_SSH=*|GIT_EDITOR=*|GIT_ASKPASS=*|SSH_ASKPASS=*|GIT_SEQUENCE_EDITOR=*|EDITOR=*|VISUAL=*|GIT_PROXY_COMMAND=*|LESSOPEN=*) _gpw_shpre=1 ;;   # MUT-1488-PROGVAR
+  esac
+  if [ "$_gpw_dw" = 1 ]; then
+    case $1 in
+      -[CD]*|-[!-]*[CD]*|--c*) _GP_CDOUT=1 ;;   # MUT-1488-CHDIR
+    esac
+  fi
+  return 0
+}
+# F4: a LEADING assignment whose value has a kit-script shape runs it (a pager, an external diff, an editor): a run, as any shaped word is, and a path outside the top is the other tree.
+_guard_pin_assign() {   # <NAME=value>
+  # H1 (fix round 4): a program-naming variable whose value holds a $ or a glob byte names a program the guard cannot place: an unplaceable run, refused under a pin.
+  case ${1#*=} in
+    *'$'*|*'*'*|*'?'*|*'['*)
+      case ${1%%=*} in
+        GIT_PAGER|PAGER|GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS|GIT_SEQUENCE_EDITOR|EDITOR|VISUAL|GIT_PROXY_COMMAND|LESSOPEN) _GP_UNPL=1 ;;   # MUT-1488-UNPL
+      esac ;;
+  esac
+  _gpa_lv=$(printf '%s' "${1#*=}" | LC_ALL=C tr 'A-Z' 'a-z') || _gpa_lv=${1#*=}
+  case $_gpa_lv in
+    *scripts/*.sh|*scripts/sparkwright|*scripts/kit-guard|*conformance/*.sh)
+      _GP_RUN=1; _GP_SHAPED_ANY=1   # MUT-1488-ASSIGN
+      if _guard_pin_outpath "${1#*=}"; then _GP_CDOUT=1; fi ;;
+  esac
+  return 0
+}
+# F7: the sed script operand is read-only only when it is a print of a digit-and-comma-and-$ address (1p, 1,5p, $p, 3,$p, p). Anything else (a command, a path, a w or e) sets _gpw_bad.
+_guard_pin_sedscr() {   # <the script operand>
+  _gpw_sedscr=1
+  case $1 in
+    ''|*[!0-9,\$p]*) _gpw_bad=1; return 0 ;;   # MUT-1488-SEDSCR
+  esac
+  case $1 in
+    *p) : ;;
+    *) _gpw_bad=1; return 0 ;;
+  esac
+  case ${1%p} in
+    *p*) _gpw_bad=1 ;;
+  esac
+  return 0
+}
+# _guard_pin_cmdword <a word after the command word>: the per-verb reads the scan needs. cd and pushd: the target decides whether the call leaves the top (_GP_CDOUT). sed, awk and rg: whether the call stays a read.
+_guard_pin_cmdword() {
+  case $_gpw_cmd in
+    cd|pushd)
+      if [ "$_gpw_cdset" = 0 ]; then
+        case $1 in
+          -P|-L|-e|-@|--) : ;;
+          *) _gpw_cdset=1; _guard_pin_sametop "$1" || _GP_CDOUT=1 ;;
+        esac
+      fi ;;
+    sed)
+      # F7: a POSITIVE list. Options: -n, -E, -r and -e <script> only; the script operand a print of a digit address; any other option or script is not read-only.
+      if [ "$_gpw_sedx" = 1 ]; then _gpw_sedx=0; _guard_pin_sedscr "$1"; return 0; fi
+      case $1 in
+        -n) _gpw_sedn=1 ;;
+        -E|-r) : ;;
+        -e) _gpw_sedx=1 ;;
+        -*) _gpw_bad=1 ;;   # MUT-1488-SEDOPT
+        *)
+          if [ "$_gpw_sedscr" = 0 ]; then _guard_pin_sedscr "$1"; fi ;;   # the first operand is the script; the rest are files
+      esac ;;
+    awk)
+      case $1 in
+        -f*|--file*|*system*|*getline*|*popen*) _gpw_bad=1 ;;
+      esac ;;
+    rg)
+      case $1 in
+        --pre|--pre=*) _gpw_bad=1 ;;
+      esac ;;
+  esac
+}
+# _guard_pin_readonly: sets _GP_RO to 1 when the segment's command word is a known read-only verb (C2), else 0. A segment holding a substitution ($( ), backticks, <( ), >( )) is never read-only.
+_guard_pin_readonly() {
+  _GP_RO=0
+  if [ "$_GP_SUBSEG" = 1 ]; then return 0; fi
+  case $_gpw_cmd in
+    cat|head|tail|less|more|wc|grep|ls|stat|file|diff|cmp|shasum|sha256sum|md5) _GP_RO=1 ;;
+    rg) if [ "$_gpw_bad" = 0 ]; then _GP_RO=1; fi ;;
+    sed) if [ "$_gpw_sedn" = 1 ] && [ "$_gpw_bad" = 0 ]; then _GP_RO=1; fi ;;
+    awk) if [ "$_gpw_bad" = 0 ] && [ "$_GP_AWKX" = 0 ]; then _GP_RO=1; fi ;;   # MUT-1488-AWK
+    git)
+      case $_gpw_gsub in
+        show|diff|log|blame|add|rm|mv|status|ls-files) if [ "$_gpw_shpre" = 0 ]; then _GP_RO=1; fi ;;
+      esac ;;
+  esac
+  return 0
+}
+# H1 (fix round 4): <the word after sh, bash, dash, zsh, ksh, `.`, source or exec>. An option is no operand (-c opens a payload whose words are code); the first operand is the script: a $ or a glob byte in it cannot be
+# placed (an unplaceable run), and anything else is resolved physically (_guard_pin_physmark).
+_guard_pin_operand() {
+  case $1 in
+    -c|-[!-]*c*|--command) _gpw_opn=1; return 0 ;;
+    -*) return 0 ;;
+  esac
+  _gpw_opn=1
+  case $1 in
+    *'$'*|*'*'*|*'?'*|*'['*) _GP_UNPL=1; return 0 ;;   # MUT-1488-UNPL
+  esac
+  _guard_pin_physmark "$1" 1
+}
+# <a path word> <strict 1|0>: a word with a slash is resolved through its directory (cd -P, pwd -P, in a subshell; relative to the top): when that lands in the top's scripts/ or conformance/ and names a kit script, the word is
+# a kit-script word however it was spelled (a link to scripts/ counts). Strict (an operand): a link as the file itself, or a directory that cannot be resolved, is read as a kit-script word too, not passed.
+_guard_pin_physmark() {
+  case $1 in
+    */*) : ;;
+    *) return 0 ;;
+  esac
+  case $1 in
+    /*) _gpm_p=$1 ;;
+    *) _gpm_p=$_GP_TOP/$1 ;;
+  esac
+  # fail closed: an operand that is itself a link, or whose directory cannot be resolved, is read as a kit-script word (a run, judged by the accepted-set match), not passed
+  if [ "$2" = 1 ] && [ -L "$_gpm_p" ]; then _GP_SHAPED_ANY=1; _gpw_adp=1; _gpw_sh=1; return 0; fi   # MUT-1488-PHYS
+  _gpm_r=$(CDPATH='' cd -P "${_gpm_p%/*}" 2>/dev/null && pwd -P) || _gpm_r=''
+  if [ -z "$_gpm_r" ]; then
+    if [ "$2" = 1 ]; then _GP_SHAPED_ANY=1; _gpw_adp=1; _gpw_sh=1; fi
+    return 0
+  fi
+  _gpm_x=$(printf '%s' "$_gpm_r/${_gpm_p##*/}" | LC_ALL=C tr 'A-Z' 'a-z') || _gpm_x=$_gpm_r/${_gpm_p##*/}
+  _gpm_t=$(printf '%s' "$_GP_TOP" | LC_ALL=C tr 'A-Z' 'a-z') || _gpm_t=$_GP_TOP
+  case $_gpm_x in
+    "$_gpm_t"/scripts/*.sh|"$_gpm_t"/scripts/sparkwright|"$_gpm_t"/scripts/kit-guard|"$_gpm_t"/conformance/*.sh) _GP_SHAPED_ANY=1; _gpw_adp=1; _gpw_sh=1 ;;   # MUT-1488-PHYSDIR
+  esac
+  return 0
+}
+# _guard_pin_scan "<one dequoted segment>": reads its words (noglob). Sets _GP_SCAN to trust (a trust init or off verb) or root (a --data-root or --code-root handed to a kit adapter or script)
+# or '', and raises the whole-command flags _GP_PUSH (a git push), _GP_RUN (a shaped kit script word in a segment whose command word is not a known read-only verb), _GP_CDOUT and _GP_KSH (the target-tree reads), _GP_SHAPED_ANY and _GP_BARESH (a bare shell,
+# which `cat scripts/x.sh | sh` feeds). A "shaped" word is one holding scripts/<name>.sh, scripts/sparkwright, scripts/kit-guard or conformance/<name>.sh, so ./, ../, $PWD/ and absolute spellings read alike.
+_guard_pin_scan() {
+  _GP_SCAN=''
+  _gpw_ng=0
+  case $- in
+    *f*) _gpw_ng=1 ;;
+  esac
+  _gpw_raw=$1   # fix round 13 (security H2): the view as handed in, read at the end for a $ or a glob byte
+  set -f
+  # shellcheck disable=SC2086
+  set -- $1
+  _gpw_g=0; _gpw_gs=0; _gpw_gp=''; _gpw_gsub=''; _gpw_first=1; _gpw_tr=0; _gpw_spk=0; _gpw_root=0; _gpw_adp=0; _gpw_shl=0; _gpw_nonopt=0
+  _gpw_xa=0; _gpw_cmd=''; _gpw_sh=0; _gpw_ksh=0; _gpw_shpre=0; _gpw_sedn=0; _gpw_bad=0; _gpw_out=0; _gpw_cdset=0; _gpw_sedx=0; _gpw_sedscr=0; _gpw_dw=0; _gpw_opn=0; _gpw_push=0; _gpw_hd=0; _gpw_anyp=0
+  while [ $# -gt 0 ]; do
+    _gpw_w=$1; shift
+    # Fix round 12 (security H1, rule 4): the whole word push or send-pack anywhere in the segment; read at the end together with the command word.
+    case $_gpw_w in
+      push|send-pack) _gpw_anyp=1 ;;
+    esac
+    # H1 (fix round 4): kit-script shapes are read on the case-folded word (a macOS file system ignores case); _gpw_w itself stays as typed for the path tests.
+    case $_gpw_w in
+      *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) _gpw_lw=$(printf '%s' "$_gpw_w" | LC_ALL=C tr 'A-Z' 'a-z') || _gpw_lw=$_gpw_w ;;   # MUT-1488-FOLD
+      *) _gpw_lw=$_gpw_w ;;
+    esac
+    _guard_pin_envword "$_gpw_w"
+    if [ "$_gpw_first" = 1 ]; then
+      case $_gpw_w in
+        GIT_DIR=*|GIT_WORK_TREE=*) _guard_pin_sametop "${_gpw_w#*=}" git || _GP_CDOUT=1; continue ;;
+        [A-Za-z_]*=*) _guard_pin_assign "$_gpw_w"; continue ;;
+        if|then|else|elif|while|until|do|!|time|'{'|'}'|'('|')'|fi|done) continue ;;   # reserved words are not the command word
+      esac
+      _gpw_cmd=${_gpw_w##*/}
+      # Fix round 12 (security H1, rule 1): a command word that holds a $ or a backtick names a program the guard cannot place (`g=git; $g push ...`): read as a push (fail closed; E4-1 still needs a hook and an unaccepted set).
+      # Fix round 14 (review round 3 and security pass 3, High 1, rule (a)): the glob bytes join the test (`/usr/bin/gi? -c alias.x=push x origin HEAD`).
+      case $_gpw_w in
+        *'$'*|*'`'*|*'*'*|*'?'*|*'['*) _gpw_push=1 ;;   # MUT-1488-PUSHWRAP
+      esac
+    fi
+    _gpw_b=${_gpw_w##*/}
+    if [ "$_gpw_g" = 1 ]; then
+      # C1 (T3 round 2, narrowed in fix round 4, R1-3): a push is the git SUBCOMMAND `push` or `send-pack` (a word of a commit message, a gh argument or `git stash push` is not one); every
+      # git word of the segment is read, redirections are already gone from the view, and a global option the reader does not know is skipped as a flag.
+      if [ "$_gpw_gs" = 1 ]; then
+        if [ -n "$_gpw_gp" ]; then
+          if [ "$_gpw_gp" = tree ]; then _guard_pin_sametop "$_gpw_w" git || _GP_CDOUT=1; fi
+          _gpw_gp=''
+        else
+          case $_gpw_w in
+            -C|--git-dir|--work-tree) _gpw_gp=tree ;;
+            -c|--config-env|--namespace|--super-prefix|--attr-source) _gpw_gp=skip ;;
+            --git-dir=*|--work-tree=*) _guard_pin_sametop "${_gpw_w#*=}" git || _GP_CDOUT=1 ;;
+            -C?*) _guard_pin_sametop "${_gpw_w#-C}" git || _GP_CDOUT=1 ;;
+            -*) : ;;
+            *)
+              _gpw_gs=0
+              if [ -z "$_gpw_gsub" ]; then _gpw_gsub=$_gpw_w; fi
+              case $_gpw_w in
+                push|send-pack) _gpw_push=1 ;;   # MUT-1488-PUSHW
+              esac
+              # Fix round 12 (security H1, rules 2 and 3): a push is read by REFUSAL, not by recognition. A subcommand word that holds a $, a backtick or a glob byte, or that is not on the never-push list (an alias, a typo with help.autocorrect, submodule foreach,
+              # anything unknown), reads as a push.
+              case $_gpw_w in
+                *'$'*|*'`'*|*'*'*|*'?'*|*'['*) _gpw_push=1 ;;
+                add|am|apply|archive|bisect|blame|branch|bundle|cat-file|checkout|cherry|cherry-pick|clean|clone|commit|config|count-objects|describe|diff|diff-files|diff-index|diff-tree|fetch|for-each-ref|format-patch|fsck|gc|grep|hash-object|help|init|log|ls-files|ls-remote|ls-tree|merge|merge-base|mktree|mv|name-rev|notes|pull|range-diff|rebase|reflog|remote|repack|replace|reset|restore|rev-list|rev-parse|revert|rm|shortlog|show|show-ref|sparse-checkout|stash|status|switch|symbolic-ref|tag|update-index|update-ref|var|verify-commit|verify-tag|version|whatchanged|worktree|write-tree) : ;;
+                *) _gpw_push=1 ;;   # MUT-1488-PUSHREF
+              esac
+              ;;
+          esac
+        fi
+      fi
+    fi
+    if [ "$_gpw_first" = 0 ]; then
+      _guard_pin_cmdword "$_gpw_w"
+    fi
+    if [ "$_gpw_tr" = 1 ]; then
+      case $_gpw_w in
+        init|off) _GP_SCAN=trust ;;   # MUT-1488-TV
+      esac
+    fi
+    if [ "$_gpw_shl" = 1 ]; then
+      case $_gpw_w in
+        -*) : ;;
+        *) _gpw_nonopt=1 ;;
+      esac
+    fi
+    # H1: the operand of a shell, `.`, source or exec is read on its spelling AND physically; a $ or glob byte in it, or a path the guard cannot resolve, is an unplaceable run (_GP_UNPL).
+    # A -c payload is no operand, but a shell word inside it re-arms the read.
+    if [ "$_gpw_hd" = 1 ] && [ "$_gpw_opn" = 0 ] && [ "$_gpw_first" = 0 ]; then _guard_pin_operand "$_gpw_w"; fi
+    case $_gpw_b in
+      sh|bash|dash|zsh|ksh) _gpw_hd=1; _gpw_opn=0 ;;
+      .|source|exec) if [ "$_gpw_first" = 1 ]; then _gpw_hd=1; _gpw_opn=0; fi ;;
+    esac
+    if [ "$_gpw_first" = 1 ]; then _guard_pin_physmark "$_gpw_w" 0; fi
+    case $_gpw_b in
+      git) _gpw_g=1; _gpw_gs=1; _gpw_gp='' ;;   # MUT-1488-DWKEEP
+      env|sudo|doas) _gpw_dw=1 ;;
+      xargs) _gpw_xa=1 ;;   # fix round 14, rule (c): xargs hands git its subcommand from stdin or a file
+      kit-trust.sh) _gpw_tr=1 ;;
+      sparkwright) _gpw_spk=1; _gpw_adp=1 ;;
+      trust) if [ "$_gpw_spk" = 1 ]; then _gpw_tr=1; fi ;;
+      guard.sh|guard-post.sh|guard-core.sh|kit-launch|kit-launch.sh|sparkwright-shim.sh) _gpw_adp=1 ;;
+      sh|bash|zsh|dash|ksh)
+        if [ "$_gpw_first" = 1 ]; then _gpw_shl=1; fi ;;
+      # C2: the executors (source . exec env command builtin eval nice nohup setsid timeout xargs script expect find sudo time stdbuf) need no list of their own: a shaped word is a RUN
+      # unless the command word is a known read-only verb (_guard_pin_readonly), and none of these is one.
+      source|.|exec|env|command|builtin|eval|nice|nohup|setsid|timeout|xargs|script|expect|find|sudo|time|stdbuf) : ;;
+    esac
+    case $_gpw_lw in
+      --data-root|--data-root=*|--code-root|--code-root=*) _gpw_root=1 ;;
+      *scripts/*.sh|*scripts/sparkwright|*scripts/kit-guard|*conformance/*.sh)
+        _GP_SHAPED_ANY=1; _gpw_adp=1; _gpw_sh=1
+        if [ "$_gpw_gs" = 1 ]; then _gpw_shpre=1; fi
+        if _guard_pin_outpath "$_gpw_w"; then _gpw_out=1; fi ;;
+    esac
+    case ${_gpw_lw##*/} in
+      *.sh|sparkwright|kit-guard) _gpw_ksh=1 ;;
+    esac
+    _gpw_first=0
+  done
+  # Fix round 12 (security H1, rule 4): the command word is git and the segment holds the whole word push or send-pack anywhere (`git rebase -x "git push" main`): read as a push.
+  # Fix round 13 (security H2, M3): also when a git word was seen anywhere in the segment (`env git rebase ...`), or the segment holds a $, a glob byte or a substitution (`command $g push`, `/usr/bin/gi? push`).
+  if [ "$_gpw_anyp" = 1 ]; then
+    case $_gpw_raw in
+      *'$'*|*'*'*|*'?'*|*'['*) _gpw_push=1 ;;   # MUT-1488-PUSHREF
+    esac
+    if [ "$_gpw_g" = 1 ] || [ "$_GP_SUBSEG" = 1 ]; then _gpw_push=1; fi   # MUT-1488-PUSHREF
+  fi
+  # Fix round 14 (review round 3 finding 1 and security pass 3 finding 1, High): a push hidden behind a wrapper, a variable, a glob, a brace list or stdin is still read as a push (fail closed; E4-1 still needs a hook and an unaccepted set). No parser.
+  # Rule (b): the segment holds a $ or a backtick, or a comma (the view the caller hands in has its braces blanked, so `{git,push}` shows only its comma), unless the command word is a data verb or a read-only verb AND the segment holds no |.
+  _gpw_wr=0
+  case $_gpw_raw in
+    *'$'*|*'`'*|*,*) _gpw_wr=1 ;;
+  esac
+  _gpw_pipe=0
+  case $_gpw_raw in
+    *'|'*) _gpw_pipe=1 ;;
+  esac
+  if [ "$_gpw_wr" = 1 ]; then
+    _gpw_ex=0
+    case $_gpw_cmd in
+      echo|printf|grep|egrep|fgrep|'') _gpw_ex=1 ;;   # an assignment-only segment runs nothing itself
+      *)
+        _guard_pin_readonly
+        if [ "$_GP_RO" = 1 ]; then _gpw_ex=1; fi ;;
+    esac
+    if [ "$_gpw_pipe" = 1 ]; then _gpw_ex=0; fi
+    if [ "$_gpw_ex" = 0 ]; then _gpw_push=1; fi   # MUT-1488-PUSHWRAP
+  fi
+  # Rule (c): a git word was seen and its subcommand never was (`xargs git`, `... | xargs git`), or xargs and a git word stand together (`xargs git < log`: the file holds the subcommand).
+  if [ "$_gpw_g" = 1 ] && [ "$_gpw_gs" = 1 ]; then _gpw_push=1; fi   # MUT-1488-PUSHWRAP
+  if [ "$_gpw_g" = 1 ] && [ "$_gpw_xa" = 1 ]; then _gpw_push=1; fi   # MUT-1488-PUSHWRAP
+  # R1-3: a push is read only at the git subcommand, and not where the command word only says it (echo, printf, grep carry data) unless the segment holds a substitution. Fix round 14, rule (d): or a pipe (`echo push origin HEAD | xargs git`).
+  if [ "$_gpw_push" = 1 ]; then
+    case $_gpw_cmd in
+      echo|printf|grep|egrep|fgrep) if [ "$_GP_SUBSEG" = 1 ] || [ "$_gpw_pipe" = 1 ]; then _GP_PUSH=1; fi ;;
+      *) _GP_PUSH=1 ;;
+    esac
+  fi
+  # A cd or pushd with no resolvable target (a bare cd is HOME) leaves the pinned tree.
+  case $_gpw_cmd in
+    cd|pushd|popd) if [ "$_gpw_cdset" = 0 ]; then _GP_CDOUT=1; fi ;;
+  esac
+  if [ "$_gpw_sh" = 1 ] || [ "$_gpw_ksh" = 1 ]; then
+    _guard_pin_readonly
+    if [ "$_GP_RO" = 0 ]; then   # MUT-1488-RO
+      if [ "$_gpw_sh" = 1 ]; then
+        _GP_RUN=1
+        if [ "$_gpw_out" = 1 ]; then _GP_CDOUT=1; fi   # a kit script named by a path outside the top
+      fi
+      if [ "$_gpw_ksh" = 1 ]; then _GP_KSH=1; fi
+    fi
+  fi
+  if [ -z "$_GP_SCAN" ] && [ "$_gpw_root" = 1 ] && [ "$_gpw_adp" = 1 ]; then _GP_SCAN=root; fi   # MUT-1488-ROOT
+  if [ "$_gpw_shl" = 1 ] && [ "$_gpw_nonopt" = 0 ]; then _GP_BARESH=1; fi
+  if [ "$_gpw_ng" = 0 ]; then set +f; fi
+  return 0
+}
+# Fix round 6 (C1, C3): <one RAW segment>: rc 0 when it is ambiguous to every view built from it: a `git` word AND a < or > AND a quote or a backslash. No parsing: sets _gam_t to the quote-deleted text with
+# the shell's separators turned to blanks and one blank at each end, so the callers can look for a word or a substring in it. The callers refuse by the words they find there; otherwise the segment falls through to the views as before.
+# Fix round 9 (counting only, no quote walk): <one RAW segment>: rc 0 when it holds a backslash, or an odd number of ' or of ". The segmenter splits at ; without regard to quotes, so a segment cut out of
+# the middle of a quoted span (`X=";git commit " sh ...`) starts like a message verb but its quotes do not pair; such a segment is never admitted as data. An apostrophe inside double quotes counts: an accepted over-refusal.
+_guard_seg_quote_odd() {
+  case $1 in
+    *'\'*) return 0 ;;
+  esac
+  _gqo_s=$(printf '%s' "$1" | tr -cd "'" | wc -c) || return 0
+  _gqo_d=$(printf '%s' "$1" | tr -cd '"' | wc -c) || return 0
+  case $_gqo_s in
+    *[02468]) : ;;
+    *) return 0 ;;
+  esac
+  case $_gqo_d in
+    *[02468]) : ;;
+    *) return 0 ;;
+  esac
+  return 1
+}
+# Fix round 10 (one decision on the WHOLE raw command, before any segment is read): rc 0 when the command holds a quote (' or ") or a backslash AND a ;, & or | or a newline. The segmenter is quote-blind, so such a
+# command may be cut inside a quoted span, and mixing ' and " defeats the per-segment count above. When it holds, the callers set _GUARD_MULTIQ=1 and no segment is read as data or as a message (an accepted over-refusal:
+# `git commit -m "x" && ...` reads its message as code). No quote walk, no parser.
+_guard_cmd_multiq() {
+  case $1 in
+    *"'"*|*'"'*|*'\'*) : ;;
+    *) return 1 ;;
+  esac
+  _gmq_nl='
+'
+  case $1 in
+    *';'*|*'&'*|*'|'*|*"$_gmq_nl"*) return 0 ;;   # MUT-1488-MULTIQ
+  esac
+  return 1
+}
+# SWAS-1488 errata 4 E4-2 (owner GO 2026-12-22): <the raw command>. Only meaningful when _GUARD_MULTIQ is 1 or _guard_qglobal says so (the callers test those first). Rounds 5 to 11 each read word positions in a command the quote-blind segmenter may have cut inside a quoted span, and
+# each automated review found the next spelling. This reads NO position: the dequoted view (round 11's: quotes and backslashes deleted; ; & | newline < > ( ) { } and the backtick turned to blanks; blanks squeezed) is split into words (noglob),
+# and the command is cut-prone-git when ONE word is `git` (or ends in /git) AND ANY word is a guarded subcommand (the ones T4's dispatch and the pin scan judge). A whole-word match, not a parser. rc 0 = refuse (kind cutprone).
+_guard_cutprone_git() {
+  _gcg_v=$(printf '%s' "$1" | tr -d "\"'\\\\" | tr ';&|\n<>(){}`' '           ' | tr -s ' ') || _guard_fault cutprone-view
+  _gcg_ng=0
+  case $- in
+    *f*) _gcg_ng=1 ;;
+  esac
+  set -f
+  _gcg_git=0; _gcg_sub=0
+  # shellcheck disable=SC2086
+  for _gcg_w in $_gcg_v; do
+    case ${_gcg_w##*/} in
+      git) _gcg_git=1 ;;
+    esac
+    case $_gcg_w in
+      config|update-ref|symbolic-ref|replace|branch|checkout|switch|push|fetch|pull|reset|merge|rebase|tag|notes|worktree|send-pack|remote|submodule|update-index|read-tree|restore|am|apply|cherry-pick|revert|stash) _gcg_sub=1 ;;
+    esac
+  done
+  if [ "$_gcg_ng" = 0 ]; then set +f; fi
+  [ "$_gcg_git" = 1 ] && [ "$_gcg_sub" = 1 ]
+}
+# SWAS-1488 fix round 12 (review High 1): <the raw command>. rc 0 when the command holds a quote or a backslash AND the dequoted view (the one _guard_cutprone_git builds) holds a git global option that takes a value: the whole words
+# -c --config-env -C --git-dir --work-tree --namespace --super-prefix --attr-source, or a word starting with -c, -C, --config-env=, --git-dir=, --work-tree=, --namespace=, --super-prefix= or --attr-source=. A quoted blank inside such a value moves the subcommand
+# once the quotes are deleted (`git -c "user.name=a b" update-ref ...` reads as the subcommand b), and no rule reads that. The callers test _GUARD_MULTIQ first and this second, then _guard_cutprone_git decides: no word position is read.
+_guard_qglobal() {
+  case $1 in
+    *'"'*|*"'"*|*'\'*) : ;;
+    *) return 1 ;;
+  esac
+  _gqg_v=$(printf '%s' "$1" | tr -d "\"'\\\\" | tr ';&|\n<>(){}`' '           ' | tr -s ' ') || _guard_fault qglobal-view
+  _gqg_ng=0
+  case $- in
+    *f*) _gqg_ng=1 ;;
+  esac
+  set -f
+  _gqg_r=1
+  # shellcheck disable=SC2086
+  for _gqg_w in $_gqg_v; do
+    case $_gqg_w in
+      -c|-C|-c?*|-C?*|--config-env|--config-env=*|--git-dir|--git-dir=*|--work-tree|--work-tree=*|--namespace|--namespace=*|--super-prefix|--super-prefix=*|--attr-source|--attr-source=*|--exec-path|--exec-path=*) _gqg_r=0 ;;   # MUT-1488-E42G
+    esac
+  done
+  if [ "$_gqg_ng" = 0 ]; then set +f; fi
+  return "$_gqg_r"
+}
+# SWAS-1488 fix round 12 (security M1): <the raw command>. rc 0 when the command ITSELF sets git configuration or names a git directory, so the repository's own config cannot prove "no hook" (`git -c core.hooksPath=hooks push`, GIT_CONFIG_COUNT and its
+# KEY and VALUE, GIT_CONFIG_GLOBAL, GIT_DIR=, GIT_COMMON_DIR=): the whole word -c, a word starting with -c and a key, --config-env or --config-env=..., or a word starting with GIT_CONFIG, GIT_DIR= or GIT_COMMON_DIR=, on the dequoted view. E4-1 then treats the
+# push as "a hook is installed". No parser.
+_guard_pin_cfgcmd() {
+  _gcf_v=$(printf '%s' "$1" | tr -d "\"'\\\\" | tr ';&|\n<>(){}`' '           ' | tr -s ' ') || _guard_fault pin-cfg-view
+  _gcf_ng=0
+  case $- in
+    *f*) _gcf_ng=1 ;;
+  esac
+  set -f
+  _gcf_r=1
+  # shellcheck disable=SC2086
+  _gcf_p=''
+  for _gcf_w in $_gcf_v; do
+    case $_gcf_w in
+      -c|-c?*|--config-env|--config-env=*|GIT_CONFIG*|GIT_DIR=*|GIT_COMMON_DIR=*|HOME=*|XDG_CONFIG_HOME=*) _gcf_r=0 ;;   # MUT-1488-E41CFG
+    esac
+    # Fix round 13 (security M4): git reads its global config through HOME; `env -i` or `env -u` drops it, and `unset HOME` removes it.
+    case ${_gcf_p##*/} in
+      env)
+        case $_gcf_w in
+          -i|-u) _gcf_r=0 ;;
+        esac ;;
+      unset)
+        case $_gcf_w in
+          HOME|XDG_CONFIG_HOME) _gcf_r=0 ;;
+        esac ;;
+    esac
+    _gcf_p=$_gcf_w
+  done
+  if [ "$_gcf_ng" = 0 ]; then set +f; fi
+  return "$_gcf_r"
+}
+# SWAS-1488 errata 4 E4-1 (owner GO 2026-12-22): <the physical pinned top>. rc 0 when the repository's EFFECTIVE hooks hold a pre-push or reference-transaction entry, OR when any read fails (fail closed); rc 1 only when it is PROVED there is none.
+# The effective hooks are the common git dir's hooks/ plus every core.hooksPath value of every scope (the _gm6_e71_hpread reader, as _gm6_e63_r3ch reads them: ~/ expanded, a relative value joined to the top). The entry test is _gm6_e63_r3ch's (exists or is a link).
+# Run in a subshell, because _gm6_e71_hpread overwrites the _e71_ read variables.
+_guard_pin_hooks_any() {
+  (
+    case $1 in
+      /?*) : ;;
+      *) exit 0 ;;
+    esac
+    _gph_cd=$(_gm6_mgit -C "$1" rev-parse --git-common-dir 2>/dev/null) || exit 0   # MUT-1488-E41RD
+    [ -n "$_gph_cd" ] || exit 0
+    case $_gph_cd in
+      /*) : ;;
+      *) _gph_cd=$1/$_gph_cd ;;
+    esac
+    _gm6_e71_hpread _gm6_mgit -C "$1" || exit 0   # MUT-1488-E41RD2
+    while IFS= read -r _gph_v || [ -n "$_gph_v" ]; do
+      [ -n "$_gph_v" ] || continue
+      case $_gph_v in
+        '~/'*) _gph_v=${HOME-}/${_gph_v#'~/'} ;;
+      esac
+      case $_gph_v in
+        /*) : ;;
+        *) _gph_v=$1/${_gph_v#./} ;;
+      esac
+      for _gph_n in pre-push reference-transaction; do
+        if [ -e "$_gph_v/$_gph_n" ] || [ -L "$_gph_v/$_gph_n" ]; then exit 0; fi
+      done
+    done <<EGPHEOF
+\
+$_gph_cd/hooks$_GM6_NL$_E71_HP
+EGPHEOF
+    exit 1
+  )
+}
+_guard_ambig_raw() {
+  case $1 in
+    *'<'*|*'>'*) : ;;
+    *) return 1 ;;
+  esac
+  case $1 in
+    *'"'*|*"'"*|*'\'*) : ;;
+    *) return 1 ;;
+  esac
+  _gam_t=$(printf '%s' "$1" | tr -d "\"'\\\\" | tr '\t(){}`;|&<>$' '            ') || _gam_t=$1
+  _gam_t=" $_gam_t "
+  case $_gam_t in
+    *' git '*|*/git' '*) : ;;
+    *) return 1 ;;
+  esac
+  # Fix round 8 (one start-anchored test, no lead-word search): a substitution anywhere in the raw segment is ambiguous. Otherwise only a segment that STARTS (after leading spaces only) with `git commit`, `git tag`,
+  # `git notes`, `git merge` or `git stash`, one space between the words, is admitted (a message verb whose quoted spans are data); a tab, an assignment, a wrapper, a path to git or a quoted word leaves it ambiguous.
+  case $1 in
+    *'$('*|*'`'*|*'<('*|*'>('*|*'=('*|*'${'*) return 0 ;;   # MUT-1488-SUBST
+  esac
+  if _guard_seg_quote_odd "$1"; then return 0; fi   # MUT-1488-QODD
+  if [ "$_GUARD_MULTIQ" = 1 ]; then return 0; fi   # MUT-1488-MULTIQ1
+  _gam_r=${1#"${1%%[! ]*}"}
+  case $_gam_r in
+    'git commit '*|'git tag '*|'git notes '*|'git merge '*|'git stash '*) return 1 ;;   # MUT-1488-AMBIGLEAD
+    'git commit'|'git tag'|'git notes'|'git merge'|'git stash') return 1 ;;
+  esac
+  return 0
+}
+# R1-3 (fix round 4): <one raw segment>: rc 0 when its command is git commit, tag, notes, merge or stash (after git's global options), or gh pr or gh issue. The quoted spans of such a call are data, as SWAS-1474 reads them.
+# A head the reader cannot place (an assignment, a wrapper, a quoted option value with a blank) is rc 1: the spans stay code.
+_guard_pin_dataseg() {
+  # Fix round 8 (replaces the round-7 lead word): a substitution anywhere in the raw segment is never data. Otherwise the segment, after leading spaces only, must START with `git commit`, `git tag`, `git notes`,
+  # `git merge` or `git stash` (one space between the words) or with `gh ` (the pr and issue reads below); anything else (a tab, an assignment, a wrapper, a path to git, a quoted word) is not data (rc 1).
+  case $1 in
+    *'$('*|*'`'*|*'<('*|*'>('*|*'=('*|*'${'*) return 1 ;;   # MUT-1488-SUBST2
+  esac
+  if _guard_seg_quote_odd "$1"; then return 1; fi   # MUT-1488-QODD2
+  if [ "$_GUARD_MULTIQ" = 1 ]; then return 1; fi   # MUT-1488-MULTIQ2
+  _gpq_t=${1#"${1%%[! ]*}"}
+  case $_gpq_t in
+    'git commit '*|'git tag '*|'git notes '*|'git merge '*|'git stash '*) : ;;
+    'git commit'|'git tag'|'git notes'|'git merge'|'git stash') : ;;
+    'gh '*) : ;;
+    *) return 1 ;;   # MUT-1488-DSQUOTE
+  esac
+  _gpq_ng=0
+  case $- in
+    *f*) _gpq_ng=1 ;;
+  esac
+  set -f
+  # shellcheck disable=SC2086
+  set -- $1
+  _gpq_rc=1; _gpq_st=0; _gpq_pend=0
+  while [ $# -gt 0 ]; do
+    _gpq_w=$1; shift
+    if [ "$_gpq_pend" = 1 ]; then _gpq_pend=0; continue; fi
+    case $_gpq_st in
+      0)
+        case $_gpq_w in
+          [A-Za-z_]*=*) _gpq_rc=1; break ;;   # MUT-1488-DSASSIGN
+          *)
+            case ${_gpq_w##*/} in
+              git) _gpq_st=1 ;;
+              gh) _gpq_st=3 ;;
+              *) break ;;
+            esac ;;
+        esac ;;
+      1)
+        case $_gpq_w in
+          -c|-c?*|--config-env|--config-env=*) _gpq_rc=1; break ;;   # MUT-1488-DSCFG
+          -C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source) _gpq_pend=1 ;;
+          -*) : ;;
+          commit|tag|notes|merge|stash) _gpq_rc=0; break ;;
+          *) break ;;
+        esac ;;
+      3)
+        case $_gpq_w in
+          pr|issue) _gpq_rc=0 ;;
+        esac
+        break ;;
+    esac
+  done
+  if [ "$_gpq_ng" = 0 ]; then set +f; fi
+  return "$_gpq_rc"
+}
+# Fix round 11: <the raw command>: the whole-command view for the pin scan. Quotes and backslashes deleted, the separators and the redirection and grouping bytes turned to blanks, blanks squeezed: tr only, no quote walk.
+# Scanned with _GP_SUBSEG=1 (no read-only verb, no echo or grep data exemption) and _GP_AWKX=1; both go back to 0 after.
+_guard_pin_wholeview() {
+  _gpv_t=$(printf '%s' "$1" | tr -d "\"'\\\\" | tr ';&|\n<>(){}`' '           ' | tr -s ' ') || _guard_fault pin-wview
+  _GP_SUBSEG=1; _GP_AWKX=1
+  _guard_pin_scan " $_gpv_t "
+  _GP_SUBSEG=0; _GP_AWKX=0
+}
+# _guard_pin_cmd_denied "<command>": rc 0 when the call is refused under a pin (_GP_KIND says which: env, trust, root, unplaced, credential, tree or the T4 kinds; cutprone (E4-2); prepush (E4-1: a push whose prepush set is not accepted while a pre-push or reference-transaction hook is installed); errata 3's C2 also declines the F15 admission; _GP_MSG carries kit-trust's text for credential and prepush). rc 1 otherwise.
+_guard_pin_cmd_denied() {
+  _GP_KIND=''
+  _GUARD_MULTIQ=0
+  if _guard_cmd_multiq "$1"; then _GUARD_MULTIQ=1; fi
+  _gpc_rc=0
+  _guard_pin_active || _gpc_rc=$?
+  if [ "$_gpc_rc" = 1 ]; then return 1; fi   # rc 2 (could not tell) acts as pinned: the refusals below run   # MUT-1488-PINTELLUSE
+  if _guard_pin_envhit "$1"; then _GP_KIND=env; return 0; fi
+  # SWAS-1488 errata 4 E4-2: a cut-prone command (round 10's _GUARD_MULTIQ) that holds a git word and a guarded subcommand word is refused before any word position is read; the later whole view stays as a second reader. Only under a pin (a dev clone is rc 1 above).
+  # Fix round 12 (review High 1): the trigger is widened to a quote or backslash with a value-taking git global option (_guard_qglobal), whose quoted blank moves the subcommand.
+  if { [ "$_GUARD_MULTIQ" = 1 ] || _guard_qglobal "$1"; } && _guard_cutprone_git "$1"; then _GP_KIND=cutprone; return 0; fi   # MUT-1488-E42P
+  _GP_PUSH=0; _GP_RUN=0; _GP_SHAPED_ANY=0; _GP_BARESH=0; _GP_CDOUT=0; _GP_KSH=0; _GP_UNPL=0; _GP_CWDSUB=0
+  # F2: a working directory other than the pinned top (or one that cannot be resolved) makes every relative operand mean another tree.
+  _guard_pin_cwdout "${2-}"
+  _cp8b_segments_load "$1"
+  while _cp8b_next_seg; do
+    _GP_SUBSEG=0
+    case $_seg in
+      *'$('*|*'`'*|*'<('*|*'>('*|*'=('*|*'${'*) _GP_SUBSEG=1 ;;
+    esac
+    _GP_AWKX=0
+    case $_seg in
+      *'|'*|*'>'*) _GP_AWKX=1 ;;   # awk is read-only only when its call holds no | and no >
+    esac
+    # Fix round 6 (C3): an ambiguous raw segment (a git word, a < or >, a quote or backslash) that also names a push, a kit-script path or a shell word is refused before any view is built.
+    if _guard_ambig_raw "$_seg"; then
+      case $_gam_t in
+        *push*|*scripts/*|*conformance/*|*' sh '*|*' bash '*|*' source '*|*' . '*|*' exec '*) _GP_KIND=unplaced; return 0 ;;   # MUT-1488-AMBIGPIN
+      esac
+    fi
+    # R1-3: the quoted spans of a commit, tag, notes, merge, stash or gh pr/issue call are data (a message, a title, a body); with a substitution anywhere in the segment they stay code.
+    _gpc_v=$_seg
+    if [ "$_GP_SUBSEG" = 0 ] && _guard_pin_dataseg "$_seg"; then   # MUT-1488-DATA
+      _gpc_v=$(printf '%s' "$_seg" | sed -E "s/\"[^\"]*\"/ /g; s/'[^']*'/ /g") || _guard_fault pin-data
+    fi
+    # output redirections (operator, optional fd, target word) are not words of the command: git 2>/dev/null push is git push
+    _gpc_s=$(printf '%s' "$_gpc_v" | tr -d "\"'\\\\" | sed -E 's/[0-9&]*>[>|]?&?[[:space:]]*[^[:space:]]*/ /g' | tr '<>(){}`' '       ') || _guard_fault pin-view
+    _guard_pin_scan "$_gpc_s"
+    case $_GP_SCAN in
+      trust) _GP_KIND=trust; return 0 ;;
+      root) _GP_KIND=root; return 0 ;;
+    esac
+    # SWAS-1488 sec round 5 B2: quotes are deleted BEFORE the redirections are stripped, so a quoted or escaped < or > can make the stripper eat real operands. A segment holding a quote or a backslash
+    # AND a < or > is therefore scanned a second time on the UNSTRIPPED view (redirection targets stay words), and either view's hit refuses.
+    _gpc_q=0
+    case $_gpc_v in
+      *'"'*|*"'"*|*'\'*)
+        case $_gpc_v in
+          *'<'*|*'>'*) _gpc_q=1 ;;
+        esac ;;
+    esac
+    if [ "$_gpc_q" = 1 ]; then   # MUT-1488-REDIRBOTH
+      _gpc_u=$(printf '%s' "$_gpc_v" | tr -d "\"'\\\\" | sed -E 's/[<>]/ & /g' | tr '(){}`' '     ') || _guard_fault pin-view   # the < and > stay words, so a redirection word never joins its neighbour
+      _guard_pin_scan "$_gpc_u"
+      case $_GP_SCAN in
+        trust) _GP_KIND=trust; return 0 ;;
+        root) _GP_KIND=root; return 0 ;;
+      esac
+    fi
+  done
+  # Fix round 11: a ; & | or newline inside a quoted span cuts a segment in the middle (`git -c "a=;" -C /x push` leaves no git word in the second piece). When round 10 says the command is cut-prone (_GUARD_MULTIQ=1), the WHOLE command
+  # is scanned once more as ONE segment with the data and read-only exemptions off (_guard_pin_wholeview); its flags join the ones above and its trust or root verb refuses. A miss changes nothing.
+  if [ "$_GUARD_MULTIQ" = 1 ]; then _guard_pin_wholeview "$1"; fi   # MUT-1488-WHOLE2
+  case $_GP_SCAN in
+    trust) _GP_KIND=trust; return 0 ;;
+    root) _GP_KIND=root; return 0 ;;
+  esac
+  if [ "$_GP_BARESH" = 1 ] && [ "$_GP_SHAPED_ANY" = 1 ]; then _GP_RUN=1; fi
+  # H1: a script word the guard cannot place (a $, a glob byte, a link, a path it cannot resolve) is a run it cannot judge: refused under a pin, before any match.
+  if [ "$_GP_UNPL" = 1 ]; then _GP_KIND=unplaced; return 0; fi   # MUT-1488-UNPLUSE
+  # R1-4: from a subdirectory of the top (no .git between) a push with no kit-script word is the same tree; any kit-script word or run there is another tree's relative names.
+  if [ "$_GP_CWDSUB" = 1 ] && { [ "$_GP_RUN" = 1 ] || [ "$_GP_KSH" = 1 ] || [ "$_GP_SHAPED_ANY" = 1 ]; }; then _GP_CDOUT=1; fi   # MUT-1488-CWDSUBRUN
+  # R1-2 (errata 3): C2 no longer refuses a push. When the F15 files are not one accepted set, the F15 admission declines (_gm6_e63_r3ch calls _guard_pin_match prepush), and the push is judged without F15.
+  if [ "$_GP_RUN" = 1 ] && ! _guard_pin_match credential; then _GP_KIND=credential; return 0; fi   # MUT-1488-C3
+  # T3 round 2: a push or a kit-script run in a tree other than the pinned top (a cd, git -C, --git-dir, --work-tree, or a kit script named by a path outside the top) is refused outright, whatever the
+  # accepted-set match says; it runs after the two match refusals so each keeps its own text where it already applied.
+  if [ "$_GP_CDOUT" = 1 ] && { [ "$_GP_PUSH" = 1 ] || [ "$_GP_RUN" = 1 ] || [ "$_GP_KSH" = 1 ]; }; then _GP_KIND=tree; return 0; fi   # MUT-1488-TREE
+  # E4-1 (errata 4, amends errata 3 item 2): the F15 decline above only runs where the SWAS-1463 adopted-side rules do, so a push under a pin had no pin check of its own. A push is refused when the prepush set is not one accepted set AND the repository's
+  # effective hooks hold a pre-push or reference-transaction entry (a read that fails counts as an entry); with no such hook nothing in the work tree runs at push time and the push is not refused here. Last, so the tree, credential and env refusals keep their own text.
+  # Fix round 12 (security M1): a command that sets git configuration or a git directory itself (-c, --config-env, GIT_CONFIG*, GIT_DIR=, GIT_COMMON_DIR=) can name a hooks directory the repository's config does not, so its push is treated as "a hook is installed".
+  _gpc_cfg=0
+  if [ "$_GP_PUSH" = 1 ] && _guard_pin_cfgcmd "$1"; then _gpc_cfg=1; fi   # MUT-1488-E41CFG
+  if [ "$_GP_PUSH" = 1 ] && { [ "$_gpc_cfg" = 1 ] || _guard_pin_hooks_any "$_GP_TOP"; } && ! _guard_pin_match prepush; then _GP_KIND=prepush; return 0; fi   # MUT-1488-E41
+  return 1
+}
+_guard_pin_text() {   # <kind>: the refusal text; the two match refusals relay kit-trust's own message
+  case $1 in
+    credential) printf '%s' "13: this repository has a trust pin, and its credential-path files (scripts/ and conformance/) are not one accepted set, so a kit script is refused: ${_GP_MSG}. Switch back to an accepted branch, run the verb through ~/.sparkwright/bin/sparkwright <verb> (it runs the accepted copies), or ask the person to run it from their own terminal (trigger=pin-credential) (SWAS-1488 C3)." ;;
+    prepush) printf '%s' "13: this repository has a trust pin, its kit pre-push files are not one accepted set, and a pre-push or reference-transaction hook is installed, so a push would run kit code that never landed: ${_GP_MSG}. Switch back to an accepted branch, or ask the person to push from their own terminal (trigger=pin-prepush) (SWAS-1488 E4-1)." ;;
+    cutprone) printf '%s' '13: a git command chained with quoted text cannot be read safely; run each git command as its own call (trigger=cut-prone-git) (SWAS-1488 E4-2).' ;;
+    tree) printf '%s' '13: under a trust pin, a push or kit-script run in another tree is refused: the call changes directory, or points git at a work tree or git dir, other than this repository'\''s top, or names a kit script outside it; run it from the top, or a person runs it in their own terminal (trigger=pin-other-tree) (SWAS-1488 C3).' ;;
+    unplaced) printf '%s' '13: under a trust pin, a script handed to a shell, source, exec or a program variable is refused when the guard cannot place it: a $, a glob byte, a link or a path it cannot resolve could name a kit script that never landed; name the script by its plain path from the top, or a person runs it in their own terminal (trigger=pin-unplaced) (SWAS-1488 C3).' ;;
+    trust) printf '%s' '13: sparkwright trust init and trust off change the trust anchor, so only a person runs them, in their own terminal (trigger=pin-trust-verb) (SWAS-1488 D1).' ;;
+    root) printf '%s' '13: --data-root and --code-root are handed to a kit adapter or script only by the launcher and the ~/.sparkwright/bin/sparkwright shim, never by an agent command (trigger=pin-root-arg) (SWAS-1488 C1).' ;;
+    g88cfg) printf '%s' '13: this git config key makes a later git call run a command (a hook, a pager, an editor, a filter, a diff or merge driver, a credential helper, an alias, an included file, a proxy or a push program), so an agent may not write it, at any scope or through --file; a person sets it in their own terminal (trigger=git-config-code-key) (SWAS-1488 G-A).' ;;
+    g88ref) printf '%s' '13: moving the default branch, its remote-tracking ref or anything under refs/replace/ with update-ref, symbolic-ref, replace, branch -f/-M/-C/-d/-D, checkout -B, switch -C, or a push (delete included) or fetch refspec into them, is not an agent act outside a dev clone; a person does it in their own terminal (trigger=ref-plumbing) (SWAS-1488 G-B).' ;;
+    *) printf '%s' '13: a kit variable that names code to load (KIT_GUARD_CORE, KIT_UNION_LIB, KIT_ADAPTERS_DIR, KIT_CODE_ROOT, KIT_DATA_ROOT) may not appear in a command while this repository has a trust pin (trigger=pin-env) (SWAS-1488 E2, E5).' ;;
+  esac
+}
+# === SWAS-1488 T4 (design G-A and G-B(c); errata E4): git config keys that make a later git call run code, and plumbing that moves the default branch ===
+# Unlike the T3 refusals above, these two apply with NO pin and in EVERY mode (the design: "in every mode, at any scope and through --file"; errata 5 E5-1: the cut-prone arm alone needs a pin), and never in a dev clone (4.1, _guard_pin_devclone,
+# read on CLAUDE_PROJECT_DIR). They run LAST in guard_check_command (just before its final return 0), so every existing rule, the hooks-path rules included, decides first and keeps its text; G-A covers persistent writes only (git config set/add/replace-all, config set, --file), never the per-command -c and --config-env. The default branch is fixed at main (the guard has no
+# resolver to reuse); _G88_DEF is the one place to change it. _guard_g88_scan reads one dequoted segment: the command word (after assignments and the wrappers env, command, exec, nohup, nice, sudo,
+# time, stdbuf, setsid and a shell with its options, so `sh -c 'git ...'` is read), the git global options (-c, --config-env, -C and the like only take a word), the subcommand, then
+# its handler. Kinds: cfg (a code-running key written) and ref (a ref mover aimed at the default branch, its remote-tracking ref or refs/replace/). No `local`: every name carries _g88_.
+_G88_DEF=main
+_G88_KIND=''
+_G88_SUBSEG=0
+_G88_EDRAW=0
+_guard_g88_devclone() {   # rc 0 when CLAUDE_PROJECT_DIR is a dev clone by 4.1; anything unplaceable is not one (fail closed)
+  _g88_t=${CLAUDE_PROJECT_DIR-}
+  case $_g88_t in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _g88_t=$(CDPATH='' cd "$_g88_t" 2>/dev/null && pwd -P) || return 1
+  _guard_pin_devclone "$_g88_t"   # MUT-1488-T4DEV
+}
+_guard_g88_key_runs() {   # <git config key>: rc 0 when git runs its value as code (git folds section and key names to lower letters, so the key is folded first)
+  _g88_kl=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z') || return 0
+  case $_g88_kl in
+    core.hookspath|core.attributesfile|core.fsmonitor|core.editor|core.pager|core.sshcommand|core.askpass|core.gitproxy) return 0 ;;   # MUT-1488-KEY
+    hook.*|pager.*|sequence.editor|gpg.program|gpg.*.program|gpg.*.defaultkeycommand) return 0 ;;
+    merge.*.driver|filter.*.clean|filter.*.smudge|filter.*.process|diff.*.command|diff.*.textconv|diff.external) return 0 ;;
+    difftool.*.cmd|difftool.*.path|mergetool.*.cmd|mergetool.*.path|interactive.difffilter) return 0 ;;
+    remote.*.vcs|remote.*.receivepack|remote.*.uploadpack|remote.*.promisor|remote.*.partialclonefilter|uploadpack.packobjectshook|extensions.partialclone) return 0 ;;
+    credential.helper|credential.*.helper|alias.*|include.path|includeif.*.path) return 0 ;;
+    submodule.*.update|trailer.*.command|trailer.*.cmd|tar.*.command|core.alternaterefscommand|browser.*.cmd|browser.*.path|man.*.cmd|man.*.path|init.templatedir) return 0 ;;   # MUT-1488-KEY2
+    gc.recentobjectshook|sendemail.*cmd|sendemail.smtpserver|guitool.*.cmd|instaweb.*|protocol.*.allow|url.*.insteadof|url.*.pushinsteadof) return 0 ;;   # MUT-1488-KEY3
+  esac
+  return 1
+}
+_guard_g88_edkey() {   # <the value of -c or --config-env>: rc 0 when it names core.editor (git folds section and key names to lower letters, so the name is folded first)
+  _g88_ek=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z') || return 0
+  case $_g88_ek in
+    core.editor=*) return 0 ;;
+  esac
+  return 1
+}
+_guard_g88_sect_runs() {   # <a git config section name, the new name of a rename-section>: rc 0 when any key under it can run code (or the name is empty, or holds a $), so a rename into it is refused
+  _g88_sl=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z') || return 0
+  case $_g88_sl in
+    ''|*'$'*) return 0 ;;
+    core|hook|hook.*|pager|sequence|gpg|gpg.*|merge|merge.*|filter|filter.*|diff|diff.*|difftool|difftool.*|mergetool|mergetool.*|interactive|remote|remote.*|uploadpack|extensions|credential|credential.*|alias|include|includeif|includeif.*|submodule|submodule.*|trailer|trailer.*|tar|tar.*|browser|browser.*|man|man.*|init) return 0 ;;   # MUT-1488-SECT
+    gc|sendemail|sendemail.*|guitool|guitool.*|instaweb|instaweb.*|protocol|protocol.*|url|url.*) return 0 ;;   # MUT-1488-SECT2
+  esac
+  return 1
+}
+_guard_g88_globhit() {   # <a ref holding a glob>: rc 0 when the glob can cover the default branch, a remote-tracking ref of it, or a refs/replace/ ref
+  # R1-10 (fix round 4): a glob can cover any remote, not only origin and upstream: a glob under refs/remotes/ counts outright, and the named candidates below are the rest.
+  case $1 in
+    refs/remotes/*) return 0 ;;   # MUT-1488-GLOBRM
+  esac
+  for _g88_gc in "$_G88_DEF" refs/heads/"$_G88_DEF" refs/remotes/origin/"$_G88_DEF" refs/remotes/upstream/"$_G88_DEF" refs/remotes/x/"$_G88_DEF" refs/replace/x; do
+    # shellcheck disable=SC2254
+    case $_g88_gc in
+      $1) return 0 ;;   # MUT-1488-GLOB
+    esac
+  done
+  return 1
+}
+_guard_g88_refhit() {   # <a ref, or the destination of a refspec>: rc 0 when it is the default branch, its remote-tracking ref, or under refs/replace/; short forms (heads/, remotes/) are made whole first
+  _g88_r=${1#+}
+  case $_g88_r in
+    heads/*|remotes/*) _g88_r=refs/$_g88_r ;;   # MUT-1488-NORM
+  esac
+  case $_g88_r in
+    "$_G88_DEF"|refs/heads/"$_G88_DEF"|refs/remotes/*/"$_G88_DEF"|refs/replace/*) return 0 ;;   # MUT-1488-REF
+    *'*'*|*'?'*|*'['*) if _guard_g88_globhit "$_g88_r"; then return 0; fi ;;
+  esac
+  return 1
+}
+_guard_g88_config() {   # the words after `git ... config`: rc 0 when they write a code-running key, or open an editor the same command chose (errata 5 E5-3: _g88_edv, set by _guard_g88_scan; the editor forms alone are main's verdict, T16 and T8)
+  _g88_m=w; _g88_pf=0; _g88_n=0; _g88_k1=''; _g88_k2=''; _g88_set=0; _g88_rn=0; _g88_last=''; _g88_unk=0; _g88_all=''
+  while [ $# -gt 0 ]; do
+    _g88_cw=$1; shift
+    if [ "$_g88_pf" = 1 ]; then _g88_pf=0; continue; fi
+    case $_g88_cw in
+      -f|--file|--blob|--type|-t|--default|--comment|--value|--url) _g88_pf=1 ;;   # MUT-1488-CFGOPT
+      --get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|-l|--list|--unset|--unset-all|--remove-section) _g88_m=r ;;
+      --rename-section) _g88_rn=1 ;;
+      -e|--edit) if [ "$_g88_edv" = 1 ] || [ "$_G88_EDRAW" = 1 ]; then return 0; fi ;;   # MUT-1488-E53
+      --global|--system|--local|--worktree|--add|--replace-all|--bool|--int|--bool-or-int|--bool-or-str|--path|--expiry-date|--no-type|-z|--null|--name-only|--show-origin|--show-scope|--includes|--no-includes|--fixed-value|--no-fixed-value|--all|--no-comment) : ;;
+      --file=*|--blob=*|--type=*|--default=*|--comment=*|--value=*|--url=*) : ;;
+      -*) _g88_unk=1 ;;   # MUT-1488-CFGUNK
+      *)
+        _g88_n=$((_g88_n + 1))
+        _g88_last=$_g88_cw
+        _g88_all="$_g88_all$_g88_cw "
+        if [ "$_g88_n" = 1 ]; then
+          case $_g88_cw in
+            set) _g88_set=1 ;;   # MUT-1488-SET
+            rename-section) _g88_rn=1 ;;
+            get|list|unset|remove-section) _g88_m=r ;;
+            edit) if [ "$_g88_edv" = 1 ] || [ "$_G88_EDRAW" = 1 ]; then return 0; fi ;;   # MUT-1488-E53
+            *) _g88_k1=$_g88_cw ;;
+          esac
+        elif [ "$_g88_n" = 2 ]; then
+          if [ "$_g88_set" = 1 ]; then _g88_k1=$_g88_cw; else _g88_k2=$_g88_cw; fi
+        fi ;;
+    esac
+  done
+  # F6, A1: a rename WRITES; refused when ANY operand names a section that can hold a code-running key (a trailing redirection or comment can no longer hide the new name behind the last word)
+  if [ "$_g88_rn" = 1 ]; then _guard_g88_anysect $_g88_all; return $?; fi   # MUT-1488-RNANY
+  [ "$_g88_m" = w ] || return 1
+  [ -n "$_g88_k1" ] || return 1
+  if [ "$_g88_set" = 0 ] && [ -z "$_g88_k2" ]; then return 1; fi   # one operand and no `set`: a read
+  if [ "$_g88_unk" = 1 ]; then return 0; fi   # a write with an option this reader does not know: refused
+  # A2: a quoted option value with a blank shifts the operands this reader counts, so a write is refused when ANY word of it is a code-running key
+  _guard_g88_anykey $_g88_all   # MUT-1488-ANYKEY
+}
+_guard_g88_anysect() {   # <words>: rc 0 when any word is a section that can hold a code-running key
+  while [ $# -gt 0 ]; do
+    if _guard_g88_sect_runs "$1"; then return 0; fi
+    shift
+  done
+  return 1
+}
+_guard_g88_anykey() {   # <words>: rc 0 when any word is a code-running key
+  while [ $# -gt 0 ]; do
+    if _guard_g88_key_runs "$1"; then return 0; fi
+    shift
+  done
+  return 1
+}
+_guard_g88_updref() {   # update-ref: the first operand is the ref; --stdin cannot be read, so it is refused
+  _g88_pf=0
+  while [ $# -gt 0 ]; do
+    _g88_cw=$1; shift
+    if [ "$_g88_pf" = 1 ]; then _g88_pf=0; continue; fi
+    case $_g88_cw in
+      -m) _g88_pf=1 ;;
+      --stdin) return 0 ;;
+      -*) : ;;
+      *) if _guard_g88_refhit "$_g88_cw"; then return 0; fi; return 1 ;;   # MUT-1488-UPDREF
+    esac
+  done
+  return 1
+}
+_guard_g88_symref() {   # symbolic-ref: two operands write the first; -d deletes it; one operand reads
+  _g88_sn=0; _g88_sd=0; _g88_pf=0; _g88_s1=''
+  while [ $# -gt 0 ]; do
+    _g88_cw=$1; shift
+    if [ "$_g88_pf" = 1 ]; then _g88_pf=0; continue; fi
+    case $_g88_cw in
+      -m) _g88_pf=1 ;;
+      -d|--delete) _g88_sd=1 ;;
+      -*) : ;;
+      *)
+        _g88_sn=$((_g88_sn + 1))
+        if [ "$_g88_sn" = 1 ]; then _g88_s1=$_g88_cw; fi ;;
+    esac
+  done
+  [ -n "$_g88_s1" ] || return 1
+  if [ "$_g88_sn" -lt 2 ] && [ "$_g88_sd" = 0 ]; then return 1; fi
+  if _guard_g88_refhit "$_g88_s1"; then return 0; fi   # MUT-1488-SYMREF
+  return 1
+}
+_guard_g88_replace() {   # replace: only the list forms are reads
+  [ $# -gt 0 ] || return 1
+  case $1 in
+    -l|--list|--format|--format=*) return 1 ;;
+  esac
+  return 0   # MUT-1488-REPLACE
+}
+_guard_g88_branch() {   # branch -f <name> ...: the first operand is moved; branch -M and -C <old> <new>: the last operand is the destination
+  _g88_bf=0; _g88_bm=0; _g88_bn=0; _g88_b1=''; _g88_bl=''; _g88_bv=0; _g88_bd=0; _g88_br=0; _g88_ba=''
+  while [ $# -gt 0 ]; do
+    _g88_cw=$1; shift
+    # A3 (fix round 4): git takes an unambiguous prefix of a long option, so the prefixes of --force, --move, --copy and --delete count (--for is ambiguous with --format and is not one)
+    case $_g88_cw in
+      --forc|--force) _g88_bf=1 ;;   # MUT-1488-BRPFX
+      --mo|--mov|--move|--cop|--copy) _g88_bv=1 ;;
+      --del|--dele|--delet|--delete) _g88_bd=1 ;;
+      --*) : ;;
+      -*)
+        case $_g88_cw in
+          *f*) _g88_bf=1 ;;
+        esac
+        case $_g88_cw in
+          *M*|*C*) _g88_bm=1 ;;
+        esac
+        case $_g88_cw in
+          *m*|*c*) _g88_bv=1 ;;
+        esac
+        case $_g88_cw in
+          *d*|*D*) _g88_bd=1 ;;
+        esac
+        case $_g88_cw in
+          *r*) _g88_br=1 ;;
+        esac ;;
+      *)
+        _g88_bn=$((_g88_bn + 1))
+        if [ "$_g88_bn" = 1 ]; then _g88_b1=$_g88_cw; fi
+        _g88_bl=$_g88_cw
+        _g88_ba="$_g88_ba$_g88_cw " ;;
+    esac
+  done
+  if [ "$_g88_bf" = 1 ] && [ -n "$_g88_b1" ] && _guard_g88_refhit "$_g88_b1"; then return 0; fi   # MUT-1488-BRANCH
+  if [ "$_g88_bm" = 1 ] && [ -n "$_g88_bl" ] && _guard_g88_refhit "$_g88_bl"; then return 0; fi
+  # -f with -m, -c, --move or --copy is a forced move or copy onto the last operand
+  if [ "$_g88_bf" = 1 ] && [ "$_g88_bv" = 1 ] && [ -n "$_g88_bl" ] && _guard_g88_refhit "$_g88_bl"; then return 0; fi   # MUT-1488-BRMV
+  # A1: with a rename or a forced move or copy present, ANY operand that is a guarded ref refuses (a trailing redirection or comment can no longer shift the last operand)
+  if [ "$_g88_bm" = 1 ] || { [ "$_g88_bf" = 1 ] && [ "$_g88_bv" = 1 ]; }; then
+    if _guard_g88_anyref "" $_g88_ba; then return 0; fi   # MUT-1488-BRANY
+  fi
+  # R1-10: deleting the default branch (-d, -D, --delete; with -r its remote-tracking name) is a move of it
+  if [ "$_g88_bd" = 1 ]; then
+    if [ "$_g88_br" = 1 ]; then _g88_bpre=refs/remotes/; else _g88_bpre=''; fi
+    if _guard_g88_anyref "$_g88_bpre" $_g88_ba; then return 0; fi   # MUT-1488-BRDEL
+  fi
+  return 1
+}
+_guard_g88_anyref() {   # <prefix, may be empty> <words>: rc 0 when prefix+word is a guarded ref for any word
+  _g88_pre=$1; shift
+  while [ $# -gt 0 ]; do
+    if _guard_g88_refhit "$_g88_pre$1"; then return 0; fi
+    shift
+  done
+  return 1
+}
+_guard_g88_swc() {   # checkout -B <name> and switch -C <name>: the word after the flag is the branch that is reset
+  _g88_nx=0
+  while [ $# -gt 0 ]; do
+    _g88_cw=$1; shift
+    if [ "$_g88_nx" = 1 ]; then
+      _g88_nx=0
+      if _guard_g88_refhit "$_g88_cw"; then return 0; fi   # MUT-1488-SWC
+      continue
+    fi
+    case $_g88_cw in
+      --force-c*=*) if _guard_g88_refhit "${_g88_cw#*=}"; then return 0; fi ;;   # MUT-1488-FCREATE
+      -B|-C|--force-c*) _g88_nx=1 ;;   # A3: --force-c, --force-cr ... are prefixes of --force-create   # MUT-1488-SWPFX
+      -B?*) if _guard_g88_refhit "${_g88_cw#-B}"; then return 0; fi ;;
+      -C?*) if _guard_g88_refhit "${_g88_cw#-C}"; then return 0; fi ;;
+      -[!-]*[BC]*)   # a cluster such as -fB: the name is the rest of the word after the first B (else C), or the next word
+        case $_g88_cw in
+          *B*) _g88_tl=${_g88_cw#*B} ;;
+          *) _g88_tl=${_g88_cw#*C} ;;
+        esac
+        if [ -z "$_g88_tl" ]; then _g88_nx=1; elif _guard_g88_refhit "$_g88_tl"; then return 0; fi ;;   # MUT-1488-CLUSTER
+    esac
+  done
+  return 1
+}
+_guard_g88_isself() {   # <a push repository word>: rc 0 when it is this repository (a local path: ., ./x, ../x, an absolute or relative directory name) or is a word the reader cannot read ($, a glob byte, ~, a backtick); rc 1 for a URL
+  case $1 in
+    *://*|*@*:*|*:*) return 1 ;;
+  esac
+  return 0   # MUT-1488-SELF
+}
+# SWAS-1488 errata 5 E5-2 (amends G-B(c)): <a refspec word> <the fetch's remote word>: rc 0 when the word is EXACTLY the default remote-tracking mapping, [+]refs/heads/*:refs/remotes/<r>/*, with <r> a plain remote name
+# (letters, digits, . _ -; no / : or glob byte; not . or ..) equal to the remote word. That is what a plain `git fetch <r>` does with the default configured refspec. Any other glob into refs/remotes/ still counts as a hit.
+_guard_g88_defmap() {
+  _g88_dm=${1#+}
+  case $_g88_dm in
+    refs/heads/'*':refs/remotes/?*/'*') : ;;
+    *) return 1 ;;
+  esac
+  _g88_dr=${_g88_dm#refs/heads/'*':refs/remotes/}
+  _g88_dr=${_g88_dr%/'*'}
+  case $_g88_dr in
+    ''|.|..|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;;
+  esac
+  [ "$_g88_dr" = "${2-}" ]   # MUT-1488-E52
+}
+_guard_g88_refspec() {   # <push|fetch> then its words: a refspec whose destination is a guarded ref; a push is read when its repository is this one (M2: a local path, or a word this reader cannot read) or a delete names a guarded ref
+  _g88_rk=$1; shift
+  _g88_rn=0; _g88_pf=0; _g88_del=0; _g88_pl=''; _g88_rw=''
+  # fix round 19 (E5-2 tightening): the default-mapping exemption holds only for exactly `<remote> <mapping>`, no option word, and no global option before the subcommand
+  _g88_fx=0
+  if [ "$_g88_rk" = fetch ] && [ "$#" = 2 ] && [ "$_g88_gl" = 0 ]; then
+    case $1 in
+      -*) : ;;
+      *)
+        case $2 in
+          -*) : ;;
+          *) _g88_fx=1 ;;
+        esac ;;
+    esac
+  fi
+  while [ $# -gt 0 ]; do
+    _g88_cw=$1; shift
+    if [ "$_g88_pf" = 1 ]; then _g88_pf=0; continue; fi   # the value of an option that takes a separate word (-o x)
+    if [ "$_g88_pf" = 2 ]; then _g88_pf=0; _g88_rn=$((_g88_rn + 1)); _guard_g88_isself "$_g88_cw" || return 1; continue; fi
+    case $_g88_cw in
+      -o|--push-option|--server-option|--receive-pack|--exec|--upload-pack|--depth|--deepen|--shallow-since|--shallow-exclude|-j|--jobs) _g88_pf=1; continue ;;   # MUT-1488-OPTVAL
+      --repo) _g88_pf=2; continue ;;
+      --repo=*) _g88_rn=$((_g88_rn + 1)); _guard_g88_isself "${_g88_cw#*=}" || return 1; continue ;;
+      --del|--dele|--delet|--delete) _g88_del=1; continue ;;
+      --*) continue ;;
+      -*)
+        case $_g88_cw in
+          *d*) _g88_del=1 ;;
+        esac
+        continue ;;
+    esac
+    _g88_rn=$((_g88_rn + 1))
+    if [ "$_g88_rn" = 1 ]; then   # the repository operand: the only word skipped
+      _g88_rw=$_g88_cw
+      if [ "$_g88_rk" = push ]; then _guard_g88_isself "$_g88_cw" || return 1; fi   # MUT-1488-SELFUSE
+      continue
+    fi
+    case $_g88_cw in
+      *:*)
+        if [ "$_g88_rk" = fetch ] && [ "$_g88_fx" = 1 ] && _guard_g88_defmap "$_g88_cw" "$_g88_rw"; then continue; fi   # MUT-1488-E52X
+        if _guard_g88_refhit "${_g88_cw##*:}"; then return 0; fi   # MUT-1488-REFSPEC
+        ;;
+      *) _g88_pl="$_g88_pl$_g88_cw " ;;
+    esac
+  done
+  # a delete names the refs it removes without a colon: `git push . --delete main`
+  if [ "$_g88_del" = 1 ] && [ "$_g88_rk" = push ]; then
+    if _guard_g88_anyref "" $_g88_pl; then return 0; fi   # MUT-1488-PUSHDEL
+  fi
+  return 1
+}
+_guard_g88_scan() {   # <one dequoted segment>: sets _G88_KIND to cfg, ref or ''
+  _G88_KIND=''
+  _g88_ng=0
+  case $- in
+    *f*) _g88_ng=1 ;;
+  esac
+  set -f
+  # shellcheck disable=SC2086
+  set -- $1
+  _g88_st=0; _g88_pend=''; _g88_sub=''; _g88_rest=''; _g88_first=1; _g88_edv=0; _g88_pv=''; _g88_gl=0
+  while [ $# -gt 0 ]; do
+    _g88_w=$1; shift
+    case $_g88_st in
+      0)
+        # F5: the parse starts at a `git` word, whatever wrapper (builtin, xargs, timeout, doas, an unknown one) stands before it. Fix round 4 (R1-3, M1, A5): a data-only verb (echo, printf, grep, egrep,
+        # fgrep, and gh, whose title and body are data) ends the read only when it is the COMMAND WORD (the first word that is no assignment or option), and never when the segment holds a substitution
+        # (`echo $(git config ...)` runs the config); a data verb that is not the command word (`xargs echo`, `env grep=1 git config ...`) ends nothing.
+        case $_g88_w in
+          GIT_EDITOR=*|EDITOR=*|VISUAL=*) _g88_edv=1 ;;   # errata 5 E5-3: an editor chosen by the same command (the editor forms of git config are then refused)
+          [A-Za-z_]*=*|-*) : ;;
+          *)
+            case ${_g88_w##*/} in
+              git) _g88_st=1 ;;
+              echo|printf|grep|egrep|fgrep|gh) if [ "$_g88_first" = 1 ] && [ "$_G88_SUBSEG" = 0 ]; then _g88_st=9; fi ;;   # MUT-1488-T4HEAD
+              *) : ;;
+            esac
+            _g88_first=0 ;;
+        esac ;;
+      1)
+        if [ -n "$_g88_pend" ]; then
+          _g88_pend=''
+          # errata 5 E5-3 (fix round 19): a -c or --config-env option, whatever its value, is read as choosing the editor (its value may reach core.editor through an include or an alias)
+          case $_g88_pv in
+            -c|--config-env) _g88_edv=1 ;;
+          esac
+        else
+          # G-A is persistent writes only: -c and --config-env are per-command, so the existing chain rules judge them; here they only take a word.
+          case $_g88_w in
+            -c|--config-env|-C|--git-dir|--work-tree|--namespace|--super-prefix|--attr-source) _g88_pend=skip; _g88_pv=$_g88_w; _g88_gl=1 ;;   # MUT-1488-CFLAG
+            --config-env=*) _g88_edv=1; _g88_gl=1 ;;
+            -*) _g88_gl=1 ;;   # a global option before the subcommand: the default-mapping exemption (E5-2) is off
+            *) _g88_sub=$_g88_w; _g88_st=2 ;;
+          esac
+        fi ;;
+      2)
+        # A5: EVERY git word of the segment is read: a later git word ends this call and starts the next (a message verb's own words, unless the segment holds a substitution, are data and do not)
+        case ${_g88_w##*/} in
+          git)
+            case $_g88_sub in
+              commit|tag|notes|merge|stash) if [ "$_G88_SUBSEG" = 0 ]; then _g88_rest="$_g88_rest$_g88_w "; continue; fi ;;   # MUT-1488-T4MSG
+            esac
+            _guard_g88_dispatch
+            if [ -n "$_G88_KIND" ]; then break; fi
+            _g88_st=1; _g88_pend=''; _g88_sub=''; _g88_rest='' ;;
+          *) _g88_rest="$_g88_rest$_g88_w " ;;
+        esac ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_g88_st" = 2 ] && [ -z "$_G88_KIND" ]; then _guard_g88_dispatch; fi
+  if [ "$_g88_ng" = 0 ]; then set +f; fi
+  return 0
+}
+_guard_g88_dispatch() {   # the call collected in _g88_sub and _g88_rest: sets _G88_KIND to cfg or ref when its handler says so
+  # shellcheck disable=SC2086
+  set -- $_g88_rest
+  case $_g88_sub in
+    config) if _guard_g88_config "$@"; then _G88_KIND=cfg; fi ;;
+    update-ref) if _guard_g88_updref "$@"; then _G88_KIND=ref; fi ;;
+    symbolic-ref) if _guard_g88_symref "$@"; then _G88_KIND=ref; fi ;;
+    replace) if _guard_g88_replace "$@"; then _G88_KIND=ref; fi ;;
+    branch) if _guard_g88_branch "$@"; then _G88_KIND=ref; fi ;;
+    checkout|switch) if _guard_g88_swc "$@"; then _G88_KIND=ref; fi ;;
+    push|fetch) if _guard_g88_refspec "$_g88_sub" "$@"; then _G88_KIND=ref; fi ;;
+  esac
+}
+# Fix round 11: <the raw command>: the whole-command view. Quotes and backslashes deleted, the separators (; & | newline) and the redirection and grouping bytes turned to blanks, blanks squeezed: tr only, no quote walk, no parser.
+# Read as ONE segment with the message and data exemptions off (_G88_SUBSEG=1); sets _g88_found (the caller's) on a hit.
+_guard_g88_wholeview() {
+  _g88_wv=$(printf '%s' "$1" | tr -d "\"'\\\\" | tr ';&|\n<>(){}`' '           ' | tr -s ' ') || _guard_fault g88-wview
+  _G88_SUBSEG=1
+  _guard_g88_scan " $_g88_wv "
+  if [ -n "$_G88_KIND" ]; then _g88_found=$_G88_KIND; fi
+}
+# _guard_g88_cmd_denied "<command>": rc 0 when a segment writes a code-running key or moves a guarded ref, and the call is not in a dev clone; sets _GP_KIND to g88cfg or g88ref.
+_guard_g88_cmd_denied() {
+  _GUARD_MULTIQ=0
+  if _guard_cmd_multiq "$1"; then _GUARD_MULTIQ=1; fi
+  # SWAS-1488 errata 4 E4-2: a cut-prone command (_GUARD_MULTIQ=1) that holds a git word and a guarded subcommand word is refused before any segment or word position is read; never in a dev clone (T4's own rule). The readers below stay as second readers.
+  # Fix round 12 (review High 1): the trigger is widened to a quote or backslash with a value-taking git global option (_guard_qglobal), whose quoted blank moves the subcommand.
+  # SWAS-1488 errata 5 E5-1 (owner GO 2026-12-23, amends E4-2): the cut-prone refusal, and its quoted-global-option read, run ONLY when the repository has a trust pin, the way T3 gates on the pin (_guard_pin_cmd_denied: rc 1 = no pin or a dev clone; rc 0 and rc 2 act as pinned).
+  # With no pin a cut-prone command gets main's verdict from the readers below. The pin gate's own copy (MUT-1488-E42P) is unchanged. Known limit: with no pin T4 does not see a ref move or a code-key write hidden inside a chained command with quoted text.
+  # SWAS-1488 fix round 19 (E5-3 widening): the editor forms of git config are refused when the WHOLE command names an editor or a config source; folded to lower letters, case patterns only. A -c or --config-env option is read in _guard_g88_scan.
+  _G88_EDRAW=0
+  _g88_rl=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z') || _G88_EDRAW=1
+  case $_g88_rl in
+    *editor*|*visual*|*git_config*|*home=*|*xdg_config_home*|*include.path*|*includeif*) _G88_EDRAW=1 ;;   # MUT-1488-E53R
+  esac
+  _g88_pr=0
+  _guard_pin_active || _g88_pr=$?
+  _g88_pinned=1
+  if [ "$_g88_pr" = 1 ]; then _g88_pinned=0; fi   # MUT-1488-E51
+  if [ "$_g88_pinned" = 1 ] && { [ "$_GUARD_MULTIQ" = 1 ] || _guard_qglobal "$1"; } && _guard_cutprone_git "$1" && ! _guard_g88_devclone; then _GP_KIND=cutprone; return 0; fi   # MUT-1488-E42
+  # SWAS-1488 errata 6 E6-1 (extends E5-1): the round-6 ambiguous-raw-segment refusal (AMBIG, AMBIGREF) runs only under a pin; with no pin a segment gets the plain scan, as on main.
+  _g88_am=1; if [ "$_g88_pinned" != 1 ]; then _g88_am=0; fi   # MUT-1488-E61
+  _cp8b_segments_load "$1"
+  _g88_found=''
+  while _cp8b_next_seg; do
+    # a substitution anywhere in the segment keeps a data verb from ending the read (M1); redirections (operator, optional fd, target word) are not words of the command (A1, R1-3)
+    _G88_SUBSEG=0
+    case $_seg in
+      *'$('*|*'`'*|*'<('*|*'>('*|*'=('*) _G88_SUBSEG=1 ;;
+    esac
+    # Fix round 9: a segment cut out of a quoted span (odd quotes, or a backslash) has no pairing the T4MSG and T4HEAD data reads can trust, so it is read like a substitution segment.
+    if _guard_seg_quote_odd "$_seg"; then _G88_SUBSEG=1; fi   # MUT-1488-QODD3
+    # Fix round 10: a command with a quote or a backslash AND a ; & | or newline may be cut inside a quoted span whatever the counts say, so no segment is read as message data.
+    if [ "$_GUARD_MULTIQ" = 1 ]; then _G88_SUBSEG=1; fi   # MUT-1488-MULTIQ3
+    # Fix round 6 (C1): an ambiguous raw segment (a git word, a < or >, a quote or backslash) that also names config or a ref mover is refused before any view is built. Errata 6: only under a pin.
+    if [ "$_g88_am" = 1 ] && _guard_ambig_raw "$_seg"; then
+      case $_gam_t in
+        *config*) _g88_found=cfg; break ;;   # MUT-1488-AMBIG
+      esac
+      case $_gam_t in
+        *update-ref*|*symbolic-ref*|*replace*|*branch*|*checkout*|*switch*|*push*|*fetch*|*reset*) _g88_found=ref; break ;;   # MUT-1488-AMBIGREF
+      esac
+    fi
+    _g88_s=$(printf '%s' "$_seg" | tr -d "\"'\\\\" | sed -E 's/[0-9&]*(>[>|]?|<<<|<<|<)&?[[:space:]]*[^[:space:]]*/ /g' | tr '<>(){}`' '       ') || _guard_fault g88-view
+    _guard_g88_scan "$_g88_s"
+    if [ -n "$_G88_KIND" ]; then _g88_found=$_G88_KIND; break; fi
+    # SWAS-1488 sec round 5 B2: a quoted or escaped < or > survives the quote deletion above and lets the stripper eat real operands; such a segment is read a second time on the UNSTRIPPED view, and either hit refuses.
+    _g88_q=0
+    case $_seg in
+      *'"'*|*"'"*|*'\'*)
+        case $_seg in
+          *'<'*|*'>'*) _g88_q=1 ;;
+        esac ;;
+    esac
+    if [ "$_g88_q" = 1 ]; then   # MUT-1488-G88BOTH
+      _g88_u=$(printf '%s' "$_seg" | tr -d "\"'\\\\" | sed -E 's/[<>]/ & /g' | tr '(){}`' '     ') || _guard_fault g88-view   # the < and > stay words, so a quoted > cannot swallow the next operand
+      _guard_g88_scan "$_g88_u"
+      if [ -n "$_G88_KIND" ]; then _g88_found=$_G88_KIND; break; fi
+    fi
+  done
+  # Fix round 11: the segmenter is quote-blind, so a ; & | or newline inside a quoted span can cut `git -c "a=;" update-ref ...` into two segments that each lack the git word or the subcommand. When round 10 says the command
+  # is cut-prone (_GUARD_MULTIQ=1) and no segment hit, the WHOLE command is read once more as ONE segment (_guard_g88_wholeview); a hit refuses, a miss changes nothing.
+  if [ -z "$_g88_found" ] && [ "$_GUARD_MULTIQ" = 1 ]; then _guard_g88_wholeview "$1"; fi   # MUT-1488-WHOLE
+  [ -n "$_g88_found" ] || return 1
+  if _guard_g88_devclone; then return 1; fi
+  _GP_KIND=g88$_g88_found
+  return 0
+}
+# === end SWAS-1488 T4 ===
+# === end SWAS-1488 T3 pin gate ===
+
 # SWAS-981 - the COMMAND-POSITION fragment the destructive matrix splices in front of each anchored verb (design
 # docs/architecture/2026-11-20-guard-destructive-prefix-981-design.md section 6; sites S1-S26 below carry a `981-Sn` marker or are named by the
 # plan). It says where a simple command can start (line start, after ; & | ( ) {), then any run of prefix words (NAME=value, a redirect word, a
@@ -2298,6 +3762,7 @@ _ss_pbrace_more() {
 # _ss_pbrace_lit "<word>": erratum 18-era fix for main's SWAS-1151 GraphQL pin: a word that holds none of . / [ $ backquote ~, on a known, unarmed, non-(D) base, is one segment that cannot name the store,
 # so a literal brace group in it is kept as text rather than refused (MU2c still refuses every other word). rc 0 = keep the word as text.
 _ss_pbrace_lit() {
+  if _ss_pbrace_nospell "$1"; then return 0; fi   # 1376-C3
   case $1 in
     *[./~]*|*'['*|*'$'*|*'`'*)
       return 1 ;;
@@ -2305,11 +3770,44 @@ _ss_pbrace_lit() {
   [ "$_ss_p2_rd" = 0 ] && [ "$_ss_p2_arm" = 0 ] && [ "$_ss_p2_unk" = 0 ]
 }
 
+# _ss_pbrace_nospell "<word>" (SWAS-1376 C3): rc 0 iff brace expansion of the word cannot name the store, on any base. Plain brace expansion only
+# rearranges bytes already in the word, so a word whose case-folded bytes lack one letter of `.claude` AND one letter of `projects` (every store
+# form ends in `projects`; the `.claude` test is belt) cannot spell either. What can GENERATE bytes is excluded first: a sequence expression
+# (`..`, which makes letters from a range), a glob byte (* ? [, which matches names on disk), `~` (a home directory), a backquote or `$(` (a
+# command's output). A `$` variable keeps its own leg (e) and the literal leg (a) still reads the unexpanded word, so neither is widened here.
+# ON ANY BASE, by design (A3 jq and A12 awk are armed bases): the argument is about SHELL brace expansion, which is the only thing this leg
+# judges; an interpreter that builds a name from codes (sprintf %c) is outside this leg before and after the change (security review finding 3).
+_ss_pbrace_nospell() {
+  case $1 in
+    *..*|*'*'*|*'?'*|*'['*|*'~'*|*'`'*|*'$('*|*"\$'"*|*'$"'*|*'\'*) return 1 ;;   # 1376-C3-GEN ($'..' and $"..", and a backslash escape, can generate bytes: security review finding 3)
+  esac
+  # No battery pin names the 1376-C3-GEN arm alone: this leg is reached only from _ss_pbrace_lit, for a group bash keeps as literal text (no
+  # top-level comma, not a sequence), so a word whose bytes are generated by a sequence or a glob is still expanded and judged by the span rule
+  # after it. The arm is belt for that path; the PIN-C3d/C3e cells hold the generating forms refused end to end (reviewer finding 7).
+  # fork-free case folding: each letter is tested as a [Xx] pair
+  _ss_pns_c=1
+  for _ss_pns_l in '[.]' '[Cc]' '[Ll]' '[Aa]' '[Uu]' '[Dd]' '[Ee]'; do
+    case $1 in
+      *$_ss_pns_l*) : ;;
+      *) _ss_pns_c=0; break ;;
+    esac
+  done
+  [ "$_ss_pns_c" = 0 ] || return 1   # 1376-C3-CLAUDE
+  for _ss_pns_l in '[Pp]' '[Rr]' '[Oo]' '[Jj]' '[Ee]' '[Cc]' '[Tt]' '[Ss]'; do
+    case $1 in
+      *$_ss_pns_l*) : ;;
+      *) return 0 ;;
+    esac
+  done
+  return 1   # 1376-C3-PROJECTS
+}
+
 # _ss_pbrace "<word>": S5, T7. The word with every brace group of a comma list or a sequence expanded, into _ss_p2_bx (every entry ended by US). A group with no top-level comma that is not a
 # sequence, or with no closing brace, is literal text, as in bash. The count of words is checked arithmetically BEFORE any is made (a sequence counts as |y - x| + 1); past 32 words, or
 # an integer of more than 6 digits, or a three-part sequence, rc 1 (refuse) (an all-integer x..y..z, each part digits only, is read as x..y). A word past 1024 bytes that holds a "{" is "cannot expand" (rc 1, refuse; MU1a), and so is a literal group followed by another "{" in the same word (MU2a-c), except a word `_ss_pbrace_lit` keeps as text (MU2d): fail closed, erratum 11 S5 and 13 U0.
 _ss_pbrace() {
   _ss_p2_bx=$1$_SS_LX_US
+  if [ "$_ss_p2_qe" = 1 ]; then return 0; fi   # 1207-QX
   case $1 in
     *'{'*) : ;;
     *) return 0 ;;
@@ -2663,10 +4161,139 @@ _ss_pclu() {
   return 1
 }
 
+# _ss_pq_ok "g<option text after its first ->": SWAS-1207. rc 0 = in grep's closed value-less set (the kind letter g is the only kind; any other text is rc 1).
+_ss_pq_ok() {
+  case $1 in
+    g) return 1 ;;   # 1207-QOl
+    g*[!noiwclLHhFEvqsx]*) return 1 ;;   # 1207-QOg
+    g*) return 0 ;;
+  esac
+  return 1
+}
+
+# _ss_pq_step: SWAS-1207. No deny logic: _ss_p2_qe = 1 when this word is the exempt word, so _ss_pbrace keeps it as text (the segment walk still judges it).
+_ss_pq_step() {
+  _ss_p2_qe=0
+  case $_ss_lw_a in
+    c)
+      _ss_p2_qs=0; _ss_p2_qd=0
+      [ "$_ss_p2_qn" = 0 ] || return 0   # 1207-QN
+      case $_ss_lw_t in
+        grep|egrep|fgrep) _ss_p2_qs=g ;;   # 1207-QBg
+      esac
+      return 0 ;;
+    g) : ;;
+    *) _ss_p2_qs=0; return 0 ;;   # 1207-QP
+  esac
+  [ "$_ss_p2_qs" != 0 ] || return 0
+  if [ "$_ss_p2_qd" = 0 ]; then
+    case $_ss_lw_t in
+      --) _ss_p2_qd=1; return 0 ;;   # 1207-QD
+      -*) _ss_pq_ok "$_ss_p2_qs${_ss_lw_t#-}" || _ss_p2_qs=0; return 0 ;;
+    esac
+  fi
+  _ss_p2_qs=0   # 1207-QF
+  case $_ss_lw_w in
+    "'"*"'") : ;;   # 1207-QS
+    *) return 0 ;;
+  esac
+  _ss_pq_in=${_ss_lw_w#?}; _ss_pq_in=${_ss_pq_in%?}
+  case $_ss_pq_in in
+    *"'"*) return 0 ;;   # 1207-QI
+  esac
+  _ss_p2_qe=1
+}
+
+# _ss_pq_cs "<call>": SWAS-1207 layer A, run under LC_ALL=C by the caller. rc 0 = outside single quotes only listed bytes (the 52 letters, the 10 digits, ".", "_", "/", "-", a space, "|", "&") and no "|&", and at most 4 quoted spans.
+# The class is an explicit enumeration in the guard's own bracket form (a negated list, the space, "|" and "&" as one quoted member, "-" last); it holds no "#", no newline and no backslash.
+_ss_pq_cs() {
+  _ss_pqc_r=$1; _ss_pqc_n=0
+  while :; do
+    _ss_pqc_o=${_ss_pqc_r%%"'"*}
+    case $_ss_pqc_o in
+      *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/'|& '-]*) return 1 ;;   # 1207-QCr
+    esac
+    case $_ss_pqc_o in
+      *'|&'*) return 1 ;;   # 1207-QCp
+    esac
+    case $_ss_pqc_r in
+      *"'"*) : ;;
+      *) return 0 ;;
+    esac
+    _ss_pqc_n=$((_ss_pqc_n + 1))
+    if [ "$_ss_pqc_n" -gt 4 ]; then return 1; fi   # 1207-QCn
+    _ss_pqc_r=${_ss_pqc_r#*"'"}
+    case $_ss_pqc_r in
+      *"'"*) _ss_pqc_r=${_ss_pqc_r#*"'"} ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# _ss_pq_cq: SWAS-1207, the pattern clause on _ss_lw_w. rc 0 = one single-quoted span, no inner quote, not led by "-", at most 256 bytes inside (counted under LC_ALL=C).
+_ss_pq_cq() {
+  case $_ss_lw_w in
+    "'"*"'") : ;;   # 1207-QCs
+    *) return 1 ;;
+  esac
+  _ss_pqq_in=${_ss_lw_w#?}; _ss_pqq_in=${_ss_pqq_in%?}
+  case $_ss_pqq_in in
+    *"'"*) return 1 ;;   # 1207-QCi
+    -*) return 1 ;;   # 1207-QCh
+  esac
+  _ss_pqq_lset=${LC_ALL+x}; _ss_pqq_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_pqq_n=${#_ss_pqq_in}
+  if [ -n "$_ss_pqq_lset" ]; then LC_ALL=$_ss_pqq_lval; else unset LC_ALL; fi
+  [ "$_ss_pqq_n" -le 256 ]   # 1207-QCm
+}
+
+# _ss_pq_cg: SWAS-1207, the closed grammar over the WHOLE call, before the walk. _ss_p2_qn = 0 only when every byte and record fits; else 1 (the exemption is withheld and main's verdict stands; never a refusal).
+_ss_pq_cg() {
+  _ss_p2_qn=1
+  _ss_pqc_lset=${LC_ALL+x}; _ss_pqc_lval=${LC_ALL-}
+  LC_ALL=C
+  _ss_pqc_rc=0
+  _ss_pq_cs "${_ss_pq_src-}" || _ss_pqc_rc=$?
+  if [ -n "$_ss_pqc_lset" ]; then LC_ALL=$_ss_pqc_lval; else unset LC_ALL; fi
+  [ "$_ss_pqc_rc" = 0 ] || return 0   # 1207-QCA
+  _ss_pq_st=0; _ss_pq_nc=0
+  _ss_lexw_init
+  while _ss_lexw_next; do
+    if [ "$_ss_lw_k" = W ] && [ "$_ss_lw_d" != 0 ]; then return 0; fi   # 1207-QCy
+    case $_ss_pq_st$_ss_lw_k$_ss_lw_a in
+      0Wc)
+        case $_ss_lw_w in
+          grep|egrep|fgrep) : ;;   # 1207-QCw
+          *) return 0 ;;
+        esac
+        _ss_pq_nc=$((_ss_pq_nc + 1))
+        if [ "$_ss_pq_nc" -gt 4 ]; then return 0; fi   # 1207-QCl
+        _ss_pq_st=1 ;;
+      1Wg)
+        case $_ss_lw_w in
+          --) _ss_pq_st=2 ;;   # 1207-QCd
+          -*) _ss_pq_ok "g${_ss_lw_w#-}" || return 0 ;;   # 1207-QCo
+          *) _ss_pq_cq || return 0; _ss_pq_st=3 ;;
+        esac ;;
+      2Wg) _ss_pq_cq || return 0; _ss_pq_st=3 ;;
+      3Wg)
+        case $_ss_lw_w in
+          ''|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*) return 0 ;;   # 1207-QCf
+        esac ;;
+      '3S|'|'3S&&') _ss_pq_st=0 ;;   # 1207-QCt
+      *) return 0 ;;   # 1207-QCk
+    esac
+  done
+  [ "$_ss_pq_st" = 3 ] || return 0   # 1207-QCe
+  _ss_p2_qn=0
+}
+
 # _ss_pw: ONE word of the walk (_ss_lw_a pos, _ss_lw_f flags, _ss_lw_t text). rc 0 = REFUSED. In order: the word after --exclude or --exclude-dir is exempt (U4), the word after a T2 glob option is a
 # T2 value, the word after a lone -C is a base; the word is a directory verb when its quote-removed text is cd, pushd or chdir (the vet's note 2, errata 10 P1: wherever it appears); the
 # command's verb is noted (it decides what -C and -g mean); the option words; P2's "$" rule when armed; then the word's tokens.
 _ss_pw() {
+  _ss_pq_step   # 1207-QT
   _ss_pw_t=$_ss_lw_t
   case $_ss_lw_a in
     d|k) return 1 ;;
@@ -2879,6 +4506,7 @@ _ss_bpart2() {
   _ss_p2_bl=''; _ss_p2_nb=0; _ss_p2_unk=0; _ss_p2_nt=0; _ss_p2_over=0; _ss_p2_nseg=0; _ss_p2_arm=0; _ss_p2_as=0; _ss_p2_rd=0; _ss_p2_wunp=0
   _ss_p2_cdm=0; _ss_p2_cdn=0; _ss_p2_cd1=''; _ss_p2_cdl=''; _ss_p2_cdu=0; _ss_p2_cdd=0; _ss_p2_cdnf=0; _ss_p2_cdp=0
   _ss_p2_vc=0; _ss_p2_vg=0; _ss_p2_vx=0; _ss_p2_ve=0; _ss_p2_dd=0; _ss_p2_cvn=0; _ss_p2_nx=0; _ss_p2_cpend=0; _ss_p2_xp=0; _ss_p2_bx=''; _ss_p2_pe=0   # 1175-MR5d
+  _ss_p2_qs=0; _ss_p2_qd=0; _ss_p2_qe=0; _ss_p2_qn=1   # 1207-QV
   if [ -z "$1" ]; then
     _ss_p2_unk=1
   else
@@ -2892,6 +4520,7 @@ _ss_bpart2() {
   esac
   if [ -n "${CDPATH-}" ]; then _ss_p2_cdp=1; fi
   if ! _ss_pstitch; then _ss_refuse 'more than 256 shell -c bodies'; return 0; fi
+  _ss_pq_cg   # 1207-QPre
   _ss_lw_rest=${_ss_p2_str#"$_SS_LX_RS"}
   while _ss_lexw_next; do
     case $_ss_lw_k in
@@ -2916,6 +4545,7 @@ _ss_bpart2() {
         if _ss_pw; then return 0; fi ;;
     esac
   done
+  _ss_p2_qe=0   # 1207-QZ
   if _ss_pcdfin; then return 0; fi
   if [ "$_ss_p2_as" = 1 ] && [ "$_ss_p2_xp" = 0 ]; then _ss_refuse "the working directory is the session store's parent and the command names no path"; return 0; fi   # 1175-MY7f
   if _ss_pgchunks "$_ss_bl_vb"; then return 0; fi   # 1175-MY7g
@@ -2993,6 +4623,7 @@ _ss_blegs() {
   # here with its own reason; a lexer fault (rc 2) faults the caller. The second view then goes through leg (a). The words and the second view's tokens go
   # through leg (e) below (the same test as the first view's tokens, one more pass each, stat-free before the stat pass). ---
   _ss_bl_lrc=0
+  _ss_pq_src=$1   # 1207-QCv
   _ss_lex "$1" || _ss_bl_lrc=$?   # 1175-MZ1a
   case $_ss_bl_lrc in
     0) : ;;
@@ -3903,6 +5534,50 @@ guard_check_read() {
 # literal root's physical form refuses); (d) a Glob pattern with a ".." after a glob-bearing segment refuses (N2); (e) the ancestor-of-anchor test also runs
 # on the pre-glob prefix of the collapsed join (N2), so "<root>/../**" cannot reach an ancestor of the store. An empty or relative cwd with a relative
 # non-empty root refuses (search root unknown). With NO cwd argument the function is today's, plus (d) and (e).
+# _ss_gsj_split "<glob>" (SWAS-1376 C4): rc 0 iff the glob's FIRST "{" opens a group that closes with no nested "{", holds a top-level comma and holds
+# a "/" (a group that spans a segment, which MW8e refuses whole). Sets _ss_gsj_spre (text before the "{"), _ss_gsj_spost (text after the "}") and
+# _ss_gsj_alts (the alternatives, each ended by US). More than 32 alternatives, or anything else: rc 1, and the caller's old rules judge the glob unchanged.
+_ss_gsj_split() {
+  case $1 in
+    *'{'*) : ;;
+    *) return 1 ;;
+  esac
+  # 1376-C4-GLOBSET: an escape or a class can hide a "}" or "," from this split (ripgrep's globset reads them); the old rule judges it
+  case $1 in
+    *'\'*|*'['*|*']'*) return 1 ;;
+  esac
+  case $1 in
+    *[[:space:]]*) return 1 ;;
+  esac
+  _ss_gsj_spre=${1%%'{'*}
+  case $_ss_gsj_spre in
+    *'}'*) return 1 ;;
+  esac
+  _ss_gsj_sin=${1#*'{'}
+  case $_ss_gsj_sin in
+    *'}'*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_gsj_sg=${_ss_gsj_sin%%'}'*}; _ss_gsj_spost=${_ss_gsj_sin#*'}'}
+  case $_ss_gsj_sg in
+    *'{'*) return 1 ;;
+  esac
+  case $_ss_gsj_sg in
+    *,*) : ;;
+    *) return 1 ;;
+  esac
+  case $_ss_gsj_sg in
+    */*) : ;;
+    *) return 1 ;;
+  esac
+  _ss_gsj_alts=''; _ss_gsj_sn=0; _ss_gsj_sr=$_ss_gsj_sg,
+  while [ -n "$_ss_gsj_sr" ]; do
+    _ss_gsj_alts=$_ss_gsj_alts${_ss_gsj_sr%%,*}$_SS_LX_US; _ss_gsj_sr=${_ss_gsj_sr#*,}
+    _ss_gsj_sn=$((_ss_gsj_sn + 1))
+    [ "$_ss_gsj_sn" -le 32 ] || return 1   # 1376-C4-CAP
+  done
+  return 0
+}
 guard_check_search_join() {
   _ss_gsj_root=${1-}; _ss_gsj_glob=${2-}
   _ss_gsj_ks=0; _ss_gsj_kg=0
@@ -3932,6 +5607,32 @@ guard_check_search_join() {
   fi
   if ! _ss_cap "$_ss_gsj_root"; then _ss_refuse "$_ss_r"; return 1; fi
   if ! _ss_cap "$_ss_gsj_glob"; then _ss_refuse "$_ss_r"; return 1; fi
+  # SWAS-1376 C4: a Grep glob (not a Glob pattern) gets U4's exclusion exemption and one level of top-level comma expansion before the span rule.
+  if [ "$_ss_gsj_ks" = 1 ] && [ "$_ss_gsj_kg" = 0 ] && [ "${_SS_GSJ_X:-0}" = 0 ]; then
+    case $_ss_gsj_glob in
+      '!'*)
+        # U4: an exclusion only takes entries away, as an empty glob does. Only a plain one is exempt; one that holds a space, a comma or a brace
+        # group is judged by the rules below on the text after the "!" (an exclusion still names paths; security review finding 4).
+        case ${_ss_gsj_glob#!} in
+          *[[:space:],{}]*) _ss_gsj_glob=${_ss_gsj_glob#!} ;;
+          *) return 0 ;;   # 1376-C4-EXCL
+        esac ;;
+    esac
+    if _ss_gsj_split "$_ss_gsj_glob"; then
+      _SS_GSJ_X=1; _ss_gsj_xr=0
+      _ss_gsj_xroot=${1-}; _ss_gsj_x3=${3-}; _ss_gsj_xa=$_ss_gsj_alts; _ss_gsj_xp=$_ss_gsj_spre; _ss_gsj_xq=$_ss_gsj_spost
+      while [ -n "$_ss_gsj_xa" ]; do
+        _ss_gsj_xone=${_ss_gsj_xa%%"$_SS_LX_US"*}; _ss_gsj_xa=${_ss_gsj_xa#*"$_SS_LX_US"}
+        if [ "${4+x}" = x ]; then
+          guard_check_search_join "$_ss_gsj_xroot" "$_ss_gsj_xp$_ss_gsj_xone$_ss_gsj_xq" "$_ss_gsj_x3" "$4" "${5-}" || { _ss_gsj_xr=1; break; }
+        else
+          guard_check_search_join "$_ss_gsj_xroot" "$_ss_gsj_xp$_ss_gsj_xone$_ss_gsj_xq" "$_ss_gsj_x3" || { _ss_gsj_xr=1; break; }
+        fi
+      done
+      _SS_GSJ_X=0
+      return "$_ss_gsj_xr"   # 1376-C4-EACH: every alternative is judged on its own, by this same function
+    fi
+  fi
   if [ "$_ss_gsj_ks" = 1 ] && _ss_ddglob "$_ss_gsj_glob" "$_ss_gsj_kg"; then _ss_refuse "$_ss_gsj_glob"; return 1; fi   # 1175-MN2a
   _ss_strip "$_ss_gsj_root"; _ss_gsj_lit=$_ss_r
   _ss_gsj_jlit=''
@@ -3955,8 +5656,10 @@ guard_check_search_join() {
     _ss_collapse "$_ss_gsj_jlit"; _ss_gsj_jcol=$_ss_r
     if [ -d "$_ss_gsj_jlit" ]; then _ss_gsj_jpf=$(CDPATH='' cd -P "$_ss_gsj_jlit" 2>/dev/null && pwd -P) || _ss_gsj_jpf=''; fi   # 1175-MN1g
   fi
-  # Erratum 9 N2: the ancestor-of-anchor test on the pre-glob prefix of the collapsed join. An "under" hit is not refused here (the root's own keep, F3
-  # included, was decided by guard_check_read); an ancestor or an exhausted bound is. Skipped when no anchor exists (its bound would read a deep path as a hit).
+  # Erratum 9 N2: the ancestor-of-anchor test on the pre-glob prefix of the collapsed join. An 'under' hit is not refused here: the root was judged by
+  # guard_check_read (the root's keep, F3 included), and a literal prefix of the pattern by the adapter's prefix calls (MG3r and its escape-free twin for an
+  # absolute pattern, SWAS-1206 for a relative one); this walk adds the ancestor and bound tests. A link reached through a glob segment is judged by neither
+  # (SWAS-1206 residual). Skipped when no anchor exists (its bound would read a deep path as a hit).
   _ss_anchors || :
   if [ -n "$_ss_anc_h$_ss_anc_c" ] && [ -n "$_ss_gsj_er" ]; then
     _ss_collapse "$_ss_gsj_er/$_ss_gsj_glob"
@@ -3967,6 +5670,23 @@ guard_check_search_join() {
         under) : ;;
         *) _ss_refuse "$_ss_gsj_pg"; return 1 ;;
       esac
+    fi
+    # SWAS-1206 (errata E-8): the same anchor and bound walk on the pre-glob prefix cut also at the first segment holding an at-sign or plus-sign group opener; it runs only when that cut differs.
+    _ss_gsj_xg=${_ss_gsj_pg%%[@+]'('*}
+    if [ "$_ss_gsj_xg" != "$_ss_gsj_pg" ]; then
+      case $_ss_gsj_xg in
+        */*) _ss_gsj_xg=${_ss_gsj_xg%/*} ;;
+        *) _ss_gsj_xg='' ;;
+      esac
+      case $_ss_gsj_pg in
+        /*) [ -n "$_ss_gsj_xg" ] || _ss_gsj_xg=/ ;;
+      esac
+      if [ -n "$_ss_gsj_xg" ] && _ss_anchor_walk "$_ss_gsj_xg"; then   # 1206-PG
+        case $_ss_aw_kind in
+          under) : ;;
+          *) _ss_refuse "$_ss_gsj_xg"; return 1 ;;
+        esac
+      fi
     fi
   fi
   _ss_gsj_hit=0; _ss_gsj_m=''
@@ -5284,6 +7004,10 @@ _cp8b_mask_bs="\\\\[$_cp8b_mask_bsset]"
 # Bare `grep`/`egrep`/`fgrep` STAY: they carry no exec or write flag. The price is priced and celled —
 # a flagless `rg`/`diff`/`column`/`git grep` quoted-alternation read of a CP file is DENY again, one
 # retry away from `grep -E`. Removal is fail-closed; adding a verb back requires its own measurement.
+# SWAS-1376 C1 — that measurement is now done for three of them, BY GRAMMAR: `rg`, `diff` and `git grep`
+# authorise the mask only when their tier-2 vetted flag set accepts the segment (see the arms in
+# `_cp8b_mask_gate_ok`). They stay OFF this lexicon, so a segment with `--pre`, `-O` or `--to-file` still
+# declines. `column` stays off entirely.
 # GUARD-READ-PATTERN-RELIEF Face 1 — `cd` JOINS THE GATE, and only `cd`. It is added on its own
 # MEASUREMENT (design §3 Face 1, lane-2 §10-A1's per-lead rule, never inheritance): `cd` reads no
 # stdin, executes no argument and writes no file, so it cannot be the pipe-fed interpreter this gate
@@ -5292,7 +7016,8 @@ _cp8b_mask_bs="\\\\[$_cp8b_mask_bsset]"
 # `pwd true false test [ export unset` were cleared on the same grounds but have ZERO measured
 # denials, so they are NOT here. The gate buys the MASK, nothing else: the pipe rule, the redirect
 # arm and every mutation arm still run on the unmasked bytes.
-# ⚠️ `cd` IS APPENDED, not prepended: M-A1-rg's mutation expression anchors on `='grep`.
+# ⚠️ `cd` IS APPENDED, not prepended: the list still opens `='grep`. (M-A1-rg anchored there until
+# SWAS-1376 C1; it now anchors on the rg arm in `_cp8b_mask_gate_ok`.)
 _CP8B_MASK_GATE_VERBS='grep egrep fgrep ls cat head tail wc stat du cut tr nl od hexdump tac comm cmp basename dirname realpath readlink echo printf which type shellcheck jq shasum md5 cksum yamllint git cd'
 _CP8B_MASK_GATE_GIT_SUBS='status blame describe diff log show ls-files'
 # _cp8b_unmask_quoted "<s>": the sentinels back to their bytes. Total and exact — one byte per byte.
@@ -5366,10 +7091,29 @@ _cp8b_mask_gate_ok() {
            return 1 ;;
       awk) _cp8b_seg_awk_range_strict "$(_cp8b_unmask_quoted "$_mgs")" && continue
            return 1 ;;
+      # SWAS-1376 C1 — `rg` and `diff` come back to the gate BY GRAMMAR, never by lexicon. T8 F-1 took
+      # them off because `rg --pre <cmd>` execs and `diff --to-file=<path>` writes; those flags are ABSENT
+      # from the tier-2 vetted sets (`_CP8B_RG_*`, `_CP8B_DIFF_*`), so a segment carrying one still
+      # declines here and still discards the mask. Only a segment every flag of which is on the vetted
+      # set may authorise the mask. The vetted walk reads the UNMASKED bytes, as sed/awk above do.
+      rg)   _cp8b_seg_flags_vetted "$(_cp8b_unmask_quoted "$_mgp")" "$_CP8B_RG_BARE" "$_CP8B_RG_OPND" rg && continue
+            return 1 ;;
+      diff) _cp8b_seg_flags_vetted "$(_cp8b_unmask_quoted "$_mgp")" "$_CP8B_DIFF_BARE" "$_CP8B_DIFF_OPND" diff && continue
+            return 1 ;;
     esac
     _cp8b_in_list "$_mgl" "$_CP8B_MASK_GATE_VERBS" || return 1
     if [ "$_mgl" = git ]; then
       _mgb=$(_cp8b_dequote "$(_cp8b_git_sub "$_mgp")")
+      # SWAS-1376 C1 — `git grep` comes back the same way: the global-exec check first (a `-c`,
+      # `--exec-path` or `--config-env` declines), then grep's vetted sets plus `--cached -p`. `-O` and
+      # `--open-files-in-pager` are absent from those sets, so they decline and discard the mask.
+      if [ "$_mgb" = grep ]; then
+        _mgu=$(_cp8b_unmask_quoted "$_mgp")
+        _cp8b_git_globals_exec "$_mgu" && return 1
+        _cp8b_seg_flags_vetted "$(_cp8b_git_grep_tail "$_mgu")" \
+          "$_CP8B_GREP_BARE $_CP8B_GITGREP_EXTRA" "$_CP8B_GREP_OPND" 'git grep' && continue
+        return 1
+      fi
       _cp8b_in_list "$_mgb" "$_CP8B_MASK_GATE_GIT_SUBS" || return 1
     fi
   done
@@ -5454,6 +7198,23 @@ _cp8b_mask_quoted() {
   # is byte-identical to today and cannot be perturbed by the join above.
   [ "$_mqm" != "$_mqi" ] || { printf '%s' "$1"; return 1; }
   _cp8b_mask_gate_ok "$_mqm" || { printf '%s' "$1"; return 1; }
+  printf '%s' "$_mqm"
+  return 0
+}
+# _cp8b_mask_quoted_nogate "<cmd>": SWAS-1463 R1 (design 2026-12-17-e21b-retarget-1463 section 2 R1, "How segments are cut"). PRINTS the F-a mask of <cmd> (the same walk, _cp8b_mask_walk) with NO read-led gate and returns 0; on a DECLINE it prints nothing and returns 1 (a backtick, <<, a newline or CR, a backslash before " ' or \, an odd count of " or of ', a span still open at the end of the walk). R1 refuses every $ before it gets here, so the RB-15b $ strip is not run. Runs inside the caller's $(...), like _cp8b_mask_quoted, which is unchanged.
+_cp8b_mask_quoted_nogate() {
+  _mqi=$(_cp8b_joinlines "$1") || _guard_fault mask-joinlines
+  _guard_vanished mask-joinlines "$1" "$_mqi"
+  case "$_mqi" in
+    *'`'*|*'<<'*) return 1 ;;
+    *"$_cp8b_nl"*|*"$_cp8b_cr"*) return 1 ;;
+  esac
+  if _gmq quote-mask "$_mqi" LC_ALL=C -q "$_cp8b_mask_bs"; then return 1; fi   # MUT-E1463MASK
+  _mqd=$(printf '%s' "$_mqi" | tr -dc '"' | wc -c | tr -d ' ')
+  [ "$((_mqd % 2))" = 0 ] || return 1
+  _mqs=$(printf '%s' "$_mqi" | tr -dc "$_cp8b_sq" | wc -c | tr -d ' ')
+  [ "$((_mqs % 2))" = 0 ] || return 1
+  _mqm=$(_cp8b_mask_walk "$_mqi") || return 1
   printf '%s' "$_mqm"
   return 0
 }
@@ -5809,6 +7570,121 @@ _cp8b_git_sub() {
   printf '%s' "$_gs"
 }
 
+# === SWAS-1468 (design docs/architecture/2026-12-20-guard-root-readonly-1468-design.md, Shape 2, option 2A) ===
+# git checkout and git restore overwrite worktree files. In a DEV CLONE the files are the clone's, not the root's, so a control-plane-shaped word is judged inside the clone git will write.
+# Everything here only ever lets an allow back, and only for a shape the guard already proves (the dev-clone predicate, the clone containment test); any doubt returns 1 and the caller keeps today's verdict.
+# _cp8b_rc_plain "<text>": rc 0 iff the text holds none of the bytes that can start a second command, a subshell, a group, a redirect, an expansion, a quote or an escape (; | & ( ) { } < > $ backtick backslash ' ") and no newline. The allow-list the two cwd-placed forms below are built on: a line of plain bytes cannot move the cwd between the cd and the git, or run git elsewhere.
+_cp8b_rc_plain() {
+  case "$1" in
+    *';'*|*'|'*|*'&'*|*'('*|*')'*|*'{'*|*'}'*|*'<'*|*'>'*|*'$'*|*'`'*|*'\'*|*"'"*|*'"'*) return 1 ;;   # MUT-CPRCPLAIN
+    *"$_cp8b_nl"*) return 1 ;;   # MUT-CPRCPLAINNL
+  esac
+  return 0
+}
+# _cp8b_rc_cdfirst "<raw>": rc 0 and _rcb_base set iff the raw command is EXACTLY `cd <abs clone> && git <rest>`: one `&&`, directly after the cd operand, the whole line otherwise plain (_cp8b_rc_plain), so the git segment is the line's second and last segment and the cd ran in this shell.
+_cp8b_rc_cdfirst() {
+  _cp8b_pv_first_move_prefix "$1" || return 1   # MUT-CPRCFIRST
+  _rcc_pre=${1%%'&&'*}; _rcc_post=${1#*'&&'}
+  _cp8b_rc_plain "$_rcc_pre$_rcc_post" || return 1   # MUT-CPRCONEAMP
+  _rcc_r=${1#"${1%%[![:space:]]*}"}; _rcc_r=${_rcc_r#cd}
+  _cp8b_pop_tok "$_rcc_r"; _rcc_o=$_pt_tok
+  _rcb_base=$(_cp8b_dev_clone_phys "$_rcc_o") || { _rcb_base=''; return 1; }
+  return 0
+}
+# _cp8b_rc_seedform "<raw>": rc 0 iff the raw command is ONE plain segment (_cp8b_rc_plain, which also rules out `&&`); the caller (_cp8b_rc_base) has already required that segment to lead with `git`, so nothing on the line moves the cwd the session stands in.
+_cp8b_rc_seedform() {
+  _cp8b_rc_plain "$1" || return 1   # MUT-CPRCSEEDPLAIN
+  return 0
+}
+# _cp8b_rc_base "<sub>" <git words, git first>: rc 0 iff the clone git will write is placed. Sets _rcb_base (its physical path) and _rcb_skip (the words before the subcommand). Placed only by (1) exactly one literal absolute -C that is a dev clone,
+# (2) the line's first-segment `cd <abs clone> &&`, or (3) the clone the session stands in (_CP8B_SEED_CLONE), (2) and (3) only with the subcommand straight after git and no cwd move on the line. A GIT_ name anywhere on the line (GIT_DIR, GIT_WORK_TREE) places nothing.
+_cp8b_rc_base() {
+  _rcb_base=''; _rcb_skip=1
+  _rcb_sub=$1; shift
+  [ "${1-}" = git ] || return 1
+  _rcb_raw=${_cp8b_raw:-${_tad_raw:-}}
+  [ -n "$_rcb_raw" ] || return 1   # belt, no mutant: every hook call carries its raw text
+  case $_rcb_raw in
+    *GIT_*) return 1 ;;   # MUT-CPRCGIT
+  esac
+  if [ "${2-}" = -C ]; then
+    [ "${4-}" = "$_rcb_sub" ] || return 1   # MUT-CPRCONE
+    # The -C form, like the cd and seed forms, needs the line to be one plain segment, so no earlier segment can move or replace the clone path or shadow git (review round 7).
+    _cp8b_rc_plain "$_rcb_raw" || return 1   # MUT-CPRCCPLAIN
+    case ${3-} in
+      /*) : ;;
+      *) return 1 ;;
+    esac
+    case $3 in
+      *..*|*[!A-Za-z0-9._/@:+,-]*) return 1 ;;   # MUT-CPRCBYTE
+    esac
+    _rcb_base=$(_cp8b_dev_clone_phys "$3") || { _rcb_base=''; return 1; }   # MUT-CPRCBASE
+    _rcb_skip=3
+    return 0
+  fi
+  [ "${2-}" = "$_rcb_sub" ] || return 1   # MUT-CPRCSUB
+  _rcb_lt=${_rcb_raw#"${_rcb_raw%%[![:space:]]*}"}
+  case "$_rcb_lt" in
+    cd[[:space:]]*) _cp8b_rc_cdfirst "$_rcb_raw"; return ;;
+  esac
+  [ -n "${_CP8B_SEED_CLONE:-}" ] || return 1   # MUT-CPRCSEED
+  _cp8b_rc_seedform "$_rcb_raw" || return 1
+  _rcb_base=$_CP8B_SEED_CLONE
+  return 0
+}
+# _cp8b_rc_inclone "<word>": rc 0 iff the word, plain bytes only, resolves physically inside the placed clone (_rcb_base) by the same containment test the clone script walk uses (_cp8b_clone_arg_ok reads _CP8B_CLONE, set for this call and put back).
+_cp8b_rc_inclone() {
+  _rci_w=$(_cp8b_dequote "$1") || return 1
+  case $_rci_w in
+    ''|*[!A-Za-z0-9._/@:+,-]*) return 1 ;;
+  esac
+  _rci_o=${_CP8B_CLONE:-}; _CP8B_CLONE=$_rcb_base
+  _rci_r=0; _cp8b_clone_arg_ok "$_rci_w" || _rci_r=1
+  _CP8B_CLONE=$_rci_o
+  return "$_rci_r"
+}
+# _cp8b_git_rc_ok "<sub>" <git words, git first>: rc 0 iff a clone base is placed AND every non-flag word that _cp8b_tok_is_cp reads as control-plane passes _cp8b_rc_inclone. Flag words are skipped as the caller's loop skips them. rc 1 otherwise (today's verdict).
+_cp8b_git_rc_ok() {
+  # The mutant MUT-CPRCOK replaces the no-op line below with `return 0`, so both call sites (the write-denied check and the _tad loop) read the clone proof as true.
+  :   # MUT-CPRCOK
+  _cp8b_rc_base "$@" || return 1
+  shift
+  shift "$_rcb_skip"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -*) shift; continue ;;
+    esac
+    if _cp8b_tok_is_cp "$1"; then
+      _cp8b_rc_inclone "$1" || return 1   # MUT-CPRCARG
+    fi
+    shift
+  done
+  return 0
+}
+# _cp8b_tad_rc_ok "<seg>": SWAS-1468 fix round 7. rc 0 iff the segment is a git checkout or restore that _cp8b_git_rc_ok proves lands in a placed dev clone with every control-plane word inside it. The segment must also be plain bytes (_cp8b_rc_plain), so no redirect or expansion rides past the arms this relief skips. Any doubt returns 1 (today's verdict).
+# State: it sets only _trk_* names, and the globals of the callees (_rcb_*, _rcc_*, _rci_*, _pvf_*, _pt_*, _cxa_*, _tt), none of which the _tad loop reads across the call; the caller's noglob state is put back.
+_cp8b_tad_rc_ok() {
+  _trk_p=$(_cp8b_group_peel "$1") || return 1
+  _trk_s=$(_cp8b_git_sub "$_trk_p") || return 1
+  case "$_trk_s" in
+    checkout|restore) : ;;
+    *) return 1 ;;
+  esac
+  _cp8b_rc_plain "$_trk_p" || return 1
+  _trk_g=0; case "$-" in
+    *f*) _trk_g=1 ;;
+    esac
+  set -f
+  # shellcheck disable=SC2086
+  set -- $_trk_p
+  _trk_r=1
+  _cp8b_git_rc_ok "$_trk_s" "$@" && _trk_r=0
+  if [ "$_trk_g" = 1 ]; then set -f; else set +f; fi
+  return "$_trk_r"
+}
+# === end SWAS-1468 ===
+
 # _cp8b_git_target_is_cp "<sub>" "<seg>": 0 iff the git WRITE subcommand's own destination is a
 # control-plane target. Each subcommand names its destination differently - that is the whole point of
 # target-binding, and why a flat regex could never do this.
@@ -5861,15 +7737,24 @@ _cp8b_git_target_is_cp() {
       # init: [<dir>] · clone: <src> <dir> · checkout/restore: pathspecs (they OVERWRITE the worktree).
       # Any non-flag token naming a control-plane path is a write target. `git checkout -b fix/x` has
       # no such token -> allowed (the A4 false positive).
-      [ $# -gt 0 ] && shift      # drop `git`
-      [ $# -gt 0 ] && shift      # drop the subcommand
-      while [ $# -gt 0 ]; do
-        case "$1" in
-          -*) : ;;
-          *) if _cp8b_tok_is_cp "$1"; then _hit=0; break; fi ;;
-        esac
-        shift
-      done ;;
+      # SWAS-1468 (design 2026-12-20-guard-root-readonly-1468, Shape 2, option 2A): checkout and restore first ask whether git will write a DEV CLONE
+      # (a literal absolute -C, the line's first-segment cd, or the clone the session stands in) and every control-plane word stays inside it. Only a full proof skips the loop below; any doubt falls through to it, which is today's verdict.
+      _rcok=1; _rcpg=$_pg; _rcgs=$_gsub
+      case "$_gsub" in
+        checkout|restore) _cp8b_git_rc_ok "$_gsub" "$@" && _rcok=0 ;;
+      esac
+      _hit=1; _pg=$_rcpg; _gsub=$_rcgs   # the helpers share globals with other arms (this function's own state is put back); no hit unless the loop below finds one
+      if [ "$_rcok" = 1 ]; then
+        [ $# -gt 0 ] && shift      # drop `git`
+        [ $# -gt 0 ] && shift      # drop the subcommand
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -*) : ;;
+            *) if _cp8b_tok_is_cp "$1"; then _hit=0; break; fi ;;
+          esac
+          shift
+        done
+      fi ;;
   esac
   [ "$_pg" = 1 ] || set +f
   return $_hit
@@ -6254,6 +8139,24 @@ _cp8b_pathhit() {
   _guard_vanished pathhit-fold "$1" "$_phl"
   _gmq control-plane-path "$_phl" -Eq "$_CP8B_PATHHIT_T1_LC" && return 0
   _fs_case_insensitive && _gmq control-plane-path "$_phl" -Eq "$_CP8B_PATHHIT_T2"
+}
+
+# SWAS-1376 C6 - MESSAGE ONLY, no verdict moves. _cp8b_pathhit_match "<segment>" prints what the path leg
+# matched: the same regexes as _cp8b_pathhit (the byte-literal pair first, then the case fold), the first
+# match only, control bytes removed, every non-ASCII byte shown as `?`, at most 80 bytes (the SWAS-1090
+# matched-clause hygiene). It runs only after a pathhit refusal is already decided, so its cost is on the
+# deny path and never on an allow. An empty print means "no clause", never a different verdict.
+_cp8b_pathhit_match() {
+  _pmm=$(printf '%s' "$1" | LC_ALL=C grep -Eo "${_CP8B_PATHHIT_T1}|${_CP8B_PATHHIT_T2}" 2>/dev/null | LC_ALL=C head -n 1)
+  if [ -z "$_pmm" ]; then
+    _pmm=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C grep -Eo "${_CP8B_PATHHIT_T1_LC}|${_CP8B_PATHHIT_T2}" 2>/dev/null | LC_ALL=C head -n 1)
+  fi
+  _cp8b_match_clean "$_pmm"
+}
+# _cp8b_match_clean "<text>": the SWAS-1090 hygiene for a printed match - control bytes removed, every
+# non-ASCII byte shown as `?`, at most 80 bytes.
+_cp8b_match_clean() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177' | LC_ALL=C tr -c '\040-\176' '?' | LC_ALL=C cut -c1-80
 }
 
 # SWAS-1080 (E7): _cp8b_scan_pathhit "<text>" - 0 iff the path leg of the scan hits the text (_cp8b_pathhit, or a bare control-plane token), else 1.
@@ -8981,7 +10884,7 @@ _cp8b_tad_is_clone_exec() {
 # =============================================================================================
 # SWAS-278a GUARD-DEV-CLONE-PREPUSH-OVERDENY (design docs/architecture/2026-10-17-guard-dev-clone-prepush-design.md rev 2.2).
 # FIVE closed grammars, consulted ONLY in clone mode at the CLONE-SITE (the walk), after `_cp8b_tad_is_clone_exec` and inside the same
-# line-poison accounting: G1 `sparkwright prepush [--warranted | --slow]`, G2 `ci-gates.sh --own-tree [dir]`, G3 `promotion-readiness.sh --class
+# line-poison accounting: G1 `sparkwright prepush [--warranted | --slow | --job <id>]`, G2 `ci-gates.sh --own-tree [dir]`, G3 `promotion-readiness.sh --class
 # --changed <listing>`, G4 `<root>/scripts/board.sh <verb> ...` (the ROOT's code against the clone's data), G5 `pipx run semgrep==X.Y.Z ...`.
 # Each fixes its argv exactly (the generic `_cp8b_clone_args_ok` walk is not reused), peels no wrapper, refuses any earlier environment
 # change on the line, and takes redirect targets only under a temp root and outside the protected root. G4 and G5 reach git in the clone,
@@ -9139,7 +11042,7 @@ _cp8b_g_hooks_ok() {
 
 # The ROOT's board code table (design §3.6, C3): every file G4 runs, sources or reads from the root. Closed; a drift leg in
 # conformance/agent-autonomy.sh (SWAS278A-X12f) reds when a table file names a computed sibling-script path that is not here.
-_CP8B_G4_TABLE='scripts/board.sh scripts/board-claim.sh scripts/checkout-lease.sh scripts/gh-tls.sh scripts/tracker-conf.sh scripts/tracker-cred.sh scripts/tracker-jira.sh scripts/tracker-read.sh scripts/runaway-guard.sh conformance/backlog-lib.sh .kit/budget.conf'
+_CP8B_G4_TABLE='scripts/board.sh scripts/board-claim.sh scripts/checkout-lease.sh scripts/gh-tls.sh scripts/kit-mode-lib.sh scripts/tracker-conf.sh scripts/tracker-cred.sh scripts/tracker-jira.sh scripts/tracker-read.sh scripts/runaway-guard.sh conformance/backlog-lib.sh .kit/budget.conf'
 
 # _cp8b_g_root_main_ok: design §3.6 (C1, N6). 0 iff every table file of the ROOT worktree hashes equal to `refs/remotes/origin/main:<path>`.
 # `rev-parse` and `hash-object` without `-w` write nothing (a `git diff` would refresh and rewrite the root's index). The baseline is the
@@ -9371,17 +11274,27 @@ _cp8b_g4() {
   return 0
 }
 
-# _cp8b_g1 <args...>: G1, `sparkwright prepush [--warranted | --slow]` (design §4.1). The script is the clone's own, by file identity; after `prepush`
-# the argv is exactly empty, exactly `--warranted`, or exactly `--slow` (SWAS-1046).
+# _cp8b_g1 <args...>: G1, `sparkwright prepush [--warranted | --slow | --job <id>]` (design §4.1). The script is the clone's own, by file identity; after `prepush`
+# the argv is exactly empty, exactly `--warranted`, exactly `--slow` (SWAS-1046), or exactly `--job <id>` (SWAS-1455).
 _cp8b_g1() {
   [ "$_cx_p" -ef "$_CP8B_CLONE/scripts/sparkwright" ] || return 1   # G1-IDENT
   [ "${1:-}" = prepush ] || return 1
   [ "$#" = 2 ] && [ "$2" = --slow ] && return 0   # G1-SLOW (SWAS-1046)
+  [ "$#" = 3 ] && [ "$2" = --job ] && { _cp8b_g1_job_ok "$3"; return; }   # G1-JOB (SWAS-1455)
   case $# in
     1) return 0 ;;
     2) [ "$2" = --warranted ] ;;   # G1-ARITY
     *) return 1 ;;
   esac
+}
+
+# _cp8b_g1_job_ok "<id>": SWAS-1455. 0 iff <id> is [a-z0-9][a-z0-9-]{0,63} (the lane's job_ok charset, a leading-character
+# rule, a 64-byte bound); else _CP8B_G_WHY=job-id and rc 1. Case patterns and ${#}, no fork.
+_cp8b_g1_job_ok() {
+  case "$1" in
+    ''|-*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) _CP8B_G_WHY=job-id; return 1 ;;   # G1-JOB-ID
+  esac
+  [ "${#1}" -le 64 ] || { _CP8B_G_WHY=job-id; return 1; }   # G1-JOB-LEN
 }
 
 # _cp8b_g2 <args...>: G2, `ci-gates.sh --own-tree [dir]` (design §4.2). The operand is `.` or inside the clone.
@@ -9436,6 +11349,46 @@ _cp8b_g3() {
   done
   [ "$_g3c" = 1 ] && [ "$_g3h" = 1 ] || return 1
   _cp8b_g_file_ok "$_g3l" 0
+}
+
+# _cp8b_g8_pfx_ok <P>: rc 0 iff <P> is in G8's prefix class (SWAS-1490): a leading alphanumeric, then alphanumerics, dots, colons and dashes, at most 64 bytes.
+_cp8b_g8_pfx_ok() {
+  case "$1" in
+    ''|[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.:-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 64 ]
+}
+# _cp8b_g8_decl <next word>: for a G8-shaped decline, sets _gdk, and for the two prefix-mode words also _gdx, the note that names the admitted spelling (SWAS-1490).
+_cp8b_g8_decl() {
+  case "$1" in
+    --cells|--cells-prefix)   # G8-NAMES-SCOPED
+      _gdk=1; _gdx='; use --cells-prefix <P>, no quotes' ;;   # G8-NAMES-SCOPED
+    --delta) _gdk=1 ;;
+  esac
+}
+# _cp8b_g8 <args...>: SWAS-1490, G8, `agent-autonomy.sh` run scoped in a dev clone: exactly one prefix operand, or exactly one scratch/clone file
+# (G3's file rule, plus no leading `=`). Any other first word is not G8's: rc 1 with no note, so today's deny stands. The unglobbed flag
+# of the root-only mode is declined with a note that names the admitted spelling.
+_cp8b_g8() {
+  _CP8B_G_KNOWN=0
+  case "${1:-}" in
+    --cells-prefix|--delta|--cells) _CP8B_G_KNOWN=1 ;;   # G8-NAMES-SCOPED
+    *) return 1 ;;
+  esac
+  case "$1" in
+    --cells-prefix)   # G8-NAMES-SCOPED
+      [ "$#" = 2 ] || { _CP8B_G_WHY=G8-PREFIX; return 1; }
+      _cp8b_g8_pfx_ok "$2" || { _CP8B_G_WHY=G8-PREFIX; return 1; }   # MUT-G8-PREFIX
+      return 0 ;;
+    --delta)
+      [ "$#" = 2 ] || { _CP8B_G_WHY=G8-DELTA; return 1; }
+      case "$2" in
+        =*) _CP8B_G_WHY=G8-DELTA; return 1 ;;
+      esac
+      _cp8b_g_file_ok "$2" 0 || { _CP8B_G_WHY=G8-DELTA; return 1; }   # MUT-G8-DELTA
+      return 0 ;;
+    *) _CP8B_G_WHY='use --cells-prefix <P>, no quotes'; return 1 ;;   # G8-NAMES-SCOPED
+  esac
 }
 
 # _cp8b_g5 <args after pipx>: G5, `pipx run semgrep==X.Y.Z [scan] --config p/default --metrics=off [--json] [--error] [--quiet|-q] <path>...`
@@ -9659,7 +11612,7 @@ _cp8b_g_dispatch() {
           *..*) return 1 ;;
         esac
         _gd_p=$(_resolve_physical "$_gd_lead") || return 1
-        if [ "$_gd_p" = "$PROTECTED_ROOT/scripts/board.sh" ] && [ "$_gd_p" -ef "$PROTECTED_ROOT/scripts/board.sh" ]; then   # G4-ROOTCODE
+        if [ "$_gd_p" = "$PROTECTED_ROOT/scripts/board.sh" ] && [ "$_gd_p" -ef "$PROTECTED_ROOT/scripts/board.sh" ] && _guard_ref_same "$_gd_p" scripts/board.sh; then   # G4-ROOTCODE
           _CP8B_G_KNOWN=1; _cp8b_g4 "$@"; return
         fi ;;
   esac
@@ -9670,6 +11623,7 @@ _cp8b_g_dispatch() {
     conformance/ci-gates.sh) _CP8B_G_KNOWN=1; _cp8b_g2 "$@" ;;
     conformance/promotion-readiness.sh) _CP8B_G_KNOWN=1; _cp8b_g3 "$@" ;;
     conformance/review-lane.sh) _CP8B_G_KNOWN=1; _cp8b_g7 "$@" ;;   # G7-DISPATCH
+    conformance/agent-autonomy.sh) _cp8b_g8 "$@" ;;   # MUT-G8-ARM
     *) return 1 ;;
   esac
 }
@@ -9701,14 +11655,15 @@ _cp8b_g_decline() {   # <segment> <why>: always rc 1. When the segment's lead LO
   case "$_gdl" in
     sh|bash|dash) _cp8b_pop_tok "$_gdr"; _gdl=$_pt_tok; _gdr=$_pt_rest ;;
   esac
-  _gdk=0
+  _gdk=0; _gdx=''
   case "$_gdl" in
     scripts/sparkwright|conformance/ci-gates.sh|conformance/promotion-readiness.sh|conformance/review-lane.sh|*/scripts/sparkwright|*/conformance/ci-gates.sh|*/conformance/promotion-readiness.sh|*/conformance/review-lane.sh|"${PROTECTED_ROOT:-/nonexistent}"/scripts/board.sh) _gdk=1 ;;
     pipx) _cp8b_pop_tok "$_gdr"; [ "$_pt_tok" = run ] && _gdk=1 ;;
+    conformance/agent-autonomy.sh|*/conformance/agent-autonomy.sh) _cp8b_pop_tok "$_gdr"; _cp8b_g8_decl "$_pt_tok" ;;   # MUT-G8-DECLINE
   esac
   if [ "$_gdk" = 1 ]; then
-    _CP8B_G_KNOWN=1; _CP8B_G_WHY=$2
-    _CP8B_G_NOTE=" Dev-clone grammar declined this shape: $2. (escape card R29 dev-clone-grammar)"
+    _CP8B_G_KNOWN=1; _CP8B_G_WHY=$2$_gdx
+    _CP8B_G_NOTE=" Dev-clone grammar declined this shape: $2$_gdx. (escape card R29 dev-clone-grammar)"
   fi
   return 1
 }
@@ -9905,7 +11860,11 @@ _CP8B_DIFF_OPND='-U --exclude'
 # `add` and `commit` STAY, disclosed: they write the index and new objects, never the worktree, and
 # their exec surface — hooks and the editor — is closed by faces 2 and 3 (`core.hooksPath` via `-c`
 # now declines). The commit itself is the pre-push/CI boundary's subject, not the guard's.
-_CP8B_GIT_READ_SUBS='commit status blame describe add diff log show grep ls-files'
+# SWAS-1376 C2: `check-attr`, `check-ignore`, `ls-tree` and `rev-parse` join. Each prints attributes,
+# ignore verdicts, tree entries or resolved names and writes nothing. A control-plane path in their
+# argument list is a subject they read, not a target (refusal #6, a `git check-attr` over hook paths).
+# The global-exec check (`_cp8b_git_globals_exec`) still runs before this list is consulted.
+_CP8B_GIT_READ_SUBS='commit status blame describe add diff log show grep ls-files check-attr check-ignore ls-tree rev-parse'
 _cp8b_in_list() { for _w in $2; do [ "$_w" = "$1" ] && return 0; done; return 1; }
 # _cp8b_seg_has_flag "<seg>": 0 iff ANY token after the leading verb begins with '-'. The
 # decline-on-ANY-flag disqualifier for the yq/tree conditional read arm (vet Finding 1): genuine
@@ -10216,7 +12175,11 @@ _cp8b_seg_is_shell_n() {
 # the allow side because design §8 prices it out deliberately: the escape is `grep`, one retry, and a
 # regex-address grammar is a strictly larger attack surface for a strictly smaller refund. Pinned both
 # ways — `sed -n '/re/p' <cp>` DENIES, and its denial does not advertise the kill switch.
-_CP8B_SED_SCRIPT_RO='^[0-9]+(,([0-9]+|\$))?p$'
+# SWAS-1376 C1: several numeric ranges, `N,Mp;N,Mp`, each still ending in `p`. The `;` is a sed command
+# separator inside the one quoted script token, and every command it separates must be a numeric-range
+# `p`: a `w`, `e`, `r` or `s` after the `;` matches nothing here and declines (anchored by the glued cell
+# SWAS1376-A-C1m, `sed -n '1,2p;1wconformance/verify.sh' x`). The trailing `p$` anchor stays load-bearing (M-B1).
+_CP8B_SED_SCRIPT_RO='^[0-9]+(,([0-9]+|\$))?p(;[0-9]+(,([0-9]+|\$))?p)*$'
 _CP8B_SED_SCRIPT_ADDR='^/[^/\\]*/p$'
 # GUARD-READ-PATTERN-RELIEF Face 4 — THE RANGE ADDRESS FORMS, MESSAGE TIER ONLY. `/a/,/b/p`,
 # `/re/,5p` and `5,/re/p` are the spellings an operator reaches for right after the TIP sends them to
@@ -11301,8 +13264,10 @@ _cp8b_tad_literal_tok() {
   set -f
   # shellcheck disable=SC2086
   set -- $1
+  _CP8B_TAD_LIT_TOK=''
   while [ $# -gt 0 ]; do
-    if _cp8b_tok_is_cp "$1"; then [ "$_lpg" = 1 ] || set +f; return 0; fi
+    # SWAS-1376 C6: keep the token that classified, for the refusal's matched clause (message only).
+    if _cp8b_tok_is_cp "$1"; then _CP8B_TAD_LIT_TOK=$1; [ "$_lpg" = 1 ] || set +f; return 0; fi
     shift
   done
   [ "$_lpg" = 1 ] || set +f
@@ -11758,7 +13723,11 @@ _cp8b_lane_write_route_hint() {
 }
 _cp8b_target_reason() {
   _trs=$(printf '%s' "$1" | cut -c1-160)
-  printf '13: writes/executes against a resolved control-plane target (guard / CI gates / conformance) - denied (control-plane integrity; trigger=%s). Offending segment: [%s].%s%s%s%s%s%s' "$2" "$_trs" "$(_cp8b_lane_tip)" "$(_cp8b_message_tip "${_tad_raw:-}" "$1")" "$(_cp8b_trigger_tip "$2")" "${_cp8b_gsr_tip:-}" "$(_cp8b_lane_write_route_hint "$1")" "${_CP8B_G_NOTE:-}"
+  # SWAS-1376 C6: a pathhit or token refusal ends with what it matched, so a later audit can classify
+  # the event from the refusal line alone. Appended LAST, so every older substring of the reason holds.
+  _trm=''; [ -z "${_CP8B_TAD_MATCHED:-}" ] || _trm=" Matched: [$_CP8B_TAD_MATCHED]."
+  _CP8B_TAD_MATCHED=''
+  printf '13: writes/executes against a resolved control-plane target (guard / CI gates / conformance) - denied (control-plane integrity; trigger=%s). Offending segment: [%s].%s%s%s%s%s%s%s' "$2" "$_trs" "$(_cp8b_lane_tip)" "$(_cp8b_message_tip "${_tad_raw:-}" "$1")" "$(_cp8b_trigger_tip "$2")" "${_cp8b_gsr_tip:-}" "$(_cp8b_lane_write_route_hint "$1")" "${_CP8B_G_NOTE:-}" "$_trm"
 }
 
 # C4 Arm 3 (face c) — remote-URL token disqualification for git-lead segments. Replaces each WHOLE
@@ -11950,6 +13919,135 @@ _cp8b_exec_arg_denied() {
   _cp8b_pathhit "$_ea"
 }
 
+# SWAS-1291 E9 (Architect ruling 12-05): kit-mode-lib's hook-neutralised READS are admitted past the `-c core.hooksPath` deny (the hooks-path arm) and are counted as
+# reads by the control-plane target arm (E9-READ, below). ONE predicate serves both; there is no second copy.
+# Admitted only when BOTH hold: (a) the front-door sentinel KIT_MODE_FRONT_DOOR=1 is in the process environment (same precedent as KIT_CLAIM_FRONT_DOOR),
+# and (b) the command is one of the lib's EXACT read shapes (after the security review: exact shapes, not a deny list): config `-z --show-scope --list --includes`,
+# ls-remote, rev-parse, show-ref, for-each-ref, the probe's fetch (colon-free refspec; --depth/--filter/--no-tags only) and ls-tree FETCH_HEAD. THE ALLOWLIST IS
+# THE CONTROL; the sentinel alone is not a boundary. push, send-pack, commit, merge, checkout and every ref-writing verb are refused, sentinel or not. The whole
+# command must hold no `;`, `&`, `|`, newline, `$(` or backtick, so a second command cannot ride on the admitted read. Hardening beyond the ruling: each `-c` must be
+# one of the six keys the lib sets (core.hooksPath only as /dev/null), no other git option may precede the subcommand, and a `::` transport word or
+# --upload-pack/--exec operand is refused (those run a program). E12 (Designer ruling 12-06, security seat L1/L2): the probe's fetch and ls-tree FETCH_HEAD
+# are admitted only on the probe's own scratch repo (-C ${TMPDIR:-/tmp}/kit.<id>/r) with the probe's full -c set; the bytes $ \ * ? [ { ~ are refused anywhere
+# in the command; the http.lowSpeed* values must be digits.
+# _hp_fd_read_ok <whole command> <segment> — status 0 when admitted, 1 otherwise.
+_hp_fd_read_ok() (
+  _hpc=$1; _hps=$2
+  if [ "${KIT_MODE_FRONT_DOOR:-}" != "1" ]; then exit 1; fi
+  # The separator arm is laid out as the guard's other byte checks are (multi-line, the newline as _cp8b_nl), which the SAST gate's bash parser reads;
+  # a one-line form with a literal newline did not parse. No redirect anywhere: the E9-READ skip runs before the cwd-unknown redirect arm, so this predicate owns the refusal.
+  case "$_hpc" in
+    *';'*|*'&'*|*'|'*|*'$('*|*'`'*|*'<'*|*'>'*) exit 1 ;;   # MUT-HPREDIR
+    *"$_cp8b_nl"*) exit 1 ;;
+  esac
+  # E12 L2: none of the seven bytes (dollar, backslash, star, question mark, open bracket, open brace, tilde) anywhere in the command: expansion, escape, glob and brace bytes the exact shapes never need
+  case "$_hpc" in
+    *'$'*|*'\'*|*'*'*|*'?'*|*'['*|*'{'*|*'~'*) exit 1 ;;   # MUT-HPBYTES
+  esac
+  _hpC=''; _hpC2=''; _hph=''; _hpl=''; _hpt=''; _hpp=''; _hpf=''
+  IFS=' 	'; set -f; set -- $_hps
+  if [ "${1-}" != git ]; then exit 1; fi   # a sentinel written in the command TEXT is a leading token here, so it is refused: the sentinel counts only from the process environment
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -C) if [ $# -lt 2 ]; then exit 1; fi
+          if [ -n "$_hpC" ]; then _hpC2=1; fi
+          _hpC=$2; shift 2 ;;
+      -c) if [ $# -lt 2 ]; then exit 1; fi
+          _hpa=${2#[\"\']}; _hpa=${_hpa%[\"\']}
+          case "$_hpa" in
+            core.hooksPath=/dev/null) _hph=1 ;;
+            core.fsmonitor=false) ;;
+            http.lowSpeedLimit=*) _hpl=1 ;;
+            http.lowSpeedTime=*) _hpt=1 ;;
+            remote.origin.promisor=true) _hpp=1 ;;
+            remote.origin.partialclonefilter=blob:none) _hpf=1 ;;
+            *) exit 1 ;;
+          esac
+          case "$_hpa" in
+            http.lowSpeed*=*) _hpv=${_hpa#*=} ;;
+            *) _hpv=0 ;;
+          esac
+          case "$_hpv" in
+            ''|*[!0-9]*) exit 1 ;;   # MUT-HPDIGITS (E12 L2: the http.lowSpeed* values are digits only)
+          esac
+          shift 2 ;;
+      -*) exit 1 ;;
+      *) break ;;
+    esac
+  done
+  _hpsub=${1-}
+  if [ -z "$_hpsub" ]; then exit 1; fi
+  shift
+  case "$_hpsub" in
+    ls-remote|rev-parse|show-ref|for-each-ref|config|fetch|ls-tree) ;;   # MUT-HPALLOW
+    *) exit 1 ;;
+  esac
+  # E12 L1: the probe's fetch and ls-tree FETCH_HEAD run only in the probe's OWN scratch repo ($TMPDIR/kit.<x>/r, one -C) and carry all five of the probe's -c keys
+  # (core.hooksPath=/dev/null, http.lowSpeedLimit, http.lowSpeedTime, and the remote.origin.promisor / partialclonefilter pair). TMPDIR is this process's own value.
+  case "$_hpsub" in
+    fetch|ls-tree)
+      _hpT=${TMPDIR:-/tmp}; _hpT=${_hpT%/}
+      if [ -n "$_hpC2" ] || [ -z "$_hpC" ]; then exit 1; fi
+      case "$_hpC" in
+        "$_hpT"/kit.*[!A-Za-z0-9._-]*/r) exit 1 ;;
+        "$_hpT"/kit.?*/r) ;;
+        *) exit 1 ;;   # MUT-HPSCRATCH
+      esac
+      if [ "$_hph$_hpl$_hpt$_hpp$_hpf" != 11111 ]; then exit 1; fi
+      ;;
+  esac
+  # EXACT SHAPES (E9 hardening): git accepts unique prefixes of long options (`--upl=` is `--upload-pack=`), so a deny list of option names is bypassable.
+  # Each subcommand therefore admits only the argv the lib builds; every other `-*` token, and any extra or missing operand, is refused.
+  case "$_hpsub" in
+    config)   # kit-mode-lib.sh:352 `config -z --show-scope --list --includes`, nothing else (no --get, no `--`, no file/scope option, no operand)
+      if [ "$*" != "-z --show-scope --list --includes" ]; then exit 1; fi   # MUT-HPCONFIG
+      ;;
+    ls-remote)   # kit-mode-lib.sh:572 `ls-remote --symref <remote> HEAD`; the remote is a plain NAME (no path, URL or `::`)
+      if [ $# -ne 3 ] || [ "$1" != --symref ] || [ "$3" != HEAD ]; then exit 1; fi
+      case "$2" in
+        ''|-*|*[!A-Za-z0-9._-]*) exit 1 ;;   # MUT-HPLSREMOTE
+      esac
+      ;;
+    fetch)   # kit-mode-lib.sh:575 `fetch --depth=N --filter=blob:none --no-tags <remote> refs/heads/<branch>` (FETCH_HEAD is the only thing it writes)
+      if [ $# -ne 5 ] || [ "$2" != --filter=blob:none ] || [ "$3" != --no-tags ]; then exit 1; fi
+      case "$1" in
+        --depth=*[!0-9]*|--depth=) exit 1 ;;
+        --depth=[0-9]*) ;;
+        *) exit 1 ;;
+      esac
+      case "$4" in
+        ''|-*|*[!A-Za-z0-9._-]*) exit 1 ;;
+      esac
+      case "$5" in
+        refs/heads/?*) ;;
+        *) exit 1 ;;
+      esac
+      case "$5" in
+        *[!A-Za-z0-9._/-]*) exit 1 ;;   # MUT-HPFETCH (no colon, no `+`, no glob)
+      esac
+      ;;
+    ls-tree)   # kit-mode-lib.sh:576 `ls-tree FETCH_HEAD -- <path>...`
+      if [ $# -lt 3 ] || [ "$1" != FETCH_HEAD ] || [ "$2" != -- ]; then exit 1; fi   # MUT-HPLSTREE
+      shift 2
+      for _hpt in "$@"; do
+        case "$_hpt" in
+          ''|-*|*[!A-Za-z0-9._/-]*) exit 1 ;;
+        esac
+      done
+      ;;
+    rev-parse|show-ref|for-each-ref)   # not in the lib ranges read: one known option at most, plain operands (no abbreviation can pass)
+      for _hpt in "$@"; do
+        case "$_hpt" in
+          --absolute-git-dir|--heads) ;;
+          ''|-*|*[!A-Za-z0-9._/-]*) exit 1 ;;
+        esac
+      done
+      ;;
+  esac
+  exit 0
+)
+
 # _cp8b_target_arm_denied "<cmd>": PREDICATE - Parts A+B+C. Prints the reason and returns 0 to deny.
 _cp8b_target_arm_denied() {
   _tad_raw=$1
@@ -12089,7 +14187,7 @@ _cp8b_target_arm_denied() {
     # verb is the real binary. A kit-exec under a poisoned `PATH` runs the kit script's internals from
     # `/tmp`, so exempting it is the same defect one arm over.
     if [ "$_CP8B_RES_POISON" != 1 ] && _cp8b_seg_poisons "$_seg"; then _CP8B_RES_POISON=1; fi
-    if _cp8b_tad_is_read "$_seg" "$_segm"; then
+    if _cp8b_tad_is_read "$_seg" "$_segm" || _hp_fd_read_ok "$_tad_raw" "$_seg"; then   # E9-READ
       [ "$_CP8B_RES_POISON" = 1 ] || continue
       _CP8B_RES_POISON_HIT=1
     fi
@@ -12141,6 +14239,11 @@ _cp8b_target_arm_denied() {
     fi
     # GUARD-TRAILER-IN-MESSAGE-FP (design §3): `sh scripts/board.sh create` is a carrier, keyed on its LEAD.
     if _cp8b_tad_is_board_create "$_seg"; then
+      [ "$_CP8B_RES_POISON" = 1 ] || continue
+      _CP8B_RES_POISON_HIT=1
+    fi
+    # SWAS-1468 fix round 7: the `_tad` loop refused the restore before the relief was read. A git checkout or restore that _cp8b_tad_rc_ok proves lands in a placed dev clone is admitted here, ahead of the cwd-unknown and pathhit arms, under the same line-poison accounting as the arms above.
+    if [ "$_lv" = git ] && _cp8b_tad_rc_ok "$_seg"; then
       [ "$_CP8B_RES_POISON" = 1 ] || continue
       _CP8B_RES_POISON_HIT=1
     fi
@@ -12197,8 +14300,9 @@ _cp8b_target_arm_denied() {
       _guard_vanished remote-url-mask "$_seg" "$_tad_c"
     fi
     # SWAS-1087 (design 2026-11-27-preflight-tilde-refusal-1087 section 2b): the next three returns set the H10 gate to the refused segment, on the line before each reason is built, and nowhere else
-    if _cp8b_tad_pathhit "$_tad_c"; then _CP8B_H10_SEG=$_seg; _cp8b_target_reason "$_seg" pathhit; return 0; fi
-    if _cp8b_tad_literal_tok "$_tad_c"; then _CP8B_H10_SEG=$_seg; _cp8b_target_reason "$_seg" token; return 0; fi
+    # SWAS-1376 C6: the two refusals name what they matched (message only; the verdict is already decided).
+    if _cp8b_tad_pathhit "$_tad_c"; then _CP8B_H10_SEG=$_seg; _CP8B_TAD_MATCHED=$(_cp8b_pathhit_match "$_tad_c"); _cp8b_target_reason "$_seg" pathhit; return 0; fi
+    if _cp8b_tad_literal_tok "$_tad_c"; then _CP8B_H10_SEG=$_seg; _CP8B_TAD_MATCHED=$(_cp8b_match_clean "$_CP8B_TAD_LIT_TOK"); _cp8b_target_reason "$_seg" token; return 0; fi
     if _cp8b_tad_composed_tok "$_tad_c"; then _CP8B_H10_SEG=$_seg; _cp8b_target_reason "$_seg" composed; return 0; fi
     if _cp8b_redir_link_denied "$_segm"; then _cp8b_target_reason "$_seg" token; return 0; fi   # GSR C9: a redirect THROUGH a symlink to the control plane
     # GUARD-CP-WRITE-ROUTES Cure 2: last, a reader/kit-exec laundering a non-literal redirect target
@@ -12252,6 +14356,2400 @@ _cp8b_push_main_denied() {
   done
   return 1
 }
+
+# === SWAS-1295 T7 (design 2026-12-05-contributor-mode-p3b section 2, SWAS-1298): the push SHAPE predicate, in EVERY mode ============================================================
+# _cp8b_push_shape_denied "<cmd>" [<exception fn>]: rc 0 when a segment that can push carries a shape the plain forms never use, and sets _CP8B_PS_WHY to the form:
+#   gopt  a command-scope option before the subcommand: -c, --config-env, --exec-path, --git-dir, --work-tree, --namespace, --bare, --super-prefix (-C <dir> stays admitted);
+#   env   an environment-assignment prefix (VAR=... git ... push) or env ... git ... push;
+#   exec  --receive-pack, --exec or --upload-pack;
+#   dest  a push to a URL, a path or `.` instead of a remote name (the first non-option word after push), or --repo.
+# The optional second argument names a function that takes the segment views and returns 0 for the ONE admitted byte-exact -c pair (hooks off, fsmonitor off) of the contributor forms; task T10 passes it. With none, every -c denies.
+# Judged per segment on the raw, de-quoted and quote-collapsed views, as the push-to-main rule is. Unknown shapes fall to the over-deny side. Not covered (stated): an abbreviated long option (--rece), a destination hidden behind a word the option list consumes.
+# _cp8b_push_shape_text <dir>: the plain form each denial names, by the mode of <dir> (guard_mode; an unreadable fact reads contributor).
+_CP8B_PS_WHY=''
+_cp8b_push_shape_text() {
+  guard_mode "$1" || :
+  if [ "${_GM_MODE:-contributor}" = adopted ]; then   # T7-TEXT
+    printf '%s' 'git push <remote> <branch> or git -C <abs> push'
+  else
+    printf '%s' 'the contributor push form from the launch toplevel; see docs/operations/runtime-guards.md'
+  fi
+}
+_cp8b_push_shape_seg() {   # <views> [<exception fn>]
+  _t7o=${2-}
+  if _gmq t7-gopt "$1" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+(-c[[:space:]]*[^[:space:]]+|--(config-env|exec-path|git-dir|work-tree|namespace|super-prefix)([[:space:]=][^[:space:]]+)?|--bare)'"$_CP8B_GITG"'[[:space:]]+push([[:space:]]|$)'; then   # MUT-T7GOPT
+    if [ -z "$_t7o" ] || ! "$_t7o" "$1"; then _CP8B_PS_WHY=gopt; return 0; fi
+  fi
+  if _gmq t7-env "$1" -Eq '(^|[^[:alnum:]_])(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)+|env[[:space:]]+([^[:space:]]+[[:space:]]+)*)git'"$_CP8B_GITG"'[[:space:]]+push([[:space:]]|$)'; then _CP8B_PS_WHY=env; return 0; fi   # MUT-T7ENV
+  if _gmq t7-exec "$1" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+push.*[[:space:]](--receive-pack|--exec|--upload-pack)([[:space:]=]|$)'; then _CP8B_PS_WHY=exec; return 0; fi   # MUT-T7EXEC
+  if _gmq t7-dest "$1" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+push([[:space:]]+(-o[[:space:]]+[^[:space:]]+|--push-option[[:space:]]+[^[:space:]]+|-[^[:space:]]*))*[[:space:]]+(\.\.?|\.\.?/[^[:space:]]*|/[^[:space:]]*|~[^[:space:]]*|[^[:space:]]*://[^[:space:]]*|[^[:space:]/]*:[^[:space:]]*)([[:space:]]|$)'; then _CP8B_PS_WHY=dest; return 0; fi   # MUT-T7DEST
+  if _gmq t7-repo "$1" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+push.*[[:space:]]--repo([[:space:]=]|$)'; then _CP8B_PS_WHY=dest; return 0; fi   # MUT-T7DEST
+  return 1
+}
+_cp8b_push_shape_denied() {
+  _CP8B_PS_WHY=''
+  _cp8b_segments_load "$1"
+  while _cp8b_next_seg; do
+    _t7q=$_seg; _t7c=$_seg
+    case "$_seg" in
+      *'"'*|*"$_cp8b_sq"*|*'\'*)
+        _t7q=$(printf '%s' "$_seg" | tr -d "\"'\\\\") || _guard_fault pushshape-dequote
+        _cp8b_dq_vanished pushshape-dequote "$_seg" "$_t7q"
+        _t7c=$(_cp8b_collapse_quotes "$_seg") || _guard_fault pushshape-collapse ;;
+    esac
+    _t7t=$(printf '%s\n%s\n%s' "$_seg" "$_t7q" "$_t7c") || _guard_fault pushshape-view
+    if _cp8b_push_shape_seg "$_t7t" "${2-}"; then return 0; fi
+  done
+  return 1
+}
+# === end SWAS-1295 T7 predicate ===================================================================================================================================================================
+
+# === SWAS-1295 T8 (design 2026-12-05-contributor-mode-p3b section 3 "Denies besides the push", the EVERY-MODE items; plan task T8) ============================================================
+# The mode is never read: each deny below holds in adopted and contributor mode alike. The contributor-only items of section 3 belong to later tasks.
+#   _t8_cmd_denied "<cmd>" "<cwd>": rc 0 when a segment has one of the shapes below; sets _T8_RULE and _T8_TEXT (the refusal text and the human-gated stop pointer). _T8_RULE is
+#     config-key / config-edit  a git config WRITE of url.*, include.*, includeIf.*, push.pushOption/followTags/recurseSubmodules, credential.*, core.sshCommand, core.askPass, http.proxy, http.sslVerify,
+#                               http.*.extraHeader, remote.*.receivepack/uploadpack/proxy or alias.*, at every scope and with --file (config-edit is git config -e). One operand, --get* and --list stay reads.
+#     credential                `git credential` in any form, and `gh auth git-credential`.
+#     init                      `contribute init` from an agent, in both spellings (scripts/contribute.sh init, and the dispatcher: sparkwright contribute init).
+#     root-remote               git remote add|set-url|rename, and a remote.*.url or remote.*.pushurl write, that acts on PROTECTED_ROOT's repository (compared by git common dir; a directory the guard cannot read counts).
+#     protected                 a shell write, rename or delete whose target is a person-owned file (_t8_prot_path).
+#     shellbody                 a shell head (sh bash zsh dash ksh, or a path to one) with an option cluster that holds c and no word after its options (S20): the -c body cannot be located, so the call is refused in every mode.
+#     wrapbody                  a wrapper option that re-splits a string into the command or changes its directory (env -S/--split-string, env -C/--chdir, sudo -D/--chdir, any GNU abbreviation), or a find behind xargs: refused in contributor mode only (P3b-E14; adopted keeps main's verdict).
+#   _t8_prot_path "<path>" ["<base dir>"]: rc 0 when the path is a person-owned file by its literal, normalised or resolved name or by its inode; _T8_WHAT names the family. The files: everything under ~/.sparkwright/clones, the
+#     adopted-remotes, credential-locations and mcp-allow lists, the repo-root files the errata add (sensitive-paths.conf, contrib.conf, tracker.conf, replies/, brief/, tracker-state/, launch/), ~/.gitconfig, the XDG git config
+#     and every file an include.path or includeIf path entry of those names (three levels). The dirs ~/.sparkwright and ~/.sparkwright/clones count for a rename or delete. records/ and the outbox stay writable.
+#   Stated ceilings: a target built by a variable, a substitution or an interpreter is not read (a glob or variable is cut at its first such byte and the prefix is judged); case-folded spellings on a case-insensitive disk are not folded here;
+#   an include that is added after the check is the next call's read.
+_T8_WHAT=''; _T8_RULE=''; _T8_TEXT=''; _t8_base=''; _T8_DEST=''
+_T8_DOTG=0; _T8_GITENV=0   # per-call facts that _t8_cmd_denied sets from the whole command (S7: a dotglob-type word; S8: a git-dir redirection name)
+_T8_HD='$HOME'
+_T8_HB='${HOME}'
+# SWAS-1412: per-call facts (read once from the whole call by _t8_cmd_denied) and per-target facts (set by _t8_prot_path) for the spellings that name the store without a literal path.
+#   _T8_NAMES   1 when the call's dequoted, lower-cased text holds .sparkwright (the taint that makes an unplaceable write target a refusal)
+#   _T8_HOMEASG 1 when the call ASSIGNS HOME, CDPATH, cdpath, PWD or OLDPWD: NAME= or NAME+=, or the name behind a read, for, select, getopts, mapfile, readarray, unset, declare, typeset, local, readonly or printf -v word in its segment.
+#               A bare mention (grep -n HOME src) is no assignment. Then every write target that is not absolute is refused (design item 5, as GO'd).
+#   _T8_ANCV    every NAME=value value of the call (one per line) that is the home directory, an ancestor of it or a path under it (~, $HOME and ${HOME} expanded), else empty
+#   _T8_UNK     1 when the last _t8_prot_path call could not place its target; _T8_UNKK says why (exp: a $, backtick or { led the word, or a ~name was rebased; glob: a glob byte led it; base: no known directory)
+_T8_NAMES=0; _T8_HOMEASG=0; _T8_ANCV=''; _T8_UNK=0; _T8_UNKK=''; _T8_LW=''
+_T8_NL='
+'
+_t8_text() {   # <rule> -> the refusal text; the plain way forward is the person's own terminal
+  case $1 in
+    config-key|config-edit) printf '%s' '13: this git config write (url.*, include.*, push options, credential and transport keys, alias.*) can redirect a push, reach a credential or run a program, so only a person makes it (trigger=t8-config-key). Ask the person to run it in their own terminal; reading a key with git config --get stays open.' ;;
+    credential) printf '%s' '13: git credential and gh auth git-credential hand out the stored forge credential, so only a person runs them (trigger=t8-credential). Ask the person to run it in their own terminal.' ;;
+    init) printf '%s' '13: contribute init writes the pin that makes a clone a contributor clone, so only a person runs it (trigger=t8-contribute-init). Ask the person to run it in their own terminal.' ;;
+    root-remote) printf '%s' '13: this changes a remote of the protected repository (remote add, set-url, rename, or a remote url or pushurl write), which would let a team URL pass for the kit own origin (trigger=t8-root-remote). Ask the person to make the change in their own terminal.' ;;
+    t16) _t16_text "${_T8_WHAT#t16:}" ;;
+    shellbody) printf '%s' "13: the shell's -c body could not be located (a shell was called with -c and no command word follows its options, so the guard cannot judge what it runs), so the call is refused (trigger=t8-shell-body). Run the command without the shell wrapper, or ask the person to run it in their own terminal." ;;
+    wrapbody) printf '%s' "13: a wrapper option re-splits a string into the command or changes the directory it runs in (env -S or --split-string, env -C or --chdir, sudo -D or --chdir), or xargs feeds a find its paths or actions from input, so the guard cannot judge what runs or where its paths point, and the call is refused (trigger=t8-wrapper-option). Write the command out, or cd first, without that option; or ask the person to run it in their own terminal." ;;
+    *) printf '%s' '13: this writes, renames or deletes a person-owned file (the ~/.sparkwright state and lists, a repo-root conf file, or a git config file and what it includes), by its name, a link or a hardlink (trigger=t8-protected-file). Ask the person to make the change in their own terminal.' ;;
+  esac
+}
+_t8_path_reason() { printf '%s%s' "$(_t8_text protected)" "$(_guard_stop_pointer human-gated)"; }
+# _t8_inc_list "<config file>" <depth>: prints each file an include.path or includeIf path entry of the file names (~/ expanded, a relative path taken from the including file's directory), one per line, to the depth.
+_t8_inc_list() (
+  [ "${2:-0}" -gt 0 ] 2>/dev/null || exit 0
+  [ -f "$1" ] || exit 0
+  _il_d=${1%/*}; _il_s=0
+  while IFS= read -r _il_l || [ -n "$_il_l" ]; do
+    _il_t=${_il_l#"${_il_l%%[![:space:]]*}"}
+    case $_il_t in
+      '['*)
+        case $_il_t in
+          '[include'*|'[Include'*|'[INCLUDE'*) _il_s=1 ;;
+          *) _il_s=0 ;;
+        esac ;;
+      [Pp][Aa][Tt][Hh]*=*)
+        [ "$_il_s" = 1 ] || continue
+        _il_v=${_il_t#*=}
+        _il_v=${_il_v#"${_il_v%%[![:space:]]*}"}
+        _il_v=${_il_v%"${_il_v##*[![:space:]]}"}
+        case $_il_v in
+          '"'*'"') _il_v=${_il_v#'"'}; _il_v=${_il_v%'"'} ;;
+        esac
+        [ -n "$_il_v" ] || continue
+        case $_il_v in
+          '~/'*) _il_v=${HOME%/}/${_il_v#'~/'} ;;
+          /*) : ;;
+          *) _il_v=$_il_d/$_il_v ;;
+        esac
+        printf '%s\n' "$_il_v"
+        _t8_inc_list "$_il_v" $(( ${2:-0} - 1 ))
+        ;;
+    esac
+  done < "$1"
+  exit 0
+)
+# _t8_prot_incl "<absolute path>": rc 0 when it is, by its literal name, a file that the person's git config files include.
+_t8_prot_incl() {
+  _t8_ih=${HOME%/}
+  _t8_ix=${XDG_CONFIG_HOME-}
+  case $_t8_ix in
+    /?*) : ;;
+    *) _t8_ix=$_t8_ih/.config ;;
+  esac
+  if [ ! -f "$_t8_ih/.gitconfig" ] && [ ! -f "${_t8_ix%/}/git/config" ] && [ ! -f "$_t8_ih/.config/git/config" ]; then return 1; fi
+  _t8_il=$(_t8_inc_list "$_t8_ih/.gitconfig" 3;_t8_inc_list "${_t8_ix%/}/git/config" 3; _t8_inc_list "$_t8_ih/.config/git/config" 3) || :
+  [ -n "$_t8_il" ] || return 1
+  while IFS= read -r _t8_if; do
+    [ -n "$_t8_if" ] || continue
+    if [ "$1" = "$_t8_if" ]; then _T8_WHAT=gitconfig; return 0; fi   # MUT-T8INCL
+  done <<TEIGHTAEOF
+\
+$_t8_il
+TEIGHTAEOF
+  return 1
+}
+# _t8_lower "<text>": sets _T8_LW to the text with its ASCII capitals folded to lower case. Fork-free (one case per byte). Any text may be passed; a text with no capital comes back unchanged, one byte at a time.
+_t8_lower() {
+  _T8_LW=''
+  _tl_r=$1
+  while [ -n "$_tl_r" ]; do
+    _tl_c=${_tl_r%"${_tl_r#?}"}
+    _tl_r=${_tl_r#?}
+    case $_tl_c in
+      A) _tl_c=a ;; B) _tl_c=b ;; C) _tl_c=c ;; D) _tl_c=d ;; E) _tl_c=e ;; F) _tl_c=f ;; G) _tl_c=g ;;
+      H) _tl_c=h ;; I) _tl_c=i ;; J) _tl_c=j ;; K) _tl_c=k ;; L) _tl_c=l ;; M) _tl_c=m ;; N) _tl_c=n ;;
+      O) _tl_c=o ;; P) _tl_c=p ;; Q) _tl_c=q ;; R) _tl_c=r ;; S) _tl_c=s ;; T) _tl_c=t ;; U) _tl_c=u ;;
+      V) _tl_c=v ;; W) _tl_c=w ;; X) _tl_c=x ;; Y) _tl_c=y ;; Z) _tl_c=z ;;
+    esac
+    _T8_LW=$_T8_LW$_tl_c
+  done
+}
+# _t8_ha_verb "<the text before a name>": rc 0 when the name's own segment (the text after the last ; & | newline or open parenthesis) holds a word that binds the name that follows: read, for, select, getopts, mapfile, readarray, unset, declare, typeset,
+# local or readonly, or printf together with -v. SWAS-1412 review round 1: a bare mention behind any other verb (grep -n HOME src) binds nothing.
+_t8_ha_verb() {
+  _hv_s=$1
+  for _hv_c in ';' '&' '|' "$_T8_NL" '('; do
+    _hv_s=${_hv_s##*"$_hv_c"}
+  done
+  _hv_p=0; _hv_v=0
+  while :; do
+    _hv_s=${_hv_s#"${_hv_s%%[![:space:]]*}"}
+    [ -n "$_hv_s" ] || break
+    _hv_w=${_hv_s%%[[:space:]]*}
+    _hv_s=${_hv_s#"$_hv_w"}
+    case $_hv_w in
+      read|for|select|getopts|mapfile|readarray|unset|declare|typeset|local|readonly|vared|getln|sysread|zparseopts) return 0 ;;
+      printf|print) _hv_p=1 ;;
+      -v) _hv_v=1 ;;
+    esac
+  done
+  if [ "$_hv_p" = 1 ] && [ "$_hv_v" = 1 ]; then return 0; fi
+  return 1
+}
+# _t8_homeasg_scan "<the dequoted call>": SWAS-1412, rc 0 when HOME, CDPATH, cdpath, PWD or OLDPWD is ASSIGNED in it. The name, with no letter, digit, underscore, $ or { just before it and no letter, digit or underscore just after it, counts when
+# an = or += follows it (NAME=, export NAME=, declare NAME=, env NAME=), or when a binding verb stands ahead of it in its segment (_t8_ha_verb: read, for, select, printf -v and the rest). A reference ($HOME, ${HOME}) is not an assignment, and neither
+# is a bare mention (grep -n HOME src, touch docs/HOME.md). Review round 1 narrowed this from every bare word; E-S1 widened it to the verb forms. PWD and OLDPWD count too, for what ~+ reads.
+_t8_homeasg_scan() {
+  for _ha_n in HOME CDPATH cdpath PWD OLDPWD; do
+    _ha_r=$1
+    _ha_seen=''
+    while :; do
+      case $_ha_r in
+        *"$_ha_n"*) : ;;
+        *) break ;;
+      esac
+      _ha_pre=${_ha_r%%"$_ha_n"*}
+      _ha_r=${_ha_r#*"$_ha_n"}
+      _ha_lead=$_ha_seen$_ha_pre
+      _ha_seen=$_ha_lead$_ha_n
+      case ${_ha_lead#"${_ha_lead%?}"} in
+        [[:alnum:]_]|'$'|'{') continue ;;
+        '=') return 0 ;;   # commit security review: a nameref target, declare -n r=HOME, or the two-step declare -n r; r=HOME; any = before the name counts (the narrowing was reverted, SWAS-1429) # MUT-T8NREF
+      esac
+      case $_ha_r in
+        [[:alnum:]_]*) continue ;;
+        '='*|'+='*) return 0 ;;
+        '['*']='*|'['*']+='*) return 0 ;;   # commit security review: an array-element assignment, HOME[0]=x # MUT-T8HOMEARR
+      esac
+      if _t8_ha_verb "$_ha_lead"; then return 0; fi
+    done
+  done
+  return 1
+}
+# _t8_ancv_scan "<the dequoted call>": SWAS-1412, sets _T8_ANCV to the values (one per line) of every NAME=value word whose value is the home, an ancestor of it, or a path under it (~, $HOME and ${HOME} expanded), else empty. rc 0 when one was found.
+# The value is cut at the next blank, ; & | or ). _t8_anc_rest joins each value with the rest of an expansion-led target and judges the result (errata E-S2).
+_t8_ancv_scan() {
+  _T8_ANCV=''
+  _ta_r=$1
+  while :; do
+    case $_ta_r in
+      *=*) : ;;
+      *) [ -n "$_T8_ANCV" ]; return ;;
+    esac
+    _ta_pre=${_ta_r%%=*}
+    _ta_r=${_ta_r#*=}
+    case ${_ta_pre#"${_ta_pre%?}"} in
+      [[:alnum:]_]) : ;;
+      *) continue ;;
+    esac
+    _ta_v=${_ta_r%%[[:space:]]*}
+    _ta_v=${_ta_v%%';'*}; _ta_v=${_ta_v%%'&'*}; _ta_v=${_ta_v%%'|'*}; _ta_v=${_ta_v%%')'*}
+    case $_ta_v in
+      "$_T8_HD"|"$_T8_HD"/*) _ta_v=${HOME%/}${_ta_v#"$_T8_HD"} ;;
+      "$_T8_HB"|"$_T8_HB"/*) _ta_v=${HOME%/}${_ta_v#"$_T8_HB"} ;;
+      '~'|'~/'*) _ta_v=${HOME%/}${_ta_v#'~'} ;;
+    esac
+    case $_ta_v in
+      /*) : ;;
+      *) continue ;;
+    esac
+    # errata E-S2: an ancestor of the home, the home, or any path under it (a glob or $ in the value is kept; _t8_prot_path judges the joined word)
+    case "${HOME%/}/" in
+      "${_ta_v%/}"/*) _T8_ANCV=$_T8_ANCV$_ta_v$_T8_NL ;;
+      *)
+        case $_ta_v in
+          "${HOME%/}"/*) _T8_ANCV=$_T8_ANCV$_ta_v$_T8_NL ;;
+        esac ;;
+    esac
+  done
+}
+# _t8_anc_rest "<write target that an expansion leads>": SWAS-1412, rc 0 when the target, read as the ancestor value _T8_ANCV followed by the rest of the word after its leading variable, is or could be a protected path (the rest empty, or a path judged by _t8_prot_path).
+_t8_anc_rest() {
+  case $1 in
+    '${'*) _tr_cb='}'; _tr_r=${1#*"$_tr_cb"} ;;
+    '$'?*)
+      _tr_r=${1#?}
+      while :; do
+        case $_tr_r in
+          [[:alnum:]_]*) _tr_r=${_tr_r#?} ;;
+          *) break ;;
+        esac
+      done ;;
+    *) return 0 ;;
+  esac
+  _tr_all=$_T8_ANCV
+  while [ -n "$_tr_all" ]; do   # errata E-S2: every candidate value is tried; one that could reach a protected path refuses
+    _tr_v=${_tr_all%%"$_T8_NL"*}
+    _tr_all=${_tr_all#*"$_T8_NL"}
+    case "${HOME%/}/" in
+      "${_tr_v%/}"/*) [ -n "$_tr_r" ] || return 0 ;;   # the home or an ancestor of it, written to whole
+    esac
+    # a rest that does not open with / glues onto the value (d=~/.spar; rm ${d}kwright)
+    case $_tr_r in
+      /*) _tr_j=${_tr_v%/}$_tr_r ;;
+      *) _tr_j=$_tr_v$_tr_r ;;
+    esac
+    if _t8_prot_path "$_tr_j" "${_w_base-}"; then return 0; fi
+  done
+  return 1
+}
+# _t8_unres "<write target word>": SWAS-1412, called right after _t8_prot_path judged the word not protected. rc 0 (a refusal) when
+#   - the call assigns HOME, CDPATH, cdpath, PWD or OLDPWD (_T8_HOMEASG) and the word is not absolute (design item 5, as GO'd: led by ~, $, a backtick or {, or relative);
+#   - the word could not be placed (_T8_UNK) and the call names .sparkwright (_T8_NAMES): a target led by an expansion or a glob, or a relative target under a directory the walk lost (cd -, popd, a $ cd, a cd into a path that does not exist);
+#   - the word could not be placed, an expansion led it, and the call has an ancestor-valued assignment (d=~): the rest of the word is read after that ancestor (_t8_anc_rest);
+#   - the word is relative, the walk lost its directory, and the word is protected under the home or under an ancestor-valued assignment taken as the lost directory (_t8_base_cand, review round 1).
+# Everything else, an ordinary rm of $tmpdir in a call that names neither, stays open.
+_t8_unres() {
+  if [ "${_T8_HOMEASG-0}" = 1 ]; then
+    case $1 in
+      '~'*|'$'*|'`'*|'{'*) return 0 ;;   # MUT-T8HOMEASG
+      /*) : ;;
+      *) return 0 ;;
+    esac
+  fi
+  [ "${_T8_UNK-0}" = 1 ] || return 1
+  if [ "${_T8_NAMES-0}" = 1 ]; then return 0; fi   # MUT-T8UNRES
+  if [ -n "${_T8_ANCV-}" ] && [ "${_T8_UNKK-}" = exp ] && _t8_anc_rest "$1"; then return 0; fi   # MUT-T8ANC
+  if [ "${_T8_UNKK-}" = base ] && _t8_base_cand "$1"; then return 0; fi   # MUT-T8BASE
+  return 1
+}
+# _t8_base_cand "<relative write target>": rc 0 when the word, read against the home or against any ancestor-valued assignment as its directory, is a person-owned path. The walk lost its directory (cd -, popd, cd $d, cd ~user), and a lost directory
+# may be the home, so the word is judged there too (review round 1, finding 3 and security S4). An honest cd $d && rm x stays open, because x is no person-owned name under any candidate.
+_t8_base_cand() {
+  _tb_all=${HOME%/}$_T8_NL$_T8_ANCV
+  while [ -n "$_tb_all" ]; do
+    _tb_v=${_tb_all%%"$_T8_NL"*}
+    _tb_all=${_tb_all#*"$_T8_NL"}
+    [ -n "$_tb_v" ] || continue
+    if _t8_prot_path "$1" "$_tb_v"; then return 0; fi
+  done
+  return 1
+}
+# _t8_interp_names "<the lower-cased, dequoted call that names .sparkwright>": SWAS-1412, rc 0 when the call runs an interpreter (the list below), eval, or a shell fed code by -c, a pipe or a heredoc.
+# Code is never data (escape card R10 interpreter-args), so the store named in an interpreter's code or heredoc body is refused; a path the code builds at run time is not read.
+_t8_interp_names() {
+  # The caller has already found .sparkwright in the call; every rule below fails closed.
+  #   E-S7: a process substitution, /dev/stdin or /dev/fd/ anywhere feeds code to something, so it refuses outright.
+  #   E-S5/E-S6: a non-shell interpreter name anywhere, as a plain substring (nodejs, jruby, ipython, php-cgi, gawk, ${x}python, =perl alike), refuses; so do eval, busybox and elvish.
+  #   E-S7/E-S8: a shell refuses when it may be fed code: a pipe anywhere before it in the call, a heredoc anywhere after it, or a single-dash word after it that holds a c (no segmenting, so a redirect's & cannot hide one).
+  #     A shell is any "sh" substring (sh bash zsh dash ksh csh tcsh fish mksh ash yash xonsh), or one of the words rc, es, nu, source, exec and "." (the byte before not a letter, digit, _, . or -; no letter, digit, _ or - after).
+  _ti_c=" $1"
+  case $_ti_c in
+    *'<('*|*'>('*|*'=('*|*/dev/stdin*|*/dev/fd/*) return 0 ;;   # MUT-T8INTERPFD
+  esac
+  for _ti_i in python perl ruby node php osascript awk deno bun lua pwsh tclsh rscript eval busybox elvish; do
+    case $_ti_c in
+      *"$_ti_i"*) return 0 ;;   # MUT-T8INTERP
+    esac
+  done
+  for _ti_i in sh rc es nu source exec .; do
+    _ti_r=$_ti_c
+    while :; do
+      case $_ti_r in
+        *"$_ti_i"*) : ;;
+        *) break ;;
+      esac
+      _ti_p=${_ti_r%%"$_ti_i"*}
+      _ti_r=${_ti_r#*"$_ti_i"}
+      case $_ti_i in
+        sh) : ;;
+        *)
+          case ${_ti_p#"${_ti_p%?}"} in
+            [[:alnum:]_.-]) continue ;;
+          esac
+          case $_ti_r in
+            [[:alnum:]_-]*) continue ;;
+          esac
+          case $_ti_i in
+            .)
+              case $_ti_r in
+                ' '*) : ;;
+                *) continue ;;
+              esac ;;
+          esac ;;
+      esac
+      # errata E-S8: no segmenting (a redirect's & is not a separator): a pipe anywhere before the shell word, a heredoc anywhere after it, or any single-dash word after it that holds a c refuses
+      case $_ti_p in
+        *'|'*) return 0 ;;   # MUT-T8INTERPP
+      esac
+      case $_ti_r in
+        *'<<'*|*'$'*|*'`'*) return 0 ;;   # E-S9: an expansion after the shell word can build an option or a word separator that the scan cannot read
+      esac
+      _ti_w=$_ti_r
+      while :; do
+        _ti_w=${_ti_w#"${_ti_w%%[![:space:]]*}"}
+        [ -n "$_ti_w" ] || break
+        _ti_v=${_ti_w%%[[:space:]]*}
+        _ti_w=${_ti_w#"$_ti_v"}
+        case $_ti_v in
+          -*c*) return 0 ;;   # E-S9: one dash or two, so the long options --command, --rcfile and --init-file count # MUT-T8INTERPSH
+        esac
+      done
+    done
+  done
+  return 1
+}
+# _t8_fold_under "<path>" "<home>": SWAS-1412 (errata E-S3), rc 0 and _T8_LW set to "<home>/<rest, lower-cased>" when the path lies under the home in ANY letter case (the home's own spelling included) and holds a capital or spells the home differently;
+# rc 1 when the path is not under the home in any case, or already matches as written. A case-insensitive volume names one file by many spellings. The home's lower-cased form is cached per home.
+_T8_FH=''; _T8_FHL=''
+_t8_fold_under() {
+  case $1 in
+    "$2"/*)
+      _t8_fr=${1#"$2"/}
+      case $_t8_fr in
+        *[[:upper:]]*) _t8_lower "$_t8_fr"; _T8_LW=$2/$_T8_LW; return 0 ;;
+      esac
+      return 1 ;;
+  esac
+  if [ "$_T8_FH" != "$2" ]; then _t8_lower "$2"; _T8_FH=$2; _T8_FHL=$_T8_LW; fi
+  _t8_lower "$1"
+  case $_T8_LW in
+    "$_T8_FHL"/*) _T8_LW=$2/${_T8_LW#"$_T8_FHL"/}; return 0 ;;
+  esac
+  return 1
+}
+# _t8_prot_lit "<absolute path>" "<home>": rc 0 when the path names one of the person-owned files under that spelling of the home (sets _T8_WHAT).
+_t8_prot_lit() {
+  _t8_lh=$2
+  _t8_lo=$1
+  if _t8_fold_under "$1" "$_t8_lh"; then set -- "$_T8_LW" "$2"; fi   # MUT-T8CASE
+  case $1 in   # MUT-T8LIT
+    "$_t8_lh"/.sparkwright|"$_t8_lh"/.sparkwright/|"$_t8_lh"/.sparkwright/clones|"$_t8_lh"/.sparkwright/clones/*) _T8_WHAT=clones; return 0 ;;
+    "$_t8_lh"/.sparkwright/sessions|"$_t8_lh"/.sparkwright/sessions/*) _T8_WHAT=sessions; return 0 ;;   # SWAS-1390: the launch records, in every mode # MUT-T8SESS
+    "$_t8_lh"/.sparkwright/trust|"$_t8_lh"/.sparkwright/trust/*|"$_t8_lh"/.sparkwright/bin|"$_t8_lh"/.sparkwright/bin/*) _T8_WHAT=trust; return 0 ;;   # SWAS-1488 D5 tier 1: the trust directory and the installed launcher and shim, in every mode # MUT-1488-PROT
+    "$_t8_lh"/.sparkwright/adopted-remotes|"$_t8_lh"/.sparkwright/credential-locations|"$_t8_lh"/.sparkwright/mcp-allow) _T8_WHAT=lists; return 0 ;;
+    "$_t8_lh"/.sparkwright/repos/*/sensitive-paths.conf|"$_t8_lh"/.sparkwright/repos/*/contrib.conf|"$_t8_lh"/.sparkwright/repos/*/tracker.conf|\
+    "$_t8_lh"/.sparkwright/repos/*/replies|"$_t8_lh"/.sparkwright/repos/*/replies/*|"$_t8_lh"/.sparkwright/repos/*/brief|"$_t8_lh"/.sparkwright/repos/*/brief/*|\
+    "$_t8_lh"/.sparkwright/repos/*/tracker-state|"$_t8_lh"/.sparkwright/repos/*/tracker-state/*|"$_t8_lh"/.sparkwright/repos/*/launch|"$_t8_lh"/.sparkwright/repos/*/launch/*) _T8_WHAT=repo; return 0 ;;
+    "$_t8_lh"/.gitconfig|"$_t8_lh"/.config/git/config) _T8_WHAT=gitconfig; return 0 ;;
+  esac
+  # the ANCESTOR directories of the protected files (a rename, move or delete of one moves them): repos, each repo dir, ~/.config/git and ~/.config. A move DESTINATION (_T8_DEST=1) that lies inside repos or git/ counts too.
+  case $1 in   # MUT-T8S3
+    "$_t8_lh"/.sparkwright/repos|"$_t8_lh"/.config|"$_t8_lh"/.config/git) _T8_WHAT=ancestor; return 0 ;;
+    "$_t8_lh"/.sparkwright/repos/*)
+      _t8_ar=${1#"$_t8_lh"/.sparkwright/repos/}
+      case $_t8_ar in
+        */*) : ;;
+        *) _T8_WHAT=ancestor; return 0 ;;
+      esac
+      if [ "${_T8_DEST-}" = 1 ]; then _T8_WHAT=ancestor; return 0; fi ;;
+    "$_t8_lh"/.config/git/*) if [ "${_T8_DEST-}" = 1 ]; then _T8_WHAT=ancestor; return 0; fi ;;
+  esac
+  set -- "$_t8_lo" "$2"   # the XDG names below are compared as written
+  _t8_lx=${XDG_CONFIG_HOME-}
+  case $_t8_lx in
+    /?*)
+      if [ "$1" = "${_t8_lx%/}/git/config" ]; then _T8_WHAT=gitconfig; return 0; fi
+      if [ "$1" = "${_t8_lx%/}/git" ]; then _T8_WHAT=ancestor; return 0; fi
+      case $1 in
+        "${_t8_lx%/}"/git/*) if [ "${_T8_DEST-}" = 1 ]; then _T8_WHAT=ancestor; return 0; fi ;;
+      esac ;;
+  esac
+  return 1
+}
+# _t8_prot_gpre "<absolute cut prefix>" <1 when it ended in a slash> "<home>" "<resolved home or empty>" <1 when the leading-dot exemption holds>: rc 0 when a target that was cut at a glob byte could name a protected path, i.e. the prefix is a string prefix of one
+# (the home dotfile .gitconfig, ~/.sparkwright and its lists, clones and repos, the git config dirs, and the repo-root file names under repos/<id>/). A prefix that ends in a slash cannot match a leading dot name (a glob skips dotfiles), but only when the
+# fifth argument says so (S7: the cut was a * ? or [ and the command names no dotglob-type option); without it a dot name counts.
+_t8_prot_gpre() {
+  case $2 in
+    1)
+      case $1 in
+        /) _t8_gq=/ ;;
+        *) _t8_gq=$1/ ;;
+      esac ;;
+    *) _t8_gq=$1 ;;
+  esac
+  _t8_gx=${XDG_CONFIG_HOME-}
+  case $_t8_gx in
+    /?*) _t8_gx=${_t8_gx%/}/git/config ;;
+    *) _t8_gx='' ;;
+  esac
+  _t8_gqo=$_t8_gq
+  for _t8_gh in "$3" "$4"; do
+    [ -n "$_t8_gh" ] || continue
+    _t8_gq=$_t8_gqo
+    if _t8_fold_under "$_t8_gqo" "$_t8_gh"; then _t8_gq=$_T8_LW; fi   # SWAS-1412 errata E-S3: the prefix of a protected name, in any letter case, the home's own spelling included # MUT-T8CASEG
+    _t8_gss=$_t8_gh/.sparkwright/sessions  # SWAS-1390: the launch-record store, so a glob, $ or backtick prefix that could reach it is refused # MUT-T8GPRE
+    for _t8_gn in "$_t8_gh/.sparkwright" "$_t8_gh/.sparkwright/clones" "$_t8_gh/.sparkwright/adopted-remotes" "$_t8_gh/.sparkwright/credential-locations" "$_t8_gh/.sparkwright/mcp-allow" "$_t8_gh/.sparkwright/repos" "$_t8_gss" "$_t8_gh/.sparkwright/trust" "$_t8_gh/.sparkwright/bin" \
+      "$_t8_gh/.gitconfig" "$_t8_gh/.config/git" "$_t8_gh/.config/git/config" "$_t8_gx"; do
+      [ -n "$_t8_gn" ] || continue
+      case $_t8_gn in
+        "$_t8_gq"*)
+          _t8_gr=${_t8_gn#"$_t8_gq"}
+          if [ "$2" = 1 ] && [ "${5-}" = 1 ]; then   # MUT-T8S7
+            case $_t8_gr in
+              .*) continue ;;
+            esac
+          fi
+          return 0 ;;
+      esac
+    done
+    _t8_gp=$_t8_gh/.sparkwright/repos/
+    case $_t8_gq in
+      "$_t8_gp"*)
+        _t8_gr=${_t8_gq#"$_t8_gp"}
+        case $_t8_gr in
+          */*)
+            _t8_gt=${_t8_gr#*/}
+            case $_t8_gt in
+              */*) continue ;;
+            esac
+            for _t8_gn in sensitive-paths.conf contrib.conf tracker.conf replies brief tracker-state launch; do
+              case $_t8_gn in
+                "$_t8_gt"*) return 0 ;;
+              esac
+            done ;;
+          *) return 0 ;;
+        esac ;;
+    esac
+  done
+  return 1
+}
+_t8_same() { [ -f "$2" ] && [ "$1" -ef "$2" ]; }   # MUT-T8INODE
+# _t8_prot_inode "<resolved path>": rc 0 when it is a regular file that shares its inode with a person-owned file. The search runs only for a file whose link count is above 1 (or cannot be read).
+_t8_prot_inode() {
+  [ -f "$1" ] || return 1
+  _t8_nl=$(_nlink_of "$1") || _t8_nl=''
+  case $_t8_nl in
+    ''|*[!0-9]*) : ;;
+    *) if [ "$_t8_nl" -le 1 ]; then return 1; fi ;;
+  esac
+  _t8_ih=${HOME%/}
+  _t8_ix=${XDG_CONFIG_HOME-}
+  case $_t8_ix in
+    /?*) : ;;
+    *) _t8_ix=$_t8_ih/.config ;;
+  esac
+  _t8_ic=$(find "$_t8_ih/.sparkwright" -type f -links +1 2>/dev/null) || _t8_ic=''
+  while IFS= read -r _t8_if; do
+    [ -n "$_t8_if" ] || continue
+    if _t8_prot_lit "$_t8_if" "$_t8_ih" && _t8_same "$1" "$_t8_if"; then return 0; fi
+  done <<TEIGHTBEOF
+\
+$_t8_ic
+TEIGHTBEOF
+  _t8_ic=$(printf '%s\n%s\n%s\n' "$_t8_ih/.gitconfig" "${_t8_ix%/}/git/config" "$_t8_ih/.config/git/config"; _t8_inc_list "$_t8_ih/.gitconfig" 3; _t8_inc_list "${_t8_ix%/}/git/config" 3; _t8_inc_list "$_t8_ih/.config/git/config" 3) || :
+  while IFS= read -r _t8_if; do
+    [ -n "$_t8_if" ] || continue
+    if _t8_same "$1" "$_t8_if"; then _T8_WHAT=gitconfig; return 0; fi
+  done <<TEIGHTCEOF
+\
+$_t8_ic
+TEIGHTCEOF
+  return 1
+}
+# _t8_homeop_alt "<word>": SWAS-1412, rc 0 when the home followed by the rest after the word's last closing brace is protected. An operator form of the home variable that is unplaced is judged this way first, so it never loses a refusal it had when every form read as the home.
+_t8_homeop_alt() {
+  _t8_ha_cb='}'
+  case $1 in
+    *"$_t8_ha_cb"*) : ;;
+    *) return 1 ;;
+  esac
+  _t8_ha_p=${HOME%/}${1##*"$_t8_ha_cb"}
+  _t8_prot_path "$_t8_ha_p"
+}
+_t8_prot_path() {
+  _T8_WHAT=''; _T8_UNK=0; _T8_UNKK=''; _t8_tl=0
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _t8_pp=$1
+  case $_t8_pp in
+    '~'|'~/'*) _t8_pp=${HOME%/}${_t8_pp#'~'} ;;
+    # SWAS-1412: ~+ is the directory the walk tracks. ~- and ~N are directories it cannot know. Any other ~name word is rebased onto the home, with no passwd lookup and no eval, which over-protects. A rebased word that is not protected is unplaced too, for zsh named directories.
+    '~+'|'~+/'*)
+      _t8_tb=${PWD:-}
+      if [ "${2+x}" = x ]; then _t8_tb=$2; fi
+      if [ -z "$_t8_tb" ]; then _T8_UNK=1; _T8_UNKK=base; return 1; fi
+      _t8_pp=${_t8_tb%/}${_t8_pp#'~+'} ;;
+    '~-'*|'~'[0-9]*) _T8_UNK=1; _T8_UNKK=base; return 1 ;;
+    '~'?*)
+      case $_t8_pp in
+        */*) _t8_pp=${HOME%/}/${_t8_pp#*/}; _t8_tl=1 ;;   # MUT-T8TILDEU
+        *) _t8_pp=${HOME%/}; _t8_tl=1 ;;
+      esac ;;
+    "$_T8_HD"|"$_T8_HD"/*) _t8_pp=${HOME%/}${_t8_pp#"$_T8_HD"} ;;
+    "$_T8_HB"|"$_T8_HB"/*) _t8_pp=${HOME%/}${_t8_pp#"$_T8_HB"} ;;
+    # SWAS-1412 review round 1, narrowed by the commit security review: only the forms that give back the home's own value when it is set, the question, minus and equals forms with or without a colon, read as the home plus the rest after the closing brace, and only while the operator's word holds no dollar, brace or backtick
+    '${HOME:?'*|'${HOME?'*|'${HOME:-'*|'${HOME-'*|'${HOME:='*|'${HOME='*)
+      _t8_cb='}'
+      _t8_hw=${_t8_pp#'${HOME'}
+      _t8_hw=${_t8_hw%%"$_t8_cb"*}
+      case $_t8_hw in
+        *'$'*|*'{'*|*'`'*)
+          if _t8_homeop_alt "$1"; then return 0; fi
+          _T8_UNK=1; _T8_UNKK=exp; return 1 ;;
+      esac
+      case $_t8_pp in
+        *"$_t8_cb"*) _t8_pp=${HOME%/}${_t8_pp#*"$_t8_cb"} ;;
+        *) _T8_UNK=1; _T8_UNKK=exp; return 1 ;;
+      esac ;;
+    # every other operator form, the substring, percent, hash, plus and slash forms, can give back a path other than the home, so it is unplaced; the home followed by the rest is still judged first, so a protected path such as the home's gitconfig keeps its refusal
+    '${HOME:'*|'${HOME%'*|'${HOME#'*|'${HOME+'*|'${HOME/'*)
+      if _t8_homeop_alt "$1"; then return 0; fi   # MUT-T8HOMEALT
+      _T8_UNK=1; _T8_UNKK=exp; return 1 ;;
+  esac
+  _t8_gl=0; _t8_gs=0; _t8_gcut=''
+  for _t8_b in '$' '`' '*' '?' '[' '{'; do
+    case $_t8_pp in
+      *"$_t8_b"*)
+        _t8_gl=1   # S19: a $ or backtick cut can hide a glob ($'*'), so its cut prefix is judged as a glob prefix too (the exemption is already lost to a $ in the call, _T8_DOTG)
+        _t8_gcut=$_t8_b   # the byte of the LAST (so the earliest) cut: the one that decides the prefix
+        _t8_pp=${_t8_pp%%"$_t8_b"*} ;;
+    esac
+  done
+  if [ -z "$_t8_pp" ]; then   # SWAS-1412: a word that opens with an expansion or a glob has no prefix to judge; _t8_unres says whether the call makes that a refusal
+    case $_t8_gcut in
+      '$'|'`'|'{') _T8_UNK=1; _T8_UNKK=exp ;;
+      '*'|'?'|'[') _T8_UNK=1; _T8_UNKK=glob ;;
+    esac
+    return 1
+  fi
+  if [ "$_t8_gl" = 1 ]; then
+    case $_t8_pp in
+      */) _t8_gs=1 ;;
+    esac
+  fi
+  # S7 and S9: the leading-dot exemption of a cut prefix holds only when a glob byte (* ? [) made the cut, which skips dot names, the command names no dotglob-type option (the per-call scan, _T8_DOTG) and the word holds no ( after the glob byte
+  # (a zsh qualifier such as ~/*(D) lists dot names); a { cut (brace expansion) lists dot names, so it keeps no exemption
+  _t8_gd=0
+  case $_t8_gcut in
+    '*'|'?'|'[')
+      if [ "${_T8_DOTG-0}" != 1 ]; then
+        case ${1#*"$_t8_gcut"} in
+          *'('*) : ;;   # MUT-T8S9b
+          *) _t8_gd=1 ;;
+        esac
+      fi ;;
+  esac
+  case $_t8_pp in
+    /*) : ;;
+    *)
+      _t8_bs=${PWD:-}
+      if [ "${2+x}" = x ]; then _t8_bs=$2; fi
+      if [ -z "$_t8_bs" ]; then _T8_UNK=1; _T8_UNKK=base; return 1; fi   # SWAS-1412: a relative target under a lost directory
+      _t8_pp=$_t8_bs/$_t8_pp ;;
+  esac
+  _t8_nn=$_t8_pp
+  case $_t8_pp in
+    *//*|*/./*|*/../*|*/)
+      _t8_nn=$(printf '%s' "$_t8_pp" | sed -e 's#//*#/#g' -e ':b' -e 's#/\./#/#' -e 'tb' -e 's#/*$##' -e ':a' -e 's#[^/]*/\.\./##' -e 'ta') || _t8_nn=$_t8_pp ;;
+  esac
+  [ -n "$_t8_nn" ] || _t8_nn=/
+  _t8_h=${HOME%/}
+  if _t8_prot_lit "$_t8_nn" "$_t8_h"; then return 0; fi
+  if _t8_prot_incl "$_t8_nn"; then return 0; fi
+  _t8_rr=$(_resolve_physical "$_t8_nn") || _t8_rr=''   # MUT-T8RESOLVE
+  _t8_hp=$(CDPATH='' cd -P -- "$_t8_h" 2>/dev/null && pwd -P) || _t8_hp=''
+  if [ "$_t8_gl" = 1 ] && _t8_prot_gpre "$_t8_nn" "$_t8_gs" "$_t8_h" "$_t8_hp" "$_t8_gd"; then _T8_WHAT=glob; return 0; fi   # MUT-T8S5
+  if [ -n "$_t8_rr" ] && [ "$_t8_rr" != "$_t8_nn" ]; then
+    if _t8_prot_lit "$_t8_rr" "$_t8_h"; then return 0; fi
+    if [ -n "$_t8_hp" ] && [ "$_t8_hp" != "$_t8_h" ] && _t8_prot_lit "$_t8_rr" "$_t8_hp"; then return 0; fi
+    if _t8_prot_incl "$_t8_rr"; then return 0; fi
+  fi
+  if [ -n "$_t8_hp" ] && [ "$_t8_hp" != "$_t8_h" ] && _t8_prot_lit "$_t8_nn" "$_t8_hp"; then return 0; fi
+  # SWAS-1488 D2, D5: the PASSWD home's store too, so an environment HOME that names another directory hides nothing (read once per process)
+  [ -n "${_T8_PWC-}" ] || { _T8_PW=$(_guard_pwhome) || _T8_PW=''; _T8_PWC=1; }
+  if [ -n "${_T8_PW-}" ] && [ "$_T8_PW" != "$_t8_h" ] && [ "$_T8_PW" != "$_t8_hp" ]; then
+    if _t8_prot_lit "$_t8_nn" "$_T8_PW"; then return 0; fi
+    if [ -n "$_t8_rr" ] && _t8_prot_lit "$_t8_rr" "$_T8_PW"; then return 0; fi
+  fi
+  _t8_tt=${_t8_rr:-$_t8_nn}
+  if _t8_prot_inode "$_t8_tt"; then return 0; fi
+  if [ "$_t8_tl" = 1 ]; then _T8_UNK=1; _T8_UNKK=exp; fi   # a ~name word that was rebased onto the home is not placed: _t8_unres says whether the call makes that a refusal
+  return 1
+}
+# _t8_targets_root "<dir or empty>": rc 0 when a git command run in <dir> acts on PROTECTED_ROOT's repository (the same git common dir; an empty dir, or a dir the guard could not read, counts). No PROTECTED_ROOT, or a PROTECTED_ROOT whose own git dir cannot be read (nothing to compare against): rc 1.
+_t8_targets_root() {
+  case ${PROTECTED_ROOT-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  [ -n "${1-}" ] || return 0
+  _t8_ra=$(_gm6_cdir "$PROTECTED_ROOT") || return 1
+  _t8_rb=$(_gm6_cdir "$1") || return 0   # MUT-T8S2
+  [ "$_t8_ra" = "$_t8_rb" ]   # MUT-T8ROOT
+}
+# _t8_gitenv_scan "<the whole command>": rc 0 when GIT_DIR, GIT_COMMON_DIR, GIT_WORK_TREE or GIT_CONFIG* occurs anywhere in it as a NAME: at the start or after any byte that is not a letter, digit or underscore (so after a space, ; & | ( { a quote,
+# a tab or a newline, and after export, declare -x, typeset -x or env). An earlier export, set -a or plain assignment then reaches every later git segment, so the caller makes every git segment's directory unknown. Brace-bodied, case patterns only.
+_t8_gitenv_scan() {
+  for _t8_gv in GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_CONFIG; do
+    _t8_ge=$1
+    while :; do
+      case $_t8_ge in
+        *"$_t8_gv"*) : ;;
+        *) break ;;
+      esac
+      _t8_gpre=${_t8_ge%%"$_t8_gv"*}
+      case ${_t8_gpre#"${_t8_gpre%?}"} in
+        [[:alnum:]_]) : ;;
+        *) return 0 ;;
+      esac
+      _t8_ge=${_t8_ge#*"$_t8_gv"}
+    done
+  done
+  return 1
+}
+# _t8_git_seg "<dequoted segment>" "<dir>": prints config-key | config-edit | root-remote and rc 0 when the segment is a git config or remote shape of the T8 list; rc 1 otherwise. Brace-bodied and only called inside $(...), so the walk's state never leaks.
+_t8_keylist() {   # <lower-cased key or section name>: rc 0 when it is on the config-key list (the same list as MUT-T8KEYS below)
+  case $1 in
+    url|url.*|include|include.*|includeif|includeif.*|push.pushoption|push.followtags|push.recursesubmodules|credential|credential.*|core.sshcommand|core.askpass|http.proxy|http.sslverify|http.extraheader|http.*.extraheader|http.*.proxy|http.*.sslverify|remote.*.receivepack|remote.*.uploadpack|remote.*.proxy|alias|alias.*) return 0 ;;
+  esac
+  return 1
+}
+_t8_git_seg() {
+  set -f
+  _gs_dir=${2-}
+  # shellcheck disable=SC2086
+  set -- $1
+  _gs_unk=0
+  # S8: a git-dir name anywhere in the whole call (an earlier export, set -a or assignment) makes every git segment's dir unknown
+  if [ "${_T8_GITENV-0}" = 1 ]; then _gs_unk=1; fi   # MUT-T8S8
+  while [ $# -gt 0 ]; do
+    case $1 in
+      GIT_DIR=*|GIT_COMMON_DIR=*|GIT_WORK_TREE=*|GIT_CONFIG*=*) _gs_unk=1 ;;   # also what an env wrapper carries: the dir is not the cwd
+    esac
+    _scp_norm "$1"
+    if [ "${_scp_n-}" = git ]; then break; fi
+    shift
+  done
+  [ $# -gt 0 ] || return 1
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -C)
+        [ $# -ge 2 ] || return 1
+        case $2 in
+          /*) _gs_dir=$2 ;;
+          *) if [ -n "$_gs_dir" ]; then _gs_dir=$_gs_dir/$2; fi ;;
+        esac
+        shift 2 ;;
+      -c|--config-env) [ $# -ge 2 ] || return 1; shift 2 ;;
+      --git-dir|--work-tree) _gs_dir=''; [ $# -ge 2 ] || return 1; shift 2 ;;
+      --git-dir=*|--work-tree=*|--bare) _gs_dir=''; shift ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_gs_unk" = 1 ]; then _gs_dir=''; fi   # MUT-T8S2
+  [ $# -gt 0 ] || return 1
+  _gs_sub=$1; shift
+  case $_gs_sub in
+    remote)
+      while [ $# -gt 0 ]; do
+        case $1 in
+          -*) shift ;;
+          *) break ;;
+        esac
+      done
+      [ $# -gt 0 ] || return 1
+      case $1 in
+        add|set-url|rename) : ;;
+        *) return 1 ;;
+      esac
+      if _t8_targets_root "$_gs_dir"; then printf '%s' root-remote; return 0; fi
+      return 1 ;;
+    config) : ;;
+    *) return 1 ;;
+  esac
+  _c_write=0; _c_read=0; _c_ops=0; _c_key=''; _c_second=''; _c_third=''; _c_key2=''; _c_ren=0; _c_scope=''; _c_file=''; _c_next=''
+  while [ $# -gt 0 ]; do
+    _c=$1; shift
+    if [ -n "$_c_next" ]; then
+      if [ "$_c_next" = file ]; then _c_file=$_c; fi
+      _c_next=''; continue
+    fi
+    case $_c in
+      --get|--get-all|--get-regexp|--get-urlmatch|--list|-l|--get-color|--get-colorbool) _c_read=1 ;;
+      --rename-section) _c_write=1; _c_ren=1 ;;
+      --unset|--unset-all|--add|--replace-all|--remove-section|-e|--edit) _c_write=1 ;;
+      --global) _c_scope=global ;;
+      --system) _c_scope=system ;;
+      -f|--file) _c_next=file ;;
+      --file=*) _c_file=${_c#--file=} ;;
+      --blob|--type|-t|--default|--comment) _c_next=skip ;;
+      -*) : ;;
+      *)
+        _c_ops=$((_c_ops + 1))
+        if [ "$_c_ops" = 1 ]; then _c_key=$_c; elif [ "$_c_ops" = 2 ]; then _c_second=$_c; elif [ "$_c_ops" = 3 ]; then _c_third=$_c; fi ;;
+    esac
+  done
+  if [ "$_c_ren" = 1 ]; then _c_key2=$_c_second; fi
+  case $_c_key in
+    set|unset|rename-section|remove-section)
+      if [ "$_c_ops" -ge 2 ]; then
+        _c_write=1
+        if [ "$_c_key" = rename-section ]; then _c_key2=$_c_third; fi
+        _c_key=$_c_second
+      fi ;;
+    edit) if [ "$_c_ops" = 1 ]; then _c_write=1; _c_key=''; fi ;;
+    get|get-all|get-regexp|list) _c_read=1 ;;
+  esac
+  _c_isw=0
+  if [ "$_c_write" = 1 ]; then _c_isw=1
+  elif [ "$_c_read" = 0 ] && [ "$_c_ops" -ge 2 ]; then _c_isw=1; fi
+  [ "$_c_isw" = 1 ] || return 1
+  if [ -z "$_c_key" ]; then
+    # SWAS-1295 P3b-E8 (ruling 2): main admits a keyless git config -e / --edit (hooks-path-config, main guard-core.sh:14934, matches only a core.hooksPath key), so the every-mode deny was a regression; it binds in contributor mode only (T16 routing also refuses it there).
+    if _t10_mode_contrib "${_t8_base:-.}"; then printf '%s' config-edit; return 0; fi   # MUT-T8EDITC
+    return 1
+  fi
+  _c_kl=$(printf '%s' "$_c_key" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  if [ -n "$_c_key2" ]; then   # a section rename: BOTH operands are section names, each judged as the key list judges a key under a probe suffix
+    _c_k2=$(printf '%s' "$_c_key2" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+    for _c_sfx in '' .pushoption .sshcommand .askpass .proxy .sslverify .extraheader .receivepack .uploadpack; do
+      for _c_try in "$_c_kl$_c_sfx" "$_c_k2$_c_sfx"; do
+        if _t8_keylist "$_c_try"; then   # MUT-T8S1
+          printf '%s' config-key; return 0
+        fi
+      done
+    done
+  fi
+  case "$_c_kl" in   # MUT-T8KEYS
+    url|url.*|include|include.*|includeif|includeif.*|push.pushoption|push.followtags|push.recursesubmodules|credential|credential.*|core.sshcommand|core.askpass|http.proxy|http.sslverify|http.extraheader|http.*.extraheader|http.*.proxy|http.*.sslverify|remote.*.receivepack|remote.*.uploadpack|remote.*.proxy|alias|alias.*)
+      printf '%s' config-key; return 0 ;;
+  esac
+  case "$_c_kl" in
+    remote.*.url|remote.*.pushurl)
+      case ${PROTECTED_ROOT-} in
+        /?*) : ;;
+        *) return 1 ;;
+      esac
+      if [ "$_c_scope" = global ] || [ "$_c_scope" = system ]; then printf '%s' root-remote; return 0; fi
+      if [ -n "$_c_file" ]; then
+        case $_c_file in
+          /*) _c_fp=$_c_file ;;
+          *) _c_fp=${_gs_dir:-.}/$_c_file ;;
+        esac
+        _c_fr=$(_resolve_physical "$_c_fp") || _c_fr=''
+        _c_cd=$(_gm6_cdir "$PROTECTED_ROOT") || _c_cd=''
+        if [ -n "$_c_fr" ] && [ -n "$_c_cd" ]; then
+          case $_c_fr in
+            "$_c_cd"|"$_c_cd"/*) printf '%s' root-remote; return 0 ;;
+          esac
+        fi
+        return 1
+      fi
+      if _t8_targets_root "$_gs_dir"; then printf '%s' root-remote; return 0; fi ;;
+  esac
+  return 1
+}
+# _t8_cd_seg "<dequoted segment>" "<dir>": for a segment that is cd or pushd, prints the directory after it (? when it cannot be read); prints nothing for any other segment. Brace-bodied and only called inside $(...), so the walk's state never leaks.
+_t8_cd_seg() {
+  set -f
+  _cd_b=${2-}
+  # shellcheck disable=SC2086
+  set -- $1
+  [ $# -gt 0 ] || return 0
+  _scp_norm "$1"
+  case ${_scp_n-} in
+    cd|pushd) : ;;
+    popd) printf '%s' '?'; return 0 ;;   # SWAS-1412: the directory stack is not tracked, so what popd returns to is unknown
+    *) return 0 ;;
+  esac
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -) printf '%s' '?'; return 0 ;;   # SWAS-1412: cd - returns to the previous directory, which is unknown
+      [+-][0-9]*) printf '%s' '?'; return 0 ;;   # SWAS-1412 review round 1: cd -N and pushd +N or -N name a directory-stack entry, which is not tracked
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  if [ $# -eq 0 ]; then
+    if [ "${_scp_n-}" = pushd ]; then printf '%s' '?'; return 0; fi   # a bare pushd swaps the top two stack entries, which are not tracked
+    printf '%s' "${HOME-}"; return 0
+  fi
+  _cd_t=$1
+  case $_cd_t in
+    "$_T8_HD"|"$_T8_HD"/*) _cd_t=${HOME-}${_cd_t#"$_T8_HD"} ;;   # SWAS-1412 review round 1: $HOME and ${HOME} read as the tilde does
+    "$_T8_HB"|"$_T8_HB"/*) _cd_t=${HOME-}${_cd_t#"$_T8_HB"} ;;
+    '~'|'~/'*) _cd_t=${HOME-}${_cd_t#'~'} ;;
+  esac
+  case $_cd_t in
+    *'$'*|*'`'*) printf '%s' '?'; return 0 ;;
+  esac
+  case $_cd_t in
+    /*) : ;;
+    *) if [ -z "$_cd_b" ]; then printf '%s' '?'; return 0; fi; _cd_t=$_cd_b/$_cd_t ;;
+  esac
+  _cd_p=$(CDPATH='' cd -P -- "$_cd_t" 2>/dev/null && pwd -P) || { printf '%s' '?'; return 0; }
+  printf '%s' "$_cd_p"
+  return 0
+}
+# _t8_w_try "<word>": rc 0 (and the family on stdout) when the word, read against the walk's directory, is a person-owned file. Called inside _t8_wr_seg's subshell only.
+_t8_w_try() {
+  if _t8_prot_path "$1" "$_w_base"; then
+    # SWAS-1295 P3b-E8 (ruling 1, reason text only): a target that T16 cannot place is also refused by _t8_prot_path (fail closed); in contributor mode the refusal that names it is T16's unplaceable text, so it prints first. Both branches return 0 (deny), so no verdict moves in any mode.
+    if _t10_mode_contrib "${_w_base-}" && _t16_path_denied "$1" "${_w_base-}" && [ "${_T16_KIND-}" = unplaceable ]; then printf '%s' t16:unplaceable; return 0; fi
+    printf '%s' "$_T8_WHAT"; return 0
+  fi
+  if _t8_unres "$1"; then printf '%s' unresolved; return 0; fi   # SWAS-1412: a target the guard cannot place, in a call that names the store, reassigns HOME or CDPATH, or holds an ancestor-valued assignment
+  if _t16_w "$1" "$_w_base"; then return 0; fi   # MUT-T16SHELL
+  return 1
+}
+# _t8_clu_ok "<cp|ln|install>" "<letters>": S10, rc 0 when every letter of a short-option cluster is in that tool's no-argument set (GNU and BSD), rc 1 otherwise (and for any other tool). A letter outside the set may take an argument, which shifts every operand.
+_t8_clu_ok() {
+  case $1 in
+    cp) _t8_ks=aflinprsuvxHLPRT ;;
+    ln) _t8_ks=fsnviLPT ;;
+    install) _t8_ks=cpsvCD ;;
+    *) return 1 ;;
+  esac
+  _t8_kl=$2
+  while [ -n "$_t8_kl" ]; do
+    _t8_kb=${_t8_kl%"${_t8_kl#?}"}
+    _t8_kl=${_t8_kl#?}
+    case $_t8_ks in
+      *"$_t8_kb"*) : ;;
+      *) return 1 ;;   # MUT-T8S10c
+    esac
+  done
+  return 0
+}
+# _t8_wrap_skip "<wrapper>" <words...>: sets _W_SKIP to the number of words after the wrapper that are its own options (with the detached value of a
+# value option) and, for timeout, its DURATION; sets _W_OPT=1 when any option was seen. The value letters and long options are each wrapper's
+# documented ones (GNU, BSD, sudo, doas); an option outside them is read as a flag, and _t8_wr_seg's safety net covers a misread (security finding 1).
+# _W_FAIL=1 when the wrapper carries an option that re-splits a string into the command or changes the directory its paths are read against (env -S/--split-string,
+# env -C/--chdir, sudo -D/--chdir): the walk cannot judge what runs or where, so _t8_wr_seg refuses the call (fail closed, the wrapbody family).
+_t8_wrap_skip() {
+  _W_SKIP=0; _W_OPT=0; _W_FAIL=0
+  case $1 in
+    env) _t8_wv=uCSPLUa; _t8_wl=' --unset --chdir --split-string --argv0 '; _t8_wf=CS; _t8_wfl=' --chdir --split-string ' ;;
+    sudo) _t8_wv=ugChprtUDTc; _t8_wl=' --user --group --close-from --host --prompt --role --type --other-user --chdir --command-timeout --login-class '; _t8_wf=D; _t8_wfl=' --chdir ' ;;
+    doas) _t8_wv=uCa; _t8_wl=' '; _t8_wf=''; _t8_wfl=' ' ;;
+    nice) _t8_wv=n; _t8_wl=' --adjustment '; _t8_wf=''; _t8_wfl=' ' ;;
+    timeout) _t8_wv=sk; _t8_wl=' --signal --kill-after '; _t8_wf=''; _t8_wfl=' ' ;;
+    stdbuf) _t8_wv=ioe; _t8_wl=' --input --output --error '; _t8_wf=''; _t8_wfl=' ' ;;
+    xargs) _t8_wv=ILnPsdEaJRS; _t8_wl=' --max-args --max-lines --max-procs --max-chars --delimiter --eof --arg-file --process-slot-var '; _t8_wf=''; _t8_wfl=' ' ;;
+    ionice) _t8_wv=cnpPu; _t8_wl=' --class --classdata --pid --pgid --uid '; _t8_wf=''; _t8_wfl=' ' ;;
+    exec) _t8_wv=a; _t8_wl=' '; _t8_wf=''; _t8_wfl=' ' ;;
+    *) _t8_wv=''; _t8_wl=' '; _t8_wf=''; _t8_wfl=' ' ;;
+  esac
+  _t8_wt=$1
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --)
+        _W_SKIP=$((_W_SKIP + 1)); shift
+        break ;;
+      --*)
+        _W_OPT=1; _W_SKIP=$((_W_SKIP + 1)); _t8_wa=${1%%=*}; _t8_wq=$1; shift
+        # a fail-closed long name, or any GNU abbreviation of one, attached or detached
+        case $_t8_wfl in
+          *" $_t8_wa"*) _W_FAIL=1 ;;   # MUT-T8WFAIL
+        esac
+        case $_t8_wq in
+          *=*) : ;;
+          *)
+            case $_t8_wl in
+              *" $_t8_wa "*)
+                if [ $# -gt 0 ]; then _W_SKIP=$((_W_SKIP + 1)); shift; fi ;;
+            esac ;;
+        esac ;;
+      -)
+        _W_OPT=1; _W_SKIP=$((_W_SKIP + 1)); shift ;;
+      -?*)
+        _W_OPT=1; _W_SKIP=$((_W_SKIP + 1)); _t8_wk=${1#-}; shift
+        while [ -n "$_t8_wk" ]; do
+          _t8_wb=${_t8_wk%"${_t8_wk#?}"}; _t8_wk=${_t8_wk#?}
+          case $_t8_wf in
+            *"$_t8_wb"*) _W_FAIL=1 ;;
+          esac
+          case $_t8_wv in
+            *"$_t8_wb"*)
+              if [ -z "$_t8_wk" ] && [ $# -gt 0 ]; then _W_SKIP=$((_W_SKIP + 1)); shift; fi
+              break ;;
+          esac
+        done ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_t8_wt" = timeout ] && [ $# -gt 0 ]; then _W_SKIP=$((_W_SKIP + 1)); fi   # MUT-T8WDUR
+  return 0
+}
+# _t8_find_chk <the words after find>: rc 0 when the find carries a write or run action and a start path is refused: one _t8_find_start refuses (the -f value of BSD find included),
+# -files0-from names the paths, or no start path is given and the default . is refused. Global options before the start paths are skipped (-H -L -P -x -s -d -E -X, -D and -O with a value).
+_t8_find_chk() {
+  _fk_act=0
+  for _fk in "$@"; do
+    case $_fk in
+      -delete|-exec|-execdir|-ok|-okdir|-fprint|-fprint0|-fprintf|-fls) _fk_act=1 ;;
+    esac
+  done
+  if [ "$_fk_act" = 0 ]; then return 1; fi
+  _fk_n=0; _fk_dd=0
+  while [ $# -gt 0 ]; do
+    if [ "$_fk_dd" = 1 ]; then
+      case $1 in
+        -*|'('|'!'|',') break ;;
+      esac
+      _fk_n=1
+      if _t8_find_start "$1"; then return 0; fi
+      shift
+      continue
+    fi
+    case $1 in
+      --)
+        _fk_dd=1; shift ;;
+      -H|-L|-P|-x|-s|-d|-E|-X|-O?*) shift ;;   # MUT-T8FOPT
+      -D|-O)
+        shift
+        if [ $# -gt 0 ]; then shift; fi ;;
+      -f)
+        shift
+        if [ $# -gt 0 ]; then
+          _fk_n=1
+          if _t8_find_start "$1"; then return 0; fi
+          shift
+        fi ;;
+      -files0-from|-files0-from=*) return 0 ;;
+      '('|'!'|',') break ;;
+      -*)
+        # the first expression primary ends the start paths; an attached BSD -f<path> is a start path; any other option word (a combined flag cluster, an unknown option)
+        # cannot be read, so the call is refused (fail closed)
+        if _t8_find_primary "$1"; then break; fi
+        case $1 in
+          -f?*)
+            _fk_n=1
+            if _t8_find_start "${1#-f}"; then return 0; fi
+            shift
+            continue ;;
+        esac
+        return 0 ;;   # MUT-T8FUNK
+      *)
+        _fk_n=1
+        if _t8_find_start "$1"; then return 0; fi
+        shift ;;
+    esac
+  done
+  if [ "$_fk_n" = 0 ] && _t8_find_anc .; then return 0; fi
+  return 1
+}
+# _t8_find_primary "<word>": rc 0 when the word is a find expression primary or operator (GNU and BSD), the word that ends the start paths.
+_t8_find_primary() {
+  case $1 in
+    -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex|-regextype|-lname|-ilname|-type|-xtype|-size|-empty|-perm|-user|-group|-uid|-gid|-nouser|-nogroup) return 0 ;;
+    -newer|-newer??|-anewer|-cnewer|-mtime|-atime|-ctime|-mmin|-amin|-cmin|-Bmin|-Btime|-Bnewer|-used|-links|-inum|-samefile|-fstype|-context|-flags|-acl|-xattr|-xattrname) return 0 ;;
+    -maxdepth|-mindepth|-depth|-follow|-xdev|-mount|-noleaf|-daystart|-ignore_readdir_race|-noignore_readdir_race|-readable|-writable|-executable|-true|-false|-quit|-prune) return 0 ;;
+    -print|-print0|-printf|-ls|-fls|-fprint|-fprint0|-fprintf|-delete|-exec|-execdir|-ok|-okdir|-a|-and|-o|-or|-not) return 0 ;;
+  esac
+  return 1
+}
+# _t8_find_start "<start path>": rc 0 when the path holds a glob, a brace, a dollar, a backtick or a ~user (the shell expands it, so the guard cannot read where it points), or _t8_find_anc refuses it.
+_t8_find_start() {
+  case $1 in
+    *'*'*|*'?'*|*'['*|*'{'*|*'$'*|*'`'*) return 0 ;;   # MUT-T8FGLOB
+    '~'|'~/'*) : ;;
+    '~'*) return 0 ;;
+  esac
+  _t8_find_anc "$1"
+}
+# _t8_find_anc "<find start path>": rc 0 when the start path (read against _w_base, by its literal and its physical name) is the home directory or above it, is ~/.sparkwright
+# or under it (a records/ or outbox/ path excepted, which stay writable), or is at, above or under ~/.config/git. An empty HOME makes every start path match (fail closed).
+_t8_find_anc() {
+  _fa=$1
+  case $_fa in
+    '~') _fa=${HOME-} ;;
+    '~/'*) _fa=${HOME-}/${_fa#'~/'} ;;
+  esac
+  case $_fa in
+    /*) : ;;
+    *) _fa=${_w_base:-.}/$_fa ;;
+  esac
+  _fr=$(CDPATH='' cd -P -- "$_fa" 2>/dev/null && pwd -P) || _fr=$_fa
+  for _fx in "$_fa" "$_fr"; do
+    _fx=${_fx%/}
+    if [ -n "${HOME-}" ] && _t8_fold_under "$_fx" "${HOME%/}"; then _fx=$_T8_LW; fi   # SWAS-1412 errata E-S3: any letter case, the home's own spelling included # MUT-T8CASEF
+    case $_fx in
+      */records|*/records/*|*/outbox|*/outbox/*) continue ;;
+    esac
+    case "${HOME-}/" in
+      "$_fx"/*) return 0 ;;
+    esac
+    case "$_fx/" in
+      "${HOME-}/.sparkwright/"*|"${HOME-}/.config/git/"*) return 0 ;;
+    esac
+    case "${HOME-}/.config/git/" in
+      "$_fx"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+# _t8_wr_seg "<dequoted segment>" "<dir>": prints the family and rc 0 when a redirect target, or an operand that the segment's verb writes, renames or deletes, is a person-owned file. The verbs: rm rmdir unlink shred truncate touch
+# chmod chown chgrp mv tee patch mkfifo (every operand), sed perl ed ex awk gawk ruby with -i (every operand), cp install rsync ditto ln link (the last operand or the -t value), dd (of=),
+# and find with a write or run action (every non-option word; a start path at or above home, under ~/.sparkwright or around ~/.config/git, or one the shell expands, is refused, _t8_find_chk). The wrappers command nohup env
+# sudo doas nice timeout stdbuf xargs ionice setsid exec time are walked past with their options (_t8_wrap_skip); a re-split or chdir option refuses the call (wrapbody); after a wrapper that carried options, every
+# non-option word, the verb word included, is judged too. An interpreter's -c or -e body is not parsed (runtime-guards.md: an interpreter bypasses the matrix). A subshell.
+_t8_wr_seg() {
+  set -f
+  _w_base=${2-}
+  _w_wopt=0; _w_xargs=0
+  # shellcheck disable=SC2086
+  set -- $1
+  while [ $# -gt 0 ]; do
+    case $1 in
+      *=*) shift; continue ;;
+    esac
+    _scp_norm "$1"
+    case ${_scp_n-} in
+      ''|if|then|elif|else|do|while|until|'!'|builtin) shift ;;
+      command|nohup|env|sudo|doas|nice|timeout|stdbuf|xargs|ionice|setsid|exec|time)   # security finding 1: a wrapper's own options (and a detached value) are skipped, and timeout's DURATION; the verb after them is judged
+        shift
+        if [ "$_scp_n" = xargs ]; then _w_xargs=1; fi
+        _t8_wrap_skip "$_scp_n" "$@"
+        shift "$_W_SKIP"
+        if [ "$_W_FAIL" = 1 ]; then printf '%s' wrapbody; return 0; fi
+        if [ "$_W_OPT" = 1 ]; then _w_wopt=1; fi ;;
+      sh|bash|zsh|dash|ksh|*/sh|*/bash|*/zsh|*/dash|*/ksh)   # S14: a shell's -c body (any option cluster that ends in c, -4c, -xc, -lc) is the command the walk judges; the view is already dequoted
+        shift
+        # S20: a cluster that holds a c means a -c body follows the options; a + cluster reads as a - cluster. Whether -o, -O or -R takes a value differs by shell (zsh -O is a flag), and so does --rcfile and --init-file, so no option ever consumes a word here: when a c is present together with any such letter or word, the body cannot be located reliably and the call is refused (fail closed); when no word follows the options, the same refusal
+        _w_shc=0; _w_shv=0
+        while [ $# -gt 0 ]; do
+          case $1 in
+            --) shift; break ;;
+            --rcfile|--init-file) _w_shv=1; shift ;;   # MUT-T8S20L
+            --*) shift ;;
+            -?*|+?*)   # MUT-T8S20P
+              _w_shk=${1#?}; shift
+              while [ -n "$_w_shk" ]; do
+                _w_shl=${_w_shk%"${_w_shk#?}"}; _w_shk=${_w_shk#?}
+                case $_w_shl in
+                  c) _w_shc=1 ;;   # MUT-T8S20C
+                  o|O|R|T) _w_shv=1 ;;   # MUT-T8S20V
+                esac
+              done ;;
+            *) break ;;
+          esac
+        done
+        # S20 follow-up (HIGH): a value letter or word ends the walk as soon as it was seen, with or without a c. `bash -o posix -c 'rm ~/.gitconfig'` stopped at `posix` before the c and judged nothing; a value flag with no c (`sh -o posix x.sh`) is refused the same way (fail closed: the word after the option is a value in some shells, so what follows cannot be located)
+        if [ "$_w_shv" = 1 ]; then printf '%s' shellbody; return 0; fi   # MUT-T8S20W
+        if [ "$_w_shc" = 1 ] && [ $# -eq 0 ]; then printf '%s' shellbody; return 0; fi ;;   # MUT-T8S20D
+      *) break ;;
+    esac
+  done
+  _w_mode=''
+  if [ $# -gt 0 ]; then
+    case ${_scp_n-} in
+      rm|rmdir|unlink|shred|truncate|touch|chmod|chown|chgrp|mv|tee|patch|mkfifo) _w_mode=all ;;
+      sed|perl|ed|ex|awk|gawk|ruby) _w_mode=inplace ;;   # MUT-T8AWK
+      cp|install|rsync|ditto|ln|link) _w_mode=last ;;
+      dd) _w_mode=dd ;;
+      find)   # security finding 1: a find with a write or run action has every non-option word judged (its start paths and an -exec body)
+        for _w in "$@"; do
+          case $_w in
+            -delete|-exec|-execdir|-ok|-okdir|-fprint|-fprint0|-fprintf|-fls) _w_mode=all ;;   # MUT-T8FIND
+          esac
+        done ;;
+    esac
+  fi
+  # find coverage (security follow-up): a find with a write or run action whose start path is the home directory or above it, anywhere under ~/.sparkwright (records/ and outbox/ excepted),
+  # or at, above or under ~/.config/git, can reach a person-owned file through a -name or -path pattern, so it is refused. A find rooted elsewhere is judged on its words only (honest limit: an include.path target outside those trees).
+  # a find behind xargs takes start paths or actions from its input (a -I/-J replacement, or words appended at the end), which the guard cannot read: refused (fail closed)
+  if [ "$_w_xargs" = 1 ] && [ "${_scp_n-}" = find ]; then printf '%s' wrapbody; return 0; fi   # MUT-T8XFIND
+  if [ "${_scp_n-}" = find ] && [ "$_w_mode" = all ]; then
+    if ( shift; _t8_find_chk "$@" ); then printf '%s' protected; return 0; fi   # MUT-T8FANC
+  fi
+  _w_inpl=0
+  for _w in "$@"; do
+    case $_w in
+      -i*|--in-place*|-[!-]*i*) _w_inpl=1 ;;
+    esac
+  done
+  _w_i=0; _w_next=0; _w_last=''; _w_tn=0; _w_hadt=0; _w_mvlast=''; _w_ismv=0; _w_mvdir=''; _w_mvsrc=''; _w_mvt=''
+  if [ "$_w_mode" = all ] && [ "${_scp_n-}" = mv ]; then _w_ismv=1; fi
+  _w_tx=0; _w_unk=0; _w_verb=${_scp_n-}
+  if [ "$_w_mode" = last ]; then
+    case ${_scp_n-} in
+      cp|ln|install) _w_tx=1 ;;
+    esac
+  fi
+  for _w in "$@"; do
+    _w_i=$((_w_i + 1))
+    if [ "$_w_next" = 1 ]; then
+      _w_next=0
+      if _t8_w_try "$_w"; then return 0; fi
+      continue
+    fi
+    case $_w in
+      *'>'*)
+        _wt=${_w##*'>'}
+        case $_wt in
+          '|'?*) _wt=${_wt#'|'} ;;   # noclobber: >|file
+        esac
+        case $_wt in
+          ''|'|') _w_next=1 ;;
+          '&'*)
+            _wr=${_wt#'&'}
+            case $_wr in
+              '') _w_next=1 ;;
+              -) : ;;
+              *[!0-9]*) if _t8_w_try "$_wr"; then return 0; fi ;;   # MUT-T8S4
+              *) : ;;
+            esac ;;
+          *) if _t8_w_try "$_wt"; then return 0; fi ;;
+        esac
+        continue ;;
+    esac
+    [ "$_w_i" -gt 1 ] || continue
+    case $_w_mode in
+      all)
+        # S6: a move's target directory given by an option (-t DIR, -tDIR, -vtDIR, --target-directory=DIR, --target-directory DIR, and a GNU long abbreviation --t*) is its destination; it is judged after the loop
+        if [ "$_w_ismv" = 1 ]; then   # MUT-T8S6
+          if [ "$_w_tn" = 1 ]; then _w_tn=0; _w_mvdir="$_w_mvdir $_w"; continue; fi
+          case $_w in
+            --t*=*) _w_mvdir="$_w_mvdir ${_w#*=}"; continue ;;
+            --t*) _w_tn=1; continue ;;
+            -t*|-[!-]*t*)   # MUT-T8TOPT
+              _w_mvt=${_w#-}; _w_mvt=${_w_mvt#*t}
+              if [ -n "$_w_mvt" ]; then _w_mvdir="$_w_mvdir $_w_mvt"; else _w_tn=1; fi
+              continue ;;
+          esac
+        fi
+        case $_w in
+          -*) : ;;
+          *)
+            if [ "$_w_ismv" = 1 ]; then _w_mvlast=$_w; _w_mvsrc="$_w_mvsrc $_w"; fi
+            if _t8_w_try "$_w"; then return 0; fi ;;
+        esac ;;
+      inplace)
+        if [ "$_w_inpl" = 1 ]; then
+          case $_w in
+            -*) : ;;
+            *) if _t8_w_try "$_w"; then return 0; fi ;;
+          esac
+        fi ;;
+      last)
+        # S6b: for cp, ln and install (not rsync or ditto, whose -t takes no argument) every spelling of the target directory (-t DIR, -tDIR, -vt DIR, -vtDIR, --target-directory DIR, --target-directory=DIR, --t* abbreviations) is a destination, judged after the loop with the sources' basenames
+        if [ "$_w_tx" = 1 ]; then   # MUT-T8S6b
+          if [ "$_w_tn" = 1 ]; then _w_tn=0; _w_mvdir="$_w_mvdir $_w"; continue; fi
+          case $_w in
+            --t*=*) _w_hadt=1; _w_mvdir="$_w_mvdir ${_w#*=}"; continue ;;
+            --t*) _w_hadt=1; _w_tn=1; continue ;;
+            -t*|-[!-]*t*)   # MUT-T8TOPT
+              _w_hadt=1; _w_mvt=${_w#-}; _w_mvt=${_w_mvt#*t}
+              if [ -n "$_w_mvt" ]; then _w_mvdir="$_w_mvdir $_w_mvt"; else _w_tn=1; fi
+              # S10 (ii): the letters before the first t must all be no-argument letters of the tool (what follows the t is the directory), else every operand is judged below
+              _w_cl=${_w#-}; _w_cl=${_w_cl%%t*}
+              if _t8_clu_ok "$_w_verb" "$_w_cl"; then :; else _w_unk=1; fi
+              continue ;;
+            -[!-]*) if _t8_clu_ok "$_w_verb" "${_w#-}"; then :; else _w_unk=1; fi ;;
+          esac
+        fi
+        case $_w in
+          --target-directory=*) _w_hadt=1; if _t8_w_try "${_w#*=}"; then return 0; fi ;;
+          -t) _w_tn=1 ;;
+          -*) : ;;
+          *)
+            if [ "$_w_tn" = 1 ]; then
+              _w_tn=0; _w_hadt=1
+              if _t8_w_try "$_w"; then return 0; fi
+            else
+              _w_last=$_w
+              if [ "$_w_tx" = 1 ]; then _w_mvsrc="$_w_mvsrc $_w"; fi
+            fi ;;
+        esac ;;
+      dd)
+        case $_w in
+          of=*) if _t8_w_try "${_w#of=}"; then return 0; fi ;;
+        esac ;;
+    esac
+  done
+  # S10 (i): a parsed -t never turns the last-operand check off; with one, the last operand is also judged as a destination (the option may not be the target-directory option the guard took it for)
+  if [ "$_w_mode" = last ] && [ -n "$_w_last" ]; then
+    if [ "$_w_hadt" = 0 ]; then
+      if _t8_w_try "$_w_last"; then return 0; fi
+      # SWAS-1417 S3: a cp, ln or install into a folder writes <folder>/<basename of each source>; that joined path is judged as a destination too (the -t branch below does the same). _w_mvsrc holds the last operand too: it is cut off first
+      if [ "$_w_tx" = 1 ]; then   # MUT-T8JOIN
+        _T8_DEST=1
+        for _w in ${_w_mvsrc% *}; do
+          _w_mvb=${_w%/}; _w_mvb=${_w_mvb##*/}
+          [ -n "$_w_mvb" ] || continue
+          if _t8_w_try "${_w_last%/}/$_w_mvb"; then _T8_DEST=''; return 0; fi
+        done
+        _T8_DEST=''
+      fi
+    else
+      _T8_DEST=1
+      if _t8_w_try "$_w_last"; then _T8_DEST=''; printf '%s' '|s10'; return 0; fi   # MUT-T8S10
+      _T8_DEST=''
+    fi
+  fi
+  # S10 (ii): a short-option cluster outside the tool's no-argument set may take an argument that shifts every operand, so each non-option operand is judged as a destination
+  if [ "$_w_unk" = 1 ]; then
+    _T8_DEST=1
+    for _w in $_w_mvsrc; do
+      if _t8_w_try "$_w"; then _T8_DEST=''; printf '%s' '|s10'; return 0; fi   # MUT-T8S10b
+    done
+    _T8_DEST=''
+  fi
+  # a move's destination (its last operand) that lies inside repos/ or git/ is judged with the destination table on
+  if [ -n "$_w_mvdir" ]; then
+    # S6: with a target-directory option the destination is that directory (no operand is the last-operand destination); each source's basename joined to it is judged as a destination too
+    _T8_DEST=1
+    for _w_dir in $_w_mvdir; do
+      if _t8_w_try "$_w_dir"; then _T8_DEST=''; return 0; fi
+      for _w in $_w_mvsrc; do
+        _w_mvb=${_w%/}; _w_mvb=${_w_mvb##*/}
+        [ -n "$_w_mvb" ] || continue
+        if _t8_w_try "${_w_dir%/}/$_w_mvb"; then _T8_DEST=''; return 0; fi
+      done
+    done
+    _T8_DEST=''
+  elif [ -n "$_w_mvlast" ]; then
+    _T8_DEST=1
+    if _t8_w_try "$_w_mvlast"; then _T8_DEST=''; return 0; fi
+    # SWAS-1417 S3: a move into a folder lands each source at <folder>/<its basename>; judged too (the last operand is cut off _w_mvsrc first)
+    for _w in ${_w_mvsrc% *}; do
+      _w_mvb=${_w%/}; _w_mvb=${_w_mvb##*/}
+      [ -n "$_w_mvb" ] || continue
+      if _t8_w_try "${_w_mvlast%/}/$_w_mvb"; then _T8_DEST=''; return 0; fi   # MUT-T8JOINMV
+    done
+    _T8_DEST=''
+  fi
+  # security finding 1, the safety net: a wrapper that carried options may have taken a value the walk read as a flag (an option outside its table), so the verb may be misread
+  # whatever it reads as; every non-option word, the verb word included, and every of= value is judged too (fail closed toward the person's files; it can refuse a wrapped read of one)
+  if [ "$_w_wopt" = 1 ]; then   # MUT-T8WALL
+    for _w in "$@"; do
+      case $_w in
+        -*) : ;;
+        of=*) if _t8_w_try "${_w#of=}"; then return 0; fi ;;
+        *) if _t8_w_try "$_w"; then return 0; fi ;;
+      esac
+    done
+    # a find the walk misread as an option's value still gets its start-path check, from every find word
+    while [ $# -gt 0 ]; do
+      _w=$1
+      shift
+      case $_w in
+        find|*/find)
+          if [ "$_w_xargs" = 1 ]; then printf '%s' wrapbody; return 0; fi
+          if _t8_find_chk "$@"; then printf '%s' protected; return 0; fi ;;   # MUT-T8WFND
+      esac
+    done
+  fi
+  return 1
+}
+# _t8_seg_denied "<the three views>" "<dequoted view>" "<raw segment>": rc 0 and _T8_RULE set when the segment has a T8 shape. A message-carrying command (git commit -m, gh pr create --body) that only NAMES a shape is data, as for the hooksPath arm.
+_t8_seg_denied() {
+  if _gmq t8-credential "$1" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+credential([[:space:]]|$)' && ! _cp8b_gitcfg_msg_data "$3"; then   # MUT-T8CRED
+    _T8_RULE=credential; return 0
+  fi
+  if _gmq t8-gh-credential "$1" -Eq '(^|[^[:alnum:]_.-])gh[[:space:]]+([^;&|]*[[:space:]])?auth[[:space:]]+git-credential([[:space:]]|$)' && ! _cp8b_gitcfg_msg_data "$3"; then   # MUT-T8GHCRED
+    _T8_RULE=credential; return 0
+  fi
+  if _gmq t8-init "$1" -Eq "$_GD981_POS"'((sh|bash|zsh|dash|ksh)[[:space:]]+(-[[:alnum:]]+[[:space:]]+)*)*[^[:space:];&|]*(contribute\.sh|sparkwright[[:space:]]+(-[^[:space:];&|]+[[:space:]]+)*contribute)[[:space:]]+(-[^[:space:];&|]+[[:space:]]+)*init([[:space:]]|$)'; then   # MUT-T8INIT
+    _T8_RULE=init; return 0
+  fi
+  if _gmq t8-git "$1" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+(config|remote)([[:space:]]|$)' && ! _cp8b_gitcfg_msg_data "$3"; then
+    if _T8_RULE=$(_t8_git_seg "$2" "$_t8_base"); then return 0; fi
+    _T8_RULE=''
+  fi
+  if _T8_WHAT=$(_t8_wr_seg "$2" "$_t8_base"); then   # MUT-T8SHELL
+    _T8_RULE=protected
+    case $_T8_WHAT in
+      t16:*) _T8_RULE=t16 ;;   # MUT-T16RULE
+    esac
+    case $_T8_WHAT in
+      shellbody) _T8_RULE=shellbody ;;   # MUT-T8S20R
+    esac
+    case $_T8_WHAT in
+      wrapbody) _T8_RULE=wrapbody
+        # SWAS-1295 P3b-E14 (Architect ruling, run 48719102009): the re-split or chdir wrapper refusal is contributor-only. Adopted keeps main's verdict (H R4 ALLOW, SWAS981-PROBE-3 pin env -S cat).
+        _t10_mode_contrib "${_t8_base:-.}" || return 1 ;;   # MUT-T8WRAPMODE
+    esac
+    case $_T8_WHAT in
+      *'|s10') _T8_S10=1 ;;
+    esac
+    return 0
+  fi
+  return 1
+}
+# _t8_dotg_words "<the dequoted, lower-cased copy without underscores>": S14, rc 0 when it holds a set, setopt, zsh (or a path ending /zsh), emulate or shopt word, or a short-option word with a 4 in it (zsh -4c, sh -4c, -x4c): each of them can turn on dot-glob. ; & | ( ) { } < > a backtick and $ count as blanks; a tr fault fails closed.
+_t8_dotg_words() {
+  _t8_dw=$(printf '%s' "$1" | tr ';&|(){}<>\140$\t\n' ' ') || return 0
+  while [ -n "$_t8_dw" ]; do
+    _t8_dw=${_t8_dw#"${_t8_dw%%[![:space:]]*}"}
+    [ -n "$_t8_dw" ] || break
+    _t8_dx=${_t8_dw%%[[:space:]]*}
+    _t8_dw=${_t8_dw#"$_t8_dx"}
+    case $_t8_dx in
+      set|setopt|zsh|*/zsh|emulate|shopt|-*4*) return 0 ;;
+    esac
+  done
+  return 1
+}
+# the S10 sentence: appended to the family text when the last-operand or unknown-cluster check of cp, ln or install made the refusal
+_t8_s10_text() {
+  if [ "${_T8_S10:-0}" = 1 ]; then
+    printf '%s' ' The operand is judged as a possible destination because the option cluster or the -t form could not be proved safe; a person-owned credential file cannot be copied by an agent, and the person can copy it themselves.'
+  fi
+  case ${_T8_WHAT-} in
+    unresolved) printf '%s' ' The guard could not place a write target in this call, because it is led by a glob or a variable, follows a reassigned HOME or CDPATH, sits under a variable that holds the home or an ancestor of it, or sits under a directory the guard could not follow.' ;;
+  esac
+}
+_t8_cmd_denied() {
+  _T8_RULE=''; _T8_TEXT=''
+  _t8_base=${2:-}
+  # the per-call facts, read once from the whole command. S7 and S9: a dotglob-type word, read on a copy that is lower-cased with every underscore removed (zsh ignores case and underscores in an option name): dotglob, globdots, GLOBIGNORE, setopt, emulate,
+  # shopt, set -o, set +o and set -4; a tr fault fails closed. S8 and S11: a git-dir redirection name, read on a copy with every quote and backslash removed (a tr fault fails closed).
+  _T8_DOTG=0; _T8_GITENV=0
+  _T8_S10=0
+  if _t8_nq=$(printf '%s' "$1" | LC_ALL=C tr -d "\"'\\\\"); then :; else _t8_nq='dotglob.sparkwright HOME=x'; fi   # MUT-T8S14
+  if _t8_nm=$(printf '%s' "$_t8_nq" | LC_ALL=C tr 'A-Z' 'a-z' | tr -d '_'); then :; else _t8_nm=dotglob.sparkwright; fi   # MUT-T8S9c
+  # S19: a dollar can spell an ANSI-C quote or a variable the guard cannot read, so the leading-dot exemption is lost whenever the call holds one, in every mode
+  case $_t8_nm in
+    *'$'*) _T8_DOTG=1 ;;   # MUT-T8S19
+    *dotglob*|*globdots*|*globignore*|*setopt*|*emulate*|*shopt*|*glob*|*'set -o'*|*'set +o'*|*'set -'*4*) _T8_DOTG=1 ;;   # MUT-T8S9
+    *) if _t8_dotg_words "$_t8_nm"; then _T8_DOTG=1; fi ;;   # MUT-T8S14w
+  esac
+  if _t8_gq0=$(printf '%s' "$1" | tr -d "\"'\\\\"); then :; else _t8_gq0=GIT_DIR; fi   # MUT-T8S11
+  case $_t8_gq0 in
+    *GIT_*) if _t8_gitenv_scan "$_t8_gq0"; then _T8_GITENV=1; fi ;;
+  esac
+  # SWAS-1412 per-call facts: whether the call names the store (a tr fault reads as naming it), whether it assigns HOME, CDPATH, PWD or OLDPWD, and the ancestor-valued assignments
+  _T8_NAMES=0; _T8_HOMEASG=0; _T8_ANCV=''
+  case $_t8_nm in
+    *.sparkwright*) _T8_NAMES=1 ;;
+  esac
+  case $_t8_nq in
+    *HOME*|*CDPATH*|*cdpath*|*PWD*) if _t8_homeasg_scan "$_t8_nq"; then _T8_HOMEASG=1; fi ;;
+  esac
+  case $_t8_nq in
+    *'$'*|*'~'*)
+      case $_t8_nq in
+        *=*) _t8_ancv_scan "$_t8_nq" || : ;;
+      esac ;;
+  esac
+  if [ "$_T8_NAMES" = 1 ] && _t8_interp_names "$_t8_nm"; then
+    _T8_RULE=protected
+    _T8_TEXT=$(printf '%s%s%s' "$(_t8_text protected)" " An interpreter's code or heredoc that names the store is refused, because code is never read as data." "$(_guard_stop_pointer human-gated)")
+    return 0
+  fi
+  _cp8b_segments_load "$1"
+  while _cp8b_next_seg; do
+    _t8q=$_seg; _t8c=$_seg
+    case "$_seg" in
+      *'"'*|*"$_cp8b_sq"*|*'\'*)
+        _t8q=$(printf '%s' "$_seg" | tr -d "\"'\\\\") || _guard_fault t8-dequote
+        _cp8b_dq_vanished t8-dequote "$_seg" "$_t8q"
+        _t8c=$(_cp8b_collapse_quotes "$_seg") || _guard_fault t8-collapse ;;
+    esac
+    _t8t=$(printf '%s\n%s\n%s' "$_seg" "$_t8q" "$_t8c") || _guard_fault t8-view
+    if _t8_seg_denied "$_t8t" "$_t8q" "$_seg"; then
+      _T8_TEXT=$(printf '%s%s%s' "$(_t8_text "$_T8_RULE")" "$(_t8_s10_text)" "$(_guard_stop_pointer human-gated)")
+      return 0
+    fi
+    case "$_t8q" in
+      *cd*|*pushd*|*popd*)
+        _t8_nb=$(_t8_cd_seg "$_t8q" "$_t8_base") || _t8_nb=''
+        case $_t8_nb in
+          '') : ;;
+          '?') _t8_base='' ;;
+          *) _t8_base=$_t8_nb ;;
+        esac ;;
+    esac
+  done
+  return 1
+}
+# === end SWAS-1295 T8 predicate ===================================================================================================================================================================
+
+# === SWAS-1295 T9 (design 2026-12-05-contributor-mode-p3b section 1 "The whole call, with literal arguments" and "The exclusion entries are tied to this grammar"; errata E5, E6, E8, E9; plan task T9) ======================
+# The forms that run OUTSIDE the sandbox (the two push forms, the fetch form, the admitted gh forms, and the route-A kit verbs) are admitted only as the ENTIRE Bash call. Three pieces, all contributor-mode only (adopted mode is unchanged):
+#   _T9_EXCL                       the excludedCommands exact prefixes, ONE guard constant. An entry that starts `sh <K>/` stands for the kit root <K> (an absolute path the guard cannot know here), so it matches a script path word that ends in the entry's script name.
+#   _t9_whole_call_ok "<call>"     the positive word grammar: single-space separated words, each ONE of: unquoted [A-Za-z0-9_./:@%+,=-]+ not starting with `=`; single-quoted (no newline, no single quote); double-quoted (no $, backtick, backslash, ! or newline). The same
+#                                  verdict under bash and zsh, because it uses only parameter expansion and case patterns (no word splitting, no glob, no external program).
+#   _t9_excluded_denied "<cmd>" "<dir>" ["<admitter fn>"]   rc 0 (and _T9_WHY set: entry | modifier) when a segment, in any of the three views, begins with an entry and the call is not an admitted whole call. "Begins with" is conservative: it looks through a
+#                                  leading blank, a reserved word (if then do ! time ...), a ( { or backtick group, and a precommand modifier. A modifier (noglob nocorrect command builtin exec) in front of an entry is refused outright.
+# THE ADMITTER HOOK: the optional third argument names a function that takes the whole call and returns 0 for ONE admitted form. T10 (push, fetch) and T14 (gh) pass it; the call site below passes none. WHERE NO ADMITTED FORM EXISTS YET (every form today), a
+# call that matches an entry is simply DENIED in contributor mode. T20 admits the route-A kit verbs the same way. The mode is read only after a hit (one string test first), so an ordinary command pays no git call.
+_T9_NL='
+'
+_T9_WHY=''; _T9_MOD=0; _T9_RES=0
+_T9_EXCL='git -c core.hooksPath=/dev/null -c core.fsmonitor=false push
+git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch
+gh pr create
+gh pr view
+gh pr list
+gh pr checks
+gh pr diff
+gh pr status
+gh run view
+gh run list
+gh run watch
+gh issue view
+gh issue list
+gh api
+gh auth status
+sh <K>/scripts/sparkwright evidence
+sh <K>/scripts/sparkwright ready
+sh <K>/scripts/sparkwright contrib inbox
+sh <K>/scripts/sparkwright contrib refresh
+sh <K>/scripts/sparkwright contrib reply
+sh <K>/scripts/sparkwright contrib brief
+sh <K>/scripts/board.sh create
+sh <K>/scripts/board.sh edit
+sh <K>/scripts/board.sh rank
+sh <K>/scripts/board.sh comment'
+# T9-GRAMMAR-BEGIN
+_T9_NL='
+'
+_t9_whole_call_ok() {
+  _t9w_r=$1
+  case $_t9w_r in
+    ''|' '*|*' ') return 1 ;;   # MUT-T9LEAD
+  esac
+  while :; do
+    case $_t9w_r in
+      "'"*)
+        _t9w_b=${_t9w_r#?}
+        case $_t9w_b in
+          *"'"*) : ;;
+          *) return 1 ;;
+        esac
+        _t9w_w=${_t9w_b%%"'"*}
+        _t9w_r=${_t9w_b#*"'"}
+        case $_t9w_w in
+          *"$_T9_NL"*) return 1 ;;   # MUT-T9SQ
+        esac
+        ;;
+      '"'*)
+        _t9w_b=${_t9w_r#?}
+        case $_t9w_b in
+          *'"'*) : ;;
+          *) return 1 ;;
+        esac
+        _t9w_w=${_t9w_b%%'"'*}
+        _t9w_r=${_t9w_b#*'"'}
+        case $_t9w_w in
+          *'$'*|*'`'*|*'\'*|*'!'*|*"$_T9_NL"*) return 1 ;;   # MUT-T9DQ
+        esac
+        ;;
+      *)
+        _t9w_w=${_t9w_r%% *}
+        _t9w_r=${_t9w_r#"$_t9w_w"}
+        case $_t9w_w in
+          '='*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+,=-]*) return 1 ;;   # MUT-T9WORD
+        esac
+        ;;
+    esac
+    case $_t9w_r in
+      '') return 0 ;;
+      ' '*) _t9w_r=${_t9w_r# } ;;
+      *) return 1 ;;
+    esac
+    case $_t9w_r in
+      ''|' '*) return 1 ;;   # MUT-T9SP
+    esac
+  done
+}
+# T9-GRAMMAR-END
+# _t9_k_match "<text>" "<entry after 'sh <K>/'>": rc 0 when the text is `sh [options] <path ending in the entry's script name> <the entry's verb words>`.
+_t9_k_match() {
+  case $1 in
+    'sh '*) : ;;
+    *) return 1 ;;
+  esac
+  _t9k_r=${1#sh }
+  while :; do
+    _t9k_r=${_t9k_r#"${_t9k_r%%[![:space:]]*}"}
+    case $_t9k_r in
+      -*) _t9k_r=${_t9k_r#"${_t9k_r%%[[:space:]]*}"} ;;
+      *) break ;;
+    esac
+  done
+  _t9k_w=${_t9k_r%%[[:space:]]*}
+  _t9k_t=${2%% *}
+  _t9k_v=${2#"$_t9k_t"}
+  _t9k_v=${_t9k_v# }
+  case $_t9k_w in
+    "$_t9k_t"|*/"$_t9k_t") : ;;
+    *) return 1 ;;
+  esac
+  _t9k_a=${_t9k_r#"$_t9k_w"}
+  _t9k_a=${_t9k_a#"${_t9k_a%%[![:space:]]*}"}
+  case $_t9k_a in
+    "$_t9k_v"*) return 0 ;;
+  esac
+  return 1
+}
+# _t9_line_hit "<text>": rc 0 when the text begins with an entry once leading blanks, reserved words and precommand modifiers (with their options) are looked through. Sets _T9_MOD=1 when a modifier led, _T9_RES=1 when a reserved word led.
+_t9_line_hit() {
+  _t9l_s=$1; _T9_MOD=0; _T9_RES=0
+  while :; do
+    _t9l_s=${_t9l_s#"${_t9l_s%%[![:space:]]*}"}
+    _t9l_w=${_t9l_s%%[[:space:]]*}
+    case $_t9l_w in
+      '!'|if|then|else|elif|do|while|until|time) _t9l_s=${_t9l_s#"$_t9l_w"}; _T9_RES=1 ;;
+      noglob|nocorrect|command|builtin|exec) _t9l_s=${_t9l_s#"$_t9l_w"}; _T9_MOD=1 ;;   # MUT-T9MOD
+      -*) if [ "$_T9_MOD" = 1 ]; then _t9l_s=${_t9l_s#"$_t9l_w"}; else break; fi ;;
+      *) break ;;
+    esac
+  done
+  while IFS= read -r _t9e || [ -n "$_t9e" ]; do
+    case $_t9e in
+      'sh <K>/'*) if _t9_k_match "$_t9l_s" "${_t9e#'sh <K>/'}"; then return 0; fi ;;   # MUT-T9KENTRY
+      *)
+        case $_t9l_s in
+          "$_t9e"*) return 0 ;;   # MUT-T9ENTRY
+        esac ;;
+    esac
+  done <<TNINEEEOF
+\
+$_T9_EXCL
+TNINEEEOF
+  return 1
+}
+# _t9_view_hit "<views>": rc 0 when any line of the text, or any part of it between ( ) { } and backtick bytes, begins with an entry (the first hit leaves _T9_MOD and _T9_RES as that line set them).
+_t9_view_hit() {
+  _t9v_s=$1
+  case $_t9v_s in
+    *'('*|*')'*|*'{'*|*'}'*|*'`'*)
+      _t9v_s=$(printf '%s' "$_t9v_s" | tr '(){}`' '\n\n\n\n\n') || _guard_fault t9-split ;;
+  esac
+  while IFS= read -r _t9v_l || [ -n "$_t9v_l" ]; do
+    if _t9_line_hit "$_t9v_l"; then return 0; fi
+  done <<TNINEVEOF
+\
+$_t9v_s
+TNINEVEOF
+  return 1
+}
+# SWAS-1417: _nr17_sfx prints the no-repo route's sentence after a refusal text when the session's mode read says why no-repo (nothing otherwise).
+_nr17_sfx() {
+  [ "${_GM_WHY-}" = no-repo ] || return 0
+  # R13: no second trigger= token here (the refusal's own text carries the one trigger word an extractor or the escape-card lookup reads)
+  printf '%s' ' This session started in no git repository, so team-repository rules apply (why no-repo): start the session in the repository to work on it.'
+  # SWAS-1417 errata E1 (Q3 dropped): git leftovers in the launch folder are named here, never used to decide the mode
+  _nr17_l=''
+  for _nr17_f in .gitignore .gitattributes .gitmodules .github; do
+    if [ -e "${CLAUDE_PROJECT_DIR:-.}/$_nr17_f" ] || [ -L "${CLAUDE_PROJECT_DIR:-.}/$_nr17_f" ]; then _nr17_l="$_nr17_l $_nr17_f"; fi
+  done
+  if [ -n "$_nr17_l" ]; then printf '%s' " The launch folder holds git files ($_nr17_l ) but no .git: if it is a repository whose .git was moved, ask the person to restore it, after reviewing git status, .claude/, .mcp.json, .envrc and CLAUDE.md there before starting a session in it."; fi   # MUT-NR17LEFT
+  return 0
+}
+# _gm6_why_clause: SWAS-1443 C2. The tail of every "13: in contributor mode" refusal: it names why the mode read contributor (_GM_WHY). A call whose git target could not be placed (E21b, why target-unreadable
+# at an adopted launch) is named with its long clause; a target that IS placed and whose remote URL a pin records (why target-pin-url, N6) gets its own clause; any other why is named in brackets. It never advises contribute init or re-pointing anything.
+# _GM_WHY holds only fixed words; it is still printed with %s. No trigger= token here (R13: the refusal's own text carries the one trigger word).
+# _gm6_why_set sets _GM6_WC to the clause with no fork (for a producer that builds its text in a variable, _t15_hit, _t17_hit, _t18_hit); _gm6_why_clause prints it.
+# SWAS-1443 fix round 3 (reviewer nit): target-unreadable has several causes (a path that names nothing in a call of several segments, a directory in no repository, a path built at run time, a glob or $ head, the cap), so the clause names them as examples, not as the one cause.
+_GM6_WC=''
+_gm6_why_set() {
+  case ${_GM_WHY-} in
+    target-unreadable)
+      _GM6_WC=" Mode why=$_GM_WHY: this call's git target could not be placed (a target the E21b reader could not place, such as a -C, --git-dir or --work-tree path that names nothing in a call of several segments, a directory in no repository, a path built at run time, or a hook or config in the pushing repository that runs a command at push time), so the call is judged as contributor mode; this launch is not a contributor clone."
+      # SWAS-1463 errata 5.1: the refusal names the retry when the lone-push test failed
+      if [ "${_GM_E63AL-0}" = 1 ]; then _GM6_WC=$_GM6_WC" A push on a machine with a contributor pin is read only when it stands alone: run the push as its own call, with no other step or separator."; fi
+      # SWAS-1499 errata 3 (b4): a partial clone is named, with the way out
+      if [ "${_GM_E63X-}" = partial-clone ]; then _GM6_WC=$_GM6_WC" Here the cause is a partial clone (a promisor remote), whose push can fetch missing objects and run that remote's transport. To push from here, push from a full clone of the repository, or run this push yourself."; fi ;;
+    target-pin-url)
+      _GM6_WC=" Mode why=$_GM_WHY: this call's git target is a repository whose remote URL a contributor clone's pin records (a copy or a worktree of a contributor clone, N6), so the call is judged as contributor mode; this launch is not a contributor clone." ;;
+    '') _GM6_WC='' ;;
+    *) _GM6_WC=" (mode why=$_GM_WHY)" ;;
+  esac
+  return 0
+}
+# _gm6_e1443_on: SWAS-1443 C2/C4. rc 0 when the mode read says target-unreadable AND the call being judged holds a git clone segment (_gmo_cl, set by _gm6_op_git).
+# Errata 12 (fix round 3, security LOW): target-pin-url is NOT pointed at the split form. It means a placed target's remote URL is one a pin records (N6, _gm6_ops1), and the split form's later -C places that same
+# repository and flips the same way, so the retry would be refused too: that refusal keeps the stop pointer.
+_gm6_e1443_on() {
+  case ${_GM_WHY-} in
+    target-unreadable) [ "${_gmo_cl-0}" = 1 ] ;;   # MUT-GM6TAIL
+    *) return 1 ;;
+  esac
+}
+# _gm6_tail <family>: SWAS-1443 C2/C4 + NOH-P1 (a refusal carries exactly one pointer kind). The E-1443 row REPLACES the stop pointer only for a contributor refusal of a call that clones and whose why is
+# target-unreadable (the split form is the way forward); every other refusal (target-pin-url included, errata 12) keeps the stop pointer (_guard_stop_pointer) and gets the why clause with no retry row.
+_gm6_tail() {
+  if _gm6_e1443_on; then
+    printf '%s' ' Next: run the same acts as separate calls, the clone first, then each later act (escape card E-1443 clone-then-use).'
+    return 0
+  fi
+  _guard_stop_pointer "$1"
+}
+_gm6_why_clause() {
+  _gm6_why_set
+  printf '%s' "$_GM6_WC"
+  return 0
+}
+_t9_text() { _t9_text1 "$1"; _nr17_sfx; }
+_t9_text1() {   # <why> -> the refusal text
+  case $1 in
+    nrkit) printf '%s' '13: a session that started in no git repository runs only the kit bootstrap forms (sparkwright new, scripts/incept.sh and scripts/preflight.sh), by the script of the kit checkout this guard was loaded from, as the entire call: words separated by single spaces, no ; & | redirection, quote, $, backtick or newline (trigger=t9-no-repo-kit). Any other kit script, any copy of one, and any call that names one in a pipeline, a substitution or a redirection is refused.' ;;
+    modifier) printf '%s' '13: a precommand modifier (noglob, nocorrect, command, builtin or exec) in front of a command that runs outside the sandbox is refused, so that the sandbox exclusion and this guard read the same command (trigger=t9-modifier). Type the command with nothing in front of it, as the entire call.' ;;
+    *) printf '%s%s' '13: in contributor mode a command that runs outside the sandbox (the git push and fetch forms, gh, or a kit verb that reaches the forge) is admitted only as an admitted form and only as the entire call: words separated by single spaces, with no ; & | redirection, here-doc, $, backtick, <( or >(, unquoted glob, newline or leading space (trigger=t9-whole-call). If the form you need is not admitted yet, ask the person to run it in their own terminal.' "${_T12_MSG:+ Why this call was refused: $_T12_MSG}"; _gm6_why_clause ;;
+  esac
+}
+# SWAS-1417 (design item 5): a launch that read contributor, why no-repo, runs only the kit's BOOTSTRAP verbs (sparkwright new, preflight, incept), and only from the guard's own kit tree. Every other kit script
+# (sparkwright land or ready, board.sh, start.sh, promotion-verify.sh, promotion-readiness.sh), and any copy of any of them (a copy in the launch folder), is refused: a kit script runs gh, git push and the tracker
+# credentials inside itself, where this hook never looks. The names are the kit's own script names; a call that is ONE segment whose head is a read-only verb (ls, cat, grep and the others _t9_nr_line lists) and merely names one is no run and is not refused; a name in any segment of a multi-segment call is refused.
+_T9_NRK='sparkwright board.sh start.sh promotion-verify.sh promotion-readiness.sh pr-ready.sh contrib-ready.sh contrib-evidence.sh board-claim.sh checkout-lease.sh branch-protection-apply.sh contribute.sh new.sh incept.sh preflight.sh tracker-jira.sh tracker-read.sh tracker-cred.sh tracker-conf.sh'   # R4/S4: every forge-reaching or writing kit script that scripts/ holds
+_T9NR_S=''
+# _t9_nr_line "<one segment of the dequoted, case-folded call>": rc 0 when ANY word of the segment has a kit script name as its basename (E-S4: a wrapper's option arguments cannot be modelled, and the scan covers every
+# word, so a word the look-through below skipped is still read); rc 3 when that hit sits in a segment whose head is a read-only verb (the caller exempts it only when the call is that one segment); rc 1 otherwise.
+# The look-through only finds the head for that read-only test: reserved words, modifiers, shells, wrappers, assignments (a real NAME=value word, not a path holding =) and digit-only words are skipped.
+_t9_nr_line() {
+  _t9n_s=$1; _T9NR_S=''
+  _t9n_r=$_t9n_s; _t9n_w=''
+  while :; do
+    _t9n_r=${_t9n_r#"${_t9n_r%%[![:space:]]*}"}
+    [ -n "$_t9n_r" ] || break
+    _t9n_w=${_t9n_r%%[[:space:]]*}
+    _t9n_r=${_t9n_r#"$_t9n_w"}
+    case $_t9n_w in
+      *[!0-9]*) : ;;
+      *) continue ;;   # a digit-only word (a duration, a count, a file descriptor); a word with any other byte, a path included, is not skipped
+    esac
+    _t9n_k=${_t9n_w%%=*}
+    if [ "$_t9n_k" != "$_t9n_w" ]; then
+      case $_t9n_k in
+        ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) : ;;
+        *) continue ;;   # NAME=value
+      esac
+    fi
+    case $_t9n_w in
+      '!'|if|then|else|elif|do|while|until|time|noglob|nocorrect|command|builtin|exec|eval|env|nice|nohup|sudo|-*) continue ;;
+      sh|bash|zsh|dash|ksh|*/sh|*/bash|*/zsh|*/dash|*/ksh) continue ;;
+      .|source|xargs|timeout|stdbuf|ionice|caffeinate|*/xargs|*/timeout|*/stdbuf) continue ;;   # E-S3 and R5: the dot, source and eval run their operand; xargs, timeout and stdbuf run their argument
+    esac
+    break
+  done
+  _t9n_f=0
+  case "$-" in
+    *f*) _t9n_f=1 ;;
+  esac
+  set -f
+  _t9n_rc=1
+  for _t9n_x in $_t9n_s; do
+    case " $_T9_NRK " in
+      *" ${_t9n_x##*/} "*) _T9NR_S=$_t9n_x; _t9n_rc=0; break ;;   # MUT-NR17BOOTW
+    esac
+  done
+  [ "$_t9n_f" = 1 ] || set +f
+  [ "$_t9n_rc" = 0 ] || return 1
+  case ${_t9n_w##*/} in
+    cat|head|tail|grep|egrep|fgrep|ls|wc|diff|cmp|file|stat|shasum|sha256sum|md5|md5sum) return 3 ;;   # E-S5: rg (--pre), less and more (+!cmd) can run a program, so they are not on this list
+  esac
+  return 0
+}
+# _t9_nr_under "<script word>" "<dir>": rc 0 when the script is a regular file (no link) whose directory is the physical PROTECTED_ROOT/scripts.
+_t9_nr_under() {
+  case ${PROTECTED_ROOT-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  case $1 in
+    /*) _t9u_p=$1 ;;
+    *) _t9u_p=${2:-.}/$1 ;;
+  esac
+  if [ ! -f "$_t9u_p" ] || [ -L "$_t9u_p" ]; then return 1; fi
+  _t9u_d=$(CDPATH='' cd -P -- "${_t9u_p%/*}" 2>/dev/null && pwd -P) || return 1
+  _t9u_r=$(CDPATH='' cd -P -- "$PROTECTED_ROOT" 2>/dev/null && pwd -P) || return 1
+  [ "$_t9u_d" = "$_t9u_r/scripts" ]
+}
+# _t9_nr_admit "<cmd>" "<dir>": rc 0 when the ENTIRE call is sh <path>/scripts/sparkwright new, sh <path>/scripts/incept.sh or sh <path>/scripts/preflight.sh [literal words] and the script lies under PROTECTED_ROOT (the whole-call grammar of T9 holds, so one segment, no quote, no separator; an internal __ seam word is never admitted).
+_t9_nr_admit() {
+  case $1 in
+    *'"'*|*"'"*|*'\'*) return 1 ;;
+    'sh '*) : ;;
+    *) return 1 ;;
+  esac
+  _t9_whole_call_ok "$1" || return 1   # MUT-NR17WHOLE
+  _t9a_r=${1#sh }
+  _t9a_s=${_t9a_r%% *}
+  case $_t9a_s in
+    -*) return 1 ;;
+  esac
+  # S5 follow-up (commit security review): an internal seam word (incept.sh __install-pipeline SRC DST writes anywhere) is never a bootstrap call
+  case " $_t9a_r " in
+    *' __'*) return 1 ;;   # MUT-NR17SEAM
+  esac
+  # S5: the router (scripts/sparkwright) has an arm for new but none for preflight or incept (each exits 2), so the hand route's forms are admitted as they exist:
+  # sh <path>/scripts/sparkwright new [words], sh <path>/scripts/incept.sh [words] and sh <path>/scripts/preflight.sh [words], each under the same placement check
+  case ${_t9a_s##*/} in
+    sparkwright)
+      case $_t9a_r in
+        *' '*) : ;;
+        *) return 1 ;;
+      esac
+      _t9a_v=${_t9a_r#"$_t9a_s "}
+      _t9a_v=${_t9a_v%% *}
+      [ "$_t9a_v" = new ] || return 1 ;;
+    incept.sh|preflight.sh) : ;;
+    *) return 1 ;;
+  esac
+  _t9_nr_under "$_t9a_s" "${2:-.}"
+}
+# _t9_nr_kit "<cmd>" "<dir>": rc 0 (denied) when the launch reads why no-repo and a segment runs a kit script that is not an admitted bootstrap call. The mode is read only after a cheap string test and a scan that finds a kit-script word.
+_t9_nr_kit() {
+  # R1: the cheap test and the scan read a dequoted, case-folded copy (board"".sh, spark''wright, board\.sh, BOARD.SH); R12: the mode is read only after the scan finds a kit-script word
+  _t9k_t=$1
+  case $_t9k_t in
+    *'"'*|*"'"*|*'\'*) _t9k_t=$(printf '%s' "$_t9k_t" | tr -d "\"'\\\\") || _guard_fault t9-nrkit ;;
+  esac
+  case $_t9k_t in
+    *[Ss][Pp][Aa][Rr][Kk][Ww][Rr][Ii][Gg][Hh][Tt]*|*[.][Ss][Hh]*) : ;;
+    *) return 1 ;;
+  esac
+  # fold the case, then cut the call at ; & | ( ) { } < > and a backtick (a redirection operator is no part of a word: 0<board.sh, sh <board.sh)
+  _t9k_t=$(printf '%s' "$_t9k_t" | LC_ALL=C tr 'A-Z' 'a-z' | tr ';&|(){}<>\140' '\n\n\n\n\n\n\n\n\n\n') || _guard_fault t9-nrkit
+  _t9k_hit=0; _t9k_ro=0; _t9k_n=0
+  while IFS= read -r _t9k_l || [ -n "$_t9k_l" ]; do
+    case $_t9k_l in
+      *[![:space:]]*) _t9k_n=$((_t9k_n + 1)) ;;
+    esac
+    _t9k_rc=0; _t9_nr_line "$_t9k_l" || _t9k_rc=$?
+    case $_t9k_rc in
+      0) _t9k_hit=1; break ;;
+      3) _t9k_ro=1 ;;
+    esac
+  done <<TNINENREOF
+\
+$_t9k_t
+TNINENREOF
+  # R5: a read-only head is exempt only when the whole call is that one segment (cat board.sh | sh -s, and eval "$(cat board.sh)", are not)
+  if [ "$_t9k_hit" = 0 ] && [ "$_t9k_ro" = 1 ] && [ "$_t9k_n" -gt 1 ]; then _t9k_hit=1; fi
+  [ "$_t9k_hit" = 1 ] || return 1
+  _t10_mode_contrib "${2:-.}" || return 1
+  [ "${_GM_WHY-}" = no-repo ] || return 1
+  if _t9_nr_admit "$1" "${2:-.}"; then return 1; fi
+  return 0
+}
+# _t9_nr_boot "<cmd>" "<dir>": rc 0 only for an admitted kit bootstrap call (see _t9_nr_admit) in a no-repo contributor launch; the caller then skips only the CP-8b arms (SWAS-1417 battery round, ruling A).
+_t9_nr_boot() {
+  case $1 in
+    'sh '*) : ;;
+    *) return 1 ;;
+  esac
+  case $1 in
+    *[Pp][Rr][Ee][Ff][Ll][Ii][Gg][Hh][Tt].[Ss][Hh]*|*[Ii][Nn][Cc][Ee][Pp][Tt].[Ss][Hh]*|*[Ss][Pp][Aa][Rr][Kk][Ww][Rr][Ii][Gg][Hh][Tt]*) : ;;
+    *) return 1 ;;
+  esac
+  _t10_mode_contrib "${2:-.}" || return 1   # MUT-NR17CPMODE
+  [ "${_GM_WHY-}" = no-repo ] || return 1   # MUT-NR17CPWHY
+  _t9_nr_admit "$1" "${2:-.}"
+}
+_t9_excluded_denied() {
+  _T9_WHY=''
+  if _t9_nr_kit "$1" "${2:-.}"; then _T9_WHY=nrkit; return 0; fi   # MUT-NR17BOOT
+  _t9d_c=$1
+  _t9d_pf=$_t9d_c
+  case $_t9d_c in
+    *'"'*|*"$_cp8b_sq"*|*'\'*)
+      _t9d_pf=$(printf '%s' "$_t9d_c" | tr -d "\"'\\\\") || _guard_fault t9-prefilter ;;
+  esac
+  case $_t9d_pf in
+    *gh*|*core.hooksPath*|*sparkwright*|*board.sh*) : ;;
+    *) return 1 ;;
+  esac
+  _t9d_hit=0
+  _cp8b_segments_load "$_t9d_c"
+  while _cp8b_next_seg; do
+    _t9q=$_seg; _t9c=$_seg
+    case "$_seg" in
+      *'"'*|*"$_cp8b_sq"*|*'\'*)
+        _t9q=$(printf '%s' "$_seg" | tr -d "\"'\\\\") || _guard_fault t9-dequote
+        _cp8b_dq_vanished t9-dequote "$_seg" "$_t9q"
+        _t9c=$(_cp8b_collapse_quotes "$_seg") || _guard_fault t9-collapse ;;
+    esac
+    _t9t=$(printf '%s\n%s\n%s' "$_seg" "$_t9q" "$_t9c") || _guard_fault t9-view   # MUT-T9VIEW
+    if _t9_view_hit "$_t9t"; then _t9d_hit=1; break; fi
+  done
+  [ "$_t9d_hit" = 1 ] || return 1
+  _T9_DIR=${2:-.}   # T10: the admitter reads the call's directory here
+  _t10_mode_contrib "${2:-.}" || :   # MUT-T9MODEDIR
+  if [ "${_GM_MODE:-contributor}" = adopted ]; then return 1; fi   # MUT-T9MODE
+  if [ "$_T9_MOD" = 1 ]; then _T9_WHY=modifier; return 0; fi
+  _t9d_fn=${3-}
+  if [ -n "$_t9d_fn" ] && _t9_whole_call_ok "$_t9d_c" && _t9_line_hit "$_t9d_c" && [ "$_T9_MOD$_T9_RES" = 00 ] && "$_t9d_fn" "$_t9d_c"; then return 1; fi
+  _T9_WHY=entry
+  return 0
+}
+
+# === SWAS-1295 T10 (design 2026-12-05-contributor-mode-p3b section 1 "the push forms"; plan task T10) — the admitted push and fetch forms ================================================
+#   _t10_admit "<cmd>" "<dir>": rc 0 only when the WHOLE call is one of the two exact forms and every condition of design section 1 holds; CONTRIBUTOR mode only, no sentinel. Grammar (a byte-exact sequence, single spaces):
+#     git -c core.hooksPath=/dev/null -c core.fsmonitor=false push [-u|--set-upstream] --porcelain --no-follow-tags --no-recurse-submodules --force-with-lease=refs/heads/<B>:[<expect>] <r> <src>:refs/heads/<B>
+#     git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch [--prune] --no-recurse-submodules --no-auto-maintenance <r>
+#   Conditions: the call carries only the bytes a ref, a hex id and a plain word use (no quote, dollar, backslash, tilde, caret, star, at-sign); the hook cwd is the toplevel of CLAUDE_PROJECT_DIR and its .git is a real directory (no -C
+#   is part of the grammar, so it cannot appear); the clone is pinned, its agreed URL equals the pin's, and <r> is the pin's remote; <B> is a legal branch name whose case-folded form is not main, master or the pin's default-branch;
+#   <src> is HEAD or an existing local branch, spelled literally; the destination is the full refs/heads/<B>, byte-equal to the lease ref; <expect> is empty (a create) or a literal object name of the repository's own width that a
+#   CONFIRMED ledger line names for this remote and ref; no remote.<r>.push and no push.pushOption in any scope (includes followed; any read other than "no such key" refuses); the pin does not say pre-push present-not-opted-in or lfs yes,
+#   and the pre-push-seen mark is absent (T12 owns the push-time detection and the local-config allow list). The result is cached for one call and one directory. An unset CLAUDE_PROJECT_DIR, or any fact the guard cannot read, refuses.
+#   S12 (allowlist; the old regex stays for the carriers that need no push word) and S13 (aliases): in CONTRIBUTOR mode a call whose dequoted, case-folded text has a git word (git, or a word ending /git) and a push, fetch, pull, send-pack or subtree word
+#   is scanned segment by segment (_t10_line_hit: a git head whose subcommand, after the closed set of global options, is one of those words, or a carrier head whose words pair the two) and denied (_T10_WHY=carrier) unless the entire call is exactly a form _t10_admit admits; a -c alias.*, -calias.* or --config-env alias word denies (_T10_WHY=alias); an alias chain is followed to depth 5 and refuses past it or on a read fault.
+#   S16 (_T10_WHY=alias): a git word with a GIT_CONFIG* name, a -c or -c-attached include.* or includeif.* key, or --config-env of any key also denies. S18 (_T10_WHY=carrier): in _t10_line_hit a head that is not git, a carrier, a shell or on the CLOSED read-only list (grep egrep fgrep rg ag echo printf cat less more head tail wc sort uniq cut tr awk sed diff cmp ls test [ true false) is a hit when its own line pairs a git word with a push-family word, and a head with a glob byte or a dollar is a hit whenever the call holds both; a glob word whose base can match git counts as a git word.
+#   _t10_denied "<cmd>" "<dir>": CONTRIBUTOR mode only, a git push or fetch carried by sh -c, bash -c or -lc, xargs, find -exec, git submodule foreach, git rebase -x or --exec, git bisect run, send-pack or subtree push (_T10_WHY=carrier),
+#   or a git subcommand word that is not built in and is an alias expanding to a push or to a ! shell command (alias.<word> read with includes; _T10_WHY=alias).
+_T10_NL='
+'
+_T10_CK=''; _T10_RES=1; _T10_WHY=''; _T10_CMD=''; _T10_DIR=''; _T10_SUB=''
+_T10_BUILTINS='add am annotate apply archive bisect blame branch bundle cat-file checkout cherry cherry-pick clean clone commit config credential describe diff difftool fetch format-patch fsck gc grep help init log ls-files ls-remote ls-tree maintenance merge merge-base mv notes pull push range-diff rebase reflog remote repack replace request-pull reset restore rev-list rev-parse revert rm send-pack shortlog show show-ref sparse-checkout stash status submodule subtree switch symbolic-ref tag update-ref version whatchanged worktree'
+_T10_FORMS='git -c core.hooksPath=/dev/null -c core.fsmonitor=false push [-u|--set-upstream] --porcelain --no-follow-tags --no-recurse-submodules --force-with-lease=refs/heads/<B>:[<expect>] <remote> <src>:refs/heads/<B>   or   git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch [--prune] --no-recurse-submodules --no-auto-maintenance <remote>   or, for gh, the whole call gh pr create --draft --head <B> --base <default> -R <owner/repo> --title <t> [--body <t> | --body-file <file in the outbox>], or a listed read form (gh pr view|list|checks|diff|status, gh run view|list|watch, gh issue view|list, gh api repos/<owner>/<repo>/..., gh auth status) with -R <owner/repo>'
+_t10_text() { _t10_text1 "$1"; _nr17_sfx; }
+_t10_text1() {
+  case $1 in
+    alias) printf '%s%s' '13: in contributor mode a git alias that expands to a push or to a shell command is refused (trigger=t10-alias). A -c alias.*, -calias.* or --config-env alias word, and an alias chain deeper than five, are refused the same way. Type the admitted push or fetch form as the entire call, and ask the person to remove the alias. Use exactly: ' "$_T10_FORMS"; _gm6_why_clause ;;
+    *) printf '%s%s%s' '13: in contributor mode a git call that carries a push, fetch, pull, send-pack or subtree word (sh -c, bash -c, eval, timeout, env, nohup, xargs, find -exec, git submodule foreach, git rebase --exec, git bisect run, or any other wrapper) is refused unless it is exactly an admitted form (trigger=t10-carrier). Type the admitted push or fetch form as the entire call. Use exactly: ' "$_T10_FORMS" "${_T12_MSG:+ Why the admitted form was refused here: $_T12_MSG}"; _gm6_why_clause ;;
+  esac
+}
+# _t10_words "<call>": the S12 and S13 scan on the call dequoted (every quote and backslash removed), case-folded, with ; & | ( ) { } < > a backtick and $ turned to blanks. Sets _T10_GW (a git word: git, or a word ending in /git), _T10_PW (a push, fetch, pull, send-pack or subtree word) and _T10_AW (a -c alias.*, -calias.* or --config-env alias word). Case patterns only, no glob.
+_T10_GW=0; _T10_PW=0; _T10_AW=0; _T10_SCAN=0; _T10_ADM=1
+_t10_words() {
+  _T10_GW=0; _T10_PW=0; _T10_AW=0
+  _t10x=$(printf '%s' "$1" | tr -d "\"'\\\\" | LC_ALL=C tr 'A-Z' 'a-z' | tr ';&|(){}<>\140$\t\n' ' ') || _guard_fault t10-words
+  _t10pv=''
+  while [ -n "$_t10x" ]; do
+    _t10x=${_t10x#"${_t10x%%[![:space:]]*}"}
+    [ -n "$_t10x" ] || break
+    _t10w=${_t10x%%[[:space:]]*}
+    _t10x=${_t10x#"$_t10w"}
+    case $_t10w in
+      git|*/git|*=git) _T10_GW=1 ;;   # a VAR=git assignment counts: the call can run it through $VAR
+      push|fetch|pull|send-pack|subtree) _T10_PW=1 ;;
+    esac
+    # S18: a glob word whose base can expand to git counts as a git word; the word is used as a case pattern, never expanded
+    case $_t10w in
+      *'*'*|*'?'*|*'['*)
+        _t10gp=${_t10w##*/}
+        case git in
+          $_t10gp) _T10_GW=1 ;;   # MUT-T10GLOBGW
+        esac ;;
+    esac
+    case $_t10w in
+      -calias.*|--config-env=alias*) _T10_AW=1 ;;   # MUT-T10ACW
+    esac
+    # S16: a GIT_CONFIG* name, a -c include.* or includeif.* key, or --config-env of any key; the alias resolver cannot replay them
+    case $_t10w in
+      git_config*|-cinclude.*|-cincludeif.*|--config-env|--config-env=*) _T10_AW=1 ;;   # MUT-T10CFGENV
+    esac
+    case $_t10pv in
+      -c)
+        case $_t10w in
+          alias.*|include.*|includeif.*) _T10_AW=1 ;;   # MUT-T10AC
+        esac ;;
+    esac
+    # (P3b-E28: the "--config-env then alias*" pair arm is gone; S16's line above sets _T10_AW on the --config-env word itself, one word earlier, so the arm could never add a deny)
+    _t10pv=$_t10w
+  done
+}
+# _t10_parse "<cmd>": the byte-exact grammar; sets _t10_kind (push|fetch), _t10_r, and for a push _t10_B _t10_exp _t10_src; rc 1 on anything else.
+_t10_parse() {
+  _t10_kind=''; _t10_B=''; _t10_exp=''; _t10_src=''; _t10_r=''
+  _t10_c=$1
+  case $_t10_c in
+    *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0-9._/:=' '-]*) return 1 ;;   # MUT-T10CHARS
+  esac
+  case $_t10_c in
+    'git -c core.hooksPath=/dev/null -c core.fsmonitor=false push '*) _t10_kind=push; _t10_tail=${_t10_c#'git -c core.hooksPath=/dev/null -c core.fsmonitor=false push '} ;;   # MUT-T10PFX
+    'git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch '*) _t10_kind=fetch; _t10_tail=${_t10_c#'git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch '} ;;
+    *) return 1 ;;
+  esac
+  if [ "$_t10_kind" = fetch ]; then
+    case $_t10_tail in
+      '--prune --no-recurse-submodules --no-auto-maintenance '*) _t10_r=${_t10_tail#'--prune --no-recurse-submodules --no-auto-maintenance '} ;;
+      '--no-recurse-submodules --no-auto-maintenance '*) _t10_r=${_t10_tail#'--no-recurse-submodules --no-auto-maintenance '} ;;
+      *) return 1 ;;
+    esac
+    case $_t10_r in
+      ''|-*|*' '*) return 1 ;;
+    esac
+    return 0
+  fi
+  case $_t10_tail in
+    '-u '*) _t10_tail=${_t10_tail#'-u '} ;;
+    '--set-upstream '*) _t10_tail=${_t10_tail#'--set-upstream '} ;;
+  esac
+  case $_t10_tail in
+    '--porcelain --no-follow-tags --no-recurse-submodules --force-with-lease=refs/heads/'*) _t10_tail=${_t10_tail#'--porcelain --no-follow-tags --no-recurse-submodules --force-with-lease=refs/heads/'} ;;   # MUT-T10SEQ
+    *) return 1 ;;
+  esac
+  case $_t10_tail in
+    *' '*' '*) : ;;
+    *) return 1 ;;
+  esac
+  _t10_w1=${_t10_tail%% *}; _t10_tail=${_t10_tail#* }
+  _t10_r=${_t10_tail%% *}; _t10_w3=${_t10_tail#* }
+  case $_t10_w3 in
+    ''|*' '*) return 1 ;;
+  esac
+  case $_t10_r in
+    ''|-*) return 1 ;;
+  esac
+  case $_t10_w1 in
+    *:*) : ;;
+    *) return 1 ;;
+  esac
+  _t10_B=${_t10_w1%%:*}; _t10_exp=${_t10_w1#*:}
+  case $_t10_exp in
+    *:*) return 1 ;;
+  esac
+  _t10_src=${_t10_w3%%:*}
+  [ "$_t10_w3" = "$_t10_src:refs/heads/$_t10_B" ] || return 1   # MUT-T10DEST
+  return 0
+}
+# _t10_gitphys <rev-parse option>: git's answer for the toplevel _t10_tp (--absolute-git-dir or --git-common-dir), made absolute against _t10_tp and resolved physically; rc 1 when git or the path cannot be read. Run in a $(...) only.
+_t10_gitphys() {
+  _t10_gq=$(_gm6_git -C "$_t10_tp" rev-parse "$1" 2>/dev/null) || return 1
+  [ -n "$_t10_gq" ] || return 1
+  case $_t10_gq in
+    /*) : ;;
+    *) _t10_gq=$_t10_tp/$_t10_gq ;;
+  esac
+  CDPATH='' cd -P -- "$_t10_gq" 2>/dev/null && pwd -P
+}
+# _t10_where "<dir>": the hook cwd is the toplevel of CLAUDE_PROJECT_DIR with a real .git directory that is the clone's own git dir (SWAS-1459: no commondir in it, and git's git dir and common dir are both
+# <toplevel>/.git, so every <toplevel>/.git/... path T12 reads is the one git reads), the clone is pinned in contributor mode with its URL unchanged, and <r> is the pin's remote; sets _t10_tp (the physical toplevel).
+_t10_where() {
+  _t10_pd=${CLAUDE_PROJECT_DIR-}
+  [ -n "$_t10_pd" ] || return 1
+  _t10_tl=$(_gm6_git -C "$_t10_pd" rev-parse --show-toplevel 2>/dev/null) || return 1
+  _t10_tp=$(CDPATH='' cd -P -- "$_t10_tl" 2>/dev/null && pwd -P) || return 1
+  _t10_dp=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_t10_tp" ] && [ "$_t10_dp" = "$_t10_tp" ] || return 1   # MUT-T10TOP
+  if [ -L "$_t10_tp/.git" ] || [ ! -d "$_t10_tp/.git" ]; then return 1; fi   # MUT-T10GITDIR
+  if [ -e "$_t10_tp/.git/commondir" ] || [ -L "$_t10_tp/.git/commondir" ]; then _t12_hit t12-gitdir "in contributor mode this clone's .git holds a commondir file, so git reads its config, objects and hooks from another repository and the push or fetch is refused. Ask the person to inspect .git/commondir"; return 1; fi   # MUT-T10COMMONDIR
+  _t10_gd=$(_t10_gitphys --absolute-git-dir) || { _t12_hit t12-read "in contributor mode git could not place this clone's git dir, so the push or fetch is refused; ask the person to make it"; return 1; }
+  _t10_gc=$(_t10_gitphys --git-common-dir) || { _t12_hit t12-read "in contributor mode git could not place this clone's common git dir, so the push or fetch is refused; ask the person to make it"; return 1; }
+  _t10_own=$(CDPATH='' cd -P -- "$_t10_tp/.git" 2>/dev/null && pwd -P) || _t10_own=''
+  [ -n "$_t10_own" ] && [ "$_t10_gd" = "$_t10_own" ] && [ "$_t10_gc" = "$_t10_own" ] || { _t12_hit t12-gitdir "in contributor mode git reads this clone from a git dir that is not its own .git, so the push or fetch is refused. Ask the person to make it"; return 1; }   # MUT-T10GITPLACE
+  guard_mode "$_t10_tp" || :
+  [ "$_GM_MODE" = contributor ] && [ "$_GM_WHY" = pinned ] && [ "$_GM_PINURL" = yes ] || return 1   # MUT-T10PIN
+  if [ "$_t10_kind" = gh ]; then _t10_r=$_GP_REMOTE; fi   # MUT-T14WHERE
+  if [ "$_t10_kind" = kit ]; then _t10_r=$_GP_REMOTE; fi
+  [ "$_t10_r" = "$_GP_REMOTE" ] || return 1   # MUT-T10REMOTE
+  return 0
+}
+# _t10_pushconds: the conditions that only a push has (the ref names, the lease, the push config, the pin facts); _t10_where has run.
+_t10_pushconds() {
+  [ -n "$_t10_B" ] && [ -n "$_t10_src" ] || return 1
+  case $_t10_B in
+    -*|/*|*/|HEAD) return 1 ;;
+  esac
+  _gm6_git check-ref-format "refs/heads/$_t10_B" >/dev/null 2>&1 || return 1
+  _t10_bl=$(printf '%s' "$_t10_B" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  _t10_dl=$(printf '%s' "$_GP_BRANCH" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  case $_t10_bl in
+    main|master) return 1 ;;   # MUT-T10TRUNK
+  esac
+  [ -n "$_t10_dl" ] && [ "$_t10_bl" != "$_t10_dl" ] || return 1   # MUT-T10DEFAULT
+  if [ "$_t10_src" = HEAD ]; then _t10_sref=HEAD
+  else
+    case $_t10_src in
+      -*|/*|*/) return 1 ;;
+    esac
+    _gm6_git check-ref-format "refs/heads/$_t10_src" >/dev/null 2>&1 || return 1
+    _t10_sref=refs/heads/$_t10_src
+  fi
+  _gm6_git -C "$_t10_tp" rev-parse --verify -q "$_t10_sref^{commit}" >/dev/null 2>&1 || return 1   # MUT-T10SRC
+  if [ -n "$_t10_exp" ]; then
+    _t10_fmt=$(_gm6_git -C "$_t10_tp" rev-parse --show-object-format 2>/dev/null) || return 1
+    case $_t10_fmt in
+      sha1) _t10_n=40 ;;
+      sha256) _t10_n=64 ;;
+      *) return 1 ;;
+    esac
+    _gm6_hexobj "$_t10_exp" || return 1
+    [ "${#_t10_exp}" = "$_t10_n" ] || return 1   # MUT-T10EXPECT
+    _t10_rid=$(printf '%s' "$_GM_URL" | _gm6_sha) || return 1
+    guard_ledger_has "$_GM_KEY" confirmed "$_t10_rid" "refs/heads/$_t10_B" "$_t10_exp" || return 1   # MUT-T10LEDGER
+  fi
+  _t10_cr=0; _gm6_git -C "$_t10_tp" config --includes --get-all "remote.$_t10_r.push" >/dev/null 2>&1 || _t10_cr=$?
+  [ "$_t10_cr" = 1 ] || return 1   # MUT-T10PUSHCFG
+  _t10_cr=0; _gm6_git -C "$_t10_tp" config --includes --get-all push.pushOption >/dev/null 2>&1 || _t10_cr=$?
+  [ "$_t10_cr" = 1 ] || return 1   # MUT-T10PUSHOPT
+  case $_GP_PREPUSH in
+    none|present-opted-in) : ;;
+    *) return 1 ;;   # MUT-T10PREPUSH
+  esac
+  [ "$_GP_LFS" = no ] || return 1   # MUT-T10LFS
+  if guard_mark_seen "$_GM_KEY" pre-push-seen; then return 1; fi   # MUT-T10SEEN
+  return 0
+}
+_t10_judge() {   # "<cmd>" "<dir>"
+  [ -n "${2-}" ] || return 1
+  _T12_MSG=''
+  _t20_k=0
+  _t20_parse "$1" && _t20_k=1   # T20-CALL # MUT-T20CALL
+  [ "$_t20_k" = 1 ] || _t10_parse "$1" || _t14_parse "$1" || return 1   # MUT-T14PARSE
+  _t12_env || return 1   # MUT-T12ENVCALL
+  _t10_where "$2" || return 1
+  if [ "$_t10_kind" = push ]; then _t10_pushconds || return 1; fi
+  if [ "$_t10_kind" = gh ]; then _t14_conds || return 1; fi   # MUT-T14CONDS
+  if [ "$_t10_kind" = kit ]; then _t20_conds || return 1; fi   # MUT-T20JCONDS
+  _t12_alt || return 1   # MUT-T12ALTCALL
+  if [ "$_t10_kind" = push ]; then _t12_push || return 1; fi   # MUT-T12PUSHCALL
+  _t12_cfg || return 1   # MUT-T12CFGCALL
+  _t12_hooks || return 1   # MUT-T12HOOKCALL
+  _t13_binary || return 1   # MUT-T13BINCALL
+  _t13_userinfo || return 1   # MUT-T13USERCALL
+  return 0
+}
+_t10_admit() {   # "<cmd>" "<dir>": the cached verdict
+  _t10_ck=$1$_T10_NL${2-}
+  if [ "$_T10_CK" = "$_t10_ck" ]; then return "$_T10_RES"; fi
+  _T10_CK=$_t10_ck; _T10_RES=1
+  if _t10_judge "$1" "${2-}"; then _T10_RES=0; fi
+  return "$_T10_RES"
+}
+_t10_t9_admit() { _t10_admit "$1" "${_T9_DIR:-.}"; }   # MUT-T10T9
+# the T7 exception: <views> is the three views of one segment joined by newlines; only a segment that IS the whole call is vouched (T7-CALL sets _T10_CMD and _T10_DIR).
+_t10_vouch() {
+  _t10v=${1%%"$_T10_NL"*}
+  [ "$_t10v" = "${_T10_CMD-}" ] || return 1
+  _t10_admit "$_t10v" "${_T10_DIR:-.}"   # MUT-T10GOPT
+}
+# the mode is the LAUNCH directory's (CLAUDE_PROJECT_DIR, which a Bash cd never moves); the passed dir is the fallback when it is unset or empty (SWAS-1295 T16 fold-in).
+_t10_mode_contrib() { guard_mode "${CLAUDE_PROJECT_DIR:-$1}" || :; [ "${_GM_MODE:-contributor}" = contributor ]; }   # MUT-T16MODEDIR
+# _t10_sub "<segment>": sets _T10_SUB to the first non-option word after git (skipping -c <kv>, -C <dir> and the other option-with-value words); rc 1 when there is none.
+_t10_sub() {
+  _t10s_r=${1#git }
+  _T10_SUB=''
+  while [ -n "$_t10s_r" ]; do
+    _t10s_w=${_t10s_r%% *}
+    case $_t10s_r in
+      *' '*) _t10s_r=${_t10s_r#* } ;;
+      *) _t10s_r='' ;;
+    esac
+    case $_t10s_w in
+      -c|-C|--git-dir|--work-tree|--namespace|--exec-path)
+        case $_t10s_r in
+          *' '*) _t10s_r=${_t10s_r#* } ;;
+          *) _t10s_r='' ;;
+        esac ;;
+      -*|'') : ;;
+      *) _T10_SUB=$_t10s_w; return 0 ;;
+    esac
+  done
+  return 1
+}
+# _t10_alias_hit "<word>" "<dir>": rc 0 when the word is no built-in subcommand, alias.<word> expands to a ! command or to a push, and the clone is a contributor clone. A read that is not "no such key" refuses.
+_t10_alias_hit() {
+  _t10a_w=$1; _t10a_n=0
+  while :; do
+    case $_t10a_w in
+      ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0-9_-]*) return 1 ;;
+    esac
+    case " $_T10_BUILTINS " in
+      *" $_t10a_w "*) return 1 ;;
+    esac
+    [ "$_t10a_n" -lt 5 ] || break   # MUT-T10ADEPTH
+    _t10a_n=$((_t10a_n + 1))
+    _t10a_cr=0; _t10a_v=''; _t10a_v=$(_gm6_git -C "$2" config --includes --get "alias.$_t10a_w" 2>/dev/null) || _t10a_cr=$?
+    [ "$_t10a_cr" != 1 ] || return 1
+    [ "$_t10a_cr" = 0 ] || break
+    _t10a_k=1
+    case $_t10a_v in
+      '!'*|*push*|*send-pack*) : ;;
+      *) _t10a_k=0 ;;   # MUT-T10ALIAS
+    esac
+    [ "$_t10a_k" = 0 ] || break
+    case $_t10a_v in
+      ''|-*) break ;;
+    esac
+    _t10a_w=${_t10a_v%%[[:space:]]*}   # MUT-T10ACHAIN
+  done
+  _t10_mode_contrib "$2" || return 1
+  _T10_WHY=alias
+  return 0
+}
+# _t10_line_hit "<one command, dequoted and case-folded>": S12, rc 0 (a hit) in two cases. (1) COMMAND POSITION: after the assignment words and the shell's opening words (if then elif else do while until !), the head is git (or a path ending /git) and its subcommand, read after the
+# CLOSED set of git global options (-C <dir>, -c <kv>, -c<kv>, --git-dir[=], --work-tree[=], --namespace[=], --super-prefix[=], --config-env[=], --attr-source[=], --exec-path[=], --bare, --no-pager, -p, -P, --paginate, --no-replace-objects, --literal-pathspecs, --glob-pathspecs,
+# --noglob-pathspecs, --icase-pathspecs, --no-optional-locks, --no-lazy-fetch), is push, fetch, pull, send-pack or subtree; an option outside the set is a hit (fail closed), and so is an option that lacks its value. (2) CARRIER: the head is eval, env, timeout, nohup, xargs,
+# command, builtin, exec, time, sudo or nice, a shell (sh bash zsh dash ksh) with a -c word, or a word with a $ in it, and the words after it pair a git word with a push-family word; eval and a shell -c whose words hold a $ are a hit too (the argument cannot be read). Text that is
+# never run (grep, echo, git commit -m, git log --grep) is no hit. Parameter expansion and case patterns only (no glob, no subshell).
+_t10_line_hit() {
+  _t10l_r=$1; _t10l_st=0; _t10l_k=''; _t10l_need=0; _t10l_gw=0; _t10l_pw=0; _t10l_c=0; _t10l_d=0
+  while [ -n "$_t10l_r" ]; do
+    _t10l_r=${_t10l_r#"${_t10l_r%%[![:space:]]*}"}
+    [ -n "$_t10l_r" ] || break
+    _t10l_w=${_t10l_r%%[[:space:]]*}
+    _t10l_r=${_t10l_r#"$_t10l_w"}
+    case $_t10l_st in
+      0)
+        case $_t10l_w in
+          *=*|if|then|elif|else|do|while|until|'!') : ;;
+          *)
+            _t10l_b=${_t10l_w##*/}
+            # S18: a head with a glob byte or a dollar cannot be read; the call holds a git word and a push word, or no scan runs (a backtick cannot reach here: _t10_seg_hit cuts at it)
+            case $_t10l_w in
+              '[') : ;;
+              *'*'*|*'?'*|*'['*|*'$'*) return 0 ;;   # MUT-T10GLOBHEAD
+            esac
+            case $_t10l_b in
+              git) _t10l_st=1 ;;
+              eval|env|timeout|nohup|xargs|command|builtin|exec|time|sudo|nice|parallel) _t10l_st=2; _t10l_k=$_t10l_b ;;   # SWAS-1463 R4: parallel joins the carrier heads
+              sh|bash|zsh|dash|ksh) _t10l_st=2; _t10l_k=sh ;;
+              grep|egrep|fgrep|rg|ag|echo|printf|cat|less|more|head|tail|wc|sort|uniq|cut|tr|awk|sed|diff|cmp|ls|test|'['|true|false) return 1 ;;   # the CLOSED read-only list (S18)
+              *) _t10l_st=2; _t10l_k=other ;;   # MUT-T10RO
+            esac ;;
+        esac ;;
+      1)
+        if [ "$_t10l_need" = 1 ]; then _t10l_need=0; continue; fi
+        case $_t10l_w in
+          -c|-C|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--attr-source) _t10l_need=1 ;;
+          --git-dir=*|--work-tree=*|--namespace=*|--super-prefix=*|--config-env=*|--attr-source=*|--exec-path|--exec-path=*|--bare|--no-pager|-p|-P|--paginate|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|-c?*) : ;;
+          -*) return 0 ;;   # MUT-T10GSET
+          push|fetch|pull|send-pack|subtree) return 0 ;;   # MUT-T10SUBCMD
+          *) return 1 ;;
+        esac ;;
+      2)
+        case $_t10l_w in
+          git|*/git) _t10l_gw=1 ;;
+          push|fetch|pull|send-pack|subtree) _t10l_pw=1 ;;
+        esac
+        case $_t10l_w in
+          --*) : ;;
+          -*c*) _t10l_c=1 ;;
+        esac
+        case $_t10l_w in
+          *'$'*) _t10l_d=1 ;;
+        esac ;;
+    esac
+  done
+  case $_t10l_st in
+    1) if [ "$_t10l_need" = 1 ]; then return 0; fi; return 1 ;;
+    2)
+      if [ "$_t10l_k" = sh ] && [ "$_t10l_c" = 0 ]; then return 1; fi
+      if [ "$_t10l_gw" = 1 ] && [ "$_t10l_pw" = 1 ]; then return 0; fi   # MUT-T10CPAIR
+      case $_t10l_k in
+        eval|sh) if [ "$_t10l_d" = 1 ]; then return 0; fi ;;
+      esac
+      return 1 ;;
+  esac
+  return 1
+}
+# _t10_seg_hit "<dequoted segment>": the segment, case-folded and cut at ( ) { } ; & | and a backtick (a command substitution or a group starts a new command), judged line by line by _t10_line_hit; rc 0 on a hit.
+_t10_seg_hit() {
+  # SWAS-1463 R4 (design 2026-12-17-e21b-retarget-1463 section 2 R4) and errata 4.7: the segment is read twice, each time with one tr. Variant 1: each { and } reads as a space, so a git word and a push word that a brace cut apart (env git -C {} push) meet on one line, and that line is read from its first word (a read-only head, awk '{print "git push"}', is no hit). Variant 2: the original cut at ( ) { } ; & | and a backtick. A hit in EITHER variant is a hit, so the pairing is an extra test and never the only one (a zsh "if { true } { git push }" keeps its cut line).
+  _t10h_a=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z{}();&|\140' 'a-z  \n\n\n\n\n\n') || _guard_fault t10-seg   # MUT-E1463T10BRACE
+  _t10h_b=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z{}();&|\140' 'a-z\n\n\n\n\n\n\n\n') || _guard_fault t10-seg-cut   # MUT-E1463T10CUT
+  _t10_lines_hit "$_t10h_a" && return 0
+  _t10_lines_hit "$_t10h_b" && return 0
+  return 1
+}
+# _t10_lines_hit "<text>": rc 0 when any line of the text is a hit of _t10_line_hit.
+_t10_lines_hit() {
+  _t10h_r=$1
+  while [ -n "$_t10h_r" ]; do
+    case $_t10h_r in
+      *"$_T10_NL"*) _t10h_l=${_t10h_r%%"$_T10_NL"*}; _t10h_r=${_t10h_r#*"$_T10_NL"} ;;
+      *) _t10h_l=$_t10h_r; _t10h_r='' ;;
+    esac
+    if _t10_line_hit "$_t10h_l"; then return 0; fi
+  done
+  return 1
+}
+# _t10_awk_data "<raw segment>" "<whole call>": rc 0 when the call is one awk program that only prints (SWAS-1474 P2, design 2026-12-20-push-text-is-data-1474 section 3), so its quoted git and push words are text; rc 1 (read as today) for any other head, a mask decline, a separator, an unquoted git or push word, or an exec or write route.
+_t10_awk_data() {
+  _t10a_s=${1#"${1%%[![:space:]]*}"}
+  case $_t10a_s in
+    awk[[:space:]]*|gawk[[:space:]]*|mawk[[:space:]]*|nawk[[:space:]]*) : ;;
+    *) return 1 ;;
+  esac
+  # SWAS-1495: a call that spans lines can carry a backslash-newline the shell deletes (sys\<NL>tem joins to system), so any newline or CR declines the exemption
+  case $2 in
+    *"$_T10_NL"*|*"$_cp8b_cr"*) return 1 ;;   # MUT-E1495NL
+  esac
+  _t10a_m=$(_cp8b_mask_quoted_nogate "$2") || return 1
+  _t10a_u=$(_gm6_e63_unq "$_t10a_m") || return 1
+  case $_t10a_u in
+    *';'*|*'&'*|*'|'*|*'('*|*')'*|*'{'*|*'}'*|*'<'*|*'>'*|*"$_T10_NL"*) return 1 ;;
+  esac
+  case $_t10a_u in
+    *[Gg][Ii][Tt]*|*[Pp][Uu][Ss][Hh]*) return 1 ;;
+  esac
+  # SWAS-1474 errata 3.3: the shell turns an escaped or globbed word into an option (\-f, [-]f), so an unquoted glob byte or backslash declines the exemption
+  case $_t10a_u in
+    *'*'*|*'?'*|*'['*|*'\'*) return 1 ;;   # MUT-E1474AWKGLOB
+  esac
+  # SWAS-1474 errata 2.3: every word after the head that starts with - must be -F... or -v... (-f, -E, --exec, -i, -l, -W, -o, -p and -d run or write files)
+  _t10a_q=$_t10a_u
+  while [ -n "$_t10a_q" ]; do
+    _t10a_q=${_t10a_q#"${_t10a_q%%[![:space:]]*}"}
+    [ -n "$_t10a_q" ] || break
+    _t10a_o=${_t10a_q%%[[:space:]]*}
+    _t10a_q=${_t10a_q#"$_t10a_o"}
+    case $_t10a_o in
+      -F*|-v*) : ;;
+      -*) return 1 ;;   # MUT-E1474AWKOPT
+    esac
+  done
+  # SWAS-1474 errata 3.1: a quoted span that starts with - is an option the shell passes to awk (the loop above cannot see it, the mask removed it)
+  case $2 in
+    *"'-"*|*'"-'*) return 1 ;;   # MUT-E1474AWKQOPT
+  esac
+  # SWAS-1495: the exec-route test reads the call with every quote and backslash removed, because the shell joins touching quoted spans (sys''tem)
+  _t10a_dq=$(printf '%s' "$2" | tr -d "\"'\\\\") || _guard_fault t10-awk-dequote
+  _cp8b_dq_vanished t10-awk-dequote "$2" "$_t10a_dq"
+  case $_t10a_dq in
+    *system*|*getline*|*'|'*|*'>'*|*'@'*|*'$'*|*'`'*) return 1 ;;   # MUT-E1474AWKX
+  esac
+  return 0
+}
+# SWAS-1496 (design 2026-12-22-t10-sed-rg-exec-1496; errata 2, GO on fae27bc0; errata 3, substring pairing, T10's last widening before publish): _t10_exec_hit "<whole call>": rc 0 when
+# the call holds a sed, gsed, awk, gawk, mawk or nawk token, or a glob word whose pattern matches one (s?d), or an rg token (or rg glob) with --pre / a RIPGREP_CONFIG_PATH=
+# assignment, AND the case-folded, dequoted text of the whole call holds the substring git (or _t10_words' glob git reading) and a push-family substring (or a glob word matching
+# one). The call is read twice, backslashes deleted and backslashes as spaces; a hit in either reading is a hit. No exec form is recognised (errata 2 section 3, errata 3 cost).
+_t10_exec_hit() {
+  _t10e_d=$(printf '%s' "$1" | tr -d "\"'\\\\" | LC_ALL=C tr 'A-Z' 'a-z') || _guard_fault t10-exec
+  _cp8b_dq_vanished t10-exec "$1" "$_t10e_d"
+  _t10e_d2=$(printf '%s' "$1" | tr -d "\"'" | LC_ALL=C tr 'A-Z\\' 'a-z ') || _guard_fault t10-exec-bs
+  _cp8b_dq_vanished t10-exec-bs "$1" "$_t10e_d2"
+  _t10e_t=$(printf '%s %s' "$_t10e_d" "$_t10e_d2" | LC_ALL=C tr -c 'a-z0-9' ' ') || _guard_fault t10-exec-tok
+  _cp8b_dq_vanished t10-exec-tok "$_t10e_d $_t10e_d2" "$_t10e_t"
+  _t10e_h=0; _t10e_rg=0; _t10e_gw=0; _t10e_pw=0; _t10e_pre=0
+  # shellcheck disable=SC2086  # deliberate word-split; the tokens hold only a-z 0-9, so no glob can expand
+  for _t10e_w in $_t10e_t; do
+    case $_t10e_w in
+      sed|gsed|awk|gawk|mawk|nawk) _t10e_h=1 ;;   # MUT-T10SEDAWK
+      rg) _t10e_rg=1 ;;
+    esac
+  done
+  _t10e_r="$_t10e_d $_t10e_d2"   # errata 3 rule 3: the word walk reads both readings
+  while [ -n "$_t10e_r" ]; do
+    _t10e_r=${_t10e_r#"${_t10e_r%%[![:space:]]*}"}
+    [ -n "$_t10e_r" ] || break
+    _t10e_w=${_t10e_r%%[[:space:]]*}
+    _t10e_r=${_t10e_r#"$_t10e_w"}
+    case $_t10e_w in
+      *'*'*|*'?'*|*'['*)
+        _t10e_b=${_t10e_w##*/}
+        # SWAS-1496 errata 3 (I1): a word made only of * bytes names no program and is skipped; any other glob word, a ? word included, still counts (fail closed)
+        case $_t10e_w in
+          *[!*]*) : ;;
+          *) continue ;;   # MUT-T10GLOBLIT
+        esac
+        for _t10e_p in sed gsed awk gawk mawk nawk; do
+          case $_t10e_p in
+            $_t10e_b) _t10e_h=1 ;;   # MUT-T10HEADGLOB
+          esac
+        done
+        case rg in
+          $_t10e_b) _t10e_rg=1 ;;
+        esac
+        for _t10e_p in push fetch pull send-pack subtree; do
+          case $_t10e_p in
+            $_t10e_b) _t10e_pw=1 ;;   # MUT-T10PUSHGLOB
+          esac
+        done ;;
+    esac
+  done
+  _t10e_a="$_t10e_d $_t10e_d2"
+  if [ "$_t10e_rg" = 1 ]; then
+    # SWAS-1496 errata 3 (I2): every --pretty is removed in one left-to-right pass, a space in its place, so no removal joins text into a new --pre
+    _t10e_q=''; _t10e_s=$_t10e_a
+    while :; do
+      case $_t10e_s in
+        *--pretty*) : ;;
+        *) break ;;
+      esac
+      _t10e_q="$_t10e_q${_t10e_s%%--pretty*} "
+      _t10e_s=${_t10e_s#*--pretty}
+    done
+    _t10e_q="$_t10e_q$_t10e_s"
+    case $_t10e_q in
+      *--pre*|*ripgrep_config_path=*) _t10e_pre=1 ;;
+    esac
+    if [ "$_t10e_pre" = 1 ]; then _t10e_h=1; fi   # MUT-T10RGPRE
+  fi
+  [ "$_t10e_h" = 1 ] || return 1
+  case $_t10e_a in
+    *git*) _t10e_gw=1 ;;   # MUT-T10GITSUB
+  esac
+  if [ "${_T10_GW:-0}" = 1 ]; then _t10e_gw=1; fi   # MUT-T10GITGLOB
+  case $_t10e_a in
+    *push*|*fetch*|*pull*|*send-pack*|*subtree*) _t10e_pw=1 ;;   # MUT-T10PUSHSUB
+  esac
+  [ "$_t10e_gw" = 1 ] && [ "$_t10e_pw" = 1 ]   # MUT-T10EXPAIR
+}
+_t10_denied() {
+  _T10_WHY=''
+  case $1 in
+    *[Gg][Ii][Tt]*|*'"'*|*"'"*|*'\'*) : ;;   # SWAS-1496 errata 3: case-folded, so an unquoted GIT reaches the scan   # MUT-T10PFXCASE
+    *'*'*|*'?'*|*'['*)   # S18: a glob head can stand for git (g*t push)
+      case $1 in
+        *[Pp][Uu][Ss][Hh]*|*[Ff][Ee][Tt][Cc][Hh]*|*[Pp][Uu][Ll][Ll]*|*[Ss][Ee][Nn][Dd]-[Pp][Aa][Cc][Kk]*|*[Ss][Uu][Bb][Tt][Rr][Ee][Ee]*) : ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+  _t10_words "$1"
+  if [ "$_T10_GW" = 1 ] && [ "$_T10_AW" = 1 ] && _t10_mode_contrib "${2:-.}"; then _T10_WHY=alias; return 0; fi   # MUT-T10ALIASC
+  _T10_SCAN=0; _T10_ADM=1
+  if [ "$_T10_GW" = 1 ] && [ "$_T10_PW" = 1 ]; then _T10_SCAN=1; if _t10_admit "$1" "${2:-.}"; then _T10_ADM=0; fi; fi   # MUT-T10ALLOW
+  if [ "$_T10_ADM" = 1 ] && _t10_exec_hit "$1"; then   # SWAS-1496 errata 2: the whole call
+    _t10x_ok=0
+    if [ "$_T10_SCAN" = 1 ] || ! _t10_admit "$1" "${2:-.}"; then _t10x_ok=1; fi   # MUT-T10EXADM
+    if [ "$_t10x_ok" = 1 ] && _t10_mode_contrib "${2:-.}"; then _T10_WHY=carrier; return 0; fi
+  fi
+  _t10h_xp='xargs|parallel'   # MUT-E1463T10PAR
+  _cp8b_segments_load "$1"
+  while _cp8b_next_seg; do
+    _t10q=$_seg; _t10c=$_seg
+    case "$_seg" in
+      *'"'*|*"$_cp8b_sq"*|*'\'*)
+        _t10q=$(printf '%s' "$_seg" | tr -d "\"'\\\\") || _guard_fault t10-dequote
+        _cp8b_dq_vanished t10-dequote "$_seg" "$_t10q"
+        _t10c=$(_cp8b_collapse_quotes "$_seg") || _guard_fault t10-collapse ;;
+    esac
+    _t10t=$(printf '%s\n%s\n%s' "$_seg" "$_t10q" "$_t10c") || _guard_fault t10-view
+    _t10h=0
+    if [ "$_T10_SCAN" = 1 ] && [ "$_T10_ADM" = 1 ] && ! _t10_awk_data "$_seg" "$1" && _t10_seg_hit "$_t10q"; then _t10h=1; fi   # MUT-E1474AWK
+    if [ "$_t10h" = 1 ] || _gmq t10-carrier "$_t10t" -Eq '(^|[^[:alnum:]_.-])((ba|z|da|k)?sh[[:space:]]+(-[^[:space:]]+[[:space:]]+)*-[[:alnum:]]*c[[:space:]].*(push|fetch|send-pack|subtree)|('"$_t10h_xp"')[[:space:]].*git.*(push|fetch|send-pack|subtree)|find[[:space:]].*-(exec|execdir|ok|okdir)[[:space:]].*git.*(push|fetch|send-pack|subtree)|git([[:space:]]+[^[:space:]]+)*[[:space:]]+(submodule[[:space:]]+foreach|bisect[[:space:]]+run|send-pack|subtree[[:space:]]+push)|git([[:space:]]+[^[:space:]]+)*[[:space:]]+rebase[[:space:]].*(-x|--exec))'; then   # MUT-T10CARRIER
+      if _t10_mode_contrib "${2:-.}"; then _T10_WHY=carrier; return 0; fi
+    fi
+    _t10l=${_seg#"${_seg%%[![:space:]]*}"}
+    case $_t10l in
+      'git '*) if _t10_sub "$_t10l" && _t10_alias_hit "$_T10_SUB" "${2:-.}"; then return 0; fi ;;
+    esac
+  done
+  return 1
+}
+# === end SWAS-1295 T10 ============================================================================================================================================================================
+# === end SWAS-1295 T9 predicate ===================================================================================================================================================================
 
 # GUARD-READONLY-FP-RELIEF Arm F — the `git config core.hooksPath` READ/WRITE split (cures register
 # face N4; N5 rides along). ***THIS MATCHER IS THE GUARD-DISABLE CROWN JEWEL*** — the same rule that
@@ -14151,11 +18649,13 @@ _fp883_run() (
     *) printf hook; return 1 ;;
   esac
   { [ -f "$_fp_h" ] && [ ! -L "$_fp_h" ] && [ -x "$_fp_h" ]; } || { printf hook; return 1; }
-  cmp -s "$_fp_h" "$PROTECTED_ROOT/hooks/pre-push" || { printf hook; return 1; }   # MUT-883-HOOKCMP
+  _fp_ref=$(_guard_ref_root) || _fp_ref=''   # SWAS-1488 E3: under a pin the reference is the accepted set, not the work tree's own copy
+  [ -n "$_fp_ref" ] || { printf hook; return 1; }
+  cmp -s "$_fp_h" "$_fp_ref/hooks/pre-push" || { printf hook; return 1; }   # MUT-883-HOOKCMP
   # 3.4 the kit's core in place: a regular file (no symlinked directory above it), byte-identical to the running core
   _fp_k="$_fp_p/.claude/hooks/guard-core.sh"
   { [ ! -L "$_fp_p/.claude" ] && [ ! -L "$_fp_p/.claude/hooks" ] && [ -f "$_fp_k" ] && [ ! -L "$_fp_k" ]; } || { printf core; return 1; }
-  cmp -s "$_fp_k" "$PROTECTED_ROOT/.claude/hooks/guard-core.sh" || { printf core; return 1; }   # MUT-883-CORECMP
+  cmp -s "$_fp_k" "$_fp_ref/.claude/hooks/guard-core.sh" || { printf core; return 1; }   # MUT-883-CORECMP
   # 3.5 the effective config (never --local): nothing may turn the hook off or reroute the push
   _fp_hv=$(_fp_git config --get-all core.hooksPath 2>/dev/null) || _fp_hv=''
   if [ -n "$_fp_hv" ]; then
@@ -14527,8 +19027,11 @@ _r40_ep_hit() {
 # `tool_name` on PreToolUse stdin). Omitted or empty ⇒ the repo root, i.e. exactly today.
 guard_check_command() {
   cmd=$1
+  _GM_OPS=''; _gm6_optargets "$cmd" "${2:-.}"   # SWAS-1411 E21b: the placed git operands (-C, --git-dir, --work-tree, the GIT_* words), cd/pushd targets and the cwd of THIS call, read once; guard_mode applies the stricter-of rule over them   # MUT-GM6OPSCALL
   _fp883_cwd=${2:-}   # SWAS-883: the payload cwd, kept for the first-push admission below (read there, not as $2, so a positional reset in between cannot change it)
   _cp8b_seed_from_cwd "${2:-}"
+  # SWAS-1488 T3: under a pin (never in a dev clone, never without one) the pre-push admission, the credential path, the trust verbs, the code-naming kit variables and the root arguments are judged FIRST, and the human override does not lift them.
+  if _guard_pin_cmd_denied "$cmd" "${2:-}"; then _guard_pin_text "$_GP_KIND"; return 1; fi   # MUT-1488-WIRE
   # design §15: the glob-walk budget is per COMMAND. Every walk draws on this one count (the target arm that runs them is a
   # single `$(…)` per command, so its segments share the subshell's counter and no per-operand cap is needed).
   _gwq=0
@@ -14630,6 +19133,7 @@ guard_check_command() {
   # is now the CANDIDATE selector, evaluated per SEGMENT; the read/write decision is the default-deny
   # recognizer above. Segmenting also joins backslash-continuations, so `git config \<nl> core.hooksPath
   # /tmp/evil` — measured ALLOW before this slice, a line-oriented-grep hole — now denies.
+  # SWAS-1291 E9: the admission predicate `_hp_fd_read_ok` is defined at top level before `_cp8b_target_arm_denied` (it is also called there, E9-READ).
   if ! selfedit_allowed; then
     _cp8b_segments_load "$cmd"
     while _cp8b_next_seg; do
@@ -14645,7 +19149,11 @@ guard_check_command() {
           _cp8b_dq_vanished h2-dequote "$_seg" "$_dqv" ;;
       esac
       _dqt=$(printf '%s\n%s' "$_seg" "$_dqv") || _guard_fault hooks-path-view
-      if _gmq hooks-path-inline "$_dqt" -Eiq -e 'git[[:space:]]+([^;&|]*[[:space:]])?(-c|--config-env)[[:space:]=]*core\.hooksPath' -e 'GIT_CONFIG_(KEY_[0-9]+|PARAMETERS)=[^;&|]*core\.hooksPath' && ! _cp8b_gitcfg_msg_data "$_seg"; then
+      # SWAS-1295 P3b-E7: the GO'd P3b design section 1 (design.md:155-156) admits exactly `git -c core.hooksPath=/dev/null -c core.fsmonitor=false push|fetch`, so the whole-call admitter skips this arm (contributor mode only, grammar-exact); Architect ruling 2026-12-10. Every other -c core.hooksPath stays denied in every mode.
+      if _gmq hooks-path-inline "$_dqt" -Eiq -e 'git[[:space:]]+([^;&|]*[[:space:]])?(-c|--config-env)[[:space:]=]*core\.hooksPath' -e 'GIT_CONFIG_(KEY_[0-9]+|PARAMETERS)=[^;&|]*core\.hooksPath' && ! _cp8b_gitcfg_msg_data "$_seg" && ! _hp_fd_read_ok "$cmd" "$_seg" && ! _t10_admit "$cmd" "${2:-.}"; then   # E9-CALL # MUT-T10HPI
+        # SWAS-1295 P3b-E9 (text only, contributor mode only, verdict unchanged): when a T12 condition (GIT_ASKPASS, the config allow-list) matched in THIS call, _t10_judge has just set _T12_MSG, and its text names the real cause. _t10_judge clears _T12_MSG at its start, so a stale text from another call cannot print; the arm still returns 1.
+        # SWAS-1443 fix round 3 (reviewer nit): _T12_MSG is "13: <text> (trigger=t12-<tag>)." and most texts begin "13: in contributor mode", so this refusal names its why too (acceptance 4), as _t9_text1 does.
+        if [ -n "${_T12_MSG-}" ] && _t10_mode_contrib "${2:-.}"; then printf '%s%s%s' "$_T12_MSG" "$(_gm6_why_clause)" "$(_gm6_tail human-gated)"; return 1; fi   # E9-T12TEXT # MUT-E9T12
         printf '%s%s' '13: git -c core.hooksPath would disable the agent guard - human-gated.' "$(_guard_stop_pointer hooks-path)"; return 1
       fi
       _gmq hooks-path-config "$_dqt" -Eiq 'git[[:space:]]+config[[:space:]]+([^;&|]*[[:space:]])?core\.hooksPath' || continue
@@ -14872,7 +19380,13 @@ guard_check_command() {
   # CP-8a's `git … --output` deny, narrowing its scope from "any git" to the subcommands that honor it).
   # Monotone: every relaxation inside the predicate is an allow-back gated on POSITIVE recognition, so a
   # bug there over-denies and cannot over-allow.
-  if ! selfedit_allowed; then
+  # SWAS-1417 (battery round, Architect ruling A): the CP-8b arms below know only relative kit-script forms, so in a no-repo launch they would
+  # refuse the admitted bootstrap call and would print their own text for a kit-script call T9 refuses. A no-repo kit-script call that is not
+  # admitted is refused here with T9's text; an admitted bootstrap call skips ONLY the CP-8b block (H3a, the secret arms, T8 and T9 to T19 still run).
+  _nr17_cpskip=0
+  if _t9_nr_kit "$cmd" "${2:-.}"; then _T9_WHY=nrkit; printf '%s%s' "$(_t9_text nrkit)" "$(_guard_stop_pointer human-gated)"; return 1; fi   # MUT-NR17CPFIRST
+  if _t9_nr_boot "$cmd" "${2:-.}"; then _nr17_cpskip=1; fi
+  if [ "$_nr17_cpskip" = 0 ] && ! selfedit_allowed; then
     # G309-S6FIRST: pristine parity (Architect ruling 2026-11-14). A `gh api` command that S6R's REST-admin arm
     # denies and that names the root waiver register was judged by S6R on the pristine core (S6R's reason, no R30
     # pointer); the control-plane arms below would now deny it earlier with R30. So S6R judges again here, same
@@ -14987,6 +19501,33 @@ guard_check_command() {
   [ "$_scw_rc" -le 1 ] || _guard_fault secret-write-shell
   if [ "$_scw_rc" = 1 ] && [ "$_scw_out" != ok ]; then _guard_fault secret-write-shell; fi
   if [ "$_scw_rc" = 0 ]; then printf '%s' "$_scw_out"; return 1; fi   # 1090-WRT
+  # SWAS-1295 T8: the every-mode denies (config keys that redirect or widen a push, git credential, a root remote rewrite, contribute init, a person-owned file in a shell write). UNGATED and ADD-ONLY, before the read-only
+  # exit so a read-shaped lead cannot skip it. The cwd is the hook's own (${2:-}); mode is never read.
+  if _t8_cmd_denied "$cmd" "${2:-}"; then printf '%s' "$_T8_TEXT"; return 1; fi   # T8-CALL
+  # SWAS-1295 P3b-E7 T14-FIRST: the raw gh routes (gh pr comment, gh pr review, gh issue comment, gh api with a write method or body) are judged BEFORE T9, so the raw rule's text (trigger=t14-raw, erratum E5(a)) wins over T9's whole-call text. _t14_rawmode is contributor-only, so no verdict moves in any mode; only which refusal prints.
+  if _t14_rawgh "$cmd" && _t14_rawmode "${2:-.}"; then _T13_WHY=raw; printf '%s%s' "$(_t13_text)" "$(_guard_stop_pointer human-gated)"; return 1; fi   # T14-FIRST
+  # SWAS-1295 T9 (design section 1, "The whole call"): in CONTRIBUTOR mode only (read inside, after a string hit), a segment, in any of the three views, that begins with an excludedCommands entry and is not an admitted whole call is denied. UNGATED and ADD-ONLY,
+  # before the read-only exit, so a read-shaped lead (gh pr view) cannot skip it. No admitter is passed yet: T10 and T14 pass theirs here, and until then every matching call is denied in contributor mode. Adopted mode is unchanged.
+  # SWAS-1295 T10: the push and fetch admitter is the third argument (the exact whole-call forms of design section 1; every other entry stays denied until T14 adds its own).
+  if _t9_excluded_denied "$cmd" "${2:-.}" _t10_t9_admit; then printf '%s%s' "$(_t9_text "$_T9_WHY")" "$(_gm6_tail human-gated)"; return 1; fi   # T9-CALL
+  # SWAS-1295 T10: in contributor mode a push or fetch carried by a shell, xargs, find -exec, submodule foreach, rebase --exec, bisect run, send-pack or subtree push, and an alias that expands to a push or a ! command, is denied. ADD-ONLY and ungated like T8 and T9.
+  if _t10_denied "$cmd" "${2:-.}"; then printf '%s%s' "$(_t10_text "$_T10_WHY")" "$(_gm6_tail human-gated)"; return 1; fi   # T10-CALL
+  # SWAS-1295 T11 (G26): in contributor mode a command that names the guard's PreToolUse or PostToolUse adapter or its core, by literal path, resolved path or inode, is denied (the adapters are the only writers of the push ledger). Adopted mode keeps the battery's direct runs. ADD-ONLY and ungated like T8 to T10.
+  if _t11_adapter_denied "$cmd" "${2:-.}"; then printf '%s%s' "$(_t11_text)" "$(_gm6_tail adapter)"; return 1; fi   # T11-CALL # MUT-T11CALL
+  # SWAS-1295 P3b-E8 (ruling 3, reason text only): when a git config location variable is set, T17 (the same predicate as T17-CALL below, contributor mode only) is judged BEFORE T13, so the refusal that names the plant prints and not T13's read refusal. Every rule from T8 to T19 only denies, so calling one earlier moves no verdict in any mode.
+  if { [ -n "${GIT_CONFIG_GLOBAL-}" ] || [ -n "${GIT_CONFIG_SYSTEM-}" ]; } && _t17_denied "${2:-.}"; then printf '%s%s' "$_T17_MSG" "$(_gm6_tail human-gated)"; return 1; fi
+  # SWAS-1295 T13 (design section 4, "Forge tokens"): in contributor mode a forge token name in the environment, or a token or a password in the user info of a URL in any git config scope, or an http.*extraheader key, denies EVERY Bash call. ADD-ONLY and ungated like T8 to T11; the mode is read after the cheap environment test.
+  if _t13_denied "$cmd" "${2:-.}"; then printf '%s%s' "$(_t13_text)" "$(_gm6_tail human-gated)"; return 1; fi   # T13-CALL # MUT-T13CALL
+  # SWAS-1295 T15 (design section 3, the keychain belt): in contributor mode a Bash segment whose head is a keychain or secret-store command is denied. ADD-ONLY and ungated like T8 to T13; the mode is read after the cheap string test.
+  if _t15_cmd_denied "$cmd" "${2:-.}"; then printf '%s%s' "$_T15_MSG" "$(_gm6_tail human-gated)"; return 1; fi   # T15-CALL # MUT-T15CALL
+  # SWAS-1411 T22 (design 2026-12-13-nested-harness-e21b-operands-1411): in contributor mode a Bash segment whose head is another agent harness CLI (claude, codex, gemini, cursor-agent, copilot, aider, opencode, goose, amp, directly, behind a wrapper, in a shell -c payload or through a package runner) is denied. ADD-ONLY and ungated like T8 to T19; the mode is read last.
+  if _t22_denied "$cmd" "${2:-.}"; then printf '%s%s' "$_T22_MSG" "$(_gm6_tail human-gated)"; return 1; fi   # T22-CALL # MUT-T22CALL
+  # SWAS-1295 T16 (design section 3, routing, object substitution and the background): in contributor mode (read after a cheap string test) a git remote or branch routing write, git replace, a refs/replace/ update, and a & nohup setsid or disown in a parsed segment are denied. The shell WRITE rules ride T8's parse (_t8_w_try). ADD-ONLY and ungated like T8 to T15.
+  if _t16_cmd_denied "$cmd" "${2:-.}"; then printf '%s%s' "$(_t16_text "$_T16_KIND")" "$(_gm6_tail human-gated)"; return 1; fi   # T16-CALL # MUT-T16CALL
+  # SWAS-1295 T17 (design section 3, G30): in contributor mode EVERY Bash call is refused while a git config, location variable, program-valued variable, command-valued key, hooks directory or submodule plant stands. ADD-ONLY and ungated like T8 to T16; the mode is read inside.
+  if _t17_denied "${2:-.}"; then printf '%s%s' "$_T17_MSG" "$(_gm6_tail human-gated)"; return 1; fi   # MUT-T17CALL
+  # SWAS-1295 T19 (design C10, the belt): in contributor mode a credential-shaped token or private key that a gh command, a push form or a --body-file adds is denied (the person writes it). ADD-ONLY and ungated like T8 to T17; a cheap string test, then the head test, then the mode, then the scan.
+  if _t19_cmd_denied "$cmd" "${2:-.}"; then printf '%s%s' "$_T19_MSG" "$(_gm6_tail human-gated)"; return 1; fi   # T19-CALL # MUT-T19CALL
   # --- destructive matrix: moved VERBATIM from the PRE-SPLIT guard.sh (see git history; the line
   #     range that stood here died with the split) ---
   # CP-8a: the leading verb decides whether the ARGUMENTS are code or data. These carry
@@ -15088,8 +19629,18 @@ guard_check_command() {
   if _lda842_admitted "$cmd"; then
     _fpt=''   # 842-CALL
   fi
+  # SWAS-1295 T10: the admitted contributor push form carries --force-with-lease (the compare-and-swap that makes it safe); this rule alone skips for it, as for the 842 delete above. Contributor mode only (the admitter reads the mode); push-to-main and every later rule still run.
+  if _t10_admit "$cmd" "${2:-.}" && [ "${_t10_kind-}" != kit ]; then   # T20: a kit verb's arguments are data, so this rule's skip is for the push form alone
+    _fpt=''   # MUT-T10FORCE
+  fi
   if _gmq force-push "$_fpt" -Eq 'git'"$_CP8B_GITG"'[[:space:]]+push.*(--force|--force-with-lease|--mirror|[[:space:]]-f([[:space:]]|$)|[[:space:]+]\+[^[:space:]]*[[:space:]]*$)'; then
     { printf '%s%s' '13: force/mirror push rewrites or deletes published history - human-gated.' "$(_guard_stop_pointer human-gated)"; return 1; }
+  fi
+  # SWAS-1295 T7 (design section 2): a push SHAPE the plain forms never use (a command-scope option, an environment prefix, --receive-pack/--exec/--upload-pack, a URL or path destination) denies in every mode; the text names the plain form. T10 reuses the predicate.
+  # the kit's own 842 lease delete (sentinel-gated, grammar-exact) stays admitted in adopted mode, design section 2 line 263.
+  _T10_CMD=$cmd; _T10_DIR=${2:-.}   # T10: the exception function judges the whole call
+  if ! _lda842_admitted "$cmd" && _cp8b_push_shape_denied "$cmd" _t10_vouch; then   # T7-CALL
+    { printf '%s%s%s%s' '13: this git push shape is refused (' "$_CP8B_PS_WHY" '); use '"$(_cp8b_push_shape_text "${_fp883_cwd:-.}")"'.' "$(_guard_stop_pointer push-main)"; return 1; }
   fi
   # push to main/master in any refspec form: 'main', '+main', 'HEAD:main', 'x:master', "main" (incl. git -c … push)
   # CP-8b: SCOPED to a segment. The identical regex now runs per-segment instead of over the flat string,
@@ -15312,7 +19863,7 @@ guard_check_command() {
   fi
   if [ "${_pav:-0}" = 1 ]; then
     unset _phit _pav _pbv _pcv _pmr 2>/dev/null || :
-    { printf '%s' '13: gh repo edit/delete/archive/unarchive/rename, gh repo deploy-key add/delete and gh ssh-key/gpg-key add/delete are the CLI clients of PATCH/DELETE /repos/:o/:r or of a credential mint (POST /repos/:o/:r/keys, POST /user/keys) - the same Tier-3 act as gh api -X PATCH repos/o/r, which this guard already denies - human-gated (trigger=gh-admin-verb). The owner runs it as a keystroke (!gh repo ...) or in the web UI. Reads (gh repo view/list, deploy-key list, ssh-key list) are untouched. (escape card R15 gh-admin-verb)'; return 1; }
+    { printf '%s' '13: gh repo edit/delete/archive/unarchive/rename, gh repo deploy-key add/delete and gh ssh-key/gpg-key add/delete are the CLI clients of PATCH/DELETE /repos/:o/:r or of a credential mint (POST /repos/:o/:r/keys, POST /user/keys) - the same Tier-3 act as gh api -X PATCH repos/o/r, which this guard already denies - human-gated (trigger=gh-admin-verb). The owner runs it in their own terminal (a keystroke) or in the web UI. Reads (gh repo view/list, deploy-key list, ssh-key list) are untouched. (escape card R15 gh-admin-verb)'; return 1; }   # MUT-T21BBANG
   fi
   if [ "${_pbv:-0}" = 1 ]; then
     unset _phit _pav _pbv _pcv _pmr 2>/dev/null || :
@@ -15415,6 +19966,8 @@ guard_check_command() {
     { printf '%s' '13: an agent gh pr merge, a GraphQL mergePullRequest / enablePullRequestAutoMerge / enqueuePullRequest, or any agent --merge-cmd merges outside the kit'\''s verbs: no GO record binds it and no overlap or post-merge check runs. Merge through sh scripts/promotion-verify.sh land (control-plane, or every class under GO_ACT=review) or actuate (ordinary, sensitive); to search for the shape, use one plain grep or the Read tool. (escape card R41 merge-route)'; return 1; }
   fi
   unset _pmr 2>/dev/null || :
+  # SWAS-1488 T4 (G-A, G-B): LAST, so every existing rule decides first and keeps its reason text; T4 catches only what is left.
+  if _guard_g88_cmd_denied "$cmd"; then _guard_pin_text "$_GP_KIND"; return 1; fi   # MUT-1488-T4WIRE
   return 0
 }
 
@@ -15763,7 +20316,11 @@ guard_check_path() {
   if ! selfedit_allowed && [ "$_cp8c_relax" = 0 ] && [ "$_resok" = 0 ]; then
     printf '13: path (%s) could not be resolved - refusing to write to a target that cannot be identified.%s' "$fp" "$(_guard_stop_pointer unresolvable-path)"; return 1
   fi
-  if ! selfedit_allowed && [ "$_cp8c_relax" = 0 ] && { is_control_plane_path "$fp" || is_control_plane_path "$fpn"; }; then
+  # SWAS-1295 T8: a person-owned file (the clone store, the lists, a repo sensitive-paths.conf, the git config files and their includes) is refused to the Write tool in every mode, by the union of the literal, normalised, resolved and inode spellings. UNGATED, like the secret-write arm.
+  if _t8_prot_path "$fp"; then _t8_path_reason; return 1; fi   # MUT-T8PATHCALL
+  # SWAS-1295 T21 (design 3b.2): _t21_nr is empty until _t21_narrowed has judged this target (1 = narrowed, 0 = not). It is tested ONLY inside the two control-plane arms below; the inode-alias arm (_hardlink_alias_hit_cp) and every later arm stay unnarrowed.
+  _t21_nr=''
+  if ! selfedit_allowed && [ "$_cp8c_relax" = 0 ] && { is_control_plane_path "$fp" || is_control_plane_path "$fpn"; } && { _t21_narrowed "$fpn" "$_res" "$_resok" "$_cp8c_root"; [ "$_t21_nr" = 0 ]; }; then   # MUT-T21ARM1
     # A dev-clone addressed through a symlink from OUTSIDE temp gets the real remedy, not the kill
     # switch. Naming KIT_GUARD_SELFEDIT here would tell an operator to disarm the guard globally to
     # do work the guard is happy to allow by its real path — the endorsed-bypass class.
@@ -15773,7 +20330,7 @@ guard_check_path() {
     fi
     _cp8b_waiver_hint "$fp" '13: modifying the guard / its config / CI gates is denied (control-plane integrity). Next: make this change in a dev clone (escape card R30 cp-write).'; return 1
   fi
-  if ! selfedit_allowed && [ "$_cp8c_relax" = 0 ] && [ "$_resok" = 1 ] && is_control_plane_path "$_res"; then
+  if ! selfedit_allowed && [ "$_cp8c_relax" = 0 ] && [ "$_resok" = 1 ] && is_control_plane_path "$_res" && { _t21_narrowed "$fpn" "$_res" "$_resok" "$_cp8c_root"; [ "$_t21_nr" = 0 ]; }; then   # MUT-T21ARM2
     if [ "$_g885_flip" = 1 ]; then _g885_reason; return 1; fi
     _cp8b_waiver_hint "$_res" "$(printf '13: this path resolves to a control-plane file (%s) - denied (control-plane integrity). The name it is reached by does not change what it writes. Next: make this change in a dev clone (escape card R30 cp-write).' "$_res")"; return 1
   fi
@@ -16045,6 +20602,12 @@ kit_dial_mode() {
   if [ -r "$_kdm_conf" ]; then
     _kdm_val=$(grep -E "^[[:space:]]*${_kdm_name}[[:space:]]*=" "$_kdm_conf" 2>/dev/null | tail -n1 \
       | sed -E "s/^[[:space:]]*${_kdm_name}[[:space:]]*=[[:space:]]*//; s/#.*$//; s/[\"']//g; s/[[:space:]].*$//")
+  fi
+  # SWAS-1488 C4: under a pin the stricter of the work tree's value and the accepted value (enforce beats observe); with no pin, or in a dev clone, nothing changes.
+  # L1 (fix round 4): rc 2 with a trust directory set is a pin that is no regular file: it acts as pinned and the dial reads enforce. rc 2 with none is an unplaceable root (a relative or missing one), where the work tree's conf cannot be read either: left as no pin, so a root-less call keeps today's value.
+  _kdm_prc=0; _guard_pin_active "$_kdm_root" || _kdm_prc=$?
+  if [ "$_kdm_prc" = 0 ]; then _kdm_val=$(_guard_pin_dial_val "$_kdm_name" "$_kdm_val")
+  elif [ "$_kdm_prc" = 2 ] && [ -n "$_GP_TDIR" ]; then _kdm_val=enforce   # MUT-1488-DIALRC2
   fi
   # The env side, read INDIRECTLY (POSIX sh has no ${!name}); the name is charset-checked above.
   _kdm_env=$(eval "printf '%s' \"\${$_kdm_name:-}\"")
@@ -16423,7 +20986,7 @@ _cp8b_git_view() {
 # (`sh`, `bash -c`, `env X=1 sh`, a path to incept.sh, `xargs` fed the flag), with quotes, backslashes and `$` stripped and the
 # case folded, so `--kit-base-""replace` is read as spelled. A read or a prose mention (`grep`, `cat`, `echo`, `git commit -m`)
 # is not the act and stays open. `--kit-base-keep` is today's behaviour and is not gated.
-_kbr_tip='13: incept.sh --kit-base-replace swaps the project kit merge base: it renames the existing kit-base aside and records another tree as the base kit-update uses to tell the kit own files from the adopter edits. An agent raw git writes onto kit-base are already denied, so this flag is human-gated too (trigger=kit-base-replace). Report the incept refusal to the owner, who runs the replace in their own terminal (!sh scripts/incept.sh ... --kit-base-replace). --kit-base-keep is not gated. See docs/operations/kit-base.md.'
+_kbr_tip='13: incept.sh --kit-base-replace swaps the project kit merge base: it renames the existing kit-base aside and records another tree as the base kit-update uses to tell the kit own files from the adopter edits. An agent raw git writes onto kit-base are already denied, so this flag is human-gated too (trigger=kit-base-replace). Report the incept refusal to the owner, who runs the replace in their own terminal (sh scripts/incept.sh ... --kit-base-replace). --kit-base-keep is not gated. See docs/operations/kit-base.md.'
 # _kbr_replace_denied "<cmd>" "<the cmd with quotes, backslashes and $ stripped>": PREDICATE, 0 = deny.
 _kbr_replace_denied() {
   # fork-free gate. Open on the intact text `kit-base-` (stripped view), OR on any word that starts like the flag once an
@@ -16825,6 +21388,186 @@ _ssr_resolver_hit() {
   return 1
 }
 
+# _ssr_search_view "<raw>" (SWAS-1376 C5): rc 0 and _SSR_VIEW = <raw> with the quoted pattern of each vetted search segment replaced by x, iff the
+# WHOLE command passes every test below; rc 1 (nothing set) otherwise, and the caller keeps the whole command (fail by disqualification, D-240813-3).
+# A search never runs or opens its pattern, so a store word inside it names no store. CONTROLS: no ( ) backquote $ \ < > { } or newline anywhere (a
+# substitution or a redirect is not a plain read); segments split at ; & | only; a segment's lead is grep, egrep, fgrep, rg or `git grep`, and every
+# `-`-led word is a bundle of letters from a closed list of no-value flags written for this check, per tool (1376-C5-FLAGS; new here, not
+# shared with SWAS-1007), so -f, --pre, -O, -r <repl> and --exec cannot appear; a quoted word that starts with a dash is refused unless it is
+# the value after -e (1376-C5-QFLAG), and an unquoted word holding * ? or [ is refused (1376-C5-GLOB), so no flag reaches the tool another way; the pattern is either each quoted span straight
+# after a standalone -e, or, with no -e at all, the FIRST operand when it is one quoted span (with an -e present the first operand is a FILE and is
+# kept). Every word outside the stripped spans is kept byte for byte. Every OTHER segment must be a plain filter on the closed list in
+# _ssr_sv_filter (head, tail, wc, sort, uniq, nl, with no exec or write flag), else the whole command is kept: so && and || (an empty segment), a
+# segment after ;, a pipe into sh, bash, eval or xargs, and a store word as a command all reach the test on the whole command (owner condition 1,
+# 2026-12-13). A DOUBLE-quoted stripped span sets _SSR_SVDQ: the caller then still runs the precise shape test on the whole command, so only a
+# SINGLE-quoted pattern carries a shape name past R27 (owner condition 1).
+_SSR_VIEW=''
+_SSR_SVDQ=0
+_ssr_search_view() {
+  _sv_s=$1; _SSR_VIEW=''; _SSR_SVDQ=0
+  case "$_sv_s" in
+    *'('*|*')'*|*'`'*|*'$'*|*'\'*|*'<'*|*'>'*|*'{'*|*'}'*|*"$_ssr_nl"*) return 1 ;;   # 1376-C5-BELT
+  esac
+  # The words below are split on the space byte only, but the shell also splits on a tab: any byte that is not printable (a tab, a carriage
+  # return, a control byte) disqualifies the whole command, so no flag can hide in a word the vetting reads as one (security seat finding 1).
+  case "$_sv_s" in
+    *[![:print:]]*) return 1 ;;   # 1376-C5-NONPRINT
+  esac
+  # The split below is quote-blind, so a separator INSIDE a quoted span, or a quote left open, disqualifies the whole command first: then every
+  # segment boundary is a real one, and no span can straddle two segments (security review finding 1).
+  _sv_q=''; _sv_t=$_sv_s
+  while [ -n "$_sv_t" ]; do
+    _sv_ch=${_sv_t%"${_sv_t#?}"}; _sv_t=${_sv_t#?}
+    if [ -z "$_sv_q" ]; then
+      case "$_sv_ch" in
+        "'"|'"') _sv_q=$_sv_ch ;;
+      esac
+    elif [ "$_sv_ch" = "$_sv_q" ]; then _sv_q=''
+    else
+      case "$_sv_ch" in
+        ';'|'&'|'|') return 1 ;;   # 1376-C5-QSEP
+      esac
+    fi
+  done
+  [ -z "$_sv_q" ] || return 1   # 1376-C5-QOPEN
+  _sv_out=''; _sv_hit=0
+  while :; do
+    case "$_sv_s" in
+      *[';&|']*) _sv_seg=${_sv_s%%[';&|']*}; _sv_rest=${_sv_s#"$_sv_seg"}; _sv_sep=${_sv_rest%"${_sv_rest#?}"}; _sv_rest=${_sv_rest#?} ;;
+      *) _sv_seg=$_sv_s; _sv_rest=''; _sv_sep='' ;;
+    esac
+    if _ssr_sv_seg "$_sv_seg"; then _sv_out=$_sv_out$_SSR_SVSEG; _sv_hit=1
+    elif _ssr_sv_filter "$_sv_seg"; then _sv_out=$_sv_out$_sv_seg
+    else return 1; fi   # 1376-C5-FILTER
+    _sv_out=$_sv_out$_sv_sep
+    [ -n "$_sv_sep" ] || break
+    _sv_s=$_sv_rest
+  done
+  [ "$_sv_hit" = 1 ] || return 1
+  _SSR_VIEW=$_sv_out
+  return 0
+}
+# _ssr_sv_seg "<segment>": rc 0 and _SSR_SVSEG = the segment with its pattern span replaced by x, iff the segment is a vetted search (see above); rc 1 otherwise.
+_ssr_sv_seg() {
+  _sg_s=$1; _SSR_SVSEG=''; _sg_lead=''
+  while :; do
+    case "$_sg_s" in
+      ' '*) _sg_lead="$_sg_lead "; _sg_s=${_sg_s# } ;;
+      *) break ;;
+    esac
+  done
+  _sg_v=${_sg_s%% *}; _sg_s=${_sg_s#"$_sg_v"}
+  # The verbs are spelled as bracket patterns ([g]rep matches only grep) so the GMQ-LOCK tokenizer does not read a case pattern as a raw matcher.
+  case "$_sg_v" in
+    [g]rep|[e]grep|[f]grep) _sg_set=g; _sg_o=$_sg_lead$_sg_v ;;
+    [r]g) _sg_set=r; _sg_o=$_sg_lead$_sg_v ;;
+    git)
+      case "$_sg_s" in
+        ' grep '*) _sg_set=t; _sg_o="${_sg_lead}git grep"; _sg_s=${_sg_s#' grep'} ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 1 ;;   # 1376-C5-LEAD
+  esac
+  case "$_sg_s" in
+    *' -e '*) _sg_hase=1 ;;
+    *) _sg_hase=0 ;;
+  esac
+  _sg_afe=0; _sg_nop=0; _sg_np=0; _sg_late=0
+  while [ -n "$_sg_s" ]; do
+    case "$_sg_s" in
+      ' '*) _sg_o="$_sg_o "; _sg_s=${_sg_s# }; continue ;;
+    esac
+    case "$_sg_s" in
+      "'"*|'"'*)
+        _sg_q=${_sg_s%"${_sg_s#?}"}; _sg_r=${_sg_s#?}
+        case "$_sg_r" in
+          *"$_sg_q"*) : ;;
+          *) return 1 ;;
+        esac
+        _sg_span=$_sg_q${_sg_r%%"$_sg_q"*}$_sg_q
+        _sg_s=${_sg_r#*"$_sg_q"}
+        case "$_sg_s" in
+          ''|' '*) : ;;
+          *) return 1 ;;
+        esac
+        # The shell strips the quotes, so a quoted word that starts with a dash reaches the tool as a flag ('-Osh', '--pre'). Only the value
+        # straight after -e may start with one (security seat round 2, finding 1).
+        case "$_sg_span" in
+          "'-"*|'"-'*) [ "$_sg_afe" = 1 ] || return 1 ;;   # 1376-C5-QFLAG
+        esac
+        if [ "$_sg_afe" = 1 ] || { [ "$_sg_hase" = 0 ] && [ "$_sg_nop" = 0 ]; }; then   # 1376-C5-PLACE
+          _sg_o="${_sg_o}x"; _sg_np=$((_sg_np + 1))
+          if [ "$_sg_q" = '"' ]; then _SSR_SVDQ=1; fi   # 1376-C5-DQMARK
+        else
+          _sg_o="$_sg_o$_sg_span"
+        fi
+        [ "$_sg_afe" = 1 ] || { _sg_nop=$((_sg_nop + 1)); _sg_late=1; }
+        _sg_afe=0
+        continue ;;
+    esac
+    _sg_w=${_sg_s%% *}; _sg_s=${_sg_s#"$_sg_w"}
+    case "$_sg_w" in
+      *"'"*|*'"'*) return 1 ;;
+    esac
+    # An unquoted glob byte can expand to a planted name such as -Osh before the tool parses its flags, in an operand or an -e value
+    # (security seat round 2, finding 2). ^ and # are glob operators under zsh EXTENDED_GLOB, so a word holding either is refused too (round 3).
+    # Each byte is its own quoted arm, not one bracket expression: a "#" inside a case bracket stops semgrep's bash parser parsing the file whole.
+    case "$_sg_w" in
+      *'*'*|*'?'*|*'['*|*'^'*|*'#'*) return 1 ;;   # 1376-C5-GLOB
+    esac
+    if [ "$_sg_afe" = 1 ]; then _sg_afe=0; _sg_o="$_sg_o$_sg_w"; continue; fi
+    case "$_sg_w" in
+      -e) [ "$_sg_late" = 0 ] || return 1; _sg_afe=1 ;;
+      --) _sg_late=1 ;;
+      -|--*) return 1 ;;
+      -*)
+        [ "$_sg_late" = 0 ] || return 1
+        _sg_c=${_sg_w#-}
+        while [ -n "$_sg_c" ]; do
+          _sg_l=${_sg_c%"${_sg_c#?}"}; _sg_c=${_sg_c#?}
+          case "$_sg_set$_sg_l" in
+            gn|gi|gl|gc|gq|gr|gw|gH|gh|gI|gF|gE|rn|ri|rl|rc|rq|rw|rF|tn|ti|tl|tc|tq|tw|tF|tE) : ;;
+            *) return 1 ;;   # 1376-C5-FLAGS
+          esac
+        done ;;
+      *) _sg_nop=$((_sg_nop + 1)); _sg_late=1 ;;
+    esac
+    _sg_o="$_sg_o$_sg_w"
+  done
+  [ "$_sg_afe" = 0 ] && [ "$_sg_np" -gt 0 ] || return 1
+  _SSR_SVSEG=$_sg_o
+  return 0
+}
+# _ssr_sv_filter "<segment>": rc 0 iff the segment, trimmed, is a plain filter on this closed list (owner condition 1, 2026-12-13): head, tail, wc,
+# sort, uniq or nl alone; head or tail with -N or -n N (digits only); wc -l, -c or -w; sort -u, -n, -r, -nr or -rn; uniq -c. No operand, no other
+# flag (so no sort -o, -T or --compress-program, no tail -f), no file. Anything else, an empty segment included, is rc 1.
+_ssr_sv_filter() {
+  _ssf_s=$1
+  while :; do
+    case "$_ssf_s" in
+      ' '*) _ssf_s=${_ssf_s# } ;;
+      *' ') _ssf_s=${_ssf_s% } ;;
+      *) break ;;
+    esac
+  done
+  case "$_ssf_s" in
+    head|tail|wc|sort|uniq|nl|'wc -l'|'wc -c'|'wc -w'|'sort -u'|'sort -n'|'sort -r'|'sort -nr'|'sort -rn'|'uniq -c') return 0 ;;
+    'head -n '*|'tail -n '*)
+      _ssf_n=${_ssf_s#* -n }
+      case "$_ssf_n" in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      return 0 ;;
+    'head -'*|'tail -'*)
+      _ssf_n=${_ssf_s#* -}
+      case "$_ssf_n" in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      return 0 ;;
+  esac
+  return 1   # 1376-C5-FILTERLIST
+}
+
 # _ssr_denied "<cmd>": 0 iff <cmd> is a refused secret-store read. Main-shell call: a failed fork is a fault, not an ALLOW.
 _ssr_denied() {
   _sd_blob=$(_ssr_blob "$1") || _guard_fault ssr-blob
@@ -16834,7 +21577,18 @@ _ssr_denied() {
   _ssr_grep 'op://' "$_sd_lower" && return 0
   _ssr_resolver_hit "$_sd_lower" && return 0
   _ssr_xtrace_hit "$_sd_lower" && return 0
-  _ssr_store_word "$_sd_lower" || return 1
+  # SWAS-1376 C5: the store-word test reads a VIEW with each vetted search's quoted pattern replaced by x (_ssr_search_view); on any failed
+  # test the view is the whole command. Every later test (literal, precise) still reads the whole command, and op:// and the resolver above do too.
+  # No store word in the whole command means none in its view (the view only replaces spans with x), so the common case builds no view and
+  # forks nothing new (design §8; reviewer finding 2).
+  _ssr_store_word "$_sd_lower" || return 1   # 1376-C5-FAST
+  _sd_vlower=$_sd_lower
+  if _ssr_search_view "$1"; then
+    if [ "$_SSR_SVDQ" = 1 ] && _ssr_precise "$_sd_blob" "$_sd_lower"; then return 0; fi   # 1376-C5-DQ: a shape in a double-quoted pattern stays refused
+    _sd_vb=$(_ssr_blob "$_SSR_VIEW") || _guard_fault ssr-blob
+    _sd_vlower=$(printf '%s\n' "$_sd_vb" | LC_ALL=C tr 'A-Z' 'a-z') || _guard_fault ssr-lower
+  fi
+  _ssr_store_word "$_sd_vlower" || return 1   # 1376-C5
   _ssr_nonliteral "$_sd_lower" "$1" && return 0
   _ssr_precise "$_sd_blob" "$_sd_lower"
 }
@@ -17848,3 +22602,7465 @@ _h3a_epat_walk() {
   _HEV_OUT=$_hev_o
   return 0
 }
+
+# === SWAS-1295 T6 — the contributor-mode FACTS: readers and the mode decision (design 2026-12-05-contributor-mode-p3b section 0; plan task T6) ===========================================
+# Inline, sourcing nothing from scripts/, and NO network call: every fact lives under ~/.sparkwright/ and is written only by a person (`contribute init`, the adopted-remotes list, the local-config-allow
+# list) or by the two adapters (the ledger and the marks). Definitions only: nothing here runs at load, and no rule calls these functions yet (T10 and later do). They print no refusal text.
+#   guard_pin_read <dir>            sets _GM_KEY and _GP_STATE (ok | absent | bad | unreadable) and, when ok, _GP_REMOTE _GP_URL _GP_BRANCH _GP_LOGIN _GP_BRIEF _GP_PREPUSH _GP_LFS _GP_HOOKSDIR
+#                                   _GP_HELPERS _GP_WRITTEN. rc 0 ok, 1 absent, 2 bad (present but not exactly what `contribute init` writes), 3 unreadable (no HOME, not a repo, no sha256 tool).
+#   guard_agreed_url <dir> <remote> prints the remote's agreed URL (raw url, effective url and the one effective push url byte-equal; no <transport>:: helper); rc 1 when there is none.
+#   guard_kit_remote <dir>          prints the write remote P3a's kit_remote would choose; rc 3 on a refusal (the same order, no text).
+#   guard_mode <dir> [<remote>]     sets _GM_MODE (contributor | adopted), _GM_WHY, _GM_URL, _GM_REMOTE, _GM_PINURL (yes | no | n/a); rc 0. Pinned -> contributor; unpinned and the agreed URL equals the
+#                                   agreed URL of PROTECTED_ROOT's own origin or is on adopted-remotes -> adopted; unpinned, the dir's repository IS PROTECTED_ROOT's repository (the same physical common dir, and PROTECTED_ROOT is its repository's own top level) -> adopted (self, SWAS-1384); the dir is the session's launch and in no repository by git's own discovery-failure answer (and no self-made evidence, no git leftover) -> contributor, why no-repo (SWAS-1417 replaces SWAS-1390's adopted: a NARROW contributor mode, so no deletable evidence unlocks adopted; T9, T16, T17 and T18 branch on the why-word); anything else, and every unreadable fact -> contributor (fail closed).
+#   guard_ledger_has <key> <pending|confirmed> <remote-id> <ref> <object>, guard_mark_seen <key> <name>, guard_adopted_listed <url>, guard_local_allow_has <key> <entry>, guard_pin_dir_hash <dir>.
+# The key is the sha256 of the canonical key path of `git rev-parse --git-common-dir` (its realpath, folded to lower case when the lower-case spelling names the same directory; ambiguous -> no key, pin-bad), as scripts/contribute.sh writes it, so every linked worktree shares one pin.
+_GM6_NL='
+'
+_GUARD_SID=''   # SWAS-1390 (security seat L1): never inherited from the environment; only the adapter's payload read sets it
+_gm6_sha() {   # stdin -> the hex digest (the writer's own recipe); nothing and rc 1 when no tool exists
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d ' ' -f 1; return 0; fi
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d ' ' -f 1; return 0; fi
+  return 1
+}
+# The hardened git every guard read uses (design section 4): no replace objects, no grafts, no lazy fetch, no fsmonitor, no hooks, no GIT_CONFIG (nor the other command-scope config carriers).
+# SWAS-1499 errata 2 Q6: LC_ALL=C runs every guard git read in the byte locale, so a regexp read (remote\..*\.<key>) matches a remote name holding an invalid byte (0xff) as it matches any other; under a UTF-8 locale a . may not match such a byte. The tagged line below keeps its tag as its last word.
+# No lazy fetch is the GIT_NO_LAZY_FETCH=1 variable ONLY, never the top-level --no-lazy-fetch option (errata P3b-E1; its mutant tag is on the wrapper's line): the option first appears in git 2.45 (the 680 design's measured note), an older git
+# rejects it, and every read through this wrapper then failed, so every clone read contributor on Ubuntu 24.04's stock git 2.43. An older git ignores the variable: a partial clone there can lazy-fetch on a read (disclosed residual).
+_gm6_git() {
+  env -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT LC_ALL=C GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1 "${_T5_GIT:-git}" --no-replace-objects -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"   # MUT-T6LAZY
+}
+# SWAS-1295 P3b-E21 (ruling E21, amended to a mode-read-only wrapper): the MODE READ is about the launch directory, so a planted GIT_DIR (one pointing at a repo whose remote matches could read adopted) must not
+# steer it. _gm6_mgit is _gm6_git with the four repository-location variables unset, in a subshell. Its ONLY callers are the readers guard_mode calls: guard_agreed_url, guard_kit_remote, _gm6_self's top-level read and _gm6_norepo; _gm6_self places both common dirs through _gm6_samerepo, and the pin key (_gm6_key) unsets the same four itself. Every decision
+# read (T17's placing above all) keeps _gm6_git, which honours GIT_DIR: git acts on GIT_DIR's repository, so judging the launch clone there would fail open (P3b-E20). An unreadable fact still reads contributor.
+_gm6_mgit() {
+  ( unset GIT_DIR   # MUT-GM6GITDIR
+    unset GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+    _gm6_git "$@" )
+}
+_gm6_hex64() {
+  case $1 in
+    ''|*[!0-9abcdef]*) return 1 ;;
+  esac
+  [ "${#1}" = 64 ]
+}
+_gm6_hexobj() {
+  case $1 in
+    ''|*[!0-9abcdef]*) return 1 ;;
+  esac
+  [ "${#1}" = 40 ] || [ "${#1}" = 64 ]
+}
+_gm6_digits() {
+  case $1 in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+_gm6_word() {
+  case $1 in
+    ''|*[[:space:]]*|*[[:cntrl:]]*) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_cdir <dir>: the physical path of the git common dir (as contribute.sh's ct_cdir); rc 1 when it cannot be read.
+_gm6_cdir() {
+  _gm6_c=$(_gm6_git -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 1
+  case $_gm6_c in
+    '') return 1 ;;
+    /*) : ;;
+    *) _gm6_c=$1/$_gm6_c ;;
+  esac
+  ( CDPATH='' cd -- "$_gm6_c" 2>/dev/null && pwd -P )
+}
+# _gm6_key <dir>: sets _GM_KEY; rc 1 when it cannot be derived, rc 2 when the path is AMBIGUOUS. The canonical-key recipe (design G16; the writer, this reader and the battery's fixture recipe all follow it):
+# P = the physical common-dir path, L = P lowercased. L = P -> key path P. Else L exists and is the same directory as P (a case-insensitive filesystem) -> key path L. Else L exists and is another
+# directory -> AMBIGUOUS, no key. Else (L does not exist) -> key path P.
+_gm6_key() {
+  _GM_KEY=''
+  # SWAS-1295 P3b-E21: the pin key is a mode-read fact, read about the launch directory: the common dir is placed with the four repository-location variables unset (this subshell only), so a GIT_DIR at a
+  # pinless repo cannot make a pinned clone's pin read absent (and the clone then read adopted). _gm6_cdir itself keeps _gm6_git for its T8 callers.
+  _gm6_kp=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE; _gm6_cdir "$1") || return 1   # MUT-GM6KEYDIR
+  [ -n "$_gm6_kp" ] || return 1
+  _gm6_kl=$(printf '%s' "$_gm6_kp" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  [ -n "$_gm6_kl" ] || return 1
+  if [ "$_gm6_kl" != "$_gm6_kp" ]; then
+    if [ -e "$_gm6_kl" ] || [ -L "$_gm6_kl" ]; then
+      if [ "$_gm6_kp" -ef "$_gm6_kl" ]; then _gm6_kp=$_gm6_kl   # MUT-T6CASE
+      else return 2; fi   # MUT-T6AMBIG
+    fi
+  fi
+  _gm6_kv=$(printf '%s' "$_gm6_kp" | _gm6_sha) || return 1
+  _gm6_hex64 "$_gm6_kv" || return 1
+  _GM_KEY=$_gm6_kv
+  return 0
+}
+# _gm6_ledger_file <key>: prints the ledger path for a 64-hex key, ${HOME-}/.sparkwright/clones/<key>/pushed (no newline). The ONE definition of that path: guard_ledger_has (which holds its key to hex64 first) and guard_ledger_path both take it from here.
+_gm6_ledger_file() { printf '%s' "${HOME-}/.sparkwright/clones/$1/pushed"; }   # MUT-LEDGERPATH
+# guard_ledger_path <dir>: prints exactly ${HOME-}/.sparkwright/clones/<key>/pushed and a newline on stdout, rc 0, where <key> is _gm6_key's key for <dir>. On _gm6_key rc 1 (no key can be derived) or rc 2 (an ambiguous path) it prints nothing and returns that same rc.
+# It reads only (no file is made or opened). Public contract for SWAS-1335 (IF-1): its contrib-inbox-wake sources this file and calls it, so the wake reads the very ledger the guard reads. It changes no deny.
+guard_ledger_path() {
+  _gm6_key "${1-}" || return $?
+  _gm6_ledger_file "$_GM_KEY"
+  printf '\n'
+}
+# _gm6_pin_line <line>: judges one pin line, counts its field in _gm6_n_*; rc 1 on anything contribute.sh does not write.
+_gm6_pin_line() {
+  _gm6_v=${1#*: }
+  case $1 in
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+  case $1 in
+    'remote: '*) _gm6_n_remote=$((_gm6_n_remote + 1)); _GP_REMOTE=${_gm6_v%% *}; _GP_URL=${_gm6_v#* }
+      case $_gm6_v in
+        *' '*) : ;;
+        *) return 1 ;;
+      esac
+      _gm6_word "$_GP_REMOTE" || return 1; _gm6_word "$_GP_URL" || return 1
+      case $_GP_REMOTE in
+        -*) return 1 ;;
+      esac ;;
+    'default-branch: '*) _gm6_n_branch=$((_gm6_n_branch + 1)); _GP_BRANCH=$_gm6_v; _gm6_word "$_GP_BRANCH" || return 1
+      case $_GP_BRANCH in
+        -*) return 1 ;;
+      esac ;;
+    'agent-login: '*) _gm6_n_login=$((_gm6_n_login + 1)); _GP_LOGIN=$_gm6_v
+      case $_GP_LOGIN in
+        ''|[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9]*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._-]*) return 1 ;;
+      esac ;;
+    'brief-source: '*) _gm6_n_brief=$((_gm6_n_brief + 1)); _GP_BRIEF=$_gm6_v
+      case $_gm6_v in
+        *' '*) : ;;
+        *) return 1 ;;
+      esac
+      _gm6_word "${_gm6_v%% *}" || return 1; _gm6_word "${_gm6_v#* }" || return 1 ;;
+    'pre-push: '*) _gm6_n_prepush=$((_gm6_n_prepush + 1)); _GP_PREPUSH=$_gm6_v
+      case $_gm6_v in
+        none|present-opted-in|present-not-opted-in) : ;;
+        *) return 1 ;;
+      esac ;;
+    'lfs: '*) _gm6_n_lfs=$((_gm6_n_lfs + 1)); _GP_LFS=$_gm6_v
+      case $_gm6_v in
+        yes|no) : ;;
+        *) return 1 ;;
+      esac ;;
+    'hooks-dir: '*) _gm6_n_hooks=$((_gm6_n_hooks + 1)); _GP_HOOKSDIR=$_gm6_v
+      case $_gm6_v in
+        none) : ;;
+        /*' '?*) _gm6_word "${_gm6_v% *}" || return 1; _gm6_hex64 "${_gm6_v##* }" || return 1 ;;
+        *) return 1 ;;
+      esac ;;
+    'sign-in-helper: '*) _gm6_n_helper=$((_gm6_n_helper + 1))
+      case $_gm6_v in
+        none) _gm6_n_helpernone=$((_gm6_n_helpernone + 1)) ;;
+        apiKeyHelper' '?*|awsAuthRefresh' '?*|awsCredentialExport' '?*) _GP_HELPERS=$_GP_HELPERS${_GP_HELPERS:+$_GM6_NL}$_gm6_v ;;
+        *) return 1 ;;
+      esac ;;
+    'written-at: '*) _gm6_n_written=$((_gm6_n_written + 1)); _GP_WRITTEN=$_gm6_v; _gm6_digits "$_GP_WRITTEN" || return 1 ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_pin_parse <file>: the whole pin, strictly: each single field exactly once, the helper lines either one `none` or one or more confirmed helpers; rc 1 otherwise.
+_gm6_pin_parse() {
+  _gm6_n_remote=0; _gm6_n_branch=0; _gm6_n_login=0; _gm6_n_brief=0; _gm6_n_prepush=0; _gm6_n_lfs=0; _gm6_n_hooks=0; _gm6_n_helper=0; _gm6_n_helpernone=0; _gm6_n_written=0
+  while IFS= read -r _gm6_pl || [ -n "$_gm6_pl" ]; do
+    _gm6_pin_line "$_gm6_pl" || return 1
+  done < "$1"
+  [ "$_gm6_n_remote$_gm6_n_branch$_gm6_n_login$_gm6_n_brief$_gm6_n_prepush$_gm6_n_lfs$_gm6_n_hooks$_gm6_n_written" = 11111111 ] || return 1
+  [ "$_gm6_n_helper" -ge 1 ] || return 1
+  if [ "$_gm6_n_helpernone" -gt 0 ]; then [ "$_gm6_n_helper" = 1 ] || return 1; fi
+  return 0
+}
+guard_pin_read() {
+  _GP_STATE=unreadable; _GP_REMOTE=''; _GP_URL=''; _GP_BRANCH=''; _GP_LOGIN=''; _GP_BRIEF=''; _GP_PREPUSH=''; _GP_LFS=''; _GP_HOOKSDIR=''; _GP_HELPERS=''; _GP_WRITTEN=''; _GM_KEY=''
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 3 ;;
+  esac
+  _gm6_kr=0; _gm6_key "$1" || _gm6_kr=$?
+  if [ "$_gm6_kr" = 2 ]; then _GP_STATE=bad; return 2; fi   # an ambiguous path (two directories differ only in letter case): present but not usable, so contributor pin-bad
+  [ "$_gm6_kr" = 0 ] || return 3
+  _gm6_pf=$HOME/.sparkwright/clones/$_GM_KEY/pin
+  if [ ! -e "$_gm6_pf" ] && [ ! -L "$_gm6_pf" ]; then _GP_STATE=absent; return 1; fi   # T6-ABSENT
+  _GP_STATE=bad
+  if [ -f "$_gm6_pf" ] && _gm6_pin_parse "$_gm6_pf"; then _GP_STATE=ok; return 0; fi
+  _GP_REMOTE=''; _GP_URL=''; _GP_BRANCH=''; _GP_LOGIN=''; _GP_BRIEF=''; _GP_PREPUSH=''; _GP_LFS=''; _GP_HOOKSDIR=''; _GP_HELPERS=''; _GP_WRITTEN=''
+  return 2
+}
+# guard_pin_dir_hash <dir>: the hooks-dir hash, contribute.sh's ct_dir_hash recipe (one `<sha256 of the file> <name>` line per file or link, names sorted bytewise, joined by newlines, no trailing newline; a missing dir hashes the empty text).
+guard_pin_dir_hash() {
+  if [ ! -d "$1" ]; then _gm6_sha < /dev/null; return; fi
+  _gm6_dl=$(cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort) || return 1
+  _gm6_dd=$(
+    while IFS= read -r _gm6_df; do
+      [ -n "$_gm6_df" ] || continue
+      _gm6_dh=$(_gm6_sha < "$1/$_gm6_df") || exit 1
+      printf '%s %s\n' "$_gm6_dh" "${_gm6_df#./}"
+    done <<GMSIXEOF
+\
+$_gm6_dl
+GMSIXEOF
+  ) || return 1
+  printf '%s' "$_gm6_dd" | _gm6_sha
+}
+guard_ledger_has() {   # <key> <pending|confirmed> <remote-id> <ref> <object>: a well-formed line equals all four; a malformed line is skipped, never parsed further
+  _gm6_hex64 "${1-}" || return 1
+  _gm6_lf=$(_gm6_ledger_file "$1")
+  [ -f "$_gm6_lf" ] || return 1
+  while IFS=' ' read -r _gm6_s _gm6_r _gm6_f _gm6_o _gm6_k _gm6_e _gm6_x || [ -n "$_gm6_s" ]; do
+    [ -z "$_gm6_x" ] || continue
+    case $_gm6_s in
+      pending|confirmed) : ;;
+      *) continue ;;
+    esac
+    _gm6_hex64 "$_gm6_r" || continue
+    _gm6_hexobj "$_gm6_o" || continue
+    _gm6_hex64 "$_gm6_k" || continue
+    _gm6_digits "$_gm6_e" || continue
+    case $_gm6_f in
+      ''|*[[:cntrl:]]*) continue ;;
+    esac
+    if [ "$_gm6_s" = "$2" ] && [ "$_gm6_r" = "$3" ] && [ "$_gm6_f" = "$4" ] && [ "$_gm6_o" = "$5" ]; then return 0; fi
+  done < "$_gm6_lf"
+  return 1
+}
+guard_mark_seen() {   # <key> <name>: a line `<name> <epoch>` is in clones/<key>/marks
+  _gm6_hex64 "${1-}" || return 1
+  _gm6_mf=${HOME-}/.sparkwright/clones/$1/marks
+  [ -f "$_gm6_mf" ] || return 1
+  while IFS=' ' read -r _gm6_mn _gm6_me _gm6_mx || [ -n "$_gm6_mn" ]; do
+    [ -z "$_gm6_mx" ] || continue
+    if [ "$_gm6_mn" = "$2" ] && _gm6_digits "$_gm6_me"; then return 0; fi
+  done < "$_gm6_mf"
+  return 1
+}
+guard_adopted_listed() {   # <agreed url>: it is a whole line of ~/.sparkwright/adopted-remotes
+  [ -n "${1-}" ] || return 1
+  _gm6_af=${HOME-}/.sparkwright/adopted-remotes
+  [ -f "$_gm6_af" ] || return 1
+  while IFS= read -r _gm6_al || [ -n "$_gm6_al" ]; do
+    if [ "$_gm6_al" = "$1" ]; then return 0; fi
+  done < "$_gm6_af"
+  return 1
+}
+guard_local_allow_has() {   # <key> <entry>: it is a whole line of clones/<key>/local-config-allow (a person's list of extra allowed config keys)
+  _gm6_hex64 "${1-}" || return 1
+  [ -n "${2-}" ] || return 1
+  _gm6_cf=${HOME-}/.sparkwright/clones/$1/local-config-allow
+  [ -f "$_gm6_cf" ] || return 1
+  while IFS= read -r _gm6_cl || [ -n "$_gm6_cl" ]; do
+    if [ "$_gm6_cl" = "$2" ]; then return 0; fi
+  done < "$_gm6_cf"
+  return 1
+}
+guard_agreed_url() {
+  case ${2-} in
+    ''|-*|*[[:space:]]*|*[[:cntrl:]]*) return 1 ;;
+  esac
+  _gm6_ar=$(_gm6_mgit -C "$1" config --get-all "remote.$2.url" 2>/dev/null) || return 1
+  _gm6_ae=$(_gm6_mgit -C "$1" remote get-url "$2" 2>/dev/null) || return 1
+  _gm6_ap=$(_gm6_mgit -C "$1" remote get-url --push --all "$2" 2>/dev/null) || return 1
+  [ -n "$_gm6_ar" ] || return 1
+  if [ "$_gm6_ar" != "$_gm6_ae" ] || [ "$_gm6_ae" != "$_gm6_ap" ]; then return 1; fi   # T6-AGREE
+  case $_gm6_ar in
+    *"$_GM6_NL"*|*[[:cntrl:]]*) return 1 ;;
+  esac
+  case $_gm6_ar in
+    *::*) _gm6_hp=${_gm6_ar%%::*}
+      case $_gm6_hp in
+        */*|*:*) : ;;
+        *) return 1 ;;
+      esac ;;   # a <transport>:: or ext:: remote helper need not honour the compare-and-swap
+  esac
+  printf '%s\n' "$_gm6_ar"
+}
+_gm6_listed() {
+  case ${2-} in
+    ''|*"$_GM6_NL"*) return 1 ;;
+  esac
+  case "$_GM6_NL${1-}$_GM6_NL" in
+    *"$_GM6_NL$2$_GM6_NL"*) return 0 ;;
+  esac
+  return 1
+}
+guard_kit_remote() {
+  [ -n "${1-}" ] || return 3
+  _gm6_rn=$(_gm6_mgit -C "$1" remote 2>/dev/null) || return 3
+  _gm6_rc=0
+  _gm6_pd=$(_gm6_mgit -C "$1" config --includes --get remote.pushDefault 2>/dev/null) || _gm6_rc=$?
+  if [ "$_gm6_rc" = 0 ]; then
+    if _gm6_listed "$_gm6_rn" "$_gm6_pd"; then printf '%s\n' "$_gm6_pd"; return 0; fi
+    return 3   # T6-PDFALL: a pushDefault that is no remote's exact name refuses at once, with no fall-through
+  fi
+  [ "$_gm6_rc" = 1 ] || return 3
+  _gm6_cnt=0; _gm6_one=''
+  while IFS= read -r _gm6_rl; do
+    [ -n "$_gm6_rl" ] || continue
+    _gm6_cnt=$((_gm6_cnt + 1))
+    [ -n "$_gm6_one" ] || _gm6_one=$_gm6_rl
+  done <<GMSIXEOFB
+\
+$_gm6_rn
+GMSIXEOFB
+  if [ "$_gm6_cnt" = 0 ]; then return 3; fi
+  if [ "$_gm6_cnt" = 1 ]; then printf '%s\n' "$_gm6_one"; return 0; fi
+  if _gm6_listed "$_gm6_rn" origin; then printf '%s\n' origin; return 0; fi
+  return 3
+}
+# _gm6_norepo <dir>: rc 0 only when git itself says <dir> is in NO repository (SWAS-1390): `rev-parse --is-inside-work-tree` exits 128 and its output STARTS WITH the discovery-failure text, read with the
+# four location variables unset (_gm6_mgit), GIT_CEILING_DIRECTORIES unset (a ceiling cannot hide a real repository) and LC_ALL=C. Every other answer declines (rc 1): rc 0 (a work tree, the inside of a
+# .git, a bare repository), dubious ownership, a .git file naming a missing gitdir, an unknown extension, a filesystem boundary (another message), a directory that does not exist. git's discovery SKIPS a
+# corrupt .git directory (HEAD unreadable, no objects/ or refs/) and so says "no repository" there: _gm6_selfmade, below, is what declines that case (SWAS-1390 errata E1).
+_gm6_norepo() {
+  _gm6_nr=0
+  _gm6_no=$(unset GIT_CEILING_DIRECTORIES   # MUT-GM6NOREPOCEIL
+    LC_ALL=C; export LC_ALL; _gm6_mgit -C "$1" rev-parse --is-inside-work-tree 2>&1) || _gm6_nr=$?
+  [ "$_gm6_nr" = 128 ] || return 1
+  _gm6_nk=${_gm6_no#'fatal: not a git repository (or any of the parent directories)'}
+  [ "$_gm6_nk" != "$_gm6_no" ]   # MUT-GM6NOREPOTXT
+}
+# _gm6_islaunch <dir>: rc 0 only when <dir> IS the launch directory: CLAUDE_PROJECT_DIR is set and both place to the same physical path. The no-repo route answers for the launch alone; with the variable
+# unset the hook's cwd stands in for it, and a Bash cd moves that to any scratch folder (SWAS-1390 errata E2, the security seat's finding 2). Any unreadable fact -> rc 1.
+_gm6_islaunch() {
+  [ -n "${CLAUDE_PROJECT_DIR-}" ] || return 1
+  _gm6_il=$(CDPATH='' cd -P -- "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P) || return 1
+  _gm6_id=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_gm6_il" ] && [ "$_gm6_il" = "$_gm6_id" ]   # MUT-GM6LAUNCH
+}
+# _gm6_selfmade <dir>: rc 0 (decline the no-repo route) when the "no repository" answer may be self-made (SWAS-1390 errata E1, both seats' blocker): walking up from <dir>'s physical path, a directory holds
+# a .git entry of any type (git skipped it as corrupt, or it names a missing gitdir), or a pin exists under the key that directory's <path>/.git would carry, by the key recipe's two key paths (as written
+# and lower-cased): the git dir was moved, removed or replaced by a fresh directory. HOME unusable, or any path or hash it cannot read -> rc 0. A pin keyed by ANOTHER path (a linked worktree's main
+# common dir, a --separate-git-dir) is not derivable from the launch path: that residual is named in the errata.
+_gm6_selfmade() {
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  _gm6_sd=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 0
+  case $_gm6_sd in
+    /*) : ;;
+    *) return 0 ;;
+  esac
+  # SWAS-1417 Q3 was dropped by the owner's ruling (errata E1): a kit export carries .gitignore and .github, so leftovers cannot decline the route; _nr17_sfx names them in the refusal text instead
+  # a linked seen directory could hide the marks, and a seen that is not a directory holds none: decline (security seat, delta Low)
+  if [ -L "$HOME/.sparkwright/sessions/seen" ] || { [ -e "$HOME/.sparkwright/sessions/seen" ] && [ ! -d "$HOME/.sparkwright/sessions/seen" ]; }; then return 0; fi   # MUT-GM6SMSEENL
+  while :; do
+    _gm6_sg=${_gm6_sd%/}/.git
+    if [ -e "$_gm6_sg" ] || [ -L "$_gm6_sg" ]; then return 0; fi   # MUT-GM6SMGIT
+    # a session ever launched here (or at this repository's top level) saw a repository: a later session cannot record no-repo after a .git was moved away between sessions (errata E5)
+    _gm6_qv=$(printf '%s' "$_gm6_sd" | _gm6_sha) || return 0
+    _gm6_hex64 "$_gm6_qv" || return 0
+    if [ -e "$HOME/.sparkwright/sessions/seen/$_gm6_qv" ] || [ -L "$HOME/.sparkwright/sessions/seen/$_gm6_qv" ]; then return 0; fi   # MUT-GM6SMSEEN
+    _gm6_sl=$(printf '%s' "$_gm6_sg" | LC_ALL=C tr 'A-Z' 'a-z') || return 0
+    for _gm6_sk in "$_gm6_sg" "$_gm6_sl"; do
+      _gm6_sv=$(printf '%s' "$_gm6_sk" | _gm6_sha) || return 0
+      _gm6_hex64 "$_gm6_sv" || return 0
+      _gm6_sp=$HOME/.sparkwright/clones/$_gm6_sv/pin
+      if [ -e "$_gm6_sp" ] || [ -L "$_gm6_sp" ]; then return 0; fi   # MUT-GM6SMPIN
+    done
+    [ "$_gm6_sd" != / ] || return 1
+    _gm6_sd=${_gm6_sd%/*}
+    [ -n "$_gm6_sd" ] || _gm6_sd=/
+  done
+}
+# SWAS-1390 the launch record (design 2026-12-12-contributor-mode-1390-launch-record-design.md, the owner's GO on the revision): the no-repo route reads ONE fact taken on the session's first guard call,
+# before any agent command has run, so nothing the agent moves, corrupts, renames or symlinks afterwards changes it. The adapter reads the payload's session_id into _GUARD_SID and calls
+# guard_launch_record on every call before any decision arm; only the first call writes. The store, ~/.sparkwright/sessions, is T8-protected in every mode (_t8_prot_lit).
+# _gm6_lr_file: sets _GM_LRF to this session's record path, ${HOME}/.sparkwright/sessions/<sha256 of the session id>/launch; rc 1 when HOME or the session id is unusable (fail closed: no record, no route).
+_gm6_lr_file() {
+  _GM_LRF=''
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  case ${_GUARD_SID-} in
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;   # MUT-GM6LRSID
+  esac
+  [ "${#_GUARD_SID}" -le 128 ] || return 1
+  _gm6_lk=$(printf '%s' "$_GUARD_SID" | _gm6_sha) || return 1
+  _gm6_hex64 "$_gm6_lk" || return 1
+  _GM_LRF=$HOME/.sparkwright/sessions/$_gm6_lk/launch
+}
+# _gm6_lr_seen <physical dir>: writes ~/.sparkwright/sessions/seen/<sha256 of the path>, the mark that a session saw a repository there (errata E5, the plugin review's cross-session finding); it is never removed by the
+# guard, so a folder once seen as a repository can never record no-repo afterwards (fail-safe: a person who deletes a repository on purpose keeps contributor rules there until they remove the mark). Returns 0.
+_gm6_lr_seen() {
+  _gm6_qv=$(printf '%s' "$1" | _gm6_sha) || return 0
+  _gm6_hex64 "$_gm6_qv" || return 0
+  _gm6_qd=$HOME/.sparkwright/sessions/seen
+  if [ ! -e "$_gm6_qd" ] && [ ! -L "$_gm6_qd" ]; then mkdir "$_gm6_qd" 2>/dev/null || return 0; fi
+  if [ ! -d "$_gm6_qd" ] || [ -L "$_gm6_qd" ]; then return 0; fi
+  ( set -C; : > "$_gm6_qd/$_gm6_qv" ) 2>/dev/null || :
+  return 0
+}
+# _gm6_lr_store [make]: rc 0 only when ~/.sparkwright and ~/.sparkwright/sessions are real directories (not links) the person owns and the store resolves physically under the physical HOME, so no
+# planted link moves the records where T8 does not look (the security seat's M2); with `make`, a missing one is created first (plain mkdir, never -p).
+_gm6_lr_store() {
+  _gm6_hh=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P) || return 1
+  for _gm6_hs in "$HOME/.sparkwright" "$HOME/.sparkwright/sessions"; do
+    if [ "${1-}" = make ] && [ ! -e "$_gm6_hs" ] && [ ! -L "$_gm6_hs" ]; then mkdir "$_gm6_hs" 2>/dev/null || return 1; fi
+    if [ ! -d "$_gm6_hs" ] || [ -L "$_gm6_hs" ] || [ ! -O "$_gm6_hs" ]; then return 1; fi   # MUT-GM6LRSTORE
+  done
+  _gm6_hr=$(CDPATH='' cd -P -- "$HOME/.sparkwright/sessions" 2>/dev/null && pwd -P) || return 1
+  [ "$_gm6_hr" = "$_gm6_hh/.sparkwright/sessions" ]   # MUT-GM6LRSTOREB
+}
+# guard_launch_record: writes this session's record ONCE. Only the call that CREATES the session's directory (a plain mkdir) writes, so a later call, or a record that went missing, writes nothing
+# and the session never takes the route (the security seat's M1); noclobber keeps the first writer's record. The record is two lines, `launch <the physical CLAUDE_PROJECT_DIR>` and `repo no|yes`; `no`
+# only when git says no repository there AND nothing above it can be self-made, corrupt or was seen as a repository (_gm6_selfmade). Any failure writes nothing. Returns 0 always.
+guard_launch_record() {
+  _gm6_lr_file || return 0
+  [ -n "${CLAUDE_PROJECT_DIR-}" ] || return 0
+  _gm6_lr_store make || return 0
+  _gm6_ld=${_GM_LRF%/*}
+  mkdir "$_gm6_ld" 2>/dev/null || return 0   # MUT-GM6LRONCE
+  if [ ! -d "$_gm6_ld" ] || [ -L "$_gm6_ld" ]; then return 0; fi
+  _gm6_lp=$(CDPATH='' cd -P -- "$CLAUDE_PROJECT_DIR" 2>/dev/null && pwd -P) || return 0
+  case $_gm6_lp in
+    /*) : ;;
+    *) return 0 ;;
+  esac
+  case $_gm6_lp in   # a path with a newline cannot be one record line
+    *"$_GM6_NL"*) return 0 ;;
+  esac
+  _gm6_lv=yes
+  if ! _gm6_selfmade "$_gm6_lp" && _gm6_norepo "$_gm6_lp"; then _gm6_lv=no; fi   # MUT-GM6LRFACT
+  if [ "$_gm6_lv" = yes ]; then   # errata E5: the persistent seen marks, for the launch and its repository's top level
+    _gm6_lr_seen "$_gm6_lp"
+    _gm6_lq=$(_gm6_mgit -C "$_gm6_lp" rev-parse --show-toplevel 2>/dev/null) && _gm6_lq=$(CDPATH='' cd -P -- "$_gm6_lq" 2>/dev/null && pwd -P) && _gm6_lr_seen "$_gm6_lq"
+  fi
+  ( set -C   # MUT-GM6LRONCEB
+    printf 'launch %s\nrepo %s\n' "$_gm6_lp" "$_gm6_lv" > "$_GM_LRF" ) 2>/dev/null || :
+  return 0
+}
+# _gm6_lr_norepo <dir>: rc 0 only when this session's record is a regular file (not a link) with exactly one launch line and one repo line, says `repo no`, and names <dir>'s physical path.
+_gm6_lr_norepo() {
+  _gm6_lr_file || return 1
+  _gm6_lr_store || return 1
+  if [ ! -f "$_GM_LRF" ] || [ -L "$_GM_LRF" ]; then return 1; fi   # MUT-GM6LRLINK
+  [ -O "$_GM_LRF" ] || return 1   # the record is the person's own file (the plugin review's path finding)
+  _gm6_rp=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  _gm6_rl=''; _gm6_rv=''
+  while IFS= read -r _gm6_rx; do
+    case $_gm6_rx in
+      'launch '*) [ -z "$_gm6_rl" ] || return 1; _gm6_rl=${_gm6_rx#launch } ;;
+      'repo '*) [ -z "$_gm6_rv" ] || return 1; _gm6_rv=${_gm6_rx#repo } ;;
+      *) return 1 ;;
+    esac
+  done < "$_GM_LRF"
+  [ "$_gm6_rv" = no ] || return 1   # MUT-GM6LRNO
+  [ -n "$_gm6_rl" ] && [ "$_gm6_rl" = "$_gm6_rp" ]   # MUT-GM6LRPATH
+}
+_gm6_self() {   # <dir>: rc 0 only when <dir>'s repository IS PROTECTED_ROOT's repository (the same physical common dir, each placed with the four location variables unset, _gm6_samerepo) and PROTECTED_ROOT is its repository's own top level; any unreadable fact -> rc 1
+  [ -n "${PROTECTED_ROOT-}" ] || return 1
+  # PROTECTED_ROOT must be its repository's own top level (a linked worktree is): a guard tree that is only a plain directory inside a parent repository never makes that parent "self" (SWAS-1384 security seat finding 1)
+  _gm6_st=$(_gm6_mgit -C "$PROTECTED_ROOT" rev-parse --show-toplevel 2>/dev/null) || return 1
+  _gm6_st=$(CDPATH='' cd -P -- "$_gm6_st" 2>/dev/null && pwd -P) || return 1
+  _gm6_sp=$(CDPATH='' cd -P -- "$PROTECTED_ROOT" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_gm6_st" ] && [ "$_gm6_st" = "$_gm6_sp" ] || return 1   # MUT-GM6SELFTOP
+  _gm6_samerepo "$1" "$PROTECTED_ROOT"
+}
+_gm6_isroot() {   # <dir>: rc 0 only when <dir> and PROTECTED_ROOT have the same physical path; any unreadable fact -> rc 1
+  [ -n "${PROTECTED_ROOT-}" ] || return 1
+  _gm6_ia=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  _gm6_ib=$(CDPATH='' cd -P -- "$PROTECTED_ROOT" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_gm6_ia" ] && [ "$_gm6_ia" = "$_gm6_ib" ]
+}
+_gm6_rootnotop() {   # SWAS-1440: rc 0 when PROTECTED_ROOT is no usable top (/, HOME, an ancestor of HOME, or at or under HOME's .config Library .local .ssh .claude); any unreadable fact -> rc 0 (fail closed)
+  case ${PROTECTED_ROOT-} in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  _gm6_rnp=$(CDPATH='' cd -P -- "$PROTECTED_ROOT" 2>/dev/null && pwd -P) || return 0
+  [ -n "$_gm6_rnp" ] && [ "$_gm6_rnp" != / ] || return 0
+  _gm6_rnh=${HOME%/}; [ -n "$_gm6_rnh" ] || return 0
+  _gm6_rnq=$(CDPATH='' cd -P -- "$_gm6_rnh" 2>/dev/null && pwd -P) || return 0
+  for _gm6_rnx in "$_gm6_rnh" "$_gm6_rnq"; do
+    case $_gm6_rnx/ in
+      "$_gm6_rnp"/*) return 0 ;;
+    esac
+    # the folder names match in any case (a case-insensitive file system names one folder in every spelling); the patterns stay unquoted on purpose
+    for _gm6_rnc in '.[cC][oO][nN][fF][iI][gG]' '[lL][iI][bB][rR][aA][rR][yY]' '.[lL][oO][cC][aA][lL]' '.[sS][sS][hH]' '.[cC][lL][aA][uU][dD][eE]'; do
+      case $_gm6_rnp/ in
+        "$_gm6_rnx"/$_gm6_rnc/*) return 0 ;;
+      esac
+    done
+  done
+  return 1
+}
+_gm6_mode1() {   # <dir> [remote]: the mode of one directory (guard_mode, below, applies P3b-E21b over it)
+  _GM_MODE=contributor; _GM_WHY=unreadable; _GM_URL=''; _GM_REMOTE=${2-}; _GM_PINURL=n/a
+  _gm6_pr=0; guard_pin_read "$1" || _gm6_pr=$?
+  case $_gm6_pr in
+    0|2)   # a pin file exists (well formed or not): contributor, whatever the URL says now
+      if [ "$_gm6_pr" = 0 ]; then _GM_WHY=pinned; else _GM_WHY=pin-bad; fi
+      if [ "$_gm6_pr" = 0 ]; then
+        [ -n "$_GM_REMOTE" ] || _GM_REMOTE=$_GP_REMOTE
+        _gm6_pu=''; _gm6_pu=$(guard_agreed_url "$1" "$_GM_REMOTE") || _gm6_pu=''
+        _GM_URL=$_gm6_pu
+        if [ -n "$_gm6_pu" ] && [ "$_GM_REMOTE" = "$_GP_REMOTE" ] && [ "$_gm6_pu" = "$_GP_URL" ]; then _GM_PINURL=yes; else _GM_PINURL=no; fi
+      fi
+      return 0 ;;
+    1) : ;;
+    *)   # SWAS-1390: an unreadable pin read (rc 3) on the LAUNCH directory takes the no-repo route only when the session's launch record (taken before any agent command ran) says
+         # no repository for this same physical path AND git still says so; every other unreadable fact stays contributor, why unreadable (the launch-record design: nothing done after the start can make it)
+      # SWAS-1417: the route no longer reaches adopted. A genuine no-repo launch is a NARROW contributor mode (why no-repo): every team-repository rule stays on, so deleting a seen mark or pin (a file the
+      # agent can forge or remove) yields nothing a deletion could reach. The why-word is what T9, T16, T17 and T18 branch on.
+      if [ "$_gm6_pr" = 3 ] && _gm6_islaunch "$1" && _gm6_lr_norepo "$1" && _gm6_norepo "$1"; then _GM_WHY=no-repo; fi   # MUT-GM6NOREPO
+      if [ "$_GM_WHY" = no-repo ]; then _GM_MODE=contributor; fi   # MUT-NR17MODE
+      return 0 ;;
+  esac
+  # SWAS-1417 (security seats S1, round-2 item 2): the launch record says this launch had NO repository, and git now finds one: the agent made it (git init with a template, a copied .git, --separate-git-dir, a gitfile
+  # or a linked worktree naming the guard's own repository), so it never reaches the self route, the protected-origin route or the listed route (each reads adopted and switches every rule off); it stays contributor,
+  # why self-made. This runs BEFORE the self route, because a gitfile into PROTECTED_ROOT's git dir would make _gm6_samerepo hold. The one exemption is a launch that IS PROTECTED_ROOT (physical path equal) AND whose PROTECTED_ROOT is a usable top
+  # (not /, HOME, an ancestor of HOME or a HOME config folder; SWAS-1440: a guard installed at ~/.claude/hooks makes PROTECTED_ROOT HOME): the export Inception bootstraps from, whose own `git init` is the person's and reads adopted, why self.
+  # The mutant MUT-NR17ROOTHOME (in the battery) drops the `|| _gm6_rootnotop` clause below.
+  if _gm6_islaunch "$1" && _gm6_lr_norepo "$1" && { ! _gm6_isroot "$1" || _gm6_rootnotop; }; then _GM_WHY=self-made; return 0; fi   # MUT-NR17SELFMADE
+  # SWAS-1384 (widens P3b-E3): unpinned, and the launch's repository IS PROTECTED_ROOT's repository (the guard lives in it) -> adopted, why self, with no URL compared. Neither side is agent-writable:
+  # PROTECTED_ROOT comes from the hook's own path and its remotes are protected in every mode; contributor mode never puts the guard in a team clone (a no-repo launch that made a repository never gets here, above). A pinned clone never reaches here.
+  if _gm6_self "$1"; then _GM_MODE=adopted; _GM_WHY=self; return 0; fi   # MUT-GM6SELF
+  _GM_WHY=no-remote
+  if [ -z "$_GM_REMOTE" ]; then _GM_REMOTE=$(guard_kit_remote "$1") || { _GM_REMOTE=''; return 0; }; fi
+  _GM_WHY=no-agreed-url
+  _GM_URL=$(guard_agreed_url "$1" "$_GM_REMOTE") || { _GM_URL=''; return 0; }
+  _GM_WHY=unlisted
+  _gm6_po=''
+  if [ -n "${PROTECTED_ROOT-}" ]; then _gm6_po=$(guard_agreed_url "$PROTECTED_ROOT" origin) || _gm6_po=''; fi
+  if [ -n "$_gm6_po" ] && [ "$_GM_URL" = "$_gm6_po" ]; then _GM_MODE=adopted; _GM_WHY=protected-origin; return 0; fi   # T6-ADOPT
+  if guard_adopted_listed "$_GM_URL"; then _GM_MODE=adopted; _GM_WHY=listed; fi
+  return 0
+}
+# SWAS-1295 P3b-E21b (ruling E21b): the mode read is about the launch directory (E21), but git acts on the repository GIT_DIR, GIT_COMMON_DIR or GIT_WORK_TREE names. When one is set and the launch reads
+# adopted, the mode is the STRICTER of the launch's and each target's. A target that names nothing (the path does not exist) leaves the launch mode (git acts on no repository there: SWAS278A-X12k, a main
+# parity cell); a path that exists but is not itself a repository git opens (empty, unplaceable, git fails, or a parent repository would answer) reads contributor (fail closed), never the launch mode.
+_gm6_tplace() {   # <variable> <path>: prints the physical directory the target's mode is read from; rc 1 = it names nothing, rc 2 = unreadable (contributor)
+  [ -n "${2-}" ] || return 2
+  if [ ! -e "$2" ] && [ ! -L "$2" ]; then return 1; fi   # MUT-GM6TGTNONE
+  _gm6_tq=$(CDPATH='' cd -P -- "$2" 2>/dev/null && pwd -P) || return 2
+  case $1 in
+    GIT_WORK_TREE) _gm6_tr=$(_gm6_mgit -C "$_gm6_tq" rev-parse --show-toplevel 2>/dev/null) || return 2 ;;
+    *) _gm6_tr=$(_gm6_mgit -C "$_gm6_tq" rev-parse --absolute-git-dir 2>/dev/null) || return 2 ;;
+  esac
+  _gm6_tr=$(CDPATH='' cd -P -- "$_gm6_tr" 2>/dev/null && pwd -P) || return 2
+  [ "$_gm6_tr" = "$_gm6_tq" ] || return 2   # MUT-GM6TGTSELF
+  printf '%s\n' "$_gm6_tq"
+}
+# SWAS-1295 P3b-E21c (ruling E21c): the same stricter-of rule with the pin counted as part of the mode. A PINNED launch keeps its pin facts only while every set target is the launch's own repository
+# (the same physical common dir, placed with the four location variables unset). A target that names nothing leaves the pin (git acts on no repository there); a target that is another repository, or
+# whose identity cannot be read, reads contributor-unpinned (target-unpinned, fail closed), so the pinned-only allows (T10 admit, MUT-T10PIN) stay shut.
+_gm6_unpin() { _GM_WHY=target-unpinned; _GM_URL=''; _GM_PINURL=n/a; }
+# _gm6_samerepo <launch dir> <placed target>: rc 0 when both have the same physical common dir, each placed with the four location variables unset; rc 1 when they differ or either cannot be read.
+# A git hook runs with GIT_DIR set (often the relative ".git" of the launch itself): that is the launch's own repository, never a stricter or unreadable target (P3b-E21b fix, CI run 48899626391).
+_gm6_samerepo() {
+  _gm6_lc=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE; _gm6_cdir "$1") || return 1
+  _gm6_pc=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE; _gm6_cdir "$2") || return 1
+  [ -n "$_gm6_lc" ] && [ "$_gm6_pc" = "$_gm6_lc" ]
+}
+_gm6_pinsame() {   # <launch dir>: applies E21c over a pinned launch's _GM_* facts
+  for _gm6_pv in GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; do
+    eval "_gm6_ps=\${$_gm6_pv+s}; _gm6_pp=\${$_gm6_pv-}"
+    [ -n "$_gm6_ps" ] || continue
+    _gm6_prc=0; _gm6_pd=$(_gm6_tplace "$_gm6_pv" "$_gm6_pp") || _gm6_prc=$?
+    [ "$_gm6_prc" != 1 ] || continue
+    [ "$_gm6_prc" = 0 ] || { _gm6_unpin; return 0; }
+    _gm6_samerepo "$1" "$_gm6_pd" || { _gm6_unpin; return 0; }   # MUT-GM6PINSAME
+  done
+  :   # MUT-GM6OPS
+  _gm6_opspin "$1"
+  return 0
+}
+# === SWAS-1411 E21b over git's operands (design 2026-12-13-nested-harness-e21b-operands-1411, "Shape") and errata E1 (cd / pushd operands) ===
+# _gm6_optargets "<cmd>" "<cwd>" runs once per Bash call (guard_check_command's entry) and sets _GM_OPS: a newline list of placed targets, each "<rc> <dir>" (rc 0 = the target's repository top level, rc 2 = unreadable, stored as "2 -"; a target that names nothing is not stored).
+# Targets: each git segment's -C (cumulative per git word: an absolute operand replaces the base, a relative one joins it, ~/ is $HOME), --git-dir and --work-tree operands before the subcommand, and (E1) each cd or pushd operand, which also moves the base of every later segment.
+# E2 (the build seats' findings, ruled by the Architect): a target flips an ADOPTED call only when it is a real contributor clone (_gm6_mode1 reads it contributor with WHY pinned or pin-bad), or cannot be read on a call that can push (the coarse flag _GM_OPSPF, below).
+# The reader runs on the dequoted heads (_GM_HEADS, computed once per call and shared with T22), folds the case of git, cd and pushd, places the call's own cwd and the call's starting cwd for a git segment with no location operand, reads GIT_DIR=, GIT_WORK_TREE= and
+# GIT_COMMON_DIR= words, env -C, env --chdir and sudo -D, resolves --git-dir and --work-tree after every -C, and places cd operands both as text and physically. Past 16 entries it stores "4 -"; duplicates are skipped.
+# It reads the segments _t22_heads prints (a shell -c payload counted). "2 -" (counted only when the coarse flag is set): an option outside the T10 closed set, an option missing its value, a value with $, a glob byte or ~user, a FAULT line, a marker (GIT_DIR=, env -C, sudo -D) that reached a head that is not git, cd or export, a relative cd with CDPATH set or named, an unplaceable cd (cd with no operand, cd -, a $ or glob operand) when the call holds the word git.
+_GM_OPS=''; _GM_OPSPF=0; _GM_OPSPX=0; _GM_OPSUR=0; _GM_OPSD=''; _GM_OPSK=''; _GM_OPSR=''; _GM_OPSW=''; _GM_OPSU=''; _GM_OPSP=''; _GM_HEADS=''; _GM_HK=''; _GM_HOK=0
+# SWAS-1463 (design 2026-12-17-e21b-retarget-1463): _GM_E63 is the adopted-side channel of R1 to R3 (empty, target-unreadable or target-pin-url); it is reset per call by _gm6_optargets and read ONLY by _gm6_opsmode (G2: a pinned launch never reads it). _GM_OPCMD and _GM_OPCWD are the call text and its cwd.
+_GM_E63=''; _GM_E63AL=0; _GM_OPCMD=''; _GM_OPCWD=''
+# E3 (the E2 seats' findings, ruled by the Architect): entry codes are 0 placed, 2 unreadable, 3 names nothing, 4 the cap was passed. _GM_OPSPF is the COARSE push flag: a push word anywhere in the dequoted call (pushd excepted), a git subcommand off the allowlist, a command-running form of an allowed subcommand
+# (a -c or --config-env key outside the safe set, rebase -x or -i, config that is not a read of a safe key, clone, fetch, pull, ls-remote or archive with an option that runs a command, grep -O), a glob- or $-built git head in a call that holds git, git-<sub>, a FAULT line, a tr fault; an rc-2 entry counts only when it is set.
+# _GM_OPSPX is the exact flag and only push, send-pack, fetch, pull and the later-word scan of a names-nothing operand set it: an rc-3 entry counts only when it is set. An rc-4 entry always counts. _GM_OPSUR: a target's own mode read contributor:unreadable (counts like an rc-2 entry).
+# _GM_OPSD is the directory of the target that flipped the call (the cache hit re-reads its mode so _GM_KEY, _GP_* and _GM_REMOTE match a miss). _GM6_MK is the marker word of _t22_heads: it starts with an apostrophe, a byte the dequote deletes, so no call can carry it.
+_GM6_MK="'@@"   # MUT-GM6OPMK
+_gmo_mk=''; _gmo_ao=0; _gmo_pod=0; _gmo_poo=''; _gmo_cl=0; _gmo_pen=0; _gmo_hw=''; _gmo_pre=0; _gmo_sa=0   # SWAS-1443 C1: reset again per call by _gm6_optargets (_gmo_cl: the call holds a git clone segment, C2/C4; _gmo_pen: an assignment word stood before the head, D2; _gmo_hw: the head word as written, D1; _gmo_pre: a segment that was not an admitted plain clone came earlier in the call, errata 8; _gmo_sa: this segment is an admitted plain clone)
+# _gm6_op_add <rc> <dir>: appends one placed target to _GM_OPS (a duplicate is skipped; a dir holding a newline is stored as "2 -"; past 16 entries one "4 -" stands for the rest and counts always).
+_gm6_op_add() {
+  case $2 in
+    *"$_GM6_NL"*) set -- 2 - ;;
+  esac
+  case "$_GM6_NL$_GM_OPS" in
+    *"$_GM6_NL$1 $2$_GM6_NL"*) return 0 ;;
+  esac
+  if [ "$_gmo_n" -ge 16 ]; then
+    case "$_GM6_NL$_GM_OPS" in
+      *"${_GM6_NL}4 -$_GM6_NL"*) return 0 ;;
+    esac
+    _GM_OPS=$_GM_OPS'4 -'$_GM6_NL   # MUT-GM6OPCAP
+    return 0
+  fi
+  _gmo_n=$((_gmo_n + 1))
+  _GM_OPS=$_GM_OPS$1' '$2$_GM6_NL
+}
+# _gm6_op_join <operand>: moves _gm6_ob (the call's base directory) by one cd or -C operand; _gmo_ab follows the same operands from the call's starting cwd (the F2 alternate: a cd inside a group may not move what follows).
+_gm6_op_join() {
+  _gm6_od=$1
+  case $_gm6_od in
+    '~') _gm6_od=${HOME-} ;;
+    '~/'*) _gm6_od=${HOME-}/${_gm6_od#'~/'} ;;
+  esac
+  case $_gm6_od in
+    /*) _gm6_ob=$_gm6_od; _gmo_ab=$_gm6_od ;;
+    *)
+      _gmo_ab=${_gmo_ab%/}/$_gm6_od
+      _gm6_ob=${_gm6_ob%/}/$_gm6_od   # MUT-GM6OPJOIN
+      ;;
+  esac
+  return 0
+}
+# _gm6_op_pl <C|GIT_DIR|GIT_WORK_TREE> <path> <alt path or empty>: places an operand against the moved base and, in a grouped call, against the starting cwd as well (both are stored).
+_gm6_op_pl() {
+  _gm6_op_place "$1" "$2"
+  if [ -n "${3-}" ] && [ "${3-}" != "$2" ]; then
+    if [ "$_gmo_g" = 1 ]; then
+      _gm6_op_place "$1" "$3"   # MUT-GM6OPGRP
+    fi
+  fi
+  return 0
+}
+# _gm6_op_res <raw operand>: resolves a --git-dir or --work-tree value against the base after every -C (git's order); sets _gmo_rp, and _gmo_ra when the starting-cwd alternate differs. The base is not moved.
+_gm6_op_res() {
+  _gmo_vb=$_gm6_ob; _gmo_va=$_gmo_ab
+  _gm6_op_join "$1"
+  _gmo_rp=$_gm6_ob; _gmo_ra=$_gmo_ab
+  _gm6_ob=$_gmo_vb; _gmo_ab=$_gmo_va
+  [ "$_gmo_ra" != "$_gmo_rp" ] || _gmo_ra=''
+  return 0
+}
+# _gm6_op_lcol <path>: prints the path with . and .. components collapsed as text (the shell's logical cd), for a cd operand that a link makes differ from the physical place.
+_gm6_op_lcol() {
+  _gml_o=''; _gml_r=$1/
+  while [ -n "$_gml_r" ]; do
+    _gml_c=${_gml_r%%/*}; _gml_r=${_gml_r#*/}
+    case $_gml_c in
+      ''|.) : ;;
+      ..)
+        case $_gml_o in
+          '')
+            case $1 in
+              /*) : ;;
+              *) _gml_o=.. ;;
+            esac ;;
+          ..|*/..) _gml_o=$_gml_o/.. ;;
+          */*) _gml_o=${_gml_o%/*} ;;
+          *) _gml_o='' ;;
+        esac ;;
+      *) _gml_o=${_gml_o:+$_gml_o/}$_gml_c ;;
+    esac
+  done
+  case $1 in
+    /*) printf '/%s\n' "$_gml_o" ;;
+    *) printf '%s\n' "$_gml_o" ;;
+  esac
+}
+# _gm6_op_top <dir>: prints the physical top level of the repository holding <dir>; rc 1 = the path names nothing, rc 2 = it exists but git opens no repository from it (or the top level cannot be read).
+_gm6_op_top() {
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 1; fi
+  _gmo_q=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 2
+  _gmo_t=$(_gm6_mgit -C "$_gmo_q" rev-parse --show-toplevel 2>/dev/null) || return 2
+  _gmo_t=$(CDPATH='' cd -P -- "$_gmo_t" 2>/dev/null && pwd -P) || return 2
+  printf '%s\n' "$_gmo_t"
+}
+# _gm6_op_cdtop <dir>: _gm6_op_top for a cd or pushd operand, with one difference (errata E1, lens 13): a directory git says is in NO repository (_gm6_norepo, SWAS-1390) names nothing, rc 1.
+_gm6_op_cdtop() {
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 1; fi
+  _gm6_norepo "$1" && return 1   # MUT-GM6CDNOREPO
+  _gm6_op_top "$1"
+}
+# _gm6_op_place <C|GIT_DIR|GIT_WORK_TREE> <path>: places one operand once and stores it.
+_gm6_op_place() {
+  _gmo_rc=0
+  case $1 in
+    C) _gmo_d=$(_gm6_op_top "$2") || _gmo_rc=$? ;;
+    *) _gmo_d=$(_gm6_tplace "$1" "$2") || _gmo_rc=$? ;;
+  esac
+  if [ "$_gmo_rc" = 1 ]; then
+    # E2: a path that names nothing is skipped, unless the call has several segments or a quote or backslash byte (a path the word split cannot read): then it is unreadable.
+    if [ "$_gmo_fc" = 1 ]; then
+      # SWAS-1443 C1: a -C operand whose joined path is the destination an EARLIER plain clone segment of this same && chain makes (_gmo_mk, filled by _gm6_op_clmk after that segment's own placement) stores nothing; git acts on the clone git just made
+      if [ "$1" = C ] && [ -n "$_gmo_mk" ]; then
+        case "$_GM6_NL$_gmo_mk" in
+          *"$_GM6_NL$2$_GM6_NL"*) return 0 ;;   # a mutant that widens this match flips no verdict: errata 9's _gm6_op_clkeep already ends the list for any -C word not on it (SWAS1443-M4 dropped, errata 13)
+        esac
+      fi
+      _gm6_op_add 3 -; _gmo_nn=1
+    fi
+    return 0
+  fi
+  [ "$_gmo_rc" = 0 ] || _gmo_d=-
+  _gm6_op_add "$_gmo_rc" "$_gmo_d"
+}
+# _gm6_op_cd <cd or pushd> <words>: a cd or pushd operand moves the base and is a target (errata E1); one that cannot be placed sets _gmo_u (read when a git segment follows). E2: the base moves only when the directory exists (a failed cd leaves the shell where it was); a relative operand under CDPATH is unreadable; the operand is placed as text and, when a link makes the logical path differ, as the logical path too.
+_gm6_op_cd() {
+  shift
+  [ "$_gmo_plost" = 0 ] || _gm6_op_add 2 -
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -) break ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  _gmo_o=${1-}
+  case $_gmo_o in
+    ''|-|+*|*'$'*|*'*'*|*'?'*|*'['*|'~'[!/]*)
+      _gmo_u=1
+      [ "$_gmo_hg" = 0 ] || _gm6_op_add 2 -
+      return 0 ;;
+    /*|./*|../*|.|..|'~'|'~/'*) : ;;
+    *) if [ "$_gmo_cdp" = 1 ]; then _gm6_op_add 2 -; _gmo_u=1; return 0; fi ;;
+  esac
+  _gmo_pb=$_gm6_ob; _gmo_ab=$_gmo_s
+  _gm6_op_join "$_gmo_o"
+  _gmo_ca=$_gmo_ab
+  if [ ! -d "$_gm6_ob" ]; then
+    _gm6_ob=$_gmo_pb
+    if [ "$_gmo_fc" = 1 ]; then _gm6_op_add 3 -; fi
+    return 0
+  fi
+  _gm6_op_cdadd "$_gm6_ob"
+  _gmo_lc=$(_gm6_op_lcol "$_gm6_ob")
+  if [ "$_gmo_lc" != "$_gm6_ob" ]; then _gm6_op_cdadd "$_gmo_lc"; fi
+  if [ "$_gmo_ca" != "$_gm6_ob" ]; then
+    if [ "$_gmo_g" = 1 ]; then
+      _gm6_op_cdadd "$_gmo_ca"   # MUT-GM6OPGRP
+    fi
+  fi
+  return 0
+}
+# _gm6_op_cdadd <path>: places one cd or pushd target and stores it (a path that names nothing is not stored).
+_gm6_op_cdadd() {
+  _gmo_rc=0; _gmo_d=$(_gm6_op_cdtop "$1") || _gmo_rc=$?
+  [ "$_gmo_rc" != 1 ] || return 0
+  [ "$_gmo_rc" = 0 ] || _gmo_d=-
+  _gm6_op_add "$_gmo_rc" "$_gmo_d"   # MUT-GM6CDTGT
+  return 0
+}
+# _gm6_op_val <-C|--git-dir|--work-tree> <value>: records one option's value (a --git-dir or --work-tree value is resolved against the base reached so far, which it does not move); an unplaceable value sets _gmo_bad.
+_gm6_op_val() {
+  case $2 in
+    ''|*'$'*|*'*'*|*'?'*|*'['*|'~'[!/]*) _gmo_bad=1; return 0 ;;
+  esac
+  case $1 in
+    -C) _gm6_op_join "$2"; _gmo_c=1 ;;
+    --git-dir) _gmo_gd=$2 ;;
+    *) _gmo_wt=$2 ;;
+  esac
+  return 0
+}
+# _gm6_op_envv <GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR> <raw value>: places a location variable's value (E2: a GIT_DIR= word, an export, or the call's own environment words) against the base reached; a value that cannot be placed is unreadable.
+_gm6_op_envv() {
+  [ -n "${2-}" ] || return 0
+  case $2 in
+    *'$'*|*'*'*|*'?'*|*'['*|'~'[!/]*) _gm6_op_add 2 -; return 0 ;;
+  esac
+  _gm6_op_res "$2"
+  _gm6_op_pl "$1" "$_gmo_rp" "$_gmo_ra"
+  return 0
+}
+# _gm6_op_pf <words from the subcommand on>: E3 coarse fail-closed flags. A subcommand OFF the allowlist (an alias, an unknown or a future subcommand) sets _GM_OPSPF only; push and send-pack set both flags; fetch and pull set _GM_OPSPX (lens 13: they stay adopted unless a target is a real contributor clone).
+# E3 fix round: an allowed subcommand in a form that runs a command (rebase -x, config of an unsafe key, clone or fetch with --upload-pack, grep -O) sets _GM_OPSPF only; config and pull are non-push in their plain forms only.
+# A git word with a names-nothing operand (_gmo_nn) also reads the later words for the exact four.
+_gm6_op_pf() {
+  case ${1-} in
+    push|send-pack) _GM_OPSPF=1; _GM_OPSPX=1 ;;
+    fetch|pull) _GM_OPSPX=1; _gm6_op_pfw "$@" ;;   # MUT-GM6OPFETCH
+    clone|ls-remote|archive) _gm6_op_pfw "$@" ;;
+    rebase) _gm6_op_pfr "$@" ;;
+    config) _gm6_op_pfc "$@" ;;
+    grep) _gm6_op_pfg "$@" ;;
+    '') : ;;
+    status|log|diff|show|add|commit|rev-parse|branch|tag|stash|checkout|switch|restore|reset|merge|ls-files|blame|describe|init|worktree|remote) : ;;
+    rev-list|cat-file|show-ref|for-each-ref|shortlog|reflog|mv|rm|clean|revert|apply|am|sparse-checkout|notes|gc|fsck|format-patch|version|help) : ;;   # MUT-GM6OPLOCAL
+    *) _GM_OPSPF=1 ;;   # MUT-GM6OPALLOW
+  esac
+  [ "$_gmo_nn" = 1 ] || return 0
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      push|fetch|pull|send-pack) _GM_OPSPX=1 ;;
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_op_pfw <clone, fetch, pull, ls-remote or archive and its words>: an option that names a program to run (--upload-pack, -u, a template, a config word, --exec) sets the coarse flag.
+_gm6_op_pfw() {
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -u*|-[!-]*u*|-c*|--upl*|--te*|--con*|--ex*) _GM_OPSPF=1 ;;   # MUT-GM6OPUPL
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_op_pfr <rebase and its words>: --exec, -x<cmd> (and -i or --interactive, whose todo list can hold an exec line) set the coarse flag.
+_gm6_op_pfr() {
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --ex*|--int*) _GM_OPSPF=1 ;;
+      --*) : ;;
+      -X*) : ;;
+      -*[xi]*) _GM_OPSPF=1 ;;   # MUT-GM6OPREB
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_op_pfg <grep and its words>: -O and --open-files-in-pager run a program.
+_gm6_op_pfg() {
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -O*|-[!-]*O*|--op*) _GM_OPSPF=1 ;;   # MUT-GM6OPGREP
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_op_safekey <git config key>: rc 0 for one of nine keys that cannot run a command (user.name, user.email, color.*, advice.*, init.defaultBranch, commit.gpgsign, core.quotepath, pull.rebase, core.autocrlf), in any letter case. E3 final round: init.* (init.templateDir) and safe.directory are out.
+_gm6_op_safekey() {
+  case $1 in
+    [Uu][Ss][Ee][Rr].[Nn][Aa][Mm][Ee]|[Uu][Ss][Ee][Rr].[Ee][Mm][Aa][Ii][Ll]|[Cc][Oo][Ll][Oo][Rr].*|[Aa][Dd][Vv][Ii][Cc][Ee].*) return 0 ;;   # MUT-GM6OPSAFE
+    [Ii][Nn][Ii][Tt].[Dd][Ee][Ff][Aa][Uu][Ll][Tt][Bb][Rr][Aa][Nn][Cc][Hh]|[Cc][Oo][Mm][Mm][Ii][Tt].[Gg][Pp][Gg][Ss][Ii][Gg][Nn]) return 0 ;;
+    [Cc][Oo][Rr][Ee].[Qq][Uu][Oo][Tt][Ee][Pp][Aa][Tt][Hh]|[Pp][Uu][Ll][Ll].[Rr][Ee][Bb][Aa][Ss][Ee]|[Cc][Oo][Rr][Ee].[Aa][Uu][Tt][Oo][Cc][Rr][Ll][Ff]) return 0 ;;
+  esac
+  return 1
+}
+# _gm6_op_pfc <config and its words>: a read (--get*, -l, --list, --show-*) is plain; so is a one-word form (a key and no value word: git config <key>). Any other form is plain only for a key in the safe set (the first word that is not an option or an option's value).
+# E3 final round (security 3): the values of --comment, --type, -t, --default, -f, --file, --blob, --value and --fixed-value are skipped; an option that is not a known no-value option sets the coarse flag.
+_gm6_op_pfc() {
+  shift
+  _gmp_k=''; _gmp_v=0
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --get*|-l|--list|--show-*) return 0 ;;
+      --comment|--type|-t|--default|-f|--file|--blob|--value|--fixed-value) shift ;;
+      --comment=*|--type=*|--default=*|--file=*|--blob=*|--value=*|--fixed-value=*) : ;;
+      --global|--system|--local|--worktree|-z|--null|--bool|--int|--bool-or-int|--path|--expiry-date|--includes|--no-includes|--name-only|--no-type) : ;;
+      -*) _GM_OPSPF=1 ;;
+      *)
+        if [ -z "$_gmp_k" ]; then _gmp_k=$1; else _gmp_v=1; fi ;;
+    esac
+    [ "$#" -eq 0 ] || shift
+  done
+  if [ -n "$_gmp_k" ] && [ "$_gmp_v" = 0 ]; then return 0; fi
+  _gm6_op_safekey "$_gmp_k" || _GM_OPSPF=1   # MUT-GM6OPCONF
+  return 0
+}
+# _gm6_op_cfg <option> <key=value or key>: a git -c, -c<key>, --config-env or --config-env=... word whose key is outside the safe set (core.pager, core.sshCommand, core.hooksPath, alias.*, and any other) can run a command: it sets the coarse flag.
+_gm6_op_cfg() {
+  _gm6_op_safekey "${2%%=*}" && return 0
+  _GM_OPSPF=1   # MUT-GM6OPCFG
+  return 0
+}
+# _gm6_op_git <git> <words>: the global options before the subcommand follow the T10 closed set (_t10_line_hit); -C is cumulative within this git word only.
+_gm6_op_git() {
+  _gmo_hw=$1   # SWAS-1443 D1: the head word as written (the clone admission wants exactly git, no path)
+  shift
+  _gmo_w0=$#   # SWAS-1443 C1: the word count before any option or path tail is consumed (a plain git word consumes none)
+  _gmo_sb=$_gm6_ob; _gmo_ab=$_gmo_s; _gmo_c=0; _gmo_gd=''; _gmo_wt=''; _gmo_bad=0; _gmo_term=0; _gmo_lv=0; _gmo_nn=0
+  [ "$_gmo_u" = 0 ] || _gmo_bad=1
+  [ "$_gmo_hb" = 0 ] || _gmo_bad=1   # a $-built or glob head is read as git with an unreadable location
+  [ "$_gmo_plost" = 0 ] || _gm6_op_add 2 -   # a marker was lost on the way to this head
+  if [ -n "$_gmo_pcd" ]; then _gm6_op_join "$_gmo_pcd"; _gmo_c=1; fi   # env -C <dir> / --chdir / sudo -D
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --version|-v|-h|--help|--html-path|--man-path|--info-path|--list-cmds=*|--exec-path)
+        # terminal options: git prints and exits, it opens no repository
+        _gmo_term=1
+        break ;;
+      -C|--git-dir|--work-tree)
+        if [ "$#" -lt 2 ]; then _gmo_bad=1; break; else _gm6_op_val "$1" "$2"; shift 2; fi ;;
+      -c|--config-env)
+        if [ "$#" -lt 2 ]; then _gmo_bad=1; break; else _gm6_op_cfg "$1" "$2"; shift 2; fi ;;
+      --namespace|--super-prefix|--attr-source)
+        if [ "$#" -lt 2 ]; then _gmo_bad=1; break; else shift 2; fi ;;
+      --git-dir=*|--work-tree=*) _gm6_op_val "${1%%=*}" "${1#*=}"; shift ;;
+      -c?*) _gm6_op_cfg -c "${1#-c}"; shift ;;
+      --config-env=*) _gm6_op_cfg "$1" "${1#*=}"; shift ;;
+      --namespace=*|--super-prefix=*|--attr-source=*|--exec-path=*|--bare|--no-pager|--no-advice|-p|-P|--paginate|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch) shift ;;
+      -*) _gmo_bad=1; shift ;;   # an option outside the closed set: unreadable, but the later -C and the subcommand are still read
+      *) break ;;
+    esac
+  done
+  if [ "$_gmo_term" = 0 ]; then
+    # E3 fix round (reviewer 6): a quoted path holding a space is split by the word split ("$HOME/Google Drive/app"), so its tail ("Drive/app") lands where the subcommand is. A word holding / is no git subcommand: it is a path tail and is skipped.
+    # CEILING, accepted: a quoted path with a space and no / after the space ("/Users/x/My Drive") leaves "Drive" as the subcommand (off the allowlist: the coarse flag only, never the exact flag).
+    while [ "$#" -gt 0 ]; do
+      case $1 in
+        */*) shift ;;   # MUT-GM6OPTAIL
+        *) break ;;
+      esac
+    done
+    _gm6_op_gitplace "$@"
+    # SWAS-1443 C1 (errata 4): a plain git word (no option, no path tail, no location operand, variable or wrapper marker) whose words are exactly clone [-q|--quiet] <url> <dest>
+    # offers <dest> to _gm6_op_clmk. This runs AFTER the segment's own placement, so the list only ever holds destinations of EARLIER segments.
+    if [ "${1-}" = clone ]; then
+      _gmo_cl=1   # SWAS-1443 C2/C4: the call holds a git clone segment (plain or not): _gm6_tail reads it
+      _gmo_pl=0
+      if [ "$#" = "$_gmo_w0" ] && [ "$_gmo_bad$_gmo_c$_gmo_plost$_gmo_hb" = 0000 ] && [ -z "$_gmo_gd$_gmo_wt$_gmo_pgd$_gmo_pwt$_gmo_pcm$_gmo_pcd$_gmo_egd$_gmo_ewt$_gmo_ecm" ]; then _gmo_pl=1; fi   # MUT-GM6CLOPT
+      # SWAS-1443 D1 and D2 (errata 5 and 6): the head word is exactly git, and no assignment word stood before it (GIT_SSH_COMMAND=x git clone, FOO=1 git clone)
+      if [ "$_gmo_hw" != git ]; then _gmo_pl=0; fi   # MUT-GM6CLHEAD
+      if [ "$_gmo_pen" = 1 ]; then _gmo_pl=0; fi   # MUT-GM6CLENV
+      # SWAS-1443 errata 8: every EARLIER segment of the call was itself an admitted plain clone (an export, an assignment-only segment, a cd, any other command or a non-admitted clone before it sets _gmo_pre in _gm6_op_seg)
+      if [ "$_gmo_pre" = 1 ]; then _gmo_pl=0; fi   # MUT-GM6CLPRE
+      # SWAS-1443 errata 11 (fix round 3, security MEDIUM): no word was skipped before the head (</tmp/f xargs git clone, env git clone, sudo git clone, nohup, timeout, a keyword or a digit): _t22_seg's WRAP marker
+      if [ "$_gmo_pwr" = 1 ]; then _gmo_pl=0; fi   # MUT-GM6CLWRAP
+      if [ "$_gmo_pl" = 1 ]; then
+        if [ "$#" = 3 ]; then
+          if _gm6_op_clmk "$2" "$3"; then _gmo_sa=1; fi
+        elif [ "$#" = 4 ]; then
+          case $2 in
+            -q|--quiet)
+              if _gm6_op_clmk "$3" "$4"; then _gmo_sa=1; fi ;;
+          esac
+        fi
+      fi
+      # SWAS-1443 errata 9: a clone segment that was not admitted is no allowlisted use either, so the made-path list ends here (_gm6_op_clkeep let it through only because its next word is clone)
+      if [ "$_gmo_sa" != 1 ]; then _gmo_mk=''; fi
+    fi
+  fi
+  _gm6_ob=$_gmo_sb
+  return 0
+}
+# _gm6_op_clmk <url> <dest>: SWAS-1443 C1 (design 2026-12-17-root-mode-fp-1443, errata 1 to 4). rc 0 and <dest> appended to _gmo_mk (newline-terminated lines) only when: the call's only separators are && (_gmo_ao);
+# <dest> is a clean absolute path (no //, /./ or /../, no trailing /, /. or /.., no $, glob byte, ~ or ;); <url> is byte-equal to PROTECTED_ROOT's agreed origin URL (read once per call) or a whole line of adopted-remotes;
+# and no pin records <url> as its remote URL (N6, _gm6_op_anypin). Anything else is rc 1 and the later -C keeps E2's "3 -". Runs only on a plain clone word, so its forks never reach a hot path.
+_gm6_op_clmk() {
+  [ "$_gmo_ao" = 1 ] || return 1   # MUT-GM6CLAND
+  case ${2-} in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  case $2 in
+    *//*|*/./*|*/../*|*/|*/.|*/..|*'$'*|*'*'*|*'?'*|*'['*|*'~'*|*';'*|*'<'*|*'>'*) return 1 ;;   # SWAS-1463 R5: a < or > is a redirection byte, never part of a clean destination
+  esac
+  case ${1-} in
+    ''|-*) return 1 ;;
+  esac
+  if [ "$_gmo_pod" = 0 ]; then
+    _gmo_pod=1; _gmo_poo=''
+    if [ -n "${PROTECTED_ROOT-}" ]; then _gmo_poo=$(guard_agreed_url "$PROTECTED_ROOT" origin) || _gmo_poo=''; fi
+  fi
+  _gmo_ul=0
+  if [ -n "$_gmo_poo" ] && [ "$1" = "$_gmo_poo" ]; then _gmo_ul=1; elif guard_adopted_listed "$1"; then _gmo_ul=1; fi
+  [ "$_gmo_ul" = 1 ] || return 1   # MUT-GM6CLURL
+  if _gm6_op_anypin "$1"; then return 1; fi
+  _gmo_mk=$_gmo_mk$2$_GM6_NL
+  return 0
+}
+# _gm6_op_gitplace <the words from the subcommand on>: stores one git word's targets (E2: --git-dir and --work-tree are resolved against the base after every -C; the environment's GIT_* words are placed the same way; a git word with no location at all places the cwd).
+_gm6_op_gitplace() {
+  [ "$_gmo_bad" = 0 ] || _gm6_op_add 2 -
+  if [ "$_gmo_c" = 1 ]; then _gm6_op_pl C "$_gm6_ob" "$_gmo_ab"; _gmo_lv=1; fi
+  [ -z "$_gmo_gd" ] || { _gm6_op_res "$_gmo_gd"; _gm6_op_pl GIT_DIR "$_gmo_rp" "$_gmo_ra"; _gmo_lv=1; }
+  [ -z "$_gmo_wt" ] || { _gm6_op_res "$_gmo_wt"; _gm6_op_pl GIT_WORK_TREE "$_gmo_rp" "$_gmo_ra"; }
+  _gm6_op_envv GIT_DIR "${_gmo_pgd:-$_gmo_egd}"
+  _gm6_op_envv GIT_WORK_TREE "${_gmo_pwt:-$_gmo_ewt}"
+  _gm6_op_envv GIT_COMMON_DIR "${_gmo_pcm:-$_gmo_ecm}"
+  [ -z "$_gmo_pgd" ] || _gmo_lv=1
+  if [ "$_gmo_lv" = 0 ]; then
+    # E3: the cwd is a target of every git word that has no -C, no --git-dir and no GIT_DIR= word of its own (a --work-tree or GIT_WORK_TREE does not suppress it); a launch directory's own repository is skipped (guard_mode reads it)
+    if [ "$_gm6_ob" != "${CLAUDE_PROJECT_DIR-}" ] && [ "$_gm6_ob" != "$_gmo_cwb" ]; then
+      _gmo_cwb=$_gm6_ob
+      _gm6_op_cdadd "$_gm6_ob"
+    fi
+    # E3 fix round (security 2): the simulated base can move to the launch (a cd in a pipe, a group, a sh -c payload, a forged head) while the shell stays where an earlier call left it, so the call's real starting cwd is a target too
+    if [ "$_gmo_s" != "$_gm6_ob" ] && [ "$_gmo_s" != "${CLAUDE_PROJECT_DIR-}" ] && [ "$_gmo_s" != "$_gmo_swb" ]; then
+      _gmo_swb=$_gmo_s
+      _gm6_op_cdadd "$_gmo_s"   # MUT-GM6OPSTART
+    fi
+  fi
+  _gm6_op_pf "$@"
+  return 0
+}
+# _gm6_op_exp <words>: an export, declare, typeset or readonly word that sets a git location variable stays set for every later git word of the call.
+_gm6_op_exp() {
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      GIT_DIR=*) _gmo_egd=${1#*=} ;;
+      GIT_WORK_TREE=*) _gmo_ewt=${1#*=} ;;
+      GIT_COMMON_DIR=*) _gmo_ecm=${1#*=} ;;
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_op_pend: a marker (GIT_DIR=, GIT_WORK_TREE=, GIT_COMMON_DIR=, env -C, sudo -D, LOST) that reached a head this reader does not read as git, cd or export would be dropped silently (a shell, find, a $ head, a glob head): it stores "2 -" instead (E3 fix round, security 3).
+_gm6_op_pend() {
+  if [ -n "$_gmo_pgd$_gmo_pwt$_gmo_pcm" ] || [ "$_gmo_plost" = 1 ]; then
+    _gm6_op_add 2 -   # MUT-GM6OPDROP
+  fi
+  _gm6_op_pcd
+  return 0
+}
+# _gm6_op_pcd: a wrapper's chdir value (env -C, env --chdir, sudo -D) that reached a head this reader does not read as git or cd is placed like a cd operand, joined to the base (E3 final round, delta seat: `env -C sub make` no longer unpins a pinned launch, and `env -C <pinned clone> sh -c 'git push'` reads that clone). The base does not move. A value that cannot be placed stores "2 -".
+_gm6_op_pcd() {
+  [ -n "$_gmo_pcd" ] || return 0
+  case $_gmo_pcd in
+    *'$'*|*'*'*|*'?'*|*'['*|'~'[!/]*)
+      _gm6_op_add 2 -
+      return 0 ;;
+  esac
+  _gmo_ab=$_gmo_s
+  _gm6_op_res "$_gmo_pcd"
+  if [ ! -d "$_gmo_rp" ]; then
+    _gm6_op_add 2 -   # MUT-GM6OPPCD
+    return 0
+  fi
+  _gm6_op_cdadd "$_gmo_rp"
+  if [ -n "$_gmo_ra" ] && [ "$_gmo_g" = 1 ]; then _gm6_op_cdadd "$_gmo_ra"; fi
+  return 0
+}
+# _gm6_op_glob <head and its words>: a head with a glob byte is matched as a pattern against git, cd and pushd (a match reads the segment as that command). A git match counts only in a call that holds the word git (_gmo_hg: reviewer 3, lens 13); it is read with an unreadable location and sets the coarse flag.
+_gm6_op_glob() {
+  _gmo_gh=${1##*/}
+  _gmo_gc=0
+  _gmo_gg=0
+  for _gmo_gn in git cd pushd; do
+    case $_gmo_gn in
+      $_gmo_gh)
+        if [ "$_gmo_gn" = git ]; then _gmo_gg=$_gmo_hx; else _gmo_gc=1; fi ;;   # MUT-GM6OPGGATE
+    esac
+  done
+  if [ "$_gmo_gc" = 1 ]; then _gm6_op_cd "$@"; fi
+  if [ "$_gmo_gg" = 1 ]; then
+    _GM_OPSPF=1; _gmo_hb=1   # MUT-GM6OPGLOB
+    _gm6_op_git "$@"
+  fi
+  if [ "$_gmo_gc$_gmo_gg" = 00 ]; then _gm6_op_pend; fi
+  return 0
+}
+# _gm6_op_seg "<segment line, head first>": routes one segment by its head's basename, case folded. A marker line (first word _GM6_MK) is an assignment word (GIT_DIR= and its kin), CD <dir> (env -C, --chdir, sudo -D) or LOST that belongs to the next head line only (ENV and WRAP, SWAS-1443 errata 6 and 11, are read only by the clone admission and _gm6_op_clkeep); NOHEAD (a segment with no head) sets _gmo_pre (errata 8) and ends the made-path list (errata 9).
+# E3: a head holding $ is read as git with an unreadable location only in a call that holds the word git (_gmo_hg, reviewer 2; else it is skipped); a head git-<sub> sets the coarse flag and places the cwd; a glob head is matched against git, cd and pushd. A marker line whose second word is Q is T22's (the quoted-head lines of _t22_qhead) and is ignored here.
+_gm6_op_seg() {
+  set -- $1
+  [ "$#" -gt 0 ] || return 0
+  if [ "$1" = "$_GM6_MK" ]; then
+    _gmo_qr=0
+    case ${2-} in
+      GIT_DIR=*) _gmo_pgd=${2#*=} ;;
+      GIT_WORK_TREE=*) _gmo_pwt=${2#*=} ;;
+      GIT_COMMON_DIR=*) _gmo_pcm=${2#*=} ;;
+      CD) _gmo_pcd=${3-} ;;
+      LOST) _gmo_plost=1 ;;
+      ENV) _gmo_pen=1 ;;   # SWAS-1443 D2: an assignment word stood before this head (read only by the clone admission)
+      WRAP) _gmo_pwr=1 ;;   # SWAS-1443 errata 11: words were skipped before this git clone head (a redirection, a wrapper, a keyword, a digit); read only by the clone admission and by _gm6_op_clkeep
+      NOHEAD) _gmo_pre=1; _gmo_mk='' ;;   # SWAS-1443 errata 8: a segment with words and no head (FOO=1, a redirection alone) is a segment before any later clone; errata 9: it is no allowlisted use, so the made-path list ends
+      Q)
+        # E3 final round (delta seat c): a quoted head with a space ("/tmp/a b/git") leaves its tail word as the Q line's first word; one whose basename is git or git-<sub> is read as a head. Any other Q word ("logs/*", "dist/$VERSION") is no head here.
+        _gmo_qh=${3-}
+        case ${_gmo_qh##*/} in
+          [Gg][Ii][Tt]|[Gg][Ii][Tt]-*) _gmo_qr=1 ;;   # MUT-GM6OPQGIT
+        esac ;;
+      # SWAS-1463 errata 4.11: RUN also ends the made-path list; PEND waits for the next head line
+      RUN) _gmo_mk=''; if [ "${3-}" = PEND ]; then _gmo_rpd=1; elif [ "$_gmo_hg" = 1 ] && _gm6_e63_gate; then _GM_E63=target-unreadable; fi ;;   # MUT-E1463RUN
+      *) _gmo_mk='' ;;   # SWAS-1463 R5: a marker kind this reader does not know ends the made-path list
+    esac
+    [ "$_gmo_qr" = 1 ] || return 0
+    shift 2
+  fi
+  # SWAS-1463 errata 4.11: a RUN PEND marker (an xargs or parallel with a replace option and no head) applies only when the head line that follows is a git that can push
+  if [ "$_gmo_rpd" = 1 ]; then
+    _gmo_rpd=0
+    if [ "$_gmo_hg" = 1 ] && _t22_runcap "$@" && _gm6_e63_gate; then _GM_E63=target-unreadable; fi   # MUT-E1463RUNCAP
+  fi
+  # SWAS-1443 errata 9 (fix round 3, security HIGH 1): after an admitted clone, the made-path list stays live only while each later segment is a plain clone or exactly git -C <a path on the list> <an allowlisted subcommand>.
+  # Any other segment (mv, ln, rm, cd, git -C <dest> config, any other git form) ends the list BEFORE this segment is placed, so its own -C and every later -C is placed normally.
+  if [ -n "$_gmo_mk" ] && ! _gm6_op_clkeep "$@"; then _gmo_mk=''; fi   # MUT-GM6CLKEEP
+  _gmo_hb=0; _gmo_sa=0
+  case ${1##*/} in
+    *'$'*)
+      if [ "$_gmo_hx" = 1 ]; then   # MUT-GM6OPDLR
+        _GM_OPSPF=1; _gmo_hb=1
+        _gm6_op_git "$@"
+      else
+        _gm6_op_pend
+      fi ;;
+    *'*'*|*'?'*|*'['*) _gm6_op_glob "$@" ;;
+    [Cc][Dd]|[Pp][Uu][Ss][Hh][Dd]) _gm6_op_cd "$@" ;;
+    [Gg][Ii][Tt]) _gm6_op_git "$@" ;;
+    [Gg][Ii][Tt]-*)
+      _GM_OPSPF=1
+      _gm6_op_git git ;;
+    export|declare|typeset|readonly) shift; _gm6_op_exp "$@" ;;
+    *) _gm6_op_pend ;;
+  esac
+  # SWAS-1443 errata 8: a head that was not an admitted plain clone (export, cd, any other command, a clone not admitted) bars the admission of every later clone of the call
+  if [ "$_gmo_sa" != 1 ]; then _gmo_pre=1; fi
+  _gmo_pgd=''; _gmo_pwt=''; _gmo_pcm=''; _gmo_pcd=''; _gmo_plost=0; _gmo_hb=0; _gmo_pen=0; _gmo_pwr=0; _gmo_sa=0
+  return 0
+}
+# _gm6_op_clkeep <segment words, head first>: SWAS-1443 errata 9. rc 0 when the segment keeps the made-path list (_gmo_mk): no marker reached its head (no GIT_DIR=, GIT_WORK_TREE=, GIT_COMMON_DIR=, CD, LOST, ENV or WRAP),
+# its head word is exactly git, and either its next word is clone (a clone that is then not admitted ends the list in _gm6_op_git) or its words are exactly git -C <a path on the list> <sub> ... with -C the only global
+# option and <sub> one of fetch, pull, push, send-pack, merge-base, rev-parse, status (SWAS-1463 R5: log and show are out), every option word after <sub> --is-ancestor, -q or --quiet. rc 1 otherwise.
+_gm6_op_clkeep() {
+  [ -z "$_gmo_pgd$_gmo_pwt$_gmo_pcm$_gmo_pcd" ] || return 1
+  [ "$_gmo_plost$_gmo_pen$_gmo_pwr" = 000 ] || return 1
+  [ "${1-}" = git ] || return 1
+  case ${2-} in
+    clone) return 0 ;;
+    -C) : ;;
+    *) return 1 ;;
+  esac
+  case "$_GM6_NL$_gmo_mk" in
+    *"$_GM6_NL${3-}$_GM6_NL"*) : ;;
+    *) return 1 ;;
+  esac
+  case ${4-} in
+    fetch|pull|push|send-pack|merge-base|rev-parse|status) : ;;   # SWAS-1463 R5: log and show leave the list (--output writes a file)
+    *) return 1 ;;
+  esac
+  # SWAS-1463 R5: every option word after the subcommand must be --is-ancestor, -q or --quiet (fetch --upload-pack=x runs a program)
+  shift 4
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --is-ancestor|-q|--quiet) : ;;
+      -*) return 1 ;;   # MUT-E1463GM6CLKOPT
+    esac
+    shift
+  done
+  return 0
+}
+# _t22_heads_c "<cmd>": _t22_heads once per call; the result is _GM_HEADS (shared by _gm6_optargets and _t22_scan; keyed by the call text).
+_t22_heads_c() {
+  if [ "$_GM_HOK" = 1 ] && [ "$_GM_HK" = "$1" ]; then return 0; fi
+  _GM_HEADS=$(_t22_heads "$1") || _GM_HEADS=FAULT
+  _GM_HK=$1; _GM_HOK=1
+  return 0
+}
+# _gm6_sqneutral "<cmd>": SWAS-1468 (design 2026-12-20-guard-root-readonly-1468, Shape 1, option 1A). PRINTS <cmd> with each single-quoted span that is the argument of a plain awk or sed head, and whose text cannot run a command, replaced by one inert word (_), and returns 0; prints nothing and returns 1 when the quote-aware view cannot be formed (_cp8b_mask_quoted_nogate declines) or no span was replaced.
+# Why: the head splitter (_t22_heads) deletes quote bytes and then cuts on ; & | ( ) { } and the backtick, so the program text of awk '{print substr($2,12)}' or sed 's/x//;$d' becomes pseudo-heads ($2,12 and $d) that _gm6_op_seg reads as run-time-built git heads. Bytes inside a single-quoted span are data to the shell.
+# Why only awk and sed, and only text with no exec form: a single-quoted span is also the payload of sh -c, eval, xargs and the like (bash -c 'echo; "$G" push' runs the $G head), so the owner of the span is read, and a span whose text holds system, getline, a pipe, @ (gawk extension load), a backslash, or (sed) the letter e (the e command and the s///e flag) keeps today's reading.
+# Double-quoted spans are never replaced ($( ) and the backtick run there). The segment head is read from the unquoted bytes only: a quote inside the head word, an assignment word or a wrapper before the head leaves no owner.
+# Fix round (security pass, review round 1): the head owns a span only when it is a bare name or exactly /usr/bin/<name> or /bin/<name> (pathok; a user-writable directory such as /opt/homebrew/bin does not qualify): ./awk or /tmp/x/awk is some other program. A pipe or an @ in the program (print | "cmd", a gawk extension) keeps today's reading too.
+# SWAS-1514: a quoted head word (bad set) whose dequoted name is awk, gawk, mawk, nawk, sed or gsed declines the whole relief (exit 1), a belt behind _gm6_sqplain's quoted-head refusal; dh is the head word with the quoted bytes kept.
+_gm6_sqneutral() {
+  _gms_m=$(_cp8b_mask_quoted_nogate "$1") || return 1   # MUT-GM6SQVIEW
+  [ -n "$_gms_m" ] || return 1
+  _gms_o=$(printf '%s\n' "$1" | LC_ALL=C awk -v Q="$_cp8b_sq" '
+    function pathok(p) { return (p == "" || p == "/usr/bin/" || p == "/bin/") }
+    function wb(ch) { return (ch == "" || ch == " " || ch == "\t" || ch == ";" || ch == "&" || ch == "|") }
+    function safe(w, b) {
+      if (index(b, "|") > 0) return 0   # MUT-GM6SQPIPE
+      if (index(b, "@") > 0) return 0   # MUT-GM6SQAT
+      if (index(b, "\\") > 0) return 0
+      if (w ~ /sed$/) return (b !~ /e/)   # MUT-GM6SQSED
+      return (b !~ /system|getline/)   # MUT-GM6SQSAFE
+    }
+    NR == 1 {
+      n = length($0); q = ""; out = ""; hs = 0; hd = ""; bad = 0; own = ""; sown = ""; body = ""; sob = 0; dh = ""; hq = 0
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (q == Q) {
+          if (c != Q) { body = body c; if (hq) dh = dh c; continue }
+          q = ""; hq = 0
+          if (sown == "") { out = out Q body Q; continue }
+          # all or nothing; an owned span that cannot be neutralised (a sed e program, an awk system call, a glued word) declines the whole relief, else the neutralised awk output would feed it (errata E6)
+          if (!(sob && wb(substr($0, i + 1, 1)) && safe(sown, body))) exit 1   # MUT-GM6SQALL
+          out = out "_"
+          continue
+        }
+        if (q != "") { out = out c; if (c == q) { q = ""; hq = 0 } else if (hq) dh = dh c; continue }
+        if (c == ";" || c == "&" || c == "|" || c == "(" || c == ")" || c == "{" || c == "}") { hs = 0; hd = ""; bad = 0; own = ""; dh = ""; hq = 0; out = out c; continue }
+        if (c == " " || c == "\t") {
+          if (hs == 1) { hs = 2; k = split(hd, pp, "/"); b = pp[k]; own =(!bad && b ~ /^(awk|gawk|mawk|nawk|sed|gsed)$/) ? b : "" }   # MUT-GM6SQOWN
+          if (hs == 2 && bad && dh != "") { k2 = split(dh, dp, "/"); if (dp[k2] ~ /^(awk|gawk|mawk|nawk|sed|gsed)$/) exit 1 }   # MUT-GM6SQBADH
+          if (own != "" && !pathok(substr(hd, 1, length(hd) - length(b)))) own = ""   # belt: _gm6_sqplain already refuses any other head path (fix round 3, no mutant)
+          out = out c; continue
+        }
+        if (c == "\"" || c == Q) {
+          if (hs < 2) { hs = 1; bad = 1; hq = 1 }
+          q = c; sown = own; body = ""
+          if (c == Q) sob = (i == 1 || wb(substr($0, i - 1, 1)))
+          if (c == "\"") out = out c
+          continue
+        }
+        if (hs == 0) hs = 1
+        if (hs == 1) { hd = hd c; dh = dh c }
+        out = out c
+      }
+      if (q != "") exit 1
+      printf "%s", out
+    }') || return 1
+  [ "$_gms_o" != "$1" ] || return 1
+  printf '%s' "$_gms_o"
+  return 0
+}
+# _gm6_sqheads "<cmd>": SWAS-1468. Sets _gmo_hd to the head lines _gm6_optargets reads: _GM_HEADS (today's reading, shared with _t22_scan, never changed here), or, when _gm6_sqneutral can neutralise a data-only awk or sed program, the heads of that neutralised call (read here only; _t22_scan keeps the raw heads). Every doubt leaves _GM_HEADS.
+_gm6_sqheads() {
+  _gmo_hd=$_GM_HEADS
+  case $1 in
+    *"'"*) : ;;
+    *) return 0 ;;
+  esac
+  case $1 in
+    *awk*|*sed*) : ;;
+    *) return 0 ;;
+  esac
+  case $1 in
+    *'$'*|*'*'*|*'?'*|*'['*) : ;;
+    *) return 0 ;;
+  esac
+  case $1 in
+    *'\'*) return 0 ;;   # MUT-GM6SQBS
+  esac
+  case "$_GM6_NL$_GM_HEADS$_GM6_NL" in
+    *"${_GM6_NL}FAULT${_GM6_NL}"*) return 0 ;;   # a whole line equal to FAULT (a head that only holds the text DEFAULT is no fault)
+  esac
+  _gm6_sqplain "$1" || return 0   # MUT-GM6SQPLAIN
+  _gms_n=$(_gm6_sqneutral "$1") || return 0
+  _gms_h=$(_t22_heads "$_gms_n") || return 0
+  case "$_GM6_NL$_gms_h$_GM6_NL" in
+    *"${_GM6_NL}FAULT${_GM6_NL}"*) return 0 ;;
+  esac
+  _gmo_hd=$_gms_h
+  return 0
+}
+# _gm6_sqplain "<cmd>": SWAS-1468 fix round 3 (review round 2, I1; errata E5). A CLOSED ALLOWLIST. rc 0 iff all hold: (a) no newline; (b) no unquoted ( ) { } or =; (c) no $ anywhere outside a single-quoted span (none unquoted, none inside double quotes); (d) every segment's head word is one of git awk gawk mawk nawk sed gsed sort uniq head tail cut tr wc grep cat, bare or exactly /usr/bin/<name> or /bin/<name>. A segment starts at the beginning and after each unquoted ; & or |; a head word that holds a quote byte returns 1 (SWAS-1514); an empty segment (a trailing |) is fine. rc 1 otherwise, and on any awk fault.
+# Why: a redefined awk (awk(){ eval "$1"; }), a changed PATH (read PATH, printf -v PATH, ${PATH::=x}, $((PATH=5)), PATH=x) or a hash entry makes the word awk another program, and its single-quoted argument is then code. A list of refused words cannot be complete (round 1 missed read, printf -v and an assignment inside double quotes); a list of allowed head words can: a head outside the set never reaches the relief. The relief only ever narrows: this refuses more than the old rule and allows nothing new.
+# Fix round 4 (automated push security review; errata E6), two more refusals: (H1) a single-quoted span must be a whole shell word, so a span directly adjacent, on either side, to a byte that is not a blank, ; & or | (another quote counts; the line start and end are boundaries) returns 1 (MUT-GM6SQWORD): the shell joins awk '{sys'tem'("$G push")}' into one word holding system(, and sed 's/x/y/'e into a program holding the e flag, though each span alone looks inert; (H2) a head that runs code from its arguments: (a) every argument word of awk, gawk, mawk, nawk, sed and gsed must be a single-quoted span (MUT-GM6SQPROG: sed e, sed -f x and awk -f x run code), and no such argument word may start with - once its quotes are dropped (MUT-GM6SQDASH: awk '-f' '/tmp/p' is two single-quoted words, and awk still reads its program from the file; errata E6, the automated commit security review), (b) any other head except git refuses an argument word that starts with -- once its quotes are dropped (MUT-GM6SQLONG: sort --compress-program sh; git options are judged by _gm6_op_seg).
+# It reads the quote-aware walk of its own because _cp8b_mask_quoted_nogate masks only the five separator bytes inside quotes, not ( ) { } or =, which a data-only awk program holds. The bare-name or /usr/bin, /bin rule for the span owner stays in _gm6_sqneutral (a belt behind this head rule).
+# SWAS-1514 (design 2026-12-22-gm6-quoted-head-1514): a quote byte in a segment's head word now returns 1, because _gm6_sqneutral gives a quoted head no span and so its safety test would never read the program ("sed" 'e', 'sed' 'e', s"e"d 'e').
+_gm6_sqplain() {
+  case $1 in
+    *"$_cp8b_nl"*) return 1 ;;
+  esac
+  printf '%s\n' "$1" | LC_ALL=C awk -v Q="$_cp8b_sq" '
+    function nm(b) { return (b == "git" || b == "awk" || b == "gawk" || b == "mawk" || b == "nawk" || b == "sed" || b == "gsed" || b == "sort" || b == "uniq" || b == "head" || b == "tail" || b == "cut" || b == "tr" || b == "wc" || b == "grep" || b == "cat") }
+    function headok(w, b) {
+      if (w == "") return 1
+      b = w
+      if (index(w, "/") > 0) {
+        if (substr(w, 1, 9) == "/usr/bin/") b = substr(w, 10)
+        else if (substr(w, 1, 5) == "/bin/") b = substr(w, 6)
+        else return 0
+      }
+      return nm(b)   # MUT-GM6SQHEAD
+    }
+    function wbnd(ch) { return (ch == "" || ch == " " || ch == "\t" || ch == ";" || ch == "&" || ch == "|") }
+    function hbase(x) {
+      if (substr(x, 1, 9) == "/usr/bin/") return substr(x, 10)
+      if (substr(x, 1, 5) == "/bin/") return substr(x, 6)
+      return x
+    }
+    # argchk: the argument word that just ended. w is its text with the quote bytes dropped, wsp its count of single-quoted spans, wot 1 when it holds any other byte (an unquoted byte or a double-quoted span), af 1 when the head is awk or sed.
+    function argchk() {
+      if (af && !(wsp == 1 && wot == 0)) exit 1   # MUT-GM6SQPROG
+      if (af && substr(w, 1, 1) == "-") exit 1   # MUT-GM6SQDASH
+      if (!af && hb != "git" && substr(w, 1, 2) == "--") exit 1   # MUT-GM6SQLONG
+    }
+    NR == 1 {
+      n = length($0); q = ""; w = ""; hd = 1; hb = ""; af = 0; wsp = 0; wot = 0
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c == "$" && q != Q) exit 1   # MUT-GM6SQDOL
+        if (q == Q && c == Q && !wbnd(substr($0, i + 1, 1))) exit 1   # MUT-GM6SQWORD
+        if (q != "") { if (c == q) q = ""; else w = w c; continue }
+        if (c == Q && i > 1 && !wbnd(substr($0, i - 1, 1))) exit 1   # MUT-GM6SQWORD
+        if ((c == "\"" || c == Q) && hd == 1) exit 1   # MUT-GM6SQHQ
+        if (c == "\"" || c == Q) { if (c == Q) wsp++; else wot = 1; q = c; continue }
+        if (index("(){}", c) > 0) exit 1   # MUT-GM6SQGRP
+        if (c == "=") exit 1   # MUT-GM6SQEQ
+        if (index(";&|", c) > 0) { if (hd == 1 && !headok(w)) exit 1; if (hd == 0 && wsp + wot > 0) argchk(); w = ""; wsp = 0; wot = 0; hd = 1; hb = ""; af = 0; continue }
+        if (c == " " || c == "\t") {
+          if (hd == 1 && w != "") { if (!headok(w)) exit 1; hb = hbase(w); af = (hb ~ /^(awk|gawk|mawk|nawk|sed|gsed)$/); hd = 0 } else if (hd == 0 && wsp + wot > 0) argchk()
+          w = ""; wsp = 0; wot = 0; continue
+        }
+        w = w c; wot = 1
+      }
+      if (hd == 1 && !headok(w)) exit 1
+      if (hd == 0 && wsp + wot > 0) argchk()
+      exit 0
+    }'
+}
+# _gm6_pfpush "<cmd>": SWAS-1477 P2 (design 2026-12-20-r1-push-command-word-1477). rc 0 when a push word (it ends in push, or holds push then - _ : or .; pushd is none) stands in a command
+# position of a segment line of _t22_heads_c: word 1; word 2 (one option word before it skipped) only when word 1's basename is a runner (make gmake just task npm pnpm yarn bun npx rake gradle mvn cargo poetry uv; errata 1);
+# or word 3 when word 2 is run or word 1's basename is a shell or interpreter.
+# Redirection words are skipped with their targets, a word is cut at its first < or > (a glued redirect, errata 2), marker lines are skipped, a FAULT line is rc 0 (fail closed); rc 1 otherwise. The caller's glob state is restored.
+_gm6_pfpush() {
+  _pfp_f=0
+  case "$-" in
+    *f*) _pfp_f=1 ;;
+  esac
+  set -f
+  _t22_heads_c "$1"
+  _pfp_rc=1; _pfp_any=0   # MUT-E1477POS
+  while IFS= read -r _pfp_l || [ -n "$_pfp_l" ]; do
+    case $_pfp_l in
+      '') continue ;;
+      FAULT) _pfp_rc=0; break ;;
+      "$_GM6_MK"*) continue ;;
+    esac
+    _pfp_n=0; _pfp_o=0; _pfp_3=0; _pfp_r=0; _pfp_h=''; _pfp_k=0
+    for _pfp_w in $_pfp_l; do
+      if [ "$_pfp_r" = 1 ]; then _pfp_r=0; continue; fi
+      # a redirection word: an operator alone (or after a digit run) takes the next word as its target; one that carries its target is skipped alone
+      _pfp_b=${_pfp_w#"${_pfp_w%%[!0-9]*}"}
+      case $_pfp_b in
+        '<'|'>'|'>>'|'<<'|'<<<'|'<>'|'>|') _pfp_r=1; continue ;;
+        '<'*|'>'*) continue ;;
+      esac
+      case $_pfp_w in
+        '&>'*) continue ;;
+      esac
+      _pfp_w=${_pfp_w%%'<'*}; _pfp_w=${_pfp_w%%'>'*}   # MUT-E1477GLUE
+      _pfp_n=$((_pfp_n + 1))
+      [ "$_pfp_n" != 1 ] || _pfp_h=${_pfp_w##*/}
+      if [ "$_pfp_n" = 1 ]; then
+        case $_pfp_h in
+          make|gmake|just|task|npm|pnpm|yarn|bun|npx|rake|gradle|mvn|cargo|poetry|uv) _pfp_k=1 ;;   # MUT-E1477RUNR
+        esac
+      fi
+      if [ "$_pfp_n$_pfp_o$_pfp_k" = 201 ]; then
+        case $_pfp_w in
+          -*) _pfp_o=1; _pfp_n=1; continue ;;   # MUT-E1477OPT
+        esac
+      fi
+      if [ "$_pfp_n" = 2 ]; then
+        _pfp_t=0
+        case $_pfp_w in
+          run) _pfp_t=1 ;;
+        esac
+        case $_pfp_h in
+          sh|bash|zsh|dash|ksh|fish|python|python3|node|ruby|perl) _pfp_t=1 ;;
+        esac
+        _pfp_3=$_pfp_t   # MUT-E1477RUN
+      fi
+      if [ "$_pfp_n" = 1 ] || [ "$_pfp_n$_pfp_k" = 21 ] || [ "$_pfp_n$_pfp_3" = 31 ] || [ "$_pfp_any" = 1 ]; then
+        case $_pfp_w in
+          *push|*push[-_:.]*) _pfp_rc=0; break 2 ;;
+        esac
+      fi
+    done
+  done <<GMPFPEOF
+\
+$_GM_HEADS
+GMPFPEOF
+  [ "$_pfp_f" = 1 ] || set +f
+  return "$_pfp_rc"
+}
+_gm6_optargets() {
+  _GM_OPS=''; _GM_OPSPF=0; _GM_OPSPX=0; _GM_OPSUR=0; _GM_OPSD=''; _GM_OPSK=''
+  _GM_E63=''; _GM_E63AL=0; _GM_OPCMD=$1; _GM_OPCWD=${2:-.}; _gmo_rpd=0  # SWAS-1463: the call text is saved before the prefilter; the adopted-side channel is reset with the other per-call flags (_gmo_rpd: a RUN PEND marker waits for the next head line)
+  _gmo_cl=0; _gmo_pen=0; _gmo_pwr=0; _gmo_pre=0; _gmo_sa=0   # SWAS-1443 C2/C4 + D2 + errata 8 and 11: reset before the prefilter, so a call that returns early never keeps a flag from an earlier call
+  # <cmd> <cwd>. The prefilter reads the call as written: a quote, backslash, $ or glob byte passes it (the heads are read without the quotes and the escapes)
+  # SWAS-1477 P1: a call with none of those bytes but the byte run push passes only when _gm6_pfpush reads a push word in a command position (make push, npm run push)
+  case $1 in
+    *'"'*|*"'"*|*'\'*|*'$'*|*'*'*|*'?'*|*'['*|*[Gg][Ii][Tt]*|*[Cc][Dd]*|*[Pp][Uu][Ss][Hh][Dd]*) : ;;
+    *push*) _gm6_pfpush "$1" || return 0 ;;   # MUT-E1477PF
+    *) return 0 ;;
+  esac
+  _gmo_f=0
+  case "$-" in
+    *f*) _gmo_f=1 ;;
+  esac
+  set -f
+  _gm6_ob=${2:-.}; _gmo_u=0; _gmo_s=$_gm6_ob; _gmo_ab=$_gm6_ob; _gmo_g=0; _gmo_ca=''; _gmo_n=0; _gmo_cwb=''; _gmo_swb=''; _gmo_nn=0; _gmo_lv=0
+  _gmo_pgd=''; _gmo_pwt=''; _gmo_pcm=''; _gmo_pcd=''; _gmo_egd=''; _gmo_ewt=''; _gmo_ecm=''
+  _gmo_fc=0; _gmo_cdp=0; _gmo_hg=0; _gmo_hb=0; _gmo_plost=0; _gmo_hp=0; _gmo_hx=0; _gmo_qr=0
+  # F2: a group ( ) { } or a popd means a cd may not reach the segments after it
+  case $1 in
+    *'('*|*')'*|*'{'*|*'}'*|*popd*) _gmo_g=1 ;;
+  esac
+  # E2: several segments, or a byte the word split cannot read, makes a path that names nothing unreadable
+  case $1 in
+    *';'*|*'&'*|*'|'*|*'('*|*'`'*|*'"'*|*"'"*|*'\'*|*"$_GM6_NL"*) _gmo_fc=1 ;;
+  esac
+  # SWAS-1443 C1 (errata 1): _gmo_ao=1 only when the call holds && and, with every && removed, no ; & | ( ) !, backtick, newline or $( is left: a later segment then runs only after the clone made its destination.
+  # _gmo_mk is the call's list of destinations made by earlier plain clone segments; _gmo_pod/_gmo_poo cache PROTECTED_ROOT's agreed origin URL for the call.
+  _gmo_mk=''; _gmo_ao=0; _gmo_pod=0; _gmo_poo=''; _gmo_cl=0
+  case $1 in
+    *'&&'*)
+      _gmo_ar=$1; _gmo_ax=''
+      while :; do
+        case $_gmo_ar in
+          *'&&'*) _gmo_ax=$_gmo_ax${_gmo_ar%%'&&'*}' '; _gmo_ar=${_gmo_ar#*'&&'} ;;
+          *) break ;;
+        esac
+      done
+      _gmo_ax=$_gmo_ax$_gmo_ar; _gmo_ao=1
+      case $_gmo_ax in
+        *';'*|*'&'*|*'|'*|*'('*|*')'*|*'`'*|*"$_GM6_NL"*|*'$('*|*'!'*) _gmo_ao=0 ;;   # ! (a leading ! runs the later segment after a failed clone)
+      esac ;;
+  esac
+  # SWAS-1443 errata 10 (fix round 3, security HIGH 2): the head reader deletes quote and backslash bytes and splits on { and }, so with any of them the destination the guard reads is not the one the shell makes ("<P>/d&&/../d/x", <P>/d{}/../d/x): no admission
+  case $1 in
+    *'"'*|*"'"*|*'\'*|*'{'*|*'}'*) _gmo_ao=0 ;;   # MUT-GM6CLBYTE
+  esac
+  # E2: a relative cd under CDPATH (set, or named in the call) reaches a directory the operand does not name
+  case $1 in
+    *CDPATH*) _gmo_cdp=1 ;;
+  esac
+  [ -z "${CDPATH-}" ] || _gmo_cdp=1
+  # E3: the dequoted call decides the word git (an unplaceable cd counts then) and the coarse push flag (a push word anywhere; pushd is no push word: the pattern needs the word to end or a byte other than d after it). A tr fault reads the raw text and sets the flag.
+  _gmo_dq=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134') || { _gmo_dq=$1; _GM_OPSPF=1; }
+  case $_gmo_dq in
+    *[Gg][Ii][Tt]*) _gmo_hg=1 ;;
+  esac
+  _gmo_k74=$_gmo_dq
+  # SWAS-1474 P1 (errata 2.2): in a gh pr or issue call only the push arms read the unquoted text; the send-pack, subtree, lfs and submodule words are kept from the dequoted call, so the case below reads them as today
+  if _gm6_ghtext "$1"; then
+    _gmo_dq=$_ght_u
+    case $_gmo_k74 in
+      *send-pack*) _gmo_dq="$_gmo_dq send-pack" ;;
+    esac
+    case $_gmo_k74 in
+      *subtree*) _gmo_dq="$_gmo_dq subtree" ;;
+    esac
+    case $_gmo_k74 in
+      *lfs*) _gmo_dq="$_gmo_dq lfs" ;;
+    esac
+    case $_gmo_k74 in
+      *submodule*) _gmo_dq="$_gmo_dq submodule" ;;
+    esac
+  fi
+  case $_gmo_dq in
+    *push|*push[!d]*|*send-pack*|*subtree*|*lfs*|*submodule*) _GM_OPSPF=1; _gmo_hp=1 ;;   # MUT-GM6OPPUSHD
+  esac
+  _gmo_dq=$_gmo_k74
+  # E3 final round (security 1): a $-built or glob head is read as git when the dequoted call holds the word git OR a push word ($(printf gi)t push); a call with neither ($PYTHON x.py) is skipped (lens 13)
+  _gmo_hx=$_gmo_hg
+  [ "$_gmo_hp" = 0 ] || _gmo_hx=1   # MUT-GM6OPHX
+  # E3 final round (delta seat ceiling): an environment word that makes git run a command sets the coarse flag
+  case $_gmo_dq in
+    *GIT_CONFIG_COUNT*|*GIT_CONFIG_KEY_*|*GIT_CONFIG_VALUE_*|*GIT_CONFIG_PARAMETERS*|*GIT_EXTERNAL_DIFF*|*GIT_SSH_COMMAND*|*GIT_EDITOR*|*GIT_SEQUENCE_EDITOR*) _GM_OPSPF=1 ;;   # MUT-GM6OPENV
+  esac
+  _t22_heads_c "$1"
+  _gm6_sqheads "$1"   # SWAS-1468: _gmo_hd is _GM_HEADS, or the heads of the call with its data-only awk and sed programs neutralised
+  while IFS= read -r _gmo_l || [ -n "$_gmo_l" ]; do
+    [ -n "$_gmo_l" ] || continue
+    if [ "$_gmo_l" = FAULT ]; then _gm6_op_add 2 -; _GM_OPSPF=1; _gmo_pre=1; _gmo_mk=''; continue; fi   # errata 8: an unreadable segment bars a later clone's admission; errata 9: it ends the made-path list
+    _gm6_op_seg "$_gmo_l"
+  done <<GMOPSHEOF
+\
+$_gmo_hd
+GMOPSHEOF
+  [ "$_gmo_f" = 1 ] || set +f
+  return 0
+}
+# _gm6_opsmode <launch dir> [remote]: E21b over the placed operands for an ADOPTED launch. E2 scope: an rc-0 target flips the call only when its own mode reads contributor with WHY pinned or pin-bad (a real contributor clone, or a copy of one: N6); an entry that could not be read flips by its code (E3): 2 when the coarse flag _GM_OPSPF is set, 3 when the exact flag _GM_OPSPX is set, 4 always, any other code always (fail closed).
+# The launch's own repository is skipped. The verdict is cached per call (guard_mode runs for every rule).
+_gm6_opsmode() {
+  [ -n "$_GM_OPS" ] || [ -n "$_GM_OPCMD" ] || [ -n "$_GM_E63" ] || return 0   # SWAS-1463: a call with no placed target is still read by R1 to R3 (they read only when the call can push, _gm6_e63)
+  _gm6_ck=$1' '${2-}
+  if [ "$_GM_OPSK" = "$_gm6_ck" ]; then
+    [ "$_GM_OPSR" = set ] || return 0
+    # E3: re-read the flipping target's mode so _GM_KEY, _GP_* and _GM_REMOTE match a miss, then force the verdict
+    if [ -n "$_GM_OPSD" ]; then _gm6_mode1 "$_GM_OPSD" "${2-}" || :; fi
+    _GM_MODE=contributor; _GM_WHY=$_GM_OPSW; _GM_URL=$_GM_OPSU; _GM_PINURL=$_GM_OPSP
+    return 0
+  fi
+  _GM_OPSK=$_gm6_ck; _GM_OPSR=none
+  # SWAS-1463 reviewer M2: with no placed target the ops1 and ops2 loops have nothing to read (and cannot flip a call); only R1 to R3 run
+  if [ -n "$_GM_OPS" ]; then   # MUT-E1463OPSEMPTY
+    _gm6_ops1 "$@" || return 0
+    _gm6_ops2 "$@" || return 0
+  fi
+  _gm6_e63 || return 0   # SWAS-1463: R1 to R3, after the placed targets (an adopted launch only; _gm6_opspin never reads _GM_E63)
+  return 0
+}
+# _gm6_ops1 <launch dir> [remote]: pass 1 over the placed repositories (rc 0); rc 1 after a flip.
+_gm6_ops1() {
+  while IFS= read -r _gmo_xl || [ -n "$_gmo_xl" ]; do
+    _gmo_xr=${_gmo_xl%% *}; _gmo_xd=${_gmo_xl#* }
+    [ "$_gmo_xr" = 0 ] || continue
+    ! _gm6_samerepo "$1" "$_gmo_xd" || continue
+    _gm6_tm=$(_gm6_mode1 "$_gmo_xd" "${2-}" && printf '%s:%s %s' "$_GM_MODE" "$_GM_WHY" "$_GM_URL") || _gm6_tm='contributor:pin-bad '
+    _gm6_tu=${_gm6_tm#* }; _gm6_tm=${_gm6_tm%% *}
+    _gmo_hit=0
+    case $_gm6_tm in
+      contributor:pinned|contributor:pin-bad) _gmo_hit=1 ;;   # MUT-GM6OPPIN
+      contributor:unreadable) _GM_OPSUR=1 ;;
+    esac
+    # N6: a target whose agreed URL is the remote URL some pin records is a copy or a worktree of a contributor clone
+    if [ "$_gmo_hit" = 0 ] && [ -n "$_gm6_tu" ] && _gm6_op_anypin "$_gm6_tu"; then _gmo_hit=2; fi   # MUT-GM6OPN6
+    [ "$_gmo_hit" != 0 ] || continue
+    _gm6_mode1 "$_gmo_xd" "${2-}" || :; _GM_MODE=contributor
+    if [ "$_gmo_hit" = 2 ]; then _GM_WHY=target-pin-url; _GM_PINURL=n/a; fi
+    _GM_OPSR=set; _GM_OPSW=$_GM_WHY; _GM_OPSU=$_GM_URL; _GM_OPSP=$_GM_PINURL; _GM_OPSD=$_gmo_xd
+    return 1
+  done <<GMOPSMEOF
+\
+$_GM_OPS
+GMOPSMEOF
+  return 0
+}
+# _gm6_op_anypin <url>: rc 0 when a pin under ~/.sparkwright/clones/*/pin (the HOME override honoured) records <url> as its remote URL. A pin that does not parse is skipped; no HOME reads as no.
+_gm6_op_anypin() {
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  (
+    set +f
+    for _gma_f in "$HOME"/.sparkwright/clones/*/pin; do
+      [ -f "$_gma_f" ] || continue
+      _GP_URL=''; _GP_HELPERS=''
+      _gm6_pin_parse "$_gma_f" || continue
+      [ "$_GP_URL" != "$1" ] || exit 0
+    done
+    exit 1
+  )
+}
+# _gm6_ops2_flip: the verdict of an entry that could not be read.
+_gm6_ops2_flip() {
+  _GM_MODE=contributor; _GM_WHY=target-unreadable; _GM_URL=''; _GM_PINURL=n/a
+  _GM_OPSR=set; _GM_OPSW=$_GM_WHY; _GM_OPSU=''; _GM_OPSP=n/a; _GM_OPSD=''
+  return 0
+}
+# _gm6_ops2 <launch dir> [remote]: pass 2 over the entries that could not be read (rc not 0): rc 2 counts on the coarse push flag, rc 3 on the exact flag, rc 4 (the cap) always; a target whose own mode read contributor:unreadable counts like an rc-2 entry; rc 1 after a flip.
+_gm6_ops2() {
+  _gmo_p2=$_GM_OPSPF   # MUT-GM6OPPUSH
+  while IFS= read -r _gmo_xl || [ -n "$_gmo_xl" ]; do
+    _gmo_xr=${_gmo_xl%% *}
+    [ -n "$_gmo_xr" ] && [ "$_gmo_xr" != 0 ] || continue
+    _gmo_fl=0
+    case $_gmo_xr in
+      2) _gmo_fl=$_gmo_p2 ;;
+      3) _gmo_fl=$_GM_OPSPX ;;   # MUT-GM6OPPX
+      4) _gmo_fl=1 ;;
+      *) _gmo_fl=1 ;;
+    esac
+    [ "$_gmo_fl" = 1 ] || continue
+    _gm6_ops2_flip
+    return 1
+  done <<GMOPSMTWOEOF
+\
+$_GM_OPS
+GMOPSMTWOEOF
+  if [ "$_GM_OPSUR" = 1 ] && [ "$_gmo_p2" = 1 ]; then _gm6_ops2_flip; return 1; fi
+  return 0
+}
+# _gm6_opspin <launch dir>: E21c over the placed operands for a PINNED launch: another repository, or an entry that is not a placed target (rc 2, 3 or 4), gives _gm6_unpin. COST, accepted: a names-nothing or unplaceable operand now unpins a pinned launch (cd "$CLAUDE_PROJECT_DIR" && git push does).
+_gm6_opspin() {
+  [ -n "$_GM_OPS" ] || return 0   # MUT-E1463G2
+  while IFS= read -r _gmo_xl || [ -n "$_gmo_xl" ]; do
+    [ -n "$_gmo_xl" ] || continue
+    _gmo_xr=${_gmo_xl%% *}; _gmo_xd=${_gmo_xl#* }
+    if [ "$_gmo_xr" != 0 ]; then _gm6_unpin; return 0; fi
+    _gm6_samerepo "$1" "$_gmo_xd" || { _gm6_unpin; return 0; }
+  done <<GMOPSPEOF
+\
+$_GM_OPS
+GMOPSPEOF
+  return 0
+}
+# === SWAS-1463 (design 2026-12-17-e21b-retarget-1463 section 2): E21b reads a pushing call's target once, so a run-time rewrite or an earlier act retargets it. G1, R1 (plain steps), R2 (read in _gm6_op_seg), R3 (a pinned URL). ===
+# G2 by construction: R1, R2 and R3 write only _GM_E63 (empty, target-unreadable or target-pin-url); only _gm6_opsmode (an adopted launch) reads it, through _gm6_e63. _gm6_opspin never does, so a pinned launch is never unpinned by it.
+# _gm6_e63_gate: SWAS-1463 G1 (design section 2 G). rc 0 when ~/.sparkwright/clones holds any entry, parseable or not (the HOME override honoured; HOME must be absolute). One subshell, no other fork.
+# SWAS-1463 errata 4.10: the subshell prints an explicit token (E63PIN or E63NONE); only E63NONE reads as "no pin", so a failed fork (no token) reads as a pin machine.
+_gm6_e63_gate() {
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _e63g_t=$(
+    set +f
+    for _e63g_e in "$HOME"/.sparkwright/clones/*; do
+      if [ -e "$_e63g_e" ] || [ -L "$_e63g_e" ]; then printf 'E63PIN'; exit 0; fi
+    done
+    printf 'E63NONE'
+  )
+  case $_e63g_t in
+    E63NONE) return 1 ;;   # MUT-E1463GATE
+  esac
+  return 0
+}
+# _gm6_e63: SWAS-1463 (design section 2). The adopted-side rules, after the placed targets. rc 1 after a flip. R2 set the channel when its RUN marker was read (G1 held then); R1 and R3 read only when the call can push (the coarse flag) and G1 holds.
+_gm6_e63() {
+  _GM_E63AL=0   # SWAS-1463 errata 5.1: set to 1 only by the lone-push test; read by _gm6_why_set
+  _GM_E63X=''   # SWAS-1499 errata 3 (b4): the sub-reason of a target-unreadable verdict, set only by R3c's partial-clone read; read by _gm6_why_set
+  if [ -n "$_GM_E63" ]; then _gm6_e63_flip; return 1; fi
+  [ "$_GM_OPSPF" = 1 ] || return 0   # MUT-E1463PF
+  _gm6_e63_gate || return 0   # MUT-E1463G1
+  _gm6_e63_r1 || { _GM_E63=target-unreadable; _gm6_e63_flip; return 1; }   # MUT-E1463PLAIN
+  _gm6_e63_r3
+  if [ -n "$_GM_E63" ]; then _gm6_e63_flip; return 1; fi
+  return 0
+}
+# _gm6_e63_flip: SWAS-1463 the verdict of _GM_E63. target-unreadable is _gm6_ops2_flip's; target-pin-url is the N6 verdict (no target repository to re-read, so no _GM_OPSD).
+_gm6_e63_flip() {
+  case $_GM_E63 in
+    target-pin-url)
+      _GM_MODE=contributor; _GM_WHY=target-pin-url; _GM_URL=''; _GM_PINURL=n/a
+      _GM_OPSR=set; _GM_OPSW=$_GM_WHY; _GM_OPSU=''; _GM_OPSP=n/a; _GM_OPSD='' ;;
+    *) _gm6_ops2_flip ;;
+  esac
+  return 0
+}
+# _gm6_e63_r1: SWAS-1463 R1 (design section 2 R1). rc 0 when every step of the call is plain; the glob state of the caller is kept.
+_gm6_e63_r1() {
+  _e63_f=0
+  case "$-" in
+    *f*) _e63_f=1 ;;
+  esac
+  set -f
+  _e63_rc=0
+  _gm6_e63_run || _e63_rc=1
+  # SWAS-1463 errata 5.1 (fix round): a refused chain of two or more segments that holds a push names the retry
+  [ "$_e63_rc" = 0 ] || [ "${_e63_ch-0}" != 1 ] || _GM_E63AL=1
+  [ "$_e63_f" = 1 ] || set +f
+  return "$_e63_rc"
+}
+# _gm6_e63_run: SWAS-1463 R1. Any $ is not plain; the F-a mask without its gate cuts the call (a decline is not plain); an unquoted ( or ) is not plain; each segment is judged, then the work-tree test and the later-target word test run once over the whole call.
+_gm6_e63_run() {
+  _e63_ch=0
+  _e63_c=$_GM_OPCMD
+  case $_e63_c in
+    *'$'*) return 1 ;;   # MUT-E1463DLR
+  esac
+  _e63_m=$(_cp8b_mask_quoted_nogate "$_e63_c") || return 1
+  _e63_q=$(_gm6_e63_unq "$_e63_m") || return 1
+  case $_e63_q in
+    *'('*|*')'*) return 1 ;;   # MUT-E1463PAREN
+  esac
+  # SWAS-1463 errata 4.11: an unquoted brace word holding , or .. is expanded by the shell into other words (git -C {/abs,x} push): not plain. @{u} and stash@{0} hold neither.
+  case $_e63_q in
+    *'{'*','*'}'*|*'{'*'..'*'}'*) return 1 ;;   # MUT-E1463BRACE
+  esac
+  # SWAS-1463 errata 4.10: the segment reader prints an explicit token on success; anything else is unreadable, and an empty list for a call that is not blank is unreadable
+  _e63_s=$(_cp8b_segments "$_e63_m" && printf '\nE63SEGOK') || return 1
+  case $_e63_s in
+    *"$_GM6_NL"E63SEGOK) _e63_s=${_e63_s%"$_GM6_NL"E63SEGOK} ;;
+    *) return 1 ;;   # MUT-E1463SEGTOK
+  esac
+  _e63_ne=0
+  case $_e63_c in
+    *[![:space:]]*) _e63_ne=1 ;;
+  esac
+  case $_e63_s in
+    *[![:space:]]*) _e63_ne=0 ;;
+  esac
+  [ "$_e63_ne" = 0 ] || return 1   # MUT-E1463SEGEMPTY
+  # SWAS-1463 errata 5.1 (fix round): _e63_ch is 1 when the call has two or more non-blank segments and one holds a push after a git head (read by _gm6_e63_r1 on any refusal)
+  _e63_sn=0; _e63_sp=0
+  while IFS= read -r _e63_l || [ -n "$_e63_l" ]; do
+    case $_e63_l in
+      *[![:space:]]*) _e63_sn=$((_e63_sn + 1)) ;;
+    esac
+    case " $_e63_l " in
+      *git*[[:space:]]push[[:space:]]*) _e63_sp=1 ;;
+    esac
+  done <<ESIXTHREESCEOF
+\
+$_e63_s
+ESIXTHREESCEOF
+  [ "$_e63_sn" -lt 2 ] || [ "$_e63_sp" = 0 ] || _e63_ch=1
+  _gm6_e63_init || return 1
+  _e63_rest=$_e63_m
+  while IFS= read -r _e63_l || [ -n "$_e63_l" ]; do
+    _gm6_e63_step "$_e63_l" || return 1
+  done <<ESIXTHREESEGEOF
+\
+$_e63_s
+ESIXTHREESEGEOF
+  # SWAS-1463 errata 5.1: a push step is plain only when it is the only segment of its call (any wrapper, separator or other step makes the call not plain)
+  [ "$_e63_np" = 0 ] || [ "$_e63_i" = 1 ] || { _GM_E63AL=1; return 1; }   # MUT-E1463ALONE
+  # SWAS-1463 errata 4.14: a cd is plain only in a call whose every separator is && (a ; before a then counts as &&, errata 4.17); a cd that moved the base in any other call makes the call not plain
+  [ "$_e63_cds" = 0 ] || [ "$_e63_nb" = 0 ] || return 1   # MUT-E1463CDALL
+  _gm6_e63_wt || return 1   # MUT-E1463WT
+  _gm6_e63_wd || return 1
+  _gm6_e63_bsx || return 1
+  return 0
+}
+# _gm6_e63_unq "<masked call>": SWAS-1463 R1. PRINTS the call with every quoted span removed (the walk's own span rule), so an unquoted ( or ) can be told from a quoted one ("feat(api): x").
+_gm6_e63_unq() {
+  printf '%s\n' "$1" | LC_ALL=C awk -v Q="$_cp8b_sq" '
+    NR == 1 {
+      n = length($0); q = ""; out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (q == "") { if (c == "\"" || c == Q) { q = c } else { out = out c }; continue }
+        if (c == q) q = ""
+      }
+      printf "%s", out
+    }'
+}
+# _gm6_ghtext "<call>": rc 0 and the unquoted text in _ght_u when the call is one gh pr or gh issue segment, so a push word inside its quoted text is data (SWAS-1474 P1, design 2026-12-20-push-text-is-data-1474 section 3); rc 1 (the coarse test reads the call as today) for a $, a backtick, a mask decline, a separator, a group or any other head.
+_gm6_ghtext() {
+  _ght_h=${1#"${1%%[![:space:]]*}"}
+  case $_ght_h in
+    gh[[:space:]]pr|gh[[:space:]]pr[[:space:]]*|gh[[:space:]]issue|gh[[:space:]]issue[[:space:]]*) : ;;   # MUT-E1474GH
+    *) return 1 ;;
+  esac
+  case $1 in
+    *'$'*|*'`'*) return 1 ;;
+  esac
+  _ght_m=$(_cp8b_mask_quoted_nogate "$1") || return 1
+  _ght_u=$(_gm6_e63_unq "$_ght_m") || return 1
+  case $_ght_u in
+    *';'*|*'&'*|*'|'*|*"$_GM6_NL"*|*'('*|*')'*|*'{'*|*'}'*) return 1 ;;   # MUT-E1474GHSEG
+  esac
+  return 0
+}
+# _gm6_e63_init: SWAS-1463 R1. The call's own state: the cwd (absolute), the base, the segment index and group, the target, writer, push and word records.
+_gm6_e63_init() {
+  _e63_cwd=${_GM_OPCWD:-.}
+  case $_e63_cwd in
+    /*) : ;;
+    .) _e63_cwd=${PWD-} ;;
+    *) _e63_cwd=${PWD-}/${_e63_cwd#./} ;;
+  esac
+  case $_e63_cwd in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _e63_b=$_e63_cwd; _e63_i=0; _e63_g=0; _e63_ps=0; _e63_T=''; _e63_W=''; _e63_P=''; _e63_X=''; _e63_nf=0; _e63_aw=''; _e63_asg=0
+  _e63_cdp=0
+  # SWAS-1463 errata 1 and 4.12: _e63_BL lists the git steps that can move HEAD or write branch config (index, group, kind h or s, separators before it); _e63_NR the remote-less push segments (index, group, separators before it); judged once at the end (_gm6_e63_bsx)
+  _e63_BL=''; _e63_NR=''; _e63_nbef=0
+  # SWAS-1463 errata 4.3 and 4.14: _e63_nb counts the separators of the whole call that are not && (a ; before a then counts as &&, errata 4.17); _e63_nx is the separator after the current segment; _e63_amp is 1 after a lone &; _e63_kw is 1 once a keyword was skipped in the current segment; _e63_cds is 1 once a cd moved the base
+  _e63_nb=0; _e63_nx=END; _e63_amp=0; _e63_kw=0; _e63_cds=0
+  # SWAS-1463 errata 5.1: _e63_np counts the push steps of the call, _e63_gt is 1 when a GIT_TRACE* prefix stands on the current step
+  _e63_np=0; _e63_gt=0
+  # SWAS-1463 errata 4.2: caches of the physical path of a prefix (_e63_pc) and of a target's three forms (_e63_tc)
+  _e63_pc=''; _e63_tc=''
+  case $_e63_c in
+    *CDPATH*) _e63_cdp=1 ;;
+  esac
+  [ -z "${CDPATH-}" ] || _e63_cdp=1
+  return 0
+}
+# _gm6_e63_sep: SWAS-1463 R1. Reads the separator that follows the segment just taken off _e63_rest: a hard one (&& || ;) opens a new group; a | keeps the group (the steps run at the same time); a lone & sets _e63_amp (errata 4.3: not plain). Sets _e63_nx (&&, ||, ;, |, &, END or ?) and, for any separator that is not &&, one more in _e63_nb. Errata 4.17: a ; that is followed by then (the end of an if condition) counts as &&.
+_gm6_e63_sep() {
+  case $_e63_rest in
+    '&&'*) _e63_rest=${_e63_rest#??}; _e63_g=$((_e63_g + 1)); _e63_nx='&&' ;;
+    '||'*) _e63_rest=${_e63_rest#??}; _e63_g=$((_e63_g + 1)); _e63_nx='||' ;;
+    ';'*)
+      _e63_rest=${_e63_rest#?}; _e63_g=$((_e63_g + 1)); _e63_nx=';'
+      case ${_e63_rest#"${_e63_rest%%[![:space:]]*}"} in
+        then|then[[:space:]]*) _e63_nx='&&' ;;   # MUT-E1463THEN
+      esac ;;
+    '|'*) _e63_rest=${_e63_rest#?}; _e63_nx='|' ;;
+    '&'*) _e63_rest=${_e63_rest#?}; _e63_nx='&'; _e63_amp=1 ;;
+    '') _e63_nx=END ;;
+    *) _e63_nx='?' ;;
+  esac
+  case $_e63_nx in
+    '&&'|END) : ;;
+    *) _e63_nb=$((_e63_nb + 1)) ;;
+  esac
+  return 0
+}
+# _gm6_e63_step "<one masked segment>": SWAS-1463 R1. Redirections are read on the masked copy, the head and words on the unmasked bytes at the same offsets. rc 0 when the segment is plain.
+_gm6_e63_step() {
+  _e63_rest=${_e63_rest#"$1"}
+  _e63_ps=$_e63_g
+  _e63_nbef=$_e63_nb
+  _gm6_e63_sep
+  [ "$_e63_amp" = 0 ] || return 1   # MUT-E1463AMP
+  case $1 in
+    *[![:space:]]*) : ;;
+    *) return 0 ;;
+  esac
+  _e63_i=$((_e63_i + 1))
+  _e63_u=$1
+  case $1 in
+    *"$_cp8b_mk_pipe"*|*"$_cp8b_mk_semi"*|*"$_cp8b_mk_amp"*|*"$_cp8b_mk_gt"*|*"$_cp8b_mk_lt"*) _e63_u=$(_cp8b_unmask_quoted "$1") || return 1 ;;
+  esac
+  _gm6_e63_rdr "$1" || return 1   # MUT-E1463RDR
+  _e63_aw=''; _e63_asg=0; _e63_kw=0; _e63_gt=0
+  set -- $_e63_u
+  _gm6_e63_head "$@"
+}
+# _gm6_e63_rdr "<masked segment>": SWAS-1463 R1 (design section 2 R1, "Redirections"). rc 1 when a redirection can write: > >> >| &> &>> N> N>> and <> (a quoted > is masked); a target of exactly /dev/null and a descriptor duplicate (>&N, N>&M, >&-) are no write.
+_gm6_e63_rdr() {
+  _e63r_s=$1
+  case $_e63r_s in
+    *'<>'*) return 1 ;;
+  esac
+  while :; do
+    case $_e63r_s in
+      *'>'*) _e63r_s=${_e63r_s#*'>'} ;;
+      *) return 0 ;;
+    esac
+    case $_e63r_s in
+      '&'[0-9]|'&'[0-9][[:space:]]*|'&-'|'&-'[[:space:]]*) continue ;;
+    esac
+    case $_e63r_s in
+      '>'*) _e63r_s=${_e63r_s#'>'} ;;
+      '|'*) _e63r_s=${_e63r_s#'|'} ;;
+    esac
+    _e63r_s=${_e63r_s#"${_e63r_s%%[![:space:]]*}"}
+    _e63r_w=${_e63r_s%%[[:space:]]*}
+    [ "$_e63r_w" = /dev/null ] || return 1
+    _e63r_s=${_e63r_s#"$_e63r_w"}
+  done
+}
+# _gm6_e63_head <the segment's words>: SWAS-1463 R1 (design section 2 R1, "A plain segment"). The head is reached with nothing skipped except a closed set of assignment words, the keywords (if then elif else fi !) and a closed wrapper; loops are not plain; an assignment-only segment is not plain.
+_gm6_e63_head() {
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      GIT_DIR=*|GIT_WORK_TREE=*|GIT_COMMON_DIR=*) _e63_aw=$_e63_aw' '$1; _e63_asg=1; shift ;;
+      GIT_TRACE*=*)
+        # SWAS-1463 errata 2: a GIT_TRACE* word takes only a non-path value (a path makes git write a file)
+        case ${1#*=} in
+          0|1|[2-9]|true|false) : ;;   # MUT-E1463TRACE
+          *) return 1 ;;
+        esac
+        _e63_asg=1; _e63_gt=1; shift ;;
+      LANG=*|LC_*=*|TZ=*) _gm6_e63_qbl "$1" || return 1; _e63_asg=1; shift ;;
+      *=*) return 1 ;;   # MUT-E1463ENV
+      if|then|elif|else|fi|'!') _e63_kw=1; shift ;;   # MUT-E1463KW
+      while|until|do|done) return 1 ;;   # MUT-E1463LOOP
+      timeout|nice|stdbuf|time|command|builtin|nohup)
+        _gm6_e63_wrapn "$@" || return 1   # MUT-E1463WRAP
+        [ "$_e63_sk" -le "$#" ] || return 1
+        shift "$_e63_sk" ;;
+      *) _gm6_e63_cls "$@"; return ;;
+    esac
+  done
+  [ "$_e63_asg" = 0 ]
+}
+# _gm6_e63_cls <head and its words>: SWAS-1463 R1. cd and pushd, the strict read-only list (bare names exactly as written), and git (git or /usr/bin/git exactly as written) are plain kinds; any other head is not plain.
+_gm6_e63_cls() {
+  _e63_hb=$1   # MUT-E1463PROG
+  case $_e63_hb in
+    cd|pushd) _gm6_e63_cd "$@" ;;
+    ls|cat|echo|printf|test|'['|true|false|grep|wc|head|tail|pwd|which|date) return 0 ;;
+    git|/usr/bin/git) _gm6_e63_git "$@" ;;
+    *) return 1 ;;
+  esac
+}
+# _gm6_e63_wrapn <wrapper and its words>: SWAS-1463 R1. Sets _e63_sk to the number of words the wrapper takes; rc 1 on an option outside its closed set: timeout (a duration, -s, -k, --foreground, --preserve-status), nice (-n), stdbuf (-i -o -e), time (-p), command (-p), builtin and nohup (none).
+_gm6_e63_wrapn() {
+  _e63w_n=$1; _e63_sk=1; shift
+  case $_e63w_n in
+    timeout)
+      while [ "$#" -gt 0 ]; do
+        case $1 in
+          -s|-k)
+            [ "$#" -gt 1 ] || return 1
+            case $2 in
+              ''|*[!A-Za-z0-9.]*) return 1 ;;
+            esac
+            _e63_sk=$((_e63_sk + 2)); shift 2 ;;
+          --foreground|--preserve-status) _e63_sk=$((_e63_sk + 1)); shift ;;
+          [0-9]*)
+            case $1 in
+              *[!0-9.smhd]*) return 1 ;;
+            esac
+            _e63_sk=$((_e63_sk + 1))
+            return 0 ;;
+          *) return 1 ;;
+        esac
+      done
+      return 1 ;;
+    nice)
+      if [ "${1-}" = -n ]; then
+        [ "$#" -gt 1 ] || return 1
+        case $2 in
+          ''|*[!0-9-]*) return 1 ;;
+        esac
+        _e63_sk=3
+      fi
+      return 0 ;;
+    stdbuf)
+      while [ "$#" -gt 0 ]; do
+        case $1 in
+          -i|-o|-e)
+            [ "$#" -gt 1 ] || return 1
+            case $2 in
+              ''|*[!A-Za-z0-9]*) return 1 ;;
+            esac
+            _e63_sk=$((_e63_sk + 2)); shift 2 ;;
+          -[ioe]?*) _e63_sk=$((_e63_sk + 1)); shift ;;
+          *) break ;;
+        esac
+      done
+      return 0 ;;
+    time|command)
+      if [ "${1-}" = -p ]; then
+        _e63_sk=2
+      fi
+      return 0
+      ;;
+  esac
+  return 0
+}
+# _gm6_e63_addt <path>: SWAS-1463 R1. Records one placed location operand (segment index, group, path) of this call.
+_gm6_e63_addt() {
+  _e63_T=$_e63_T$_e63_i' '$_e63_ps' '$1$_GM6_NL
+}
+# _gm6_e63_join <base> <operand>: SWAS-1463 R1. Sets _e63_j to the absolute path of <operand> against <base> (~ and ~/ are $HOME); rc 1 when it is not absolute.
+_gm6_e63_join() {
+  case $2 in
+    '~') _e63_j=${HOME-} ;;
+    '~/'*) _e63_j=${HOME-}/${2#'~/'} ;;
+    /*) _e63_j=$2 ;;
+    *) _e63_j=${1%/}/$2 ;;
+  esac
+  while :; do
+    case $_e63_j in
+      ?*/) _e63_j=${_e63_j%/} ;;
+      *) break ;;
+    esac
+  done
+  case $_e63_j in
+    /?*) return 0 ;;
+  esac
+  return 1
+}
+# _gm6_e63_loc <operand>: SWAS-1463 R1. A location operand of a git word (-C, --git-dir, --work-tree, GIT_DIR= and kin) placed against the git word's base: rc 1 when it holds a glob byte, is ~user, is empty or looks like an option.
+_gm6_e63_loc() {
+  case $1 in
+    ''|-*|*'*'*|*'?'*|*'['*|'~'[!/]*) return 1 ;;
+  esac
+  _gm6_e63_qbl "$1" || return 1
+  _gm6_e63_join "$_e63_gb" "$1"
+}
+# _gm6_e63_qbl <word>: SWAS-1463 errata 4.1. rc 1 when the word holds a quote, backslash or brace byte: the shell removes or expands them, so the path R1 would place is not the one the shell uses.
+_gm6_e63_qbl() {
+  case $1 in
+    *'"'*|*"'"*|*'\'*|*'{'*|*'}'*) return 1 ;;   # MUT-E1463QBL
+  esac
+  return 0
+}
+# _gm6_e63_qbw <word>: SWAS-1463 errata 4.1. As _gm6_e63_qbl, except that an @{...} revision suffix (@{u}, stash@{0}) is allowed when it holds neither , nor ..
+_gm6_e63_qbw() {
+  _e63q_w=$1; _e63q_ob='@{'; _e63q_cb='}'
+  while :; do
+    case $_e63q_w in
+      *"$_e63q_ob"*) : ;;
+      *) break ;;
+    esac
+    _e63q_h=${_e63q_w%%"$_e63q_ob"*}
+    _e63q_t=${_e63q_w#*"$_e63q_ob"}
+    case $_e63q_t in
+      *"$_e63q_cb"*) : ;;
+      *) return 1 ;;
+    esac
+    _e63q_in=${_e63q_t%%"$_e63q_cb"*}
+    case $_e63q_in in
+      *,*|*..*) return 1 ;;
+    esac
+    _e63q_w=$_e63q_h${_e63q_t#*"$_e63q_cb"}
+  done
+  case $_e63q_w in
+    *'"'*|*"'"*|*'\'*|*'{'*|*'}'*) return 1 ;;   # MUT-E1463QBW
+  esac
+  return 0
+}
+# _gm6_e63_msgn <the words from the message word on>: SWAS-1463 errata 4.1 and 4.16. rc 0 (and _e63q_n the number of words it takes) only when the message is exactly one shell word: it starts and ends with the same quote byte and holds no other quote byte (a quoted message holds spaces, so it spans the split words up to the first one that ends with the opening quote). Anything else, an unquoted word or a span like "a"b ... "c", is rc 1: not exempt, and each word is then judged on its own.
+_gm6_e63_msgn() {
+  _e63q_n=1
+  _e63q_q=${1%"${1#?}"}
+  case $_e63q_q in
+    '"'|"'") : ;;
+    *) return 1 ;;
+  esac
+  _e63q_t=$1
+  while :; do
+    case $_e63q_t in
+      ?*"$_e63q_q") break ;;
+    esac
+    shift
+    [ "$#" -gt 0 ] || return 1
+    _e63q_n=$((_e63q_n + 1))
+    _e63q_t=$_e63q_t' '$1
+  done
+  _e63q_t=${_e63q_t#?}
+  _e63q_t=${_e63q_t%?}
+  case $_e63q_t in
+    *'"'*|*"'"*) return 1 ;;   # MUT-E1463MSGW
+  esac
+  return 0
+}
+# _gm6_e63_qbs <subcommand and its words>: SWAS-1463 errata 4.1, 4.11 and 4.16. Every word of a git step must be plain: no quote, backslash or brace byte (_gm6_e63_qbw), no word starting with a glob byte. The one exception is the message word after -m, --message or -F (or a commit -...m cluster) of a subcommand that takes a message, and only when it is one quoted word (_gm6_e63_msgn); an attached form (-m"x", --message="a b") is judged as any other word, so it is not exempt.
+_gm6_e63_qbs() {
+  _e63q_ok=0; _e63q_cm=0
+  case $1 in
+    commit|merge|tag|notes|revert) _e63q_ok=1 ;;   # MUT-E1463MSGSUB
+  esac
+  case $1 in
+    commit) _e63q_cm=1 ;;
+  esac
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -m|--message|-F)
+        if [ "$_e63q_ok" = 1 ] && [ "$#" -gt 1 ]; then   # MUT-E1463MSG
+          shift
+          if _gm6_e63_msgn "$@"; then shift "$_e63q_n"; fi
+          continue
+        fi ;;
+      -[!-]*m)
+        if [ "$_e63q_cm" = 1 ] && [ "$#" -gt 1 ]; then   # MUT-E1463MSGB
+          shift
+          if _gm6_e63_msgn "$@"; then shift "$_e63q_n"; fi
+          continue
+        fi ;;
+    esac
+    case $1 in
+      '#'*) return 1 ;;   # MUT-E1463HASHW
+      '*'*|'?'*|'['*) return 1 ;;   # MUT-E1463GLOBW
+    esac
+    _gm6_e63_qbw "$1" || return 1
+    shift
+  done
+  return 0
+}
+# _gm6_e63_setloc <--git-dir|--work-tree|GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR> <value>: SWAS-1463 R1. Places one location operand and records it as a target.
+_gm6_e63_setloc() {
+  _gm6_e63_loc "$2" || return 1
+  case $1 in
+    --git-dir|GIT_DIR) _e63_gdv=$_e63_j ;;
+    --work-tree|GIT_WORK_TREE) _e63_gwv=$_e63_j ;;
+  esac
+  _gm6_e63_addt "$_e63_j"
+}
+# _gm6_e63_cd <cd or pushd and its words>: SWAS-1463 R1 (a). A cd or pushd operand moves the base and is a target; a glob, ~user, - or +N operand, a bare relative one under CDPATH, or a directory that does not exist is not plain.
+_gm6_e63_cd() {
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --) shift; break ;;
+      -L|-P|-e|-@) shift ;;
+      *) break ;;
+    esac
+  done
+  _e63c_o=${1-}
+  case $_e63c_o in
+    ''|-*|+*|*'*'*|*'?'*|*'['*|'~'[!/]*) return 1 ;;
+  esac
+  _gm6_e63_qbl "$_e63c_o" || return 1
+  # SWAS-1463 errata 4.3 and 4.14: a cd moves the base only when it surely runs: no keyword stands in its segment here, and _gm6_e63_run refuses the whole call when any separator of it is not && (_e63_cds is read there)
+  [ "$_e63_kw" = 0 ] || return 1   # MUT-E1463CDKW
+  case $_e63c_o in
+    /*|./*|../*|.|..|'~'|'~/'*) : ;;
+    *) [ "$_e63_cdp" = 0 ] || return 1 ;;
+  esac
+  _gm6_e63_join "$_e63_b" "$_e63c_o" || return 1
+  [ -d "$_e63_j" ] || return 1
+  _e63_b=$_e63_j
+  _e63_cds=1
+  _gm6_e63_addt "$_e63_j"
+  return 0
+}
+# _gm6_e63_git <git and its words>: SWAS-1463 R1 (c). Places the step's location operands, then judges the subcommand: it runs no command, does not change what a repository is, writes no file, and a work-tree writer is recorded for the work-tree test. Records the step's words and, for a push, the push segment (read by R3).
+_gm6_e63_git() {
+  shift
+  _e63_gb=$_e63_b; _e63_gdv=''; _e63_gwv=''; _e63_cc=0; _e63_gc=0
+  # SWAS-1463 errata 5.2: _e63_n0 is the word count at the git head, _e63_cn the -C options read, _e63_cbad 1 when a -C dir is off the byte class
+  _e63_n0=$#; _e63_cn=0; _e63_cbad=0
+  for _e63_w in $_e63_aw; do
+    case ${_e63_w#*=} in
+      *'~'*) return 1 ;;   # MUT-E1463TILDEA
+    esac
+    case $_e63_w in
+      GIT_DIR=*) _gm6_e63_setloc GIT_DIR "${_e63_w#*=}" || return 1 ;;
+      GIT_WORK_TREE=*) _gm6_e63_setloc GIT_WORK_TREE "${_e63_w#*=}" || return 1 ;;
+      *) _gm6_e63_setloc GIT_COMMON_DIR "${_e63_w#*=}" || return 1 ;;
+    esac
+  done
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -C)
+        [ "$#" -gt 1 ] || return 1
+        _gm6_e63_loc "$2" || return 1
+        case $2 in
+          ''|*[!A-Za-z0-9._/:@-]*) _e63_cbad=1 ;;   # MUT-E1463GRAMC
+        esac
+        _e63_cn=$((_e63_cn + 1))
+        _e63_gb=$_e63_j; _e63_cc=1
+        shift 2 ;;
+      --git-dir|--work-tree)
+        [ "$#" -gt 1 ] || return 1
+        _gm6_e63_setloc "$1" "$2" || return 1
+        shift 2 ;;
+      --git-dir=*|--work-tree=*)
+        # SWAS-1463 errata 4.11: git does not expand a ~ in an attached value
+        case ${1#*=} in
+          *'~'*) return 1 ;;   # MUT-E1463TILDE
+        esac
+        _gm6_e63_setloc "${1%%=*}" "${1#*=}" || return 1
+        shift ;;
+      -c|--config-env) [ "$#" -gt 1 ] || return 1; _e63_gc=1; shift 2 ;;
+      -c?*|--config-env=*|--exec-path|--exec-path=*) _e63_gc=1; shift ;;
+      --no-pager|-p|-P|--paginate|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--bare) shift ;;
+      --version|-v|--help|-h) [ "$_e63_gc" = 0 ]; return ;;   # MUT-E1463VER
+      -*) return 1 ;;
+      *) break ;;
+    esac
+  done
+  _e63_gn=$((_e63_n0 - $#))
+  [ "$_e63_cc" = 0 ] || _gm6_e63_addt "$_e63_gb"
+  [ "$#" -gt 0 ] || return 0
+  _gm6_e63_qbs "$@" || return 1
+  _gm6_e63_cmd "$@" || return 1   # MUT-E1463CMD
+  _gm6_e63_sub "$@" || return 1
+  _gm6_e63_out "$@" || return 1   # MUT-E1463OUT
+  _gm6_e63_wr "$@" || return 1
+  _e63_X=$_e63_X$_e63_i' '$_e63_gb$_GM6_NL$*$_GM6_NL
+  case $1 in
+    push)
+      # SWAS-1463 errata 4.13: a push record is three lines (g<git dir or ->, b<base>, the words), so a launch path with a space reads whole
+      _e63_P=$_e63_P"g${_e63_gdv:--}$_GM6_NL"b$_e63_gb$_GM6_NL$*$_GM6_NL
+      shift
+      # SWAS-1463 errata 5.1 and 5.2: the lone push takes no keyword, GIT_* prefix or global option but -C <dir> (every global option counts two words per -C only), and its words meet the strict grammar
+      _e63_np=$((_e63_np + 1))
+      [ "$_e63_kw" = 0 ] || { _GM_E63AL=1; return 1; }   # MUT-E1463PUSHKW
+      [ -z "$_e63_aw" ] && [ "$_e63_gt" = 0 ] && [ "$_e63_gn" = "$((2 * _e63_cn))" ] && [ "$_e63_cbad" = 0 ] || return 1   # MUT-E1463PUSHGLB
+      _gm6_e63_gram "$@" || return 1
+      _gm6_e63_remote "$@"
+      [ "$_e63s_bad" = 0 ] || return 1   # MUT-E1463HASH
+      # SWAS-1463 errata 1 and 4.12: a remote-less push is recorded; _gm6_e63_bsx later refuses it when a branch-switching step can have moved the remote it reads
+      [ -n "$_e63s_r" ] || _e63_NR=$_e63_NR$_e63_i' '$_e63_ps' '$_e63_nbef$_GM6_NL   # MUT-E1463NR
+      ;;
+    *) _gm6_e63_bsw "$@" ;;
+  esac
+  return 0
+}
+# _gm6_e63_gram <the words after push>: SWAS-1463 errata 5.2. rc 1 when a word is neither an option (judged by _gm6_e63_pushopt in _gm6_e63_cmd), a redirection shape (judged by _gm6_e63_remote, errata 4.19) nor made only of the bytes [A-Za-z0-9._/:@-].
+_gm6_e63_gram() {
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -*|*'<'*|*'>'*) : ;;
+      ''|*[!A-Za-z0-9._/:@-]*) return 1 ;;   # MUT-E1463GRAM
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_e63_bsadd <h or s>: SWAS-1463 errata 4.12. Records the current git step as one that can move HEAD or write branch config: kind h (checkout, switch, a rebase naming a branch, stash branch, branch with an option) or s (pull, a rebase naming none: a failed one under && stops the push, a successful one ends on the same branch).
+_gm6_e63_bsadd() {
+  _e63_BL=$_e63_BL$_e63_i' '$_e63_ps' '$1' '$_e63_nbef$_GM6_NL
+  return 0
+}
+# _gm6_e63_rbk <rebase and its words>: SWAS-1463 errata 4.12. A rebase that names a branch (the second positional word, or the third when --onto is given) checks it out: kind h; any other rebase is kind s.
+_gm6_e63_rbk() {
+  shift
+  _e63b_n=0; _e63b_t=2
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --onto) _e63b_t=3 ;;
+      -*) : ;;
+      *) _e63b_n=$((_e63b_n + 1)) ;;
+    esac
+    shift
+  done
+  [ "$_e63b_n" -lt "$_e63b_t" ] || { _gm6_e63_bsadd h; return 0; }   # MUT-E1463RBBR
+  _gm6_e63_bsadd s
+  return 0
+}
+# _gm6_e63_bsw <subcommand and its words>: SWAS-1463 errata 1 and 4.12. Records the step when it can move HEAD or write branch config: checkout, switch, stash branch, branch with any option or a second word (kind h); pull (any, pull.rebase may be set in config) and rebase (kind s, or h when it names a branch).
+_gm6_e63_bsw() {
+  case $1 in
+    checkout|switch) _gm6_e63_bsadd h ;;
+    rebase) _gm6_e63_rbk "$@" ;;
+    branch)
+      if [ "$#" -gt 1 ]; then
+        _gm6_e63_bsadd h
+      fi
+      ;;
+    stash)
+      if [ "${2-}" = branch ]; then
+        _gm6_e63_bsadd h
+      fi
+      ;;
+    pull) _gm6_e63_bsadd s ;;
+  esac
+  return 0
+}
+# _gm6_e63_bsx: SWAS-1463 errata 1 and 4.12. rc 1 when a remote-less push (_e63_NR) can read a remote that a branch-switching step (_e63_BL) moved.
+_gm6_e63_bsx() {
+  [ -n "$_e63_NR" ] || return 0
+  [ -n "$_e63_BL" ] || return 0
+  while IFS= read -r _e63x_l || [ -n "$_e63x_l" ]; do
+    [ -n "$_e63x_l" ] || continue
+    _gm6_e63_bs1 $_e63x_l || return 1
+  done <<ESIXTHREENEOF
+\
+$_e63_NR
+ESIXTHREENEOF
+  return 0
+}
+# _gm6_e63_bs1 <push index> <push group> <separators before the push>: SWAS-1463 errata 4.12. Against every recorded step: an earlier kind-h step counts; an earlier kind-s step counts only when some separator between it and the push is not && (the push's count of non-&& separators before it is higher than the step's); a later step counts when it runs in the push's group (a pipeline).
+_gm6_e63_bs1() {
+  _e63x_pi=$1; _e63x_pg=$2; _e63x_pn=$3
+  while IFS= read -r _e63x_b || [ -n "$_e63x_b" ]; do
+    [ -n "$_e63x_b" ] || continue
+    set -- $_e63x_b
+    if [ "$1" -lt "$_e63x_pi" ]; then
+      [ "$3" = h ] && return 1   # MUT-E1463BRSW
+      [ "$_e63x_pn" -le "$4" ] || return 1   # MUT-E1463RBAA
+      continue
+    fi
+    [ "$2" != "$_e63x_pg" ] || return 1   # MUT-E1463BRLATE
+  done <<ESIXTHREEBEOF
+\
+$_e63_BL
+ESIXTHREEBEOF
+  return 0
+}
+# _gm6_e63_cmd <subcommand and its words>: SWAS-1463 R1 (c), "It runs no command". A global -c, --config-env or --exec-path is not plain; a subcommand form E3 reads as command-running (_gm6_op_pf and its pfw, pfr, pfg and pfc predicates, or off the allowlist) is not plain, probed with the coarse flags saved and put back; so are -s and --strategy on merge, pull, rebase and cherry-pick, -x and --exec on rebase, --upload-pack, --receive-pack and --exec on fetch, pull, push and ls-remote, and --ext-diff.
+_gm6_e63_cmd() {
+  [ "$_e63_gc" = 0 ] || return 1
+  _e63k_s=$1
+  case $_e63k_s in
+    push|send-pack|cherry-pick|merge-base) : ;;
+    *)
+      _e63k_pf=$_GM_OPSPF; _e63k_px=$_GM_OPSPX; _GM_OPSPF=0; _gmo_nn=0
+      _gm6_op_pf "$@"
+      _e63k_r=$_GM_OPSPF; _GM_OPSPF=$_e63k_pf; _GM_OPSPX=$_e63k_px
+      [ "$_e63k_r" = 0 ] || return 1 ;;
+  esac
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --ext-diff) return 1 ;;
+    esac
+    case $_e63k_s in
+      merge|pull|rebase|cherry-pick)
+        case $1 in
+          -s|-s?*|--strategy|--strategy=*) return 1 ;;
+        esac ;;
+    esac
+    case $_e63k_s in
+      rebase)
+        case $1 in
+          -x|-x?*|--exec|--exec=*) return 1 ;;
+        esac ;;
+    esac
+    # SWAS-1463 errata 4.11: git takes any unambiguous prefix of a long option, so --u=, --e= and --rece= name a program just as --upload-pack, --exec and --receive-pack do
+    case $_e63k_s in
+      fetch|pull|push|ls-remote)
+        case $1 in
+          --u*|--e*|--rece*) return 1 ;;   # MUT-E1463ABBR
+        esac ;;
+    esac
+    # SWAS-1463 errata 4.11 and reviewer re-read: on ls-remote -u <exec> is the short form of --upload-pack (git ls-remote runs it over a local transport), so -u and any -u... word is not plain
+    case $_e63k_s in
+      ls-remote)
+        case $1 in
+          -u|-u?*) return 1 ;;   # MUT-E1463LSU
+        esac ;;
+    esac
+    # SWAS-1463 errata 4.15: on push only a closed set of options that take no value is plain (_gm6_e63_pushopt)
+    case $_e63k_s in
+      push)
+        _gm6_e63_pushopt "$1" || return 1 ;;   # MUT-E1463PUSHOPT
+    esac
+    case $_e63k_s in
+      apply)
+        case $1 in
+          --u*|--d*) return 1 ;;   # MUT-E1463APPLY
+        esac ;;
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_e63_pushopt <one word after push>: SWAS-1463 errata 4.15. rc 0 when the word is no option (a remote, a refspec) or a push option from the closed set that takes no value; rc 1 for every other word that starts with - (an = form, -o, --push-option, --repo, --receive-pack, an abbreviation, a short cluster with a letter outside ufnqvd46). --force-with-lease is plain only without a value; --recurse-submodules only as =check or =no (errata 4.21; on-demand and only push the submodules' remotes too).
+_gm6_e63_pushopt() {
+  case $1 in
+    -*) : ;;
+    *) return 0 ;;
+  esac
+  case $1 in
+    --set-upstream|--force|--dry-run|--quiet|--verbose|--tags|--follow-tags|--no-verify|--verify|--atomic|--no-atomic|--porcelain|--progress|--no-progress|--thin|--no-thin|--ipv4|--ipv6|--all|--mirror|--delete|--prune|--signed|--no-signed|--force-if-includes|--no-force-if-includes|--force-with-lease) return 0 ;;
+    --recurse-submodules=check|--recurse-submodules=no) return 0 ;;   # MUT-E1463RSUB
+    -|--*) return 1 ;;
+  esac
+  case ${1#-} in
+    *[!ufnqvd46]*) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_e63_sub <subcommand and its words>: SWAS-1463 R1 (c), "The subcommand does not change what a repository is or where it points". A closed list of plain subcommands; remote only in its read forms, config only in its read forms; worktree, init, clone, submodule, sparse-checkout, archive, bundle and every other subcommand (an alias, an unknown one) are not plain.
+_gm6_e63_sub() {
+  case $1 in
+    status|log|diff|show|add|commit|rev-parse|branch|tag|stash|checkout|switch|restore|reset|merge|ls-files|blame|describe|fetch|pull|push|rebase) : ;;
+    rev-list|cat-file|show-ref|for-each-ref|shortlog|reflog|mv|rm|clean|revert|apply|am|notes|gc|fsck|format-patch|version|help|ls-remote|cherry-pick|merge-base) : ;;
+    remote)
+      case ${2-} in
+        ''|get-url|show) : ;;
+        -v|--verbose)
+          if [ "$#" -gt 2 ]; then
+            return 1
+          fi
+          ;;
+        *) return 1 ;;
+      esac ;;
+    config) _gm6_e63_cfgread "$@" || return 1 ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_e63_cfgread <config and its words>: SWAS-1463 R1 (c). rc 0 for a read form of git config: a get or list option, or exactly one word that is no option.
+_gm6_e63_cfgread() {
+  shift
+  _e63f_n=0
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --get*|-l|--list|--show-*) return 0 ;;
+      -*) : ;;
+      *) _e63f_n=$((_e63f_n + 1)) ;;
+    esac
+    shift
+  done
+  [ "$_e63f_n" = 1 ]
+}
+# _gm6_e63_out <subcommand and its words>: SWAS-1463 R1 (c), "No option writes a file". --output on any subcommand, -o and --output-directory on format-patch, and a --git-dir or --work-tree after the subcommand are not plain.
+_gm6_e63_out() {
+  _e63o_s=$1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --output|--output=*) return 1 ;;   # MUT-E1463OUTANY
+      --git-dir|--git-dir=*|--work-tree|--work-tree=*) return 1 ;;
+      -o|-o?*|--output-directory|--output-directory=*)
+        if [ "$_e63o_s" = format-patch ]; then
+          return 1
+        fi
+        ;;
+    esac
+    shift
+  done
+  return 0
+}
+# _gm6_e63_wr <subcommand and its words>: SWAS-1463 R1 (c), "It does not rewrite a later target through its work tree". Records a work-tree writer (checkout switch reset merge pull rebase stash restore cherry-pick revert clean rm mv am apply) with the work tree it writes; a glob word in one is not plain. A writer with no location operand writes the launch or cd base's repository.
+_gm6_e63_wr() {
+  case $1 in
+    checkout|switch|reset|merge|pull|rebase|stash|restore|cherry-pick|revert|clean|rm|mv|am|apply) : ;;
+    *) return 0 ;;
+  esac
+  for _e63r_w in "$@"; do
+    case $_e63r_w in
+      *'*'*|*'?'*|*'['*) return 1 ;;
+    esac
+  done
+  # SWAS-1463 errata 4.9: a writer given a git directory (--git-dir, GIT_DIR) writes the work tree that directory's core.worktree names, which R1 does not read: not plain
+  [ -z "$_e63_gdv" ] || return 1   # MUT-E1463GDW
+  if [ "$_e63_cc$_e63_gdv$_e63_gwv" = 0 ]; then
+    _e63_W=$_e63_W$_e63_i' '$_e63_ps' '$_e63_gb$_GM6_NL   # MUT-E1463WTL
+  else
+    _e63_W=$_e63_W$_e63_i' '$_e63_ps' '${_e63_gwv:-$_e63_gb}$_GM6_NL
+  fi
+  return 0
+}
+# _gm6_e63_in <path> <top>: SWAS-1463 R1. rc 0 when <path> lies strictly inside <top>, case folded as T8 does (a case-insensitive volume names one folder by many spellings).
+_gm6_e63_in() {
+  _t8_lower "$1"; _e63i_p=$_T8_LW
+  _t8_lower "$2"; _e63i_t=$_T8_LW
+  case $_e63i_p in
+    "$_e63i_t"/?*) return 0 ;;
+  esac
+  return 1
+}
+# _gm6_e63_cdp <dir>: SWAS-1463 R1. The physical path of <dir> in _E63_CP; one fork per distinct <dir> (errata 4.2: cached in _e63_pc, as k<dir> and v<physical> lines), at most 16 distinct prefixes per call (past that rc 1, which makes the call not plain).
+_gm6_e63_cdp() {
+  case "$_GM6_NL$_e63_pc" in
+    *"${_GM6_NL}k$1${_GM6_NL}v"*)
+      _e63k_t=${_e63_pc#*"${_GM6_NL}k$1${_GM6_NL}v"}
+      _E63_CP=${_e63k_t%%"$_GM6_NL"*}
+      return 0 ;;
+  esac
+  _e63_nf=$((_e63_nf + 1))
+  [ "$_e63_nf" -le 16 ] || return 1   # MUT-E1463CAP
+  _E63_CP=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_E63_CP" ] || return 1
+  _e63_pc=$_e63_pc${_GM6_NL}k$1${_GM6_NL}v$_E63_CP
+  return 0
+}
+# _gm6_e63_fphys <absolute path>: SWAS-1463 errata 4.2. _E63_FP is the path with its last component resolved too: a symlink as the last component is followed (_gm6_e63_cdp), any other last component keeps the parent-resolved form in _E63_PH (so _gm6_e63_phys runs first); rc 1 on a link that cannot be followed.
+_gm6_e63_fphys() {
+  _E63_FP=$_E63_PH
+  if [ -h "$1" ]; then   # MUT-E1463FULL
+    _gm6_e63_cdp "$1" || return 1
+    _E63_FP=${_E63_CP%/}
+    [ -n "$_E63_FP" ] || _E63_FP=/
+  fi
+  return 0
+}
+# _gm6_e63_tgt <absolute path>: SWAS-1463 R1 and errata 4.2. Sets _E63_TL (the path with . and .. collapsed), _E63_TP (the parent-resolved path) and _E63_TF (the fully resolved path) of one target, read once per target per call (cached in _e63_tc, as k<path>, l<collapsed>, p<parent-resolved> and f<full> lines); rc 1 when a path cannot be read.
+_gm6_e63_tgt() {
+  case "$_GM6_NL$_e63_tc" in
+    *"${_GM6_NL}k$1${_GM6_NL}l"*)
+      _e63g_t=${_e63_tc#*"${_GM6_NL}k$1${_GM6_NL}l"}
+      _E63_TL=${_e63g_t%%"${_GM6_NL}p"*}
+      _e63g_t=${_e63g_t#*"${_GM6_NL}p"}
+      _E63_TP=${_e63g_t%%"${_GM6_NL}f"*}
+      _e63g_t=${_e63g_t#*"${_GM6_NL}f"}
+      _E63_TF=${_e63g_t%%"$_GM6_NL"*}
+      return 0 ;;
+  esac
+  _E63_TL=$(_gm6_op_lcol "$1")
+  _gm6_e63_phys "$1" || return 1
+  _E63_TP=$_E63_PH
+  _gm6_e63_fphys "$1" || return 1
+  _E63_TF=$_E63_FP
+  _e63_tc=$_e63_tc${_GM6_NL}k$1${_GM6_NL}l$_E63_TL${_GM6_NL}p$_E63_TP${_GM6_NL}f$_E63_TF
+  return 0
+}
+# _gm6_e63_phys <absolute path>: SWAS-1463 R1. _E63_PH is the path with every directory component before the last resolved through symlinks (the last component stays as written, so a link that is itself the target is placed where it lies); .. is applied to the resolved path, never lexically. Walks with the builtin [ -h ] and forks only at a symlink (_gm6_e63_cdp); rc 1 on a dangling link, a loop or the cap.
+_gm6_e63_phys() {
+  _e63p_r=${1#/}; _e63p_c=''
+  while :; do
+    case $_e63p_r in
+      */*) _e63p_n=${_e63p_r%%/*}; _e63p_r=${_e63p_r#*/}; _e63p_l=0 ;;
+      *) _e63p_n=$_e63p_r; _e63p_r=''; _e63p_l=1 ;;
+    esac
+    case $_e63p_n in
+      ''|.) : ;;
+      ..) _e63p_c=${_e63p_c%/*} ;;
+      *)
+        _e63p_c=$_e63p_c/$_e63p_n
+        if [ "$_e63p_l" = 0 ] && [ -h "$_e63p_c" ]; then
+          _gm6_e63_cdp "$_e63p_c" || return 1
+          _e63p_c=${_E63_CP%/}
+        fi ;;
+    esac
+    [ "$_e63p_l" = 0 ] || break
+  done
+  _E63_PH=${_e63p_c:-/}
+  return 0
+}
+# _gm6_e63_wt: SWAS-1463 R1 (c), the work-tree test. For each recorded writer, a later target (or one in the same pipeline or & group, both directions) that lies strictly inside the writer's work tree, as written or physically, makes the call not plain. Skips entirely when no target or no writer is recorded.
+_gm6_e63_wt() {
+  [ -n "$_e63_T" ] || return 0
+  [ -n "$_e63_W" ] || return 0
+  while IFS= read -r _e63w_wl || [ -n "$_e63w_wl" ]; do
+    [ -n "$_e63w_wl" ] || continue
+    # errata 4.13: the base is the last field and is read whole (a launch path may hold a space)
+    _e63w_wi=${_e63w_wl%% *}
+    _e63w_wr=${_e63w_wl#* }
+    _e63w_wg=${_e63w_wr%% *}
+    _e63w_wb=${_e63w_wr#* }
+    _gm6_e63_wone "$_e63w_wi" "$_e63w_wg" "$_e63w_wb" || return 1
+  done <<ESIXTHREEWEOF
+\
+$_e63_W
+ESIXTHREEWEOF
+  return 0
+}
+# _gm6_e63_wone <segment index> <group> <work tree base>: SWAS-1463 R1. One writer against every recorded target; its own location operands (the same segment) do not count; the writer's physical top is read once, only when a target is in play (a fork); rc 1 when a target lies inside it (as written, parent-resolved or, errata 4.2, fully resolved), when the base names no repository (errata 4.1) or when a path cannot be read.
+_gm6_e63_wone() {
+  _e63t_i=$1; _e63t_g=$2; _e63t_b=$3; _e63t_top=''
+  while IFS= read -r _e63t_l || [ -n "$_e63t_l" ]; do
+    [ -n "$_e63t_l" ] || continue
+    _e63t_ti=${_e63t_l%% *}
+    _e63t_rr=${_e63t_l#* }
+    _e63t_tg=${_e63t_rr%% *}
+    _e63t_tp=${_e63t_rr#* }
+    [ "$_e63t_ti" != "$_e63t_i" ] || continue
+    _e63t_r=0
+    if [ "$_e63t_ti" -gt "$_e63t_i" ] || [ "$_e63t_tg" = "$_e63t_g" ]; then _e63t_r=1; fi   # MUT-E1463WT2
+    [ "$_e63t_r" = 1 ] || continue
+    if [ -z "$_e63t_top" ]; then
+      _e63t_rc=0; _e63t_top=$(_gm6_op_top "$_e63t_b") || _e63t_rc=$?
+      [ "$_e63t_rc" = 0 ] || return 1   # MUT-E1463TOP
+    fi
+    _gm6_e63_tgt "$_e63t_tp" || return 1
+    if _gm6_e63_in "$_E63_TL" "$_e63t_top"; then return 1; fi
+    if _gm6_e63_in "$_E63_TP" "$_e63t_top"; then return 1; fi   # MUT-E1463WTP
+    if _gm6_e63_in "$_E63_TF" "$_e63t_top"; then return 1; fi   # MUT-E1463WTF
+  done <<ESIXTHREETEOF
+\
+$_e63_T
+ESIXTHREETEOF
+  return 0
+}
+# _gm6_e63_rch <word path> <target path>: SWAS-1463 R1 (c), the later-target word test (defence in depth). rc 0 when the word is the target, its parent, or its git directory or anything inside it (case folded).
+_gm6_e63_rch() {
+  _t8_lower "$1"; _e63h_w=$_T8_LW
+  _t8_lower "$2"; _e63h_t=$_T8_LW
+  _e63h_p=${_e63h_t%/*}
+  case $_e63h_w in
+    "$_e63h_t"|"$_e63h_p"|"$_e63h_t"/.git|"$_e63h_t"/.git/*) return 0 ;;
+  esac
+  return 1
+}
+# _gm6_e63_reach <word path> <target path>: SWAS-1463 R1 (c). _gm6_e63_rch as written (. and .. collapsed), then physically (_gm6_e63_phys of both); an unreadable path counts as a reach.
+_gm6_e63_reach() {
+  _e63h_a=$(_gm6_op_lcol "$1")
+  _gm6_e63_tgt "$2" || return 0
+  _e63h_tl=$_E63_TL; _e63h_tp=$_E63_TP
+  if _gm6_e63_rch "$_e63h_a" "$_e63h_tl"; then return 0; fi
+  _gm6_e63_phys "$1" || return 0
+  _gm6_e63_rch "$_E63_PH" "$_e63h_tp"
+}
+# _gm6_e63_wd: SWAS-1463 R1 (c), the later-target word test. Each git step's words (values attached by = split off), resolved against the step's base, must not reach a target placed by a later segment; skips entirely when no target is placed.
+_gm6_e63_wd() {
+  [ -n "$_e63_T" ] || return 0
+  _e63d_h=''
+  while IFS= read -r _e63d_xl || [ -n "$_e63d_xl" ]; do
+    # errata 4.13: a step record is two lines, "<index> <base>" (the base last, read whole) and the words
+    if [ -z "$_e63d_h" ]; then _e63d_h=$_e63d_xl; continue; fi
+    _gm6_e63_wdx "$_e63d_h" "$_e63d_xl" || return 1
+    _e63d_h=''
+  done <<ESIXTHREEXEOF
+\
+$_e63_X
+ESIXTHREEXEOF
+  return 0
+}
+# _gm6_e63_wdx <"segment index base"> <words>: SWAS-1463 R1 (c). One git step's words against every later target.
+_gm6_e63_wdx() {
+  _e63y_i=${1%% *}; _e63y_b=${1#* }
+  _e63y_ws=$2
+  while IFS= read -r _e63y_l || [ -n "$_e63y_l" ]; do
+    [ -n "$_e63y_l" ] || continue
+    _e63y_ti=${_e63y_l%% *}
+    [ "$_e63y_ti" -gt "$_e63y_i" ] || continue
+    _e63y_rr=${_e63y_l#* }
+    _e63y_t=${_e63y_rr#* }
+    for _e63y_w in $_e63y_ws; do
+      case $_e63y_w in
+        -*=*) _e63y_w=${_e63y_w#*=} ;;
+        -*) continue ;;
+      esac
+      _gm6_e63_join "$_e63y_b" "$_e63y_w" || continue
+      if _gm6_e63_reach "$_e63_j" "$_e63y_t"; then return 1; fi
+    done
+  done <<ESIXTHREEYEOF
+\
+$_e63_T
+ESIXTHREEYEOF
+  return 0
+}
+# _gm6_e63_norm <url>: SWAS-1463 R3 (design section 2 R3). _E63_N is the URL in one shape: the scheme or the user@host: form dropped, no userinfo, no port, no trailing / or .git, lower case. The URL is never printed.
+_gm6_e63_norm() {
+  _e63n_u=$1
+  case $_e63n_u in
+    *://*) _e63n_u=${_e63n_u#*://} ;;
+    *@*:*) _e63n_h=${_e63n_u#*@}; _e63n_u=${_e63n_h%%:*}/${_e63n_h#*:} ;;
+    *:*)
+      # SWAS-1463 errata 4.4: the scp form without a user (github.com:org/repo, an ssh Host alias) is host:path too, when what stands before the : holds no /
+      _e63n_h=${_e63n_u%%:*}
+      case $_e63n_h in
+        */*) : ;;
+        *) _e63n_u=$_e63n_h/${_e63n_u#*:} ;;
+      esac ;;
+  esac
+  case ${_e63n_u%%/*} in
+    *@*) _e63n_u=${_e63n_u#*@} ;;
+  esac
+  _e63n_h=${_e63n_u%%/*}
+  case $_e63n_h in
+    *:*) _e63n_u=${_e63n_h%%:*}${_e63n_u#"$_e63n_h"} ;;
+  esac
+  while :; do
+    case $_e63n_u in
+      ?*/) _e63n_u=${_e63n_u%/} ;;
+      *.git) _e63n_u=${_e63n_u%.git} ;;
+      *) break ;;
+    esac
+  done
+  _t8_lower "$_e63n_u"
+  _E63_N=$_T8_LW
+  return 0
+}
+# _gm6_e63_pins: SWAS-1463 R3. PRINTS the remote URL of every pin that parses under ~/.sparkwright/clones/*/pin, one per line (an unparseable pin is skipped); read once per call.
+_gm6_e63_pins() {
+  (
+    set +f
+    for _e63p_f in "$HOME"/.sparkwright/clones/*/pin; do
+      [ -f "$_e63p_f" ] || continue
+      _GP_URL=''; _GP_HELPERS=''
+      _gm6_pin_parse "$_e63p_f" || continue
+      printf '%s\n' "$_GP_URL"
+    done
+    printf 'E63PINSOK'
+  )
+}
+# _gm6_e63_r3: SWAS-1463 R3 (design section 2 R3). Sets _GM_E63 target-pin-url when a word of the call, or the resolved push URL of a push segment, is a URL some pin records (normalised, userinfo stripped); target-unreadable when a push URL cannot be read. The glob state of the caller is kept.
+_gm6_e63_r3() {
+  _e63_f2=0
+  case "$-" in
+    *f*) _e63_f2=1 ;;
+  esac
+  set -f
+  _gm6_e63_r3a
+  [ "$_e63_f2" = 1 ] || set +f
+  return 0
+}
+# _gm6_e63_r3a: SWAS-1463 R3. The pins are read once into _E63_PINS (normalised); with none the rule has nothing to compare and forks nothing more.
+_gm6_e63_r3a() {
+  _E63_PINS=''; _E63_PK=''
+  # SWAS-1463 errata 4.10: _gm6_e63_pins ends with the token E63PINSOK; a result without it (a failed fork or read) is unreadable, never "no pin"
+  _e63a_raw=$(_gm6_e63_pins)
+  case $_e63a_raw in
+    E63PINSOK|*"$_GM6_NL"E63PINSOK) _e63a_raw=${_e63a_raw%E63PINSOK} ;;
+    *) _GM_E63=target-unreadable; return 0 ;;   # MUT-E1463PINS
+  esac
+  while IFS= read -r _e63a_l || [ -n "$_e63a_l" ]; do
+    [ -n "$_e63a_l" ] || continue
+    _gm6_e63_norm "$_e63a_l"
+    _E63_PINS=$_E63_PINS$_E63_N$_GM6_NL
+    _gm6_e63_pk "$_E63_N"
+    [ -z "$_E63_K" ] || _E63_PK=$_E63_PK$_E63_K$_GM6_NL
+  done <<ESIXTHREEPEOF
+\
+$_e63a_raw
+ESIXTHREEPEOF
+  [ -n "$_E63_PINS" ] || return 0
+  _gm6_e63_r3w
+  [ -z "$_GM_E63" ] || return 0
+  _gm6_e63_r3s
+  return 0
+}
+# _gm6_e63_r3w: SWAS-1463 R3. Each whole word of the call, and each value after =, that has a URL's shape is compared with the pins.
+_gm6_e63_r3w() {
+  # SWAS-1463 errata 4.6: quote and backslash bytes are deleted before the separators become spaces (the shell joins o\rg and 'org' into one word)
+  _e63u_t=$(printf '%s' "$_GM_OPCMD" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C tr ';&|<>()' '       ') || { _GM_E63=target-unreadable; return 0; }   # MUT-E1463DELQ
+  for _e63u_w in $_e63u_t; do
+    _gm6_e63_urlw "$_e63u_w"
+    case $_e63u_w in
+      *=*) _gm6_e63_urlw "${_e63u_w#*=}" ;;
+    esac
+    [ -z "$_GM_E63" ] || return 0
+  done
+  return 0
+}
+# _gm6_e63_urlw <word>: SWAS-1463 R3. A word with a scheme or a host:path shape (user@host:path, or errata 4.4 host:path without a user), normalised, that a pin records (_gm6_e63_match) sets _GM_E63 target-pin-url.
+_gm6_e63_urlw() {
+  case $1 in
+    *://*|?*:?*) : ;;
+    *) return 0 ;;
+  esac
+  _gm6_e63_norm "$1"
+  if _gm6_e63_match "$_E63_N"; then _GM_E63=target-pin-url; fi
+  return 0
+}
+# _gm6_e63_pk <normalised URL>: SWAS-1463 errata 4.8. _E63_K is the org/repo path of the URL (its last two path components, the host dropped), or the whole path when it has one component; empty when none.
+_gm6_e63_pk() {
+  _e63k_p=${1#*/}
+  case $1 in
+    */*) : ;;
+    *) _e63k_p='' ;;
+  esac
+  case $_e63k_p in
+    */*) _e63k_o=${_e63k_p%/*}; _E63_K=${_e63k_o##*/}/${_e63k_p##*/} ;;
+    *) _E63_K=$_e63k_p ;;
+  esac
+  return 0
+}
+# _gm6_e63_match <normalised URL>: SWAS-1463 R3 and errata 4.8. rc 0 when a pin records the URL, or (host-independent) when the org/repo path of the URL equals the org/repo path of a pin on any host (an ssh Host alias, ssh.github.com:443, an IP host).
+_gm6_e63_match() {
+  case "$_GM6_NL$_E63_PINS" in
+    *"$_GM6_NL$1$_GM6_NL"*) return 0 ;;   # MUT-E1463URL
+  esac
+  _gm6_e63_pk "$1"
+  [ -n "$_E63_K" ] || return 1
+  case "$_GM6_NL$_E63_PK" in
+    *"$_GM6_NL$_E63_K$_GM6_NL"*) return 0 ;;   # MUT-E1463HOSTLESS
+  esac
+  return 1
+}
+# _gm6_e63_g <git words>: SWAS-1463 R3. The hardened mode-read git (_gm6_mgit, the scrubbed environment of _gm6_op_top), run on the current push segment's repository, with no -c from the call.
+_gm6_e63_g() {
+  if [ "$_e63s_gd" = - ]; then _gm6_mgit -C "$_e63s_b" "$@"; else _gm6_mgit --git-dir "$_e63s_gd" "$@"; fi
+}
+# _gm6_e63_isop <word>: SWAS-1463 errata 4.4. rc 0 when the word is exactly a redirection operator (an optional descriptor number, then only < > & | !), so the word after it is its target.
+_gm6_e63_isop() {
+  _e63z_x=${1#"${1%%[!0-9]*}"}
+  case $_e63z_x in
+    ''|*[!'<>&|!']*) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_e63_remote <the words after push>: SWAS-1463 R3 and errata 4.4 and 4.15. _e63s_r is the remote the push names: the first word that is not an option or a redirection (the word after a separate operator is its target, consumed too); empty when none. Errata 4.15: a call that reaches this holds only no-value push options (_gm6_e63_pushopt), so no option word has a value to skip and --repo is never read. A word starting with # sets _e63s_bad (a comment ends the command).
+_gm6_e63_remote() {
+  _e63s_r=''; _e63s_bad=0
+  while [ "$#" -gt 0 ]; do
+    # SWAS-1463 errata 4.20: a word holding a glob byte anywhere can name another remote after the shell expands it, so it is not plain
+    case $1 in
+      *'*'*|*'?'*|*'['*) _e63s_bad=1 ;;   # MUT-E1463PGLOB
+    esac
+    # SWAS-1463 errata 4.19: a redirection in a push segment is plain only as (a) an fd duplication, attached (2>&1, >&2) or a separate operator followed by a &N word, or (b) a target of exactly /dev/null, attached (>/dev/null, 2>/dev/null) or a separate operator followed by the word /dev/null; any other word holding < or > (team</dev/null, <file) is not plain
+    case $1 in
+      *'<'*|*'>'*)
+        _e63s_z=${1#"${1%%[!0-9]*}"}
+        case $_e63s_z in
+          '>&'[0-9]|'>/dev/null'|'>>/dev/null') : ;;
+          *) _gm6_e63_isop "$1" || _e63s_bad=1 ;;   # MUT-E1463PRDR
+        esac ;;
+    esac
+    # SWAS-1463 errata 4.19: the word after a separate operator is its target (the arm below consumes it); it must be /dev/null or a &N word
+    case $1 in
+      *'<'*|*'>'*)
+        if _gm6_e63_isop "$1"; then
+          case ${2-} in
+            /dev/null|'&'[0-9]) : ;;
+            *) _e63s_bad=1 ;;   # MUT-E1463PRDRT
+          esac
+        fi ;;
+    esac
+    case $1 in
+      '#'*) _e63s_bad=1 ;;
+      -*) : ;;
+      *'<'*|*'>'*) if _gm6_e63_isop "$1"; then shift; fi ;;   # MUT-E1463RDRW
+      *) [ -n "$_e63s_r" ] || _e63s_r=$1 ;;
+    esac
+    [ "$#" -eq 0 ] || shift
+  done
+  return 0
+}
+# _gm6_e63_defrem: SWAS-1463 R3. Git's own order for a push with no remote word: branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote; _e63s_r stays empty when none is set (the caller then reads origin).
+_gm6_e63_defrem() {
+  _e63s_r=''
+  _e63s_br=$(_gm6_e63_g symbolic-ref --short -q HEAD 2>/dev/null) || _e63s_br=''
+  if [ -n "$_e63s_br" ]; then
+    _e63s_r=$(_gm6_e63_g config --includes --get "branch.$_e63s_br.pushRemote" 2>/dev/null) || _e63s_r=''
+  fi
+  [ -n "$_e63s_r" ] || _e63s_r=$(_gm6_e63_g config --includes --get remote.pushDefault 2>/dev/null) || _e63s_r=''
+  if [ -z "$_e63s_r" ] && [ -n "$_e63s_br" ]; then
+    _e63s_r=$(_gm6_e63_g config --includes --get "branch.$_e63s_br.remote" 2>/dev/null) || _e63s_r=''
+  fi
+  return 0
+}
+# _gm6_e63_r3s: SWAS-1463 R3 and errata 4.4, 4.5 and 4.13. For each push segment R1 recorded (a three-line record: g<git dir or ->, b<base>, the words), resolves where the push goes and compares every resolved URL with the pins. The remote word, when it is a configured remote, is read with git remote get-url --push --all (pushurl, insteadOf and pushInsteadOf expanded, no hook run); any other word goes through git ls-remote --get-url <word> (insteadOf expanded, no connection). The resolved URL is never printed or kept past the compare; a failed read is target-unreadable.
+_gm6_e63_r3s() {
+  _e63s_st=0
+  while IFS= read -r _e63s_l || [ -n "$_e63s_l" ]; do
+    case $_e63s_st in
+      0) _e63s_gd=${_e63s_l#g}; _e63s_st=1; continue ;;
+      1) _e63s_b=${_e63s_l#b}; _e63s_st=2; continue ;;
+    esac
+    _e63s_st=0
+    set -- $_e63s_l
+    shift
+    _gm6_e63_remote "$@"
+    [ "$_e63s_bad" = 0 ] || { _GM_E63=target-unreadable; return 0; }
+    [ -n "$_e63s_r" ] || _gm6_e63_defrem
+    [ -n "$_e63s_r" ] || _e63s_r=origin
+    _gm6_e63_r3u || return 0
+  done <<ESIXTHREESEOF
+\
+$_e63_P
+ESIXTHREESEOF
+  return 0
+}
+# _gm6_e63_r3ch <hooks directories, one per line>: SWAS-1471 R3c item 1. rc 0 when no directory holds a pre-push or reference-transaction entry (a byte-identical kit pre-push is admitted), else rc 1. ~/ is expanded and a relative value joined to the work-tree top, as _t12_prepush does.
+_gm6_e63_r3ch() {
+  while IFS= read -r _e71_v || [ -n "$_e71_v" ]; do
+    [ -n "$_e71_v" ] || continue
+    case $_e71_v in
+      '~/'*) _e71_v=${HOME-}/${_e71_v#'~/'} ;;
+    esac
+    case $_e71_v in
+      /*) : ;;
+      *) _e71_v=$_e71_top/${_e71_v#./} ;;
+    esac
+    for _e71_n in pre-push reference-transaction; do
+      [ -e "$_e71_v/$_e71_n" ] || [ -L "$_e71_v/$_e71_n" ] || continue
+      # errata 2 F5 and F9: under a temp root the control-plane write denies are lifted, so no pre-push is admitted there; F12: and at a non-temp top only while no control-plane directory is a symlink or resolves under temp
+      _e71_gc=1
+      _gm6_e71_notemp || _e71_gc=0   # MUT-E1471TMPGC
+      _gm6_e71_cpdirs || _e71_gc=0
+      _gm6_e71_kitpin || _e71_gc=0   # MUT-E1471KITPIN
+      # R1-2 (errata 3, C2): under a pin, a byte-identical kit pre-push is admitted only while the F15 files (hooks/pre-push, the guard core, the kit scripts) are one accepted set; otherwise this admission DECLINES and the push is judged without F15. No pin: nothing changes.
+      _e71_pr=0; _guard_pin_active || _e71_pr=$?
+      case $_e71_pr in
+        0|2)
+          _guard_pin_match prepush || _e71_gc=0   # MUT-1488-C2
+          ;;
+      esac
+      _e71_gk=0
+      if [ "$_e71_n" = pre-push ] && [ -n "${PROTECTED_ROOT:-}" ] && [ -f "$_e71_v/$_e71_n" ] && [ ! -L "$_e71_v/$_e71_n" ] && cmp -s "$_e71_v/$_e71_n" "$(_guard_ref_root)/hooks/pre-push" && [ "$_e71_gc" = 1 ]; then _e71_gk=1; fi   # MUT-E1471KITCMP
+      # errata 2 F18: the hook-time git keys (filter, attributes, fsmonitor, diff drivers) are read only here, where a byte-identical kit pre-push is about to be admitted; hookgit runs in a subshell so its record reads (_e71_k, _e71_v, _E71_Z) cannot overwrite the walk's hooks dir
+      [ "$_e71_gk" = 0 ] || ( _gm6_e71_hookgit ) || _e71_gk=0   # MUT-E1471HOOKGIT
+      [ "$_e71_gk" = 0 ] || continue
+      return 1   # MUT-E1471HOOK
+    done
+  done <<ESEVENTYONEEOF
+\
+$1
+ESEVENTYONEEOF
+  return 0
+}
+# _gm6_e63_r3cx: SWAS-1471 R3c body (SWAS-1499 errata 1 adds E1a, a set remote.<name>.uploadpack; errata 3 (b1) declines any partial clone, that is any promisor remote, in place of errata 1's E1b URL test and errata 2's Q4 (a) reads). rc 0 when nothing in the segment's repository runs a command at push time (items 1 to 3), rc 1 when something does or a read failed. Exit-code discipline per read: 0 a value, 1 unset, any other exit unreadable.
+_gm6_e63_r3cx() {
+  _e71_top=$(_gm6_e63_g rev-parse --show-toplevel 2>/dev/null) || _e71_top=''
+  [ -n "$_e71_top" ] || _e71_top=$(_gm6_e63_g rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  [ -n "$_e71_top" ] || return 1
+  # errata 2 F11: the common dir is resolved as git resolves it, from the absolute git dir: its commondir file (one line, no control byte; relative to the git dir) or, with no such file, the git dir itself. Any failure declines.
+  _e71_gd=$(_gm6_e63_g rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  case $_e71_gd in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  if [ -e "$_e71_gd/commondir" ] || [ -L "$_e71_gd/commondir" ]; then
+    [ -f "$_e71_gd/commondir" ] && [ ! -L "$_e71_gd/commondir" ] || return 1
+    _e71_o=$(LC_ALL=C tr -d -c '[:cntrl:]' < "$_e71_gd/commondir"; printf x) || return 1
+    [ "$_e71_o" = "${_GM6_NL}x" ] || return 1
+    IFS= read -r _e71_cd < "$_e71_gd/commondir" || return 1
+    # errata 2 F17: the whole file must be the read line plus one trailing newline (abc<NL>def must not pass)
+    _e71_o=$(cat -- "$_e71_gd/commondir"; printf x) || return 1
+    [ "$_e71_o" = "$_e71_cd${_GM6_NL}x" ] || return 1
+    [ -n "$_e71_cd" ] || return 1
+    case $_e71_cd in
+      ' '*|*' '|"$(printf '\t')"*|*"$(printf '\t')") return 1 ;;   # errata 2 F16 G3: leading or trailing whitespace declines
+    esac
+    case $_e71_cd in
+      /*) : ;;
+      *) _e71_cd=$_e71_gd/$_e71_cd ;;
+    esac
+  else
+    _e71_cd=$_e71_gd
+  fi
+  _e71_cd=$(CDPATH='' cd -P -- "$_e71_cd" 2>/dev/null && pwd -P) || return 1
+  _e71_o=''
+  _gm6_e71_hpread _gm6_e63_g || return 1
+  _gm6_e63_r3ch "$_e71_cd/hooks$_GM6_NL$_E71_HP" || return 1
+  _e71_rc=0; _gm6_e63_g config --includes --get-regexp '^hook\.' >/dev/null 2>&1 || _e71_rc=$?
+  [ "$_e71_rc" = 1 ] || return 1   # MUT-E1471HOOKKEY
+  _e71_rc=0; _gm6_e63_g config --includes --get-regexp '^(core\.sshcommand|core\.askpass|core\.gitproxy|remote\..*\.receivepack|remote\..*\.vcs|gpg\.program|gpg\..*\.program|gpg\..*\.defaultkeycommand|alias\.credential-.*|alias\.remote-.*)$' >/dev/null 2>&1 || _e71_rc=$?
+  [ "$_e71_rc" -le 1 ] || return 1   # MUT-E1471CFGRC
+  [ "$_e71_rc" != 0 ] || return 1   # MUT-E1471CFG
+  # SWAS-1499 errata 1 E1a: a set remote.<name>.uploadpack names a program a lazy fetch from a partial clone would run; it is a separate read, so only exit 1 (unset) admits
+  _e71_rc=0; _gm6_e63_g config --includes --get-regexp '^remote\..*\.uploadpack$' >/dev/null 2>&1 || _e71_rc=$?
+  [ "$_e71_rc" = 1 ] || return 1   # MUT-E1499UP
+  # SWAS-1499 errata 3 (b1): a partial clone (any promisor remote) declines; its lazy fetch can run programs this read does not cover
+  _gm6_e71_promisor || return 1   # MUT-E1499PROM
+  # errata 2 F8: pager.push is admitted only when unset or exactly false
+  _e71_rc=0; _e71_o=$(_gm6_e63_g config --includes --get-all pager.push 2>/dev/null) || _e71_rc=$?
+  [ "$_e71_rc" -le 1 ] || return 1
+  [ "$_e71_rc" != 0 ] || [ "$_e71_o" = false ] || return 1   # MUT-E1471PAGER
+  # errata 2 F10: help.autocorrect is admitted only when unset or one of 0, false, show, never (an autocorrected command can reach a nearby alias)
+  _e71_rc=0; _e71_o=$(_gm6_e63_g config --includes --get-all help.autocorrect 2>/dev/null) || _e71_rc=$?
+  [ "$_e71_rc" -le 1 ] || return 1
+  [ "$_e71_rc" != 0 ] || [ "$_e71_o" = 0 ] || [ "$_e71_o" = false ] || [ "$_e71_o" = show ] || [ "$_e71_o" = never ] || return 1   # MUT-E1471AUTOC
+  _gm6_e63_r3cc
+}
+# _gm6_e71_hookgit: SWAS-1471 errata 2 F18. rc 0 when the git keys that a hook's own git calls would run are clean, else rc 1. Called only where a byte-identical kit pre-push is about to be admitted. Callers run it in a subshell, because it overwrites the _e71_ read variables (_e71_k, _e71_v, _e71_o, _e71_rc, _e71_zr, _E71_Z; SWAS-1499: _e71_fn, _e71_fs, _e71_fv, _e71_tb). core.attributesFile, diff.external and diff.<driver>.command|textconv must be unset; core.fsmonitor (SWAS-1499 C2: read with -z --show-scope, the command-scope records of the guard's own -c override skipped, a value holding a control byte declined) must be unset or every value one of git's boolean spellings (true false yes no on off 1 0, any case); filter.<driver>.clean|smudge|process must be unset or exactly Git LFS's three standard values. Exit-code discipline: 0 a value, 1 unset, any other exit declines.
+_gm6_e71_hookgit() {
+  _e71_rc=0; _gm6_e63_g config --includes --get-regexp '^(core\.attributesfile|diff\.external|diff\..*\.(command|textconv))$' >/dev/null 2>&1 || _e71_rc=$?
+  [ "$_e71_rc" = 1 ] || return 1
+  # SWAS-1499 C2: core.fsmonitor is read with its scopes, with -z and no --type (the old --type=bool --get read saw only _gm6_git's own -c core.fsmonitor=false). Fix round 1 F1: a value is printed raw and a quoted \n in a config file puts a newline in it, so a
+  # newline-split read could be forged ("true\ncommand\t/abs/evil"); with -z each record is scope NUL value NUL. One read maps NUL to 003 and newline and any raw 003 to 004 (bash reserves 001). One read is enough: no raw byte can become a separator, since only a NUL ends as 003, and a raw 003 or 004 ends as 004, which declines as a control byte (CTL) or fails the scope allowlist. A separate check read would leave a race (fix 1b): a config change between the two reads could slip a raw 003 past the check.
+  # The records are walked in pairs, scope then value; an odd count or a missing trailing separator declines. The scope must be system, global, local, worktree or command, else decline. Scope command is the guard's own override and is skipped (a pushing repository cannot set command scope).
+  # A value holding a control byte (a newline, now 004, a tab, any other) declines; then the value, case-folded, must be one of true false yes no on off 1 0, else decline. No remaining record admits (unset). _e71_fn counts the remaining boolean records.
+  # The rc 1 (unset) branch is defensive: _gm6_git's own -c core.fsmonitor=false always supplies a command-scope record, so the read exits 0 and "unset" is reached as a walk with no remaining record.
+  # Fix round 1 F2 (accepted, fail-closed): an empty value, a bare fsmonitor key with no =, and an integer other than 0 or 1 are booleans to git but decline here.
+  _e71_rc=0; _e71_fn=0; _gm6_e63_g config --includes -z --show-scope --get-all core.fsmonitor >/dev/null 2>&1 || _e71_rc=$?   # MUT-E1499READ
+  [ "$_e71_rc" -le 1 ] || return 1
+  if [ "$_e71_rc" = 0 ]; then
+    # the substitution's status is printf's, so no || is read here: a failed read prints nothing and the empty-read check below declines it
+    _e71_o=$(_gm6_e63_g config --includes -z --show-scope --get-all core.fsmonitor 2>/dev/null | LC_ALL=C tr '\0\n\003' '\003\004\004'; printf x)
+    _e71_o=${_e71_o%x}
+    [ -n "$_e71_o" ] || return 1
+    _e71_tb=$(printf '\003'; printf x); _e71_tb=${_e71_tb%x}
+    while [ -n "$_e71_o" ]; do
+      _e71_fs=${_e71_o%%"$_e71_tb"*}
+      [ "$_e71_fs" != "$_e71_o" ] || return 1
+      _e71_o=${_e71_o#*"$_e71_tb"}
+      [ -n "$_e71_o" ] || return 1
+      _e71_fv=${_e71_o%%"$_e71_tb"*}
+      [ "$_e71_fv" != "$_e71_o" ] || return 1
+      _e71_o=${_e71_o#*"$_e71_tb"}
+      case $_e71_fs in
+        system|global|local|worktree|command) : ;;
+        *) return 1 ;;
+      esac
+      [ "$_e71_fs" != command ] || continue   # MUT-E1499CMD
+      case $_e71_fv in
+        *[[:cntrl:]]*) return 1 ;;   # MUT-E1499CTL
+      esac
+      case $_e71_fv in
+        [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|1|0) : ;;
+        *) return 1 ;;   # MUT-E1499BOOL
+      esac
+      _e71_fn=$((_e71_fn + 1))
+    done
+    _e71_o=''
+  fi
+  _gm6_e63_r3zl '^filter\..*\.(clean|smudge|process)$' || return 1
+  while :; do
+    _e71_zr=0; _gm6_e63_r3zn || _e71_zr=$?
+    [ "$_e71_zr" != 1 ] || break
+    [ "$_e71_zr" = 0 ] || return 1
+    case "$_e71_k=$_e71_v" in
+      'filter.lfs.clean=git-lfs clean -- %f'|'filter.lfs.smudge=git-lfs smudge -- %f'|'filter.lfs.process=git-lfs filter-process') : ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+# _gm6_e71_notemp: SWAS-1471 errata 2 F9. rc 0 when the pushing repository's physical top is NOT under a temp root, else rc 1 (a physical top that cannot be resolved is rc 1). Reuses _under_temp.
+_gm6_e71_notemp() {
+  _e71_pt=$(CDPATH='' cd -P -- "$_e71_top" 2>/dev/null && pwd -P) || return 1
+  _under_temp "$_e71_pt" && return 1
+  return 0
+}
+# _gm6_e71_cpdirs: SWAS-1471 errata 2 F12. rc 1 when $top/.claude, $top/.claude/hooks, $top/conformance or $top/scripts is a symlink or resolves (cd -P) under a temp root, else rc 0. An absent directory admits.
+_gm6_e71_cpdirs() {
+  _gm6_e71_notemp || return 0   # a temp top is decided by F9 alone (every path under it resolves under temp)
+  for _e71_cp in .claude .claude/hooks .kit conformance scripts; do
+    [ -L "$_e71_top/$_e71_cp" ] && return 1
+    [ -e "$_e71_top/$_e71_cp" ] || continue
+    _e71_pp=$(CDPATH='' cd -P -- "$_e71_top/$_e71_cp" 2>/dev/null && pwd -P) || return 1
+    _under_temp "$_e71_pp" && return 1
+  done
+  return 0
+}
+# _gm6_e71_pinfile <path relative to the top>: SWAS-1471 errata 2 F15. rc 0 when the file is a regular, non-symlink file cmp-identical to $PROTECTED_ROOT's copy, or is absent from both; else rc 1.
+_gm6_e71_pinfile() {
+  _e71_fa=$_e71_top/$1; _e71_fb=$PROTECTED_ROOT/$1
+  if [ -e "$_e71_fa" ] || [ -L "$_e71_fa" ]; then
+    [ -f "$_e71_fa" ] && [ ! -L "$_e71_fa" ] && [ -f "$_e71_fb" ] || return 1
+    cmp -s "$_e71_fa" "$_e71_fb"
+    return $?
+  fi
+  [ ! -e "$_e71_fb" ] && [ ! -L "$_e71_fb" ]
+}
+# _gm6_e71_kitpin: SWAS-1471 errata 2 F15. rc 0 when every file the kit pre-push runs or sources from the pushing repository is pinned to $PROTECTED_ROOT's copy, rc 1 otherwise (an unset protected root included). The files: .claude/hooks/guard-core.sh; conformance/backlog-lib.sh, loop-state.sh, promotion-readiness.sh, ceremony-binding.sh, inception-done.sh, citation-live.sh, backlog-presence.sh; scripts/tracker-read.sh and what it sources or runs (read from scripts/tracker-read.sh: scripts/tracker-conf.sh, scripts/tracker-cred.sh, and the scripts/tracker-<backend>.sh adapter it dispatches to, so every scripts/tracker-*.sh); SWAS-1499: scripts/fail-annotate.sh and scripts/gh-tls.sh (sourced by conformance/inception-done.sh) and scripts/kit-mode-lib.sh (sourced by loop-state.sh, ceremony-binding.sh and promotion-readiness.sh on their --target entries; agent-autonomy's SWAS1499-G1-census cell reds when a sourced scripts/*.sh is missing here). conformance/ and scripts/tracker-*.sh may hold no *.sh absent from the protected root.
+_gm6_e71_kitpin() {
+  [ -n "${PROTECTED_ROOT:-}" ] || return 1
+  for _e71_kf in .claude/hooks/guard-core.sh conformance/backlog-lib.sh conformance/loop-state.sh conformance/promotion-readiness.sh conformance/ceremony-binding.sh conformance/inception-done.sh conformance/citation-live.sh conformance/backlog-presence.sh scripts/tracker-read.sh scripts/tracker-conf.sh scripts/tracker-cred.sh scripts/fail-annotate.sh scripts/gh-tls.sh scripts/kit-mode-lib.sh; do   # MUT-E1499LIST
+    _gm6_e71_pinfile "$_e71_kf" || return 1
+  done
+  # R3 is entered with set -f, so the glob patterns below would stay literal words and the checks would fail open: noglob is switched off around the glob loops only, and its prior state restored on every path
+  _e71_nf=0
+  case $- in
+    *f*) _e71_nf=1 ;;
+  esac
+  set +f; _e71_kr0=0; _gm6_e71_kitglob || _e71_kr0=$?   # kitpin noglob off
+  [ "$_e71_nf" = 0 ] || set -f
+  return "$_e71_kr0"
+}
+# _gm6_e71_kitglob: SWAS-1471 errata 2 F15, the glob half of _gm6_e71_kitpin (called with noglob off). One direction only (repository to root): every conformance/*.sh and scripts/tracker-*.sh of the pushing repository is pinned, so none is absent from the protected root and each is identical to its copy. The reverse direction adds no safety (the hook skips an absent file) and would refuse a kit-dev-root launch pushing an adopter export. An unmatched pattern (a literal word) is skipped, so an empty directory admits.
+_gm6_e71_kitglob() {
+  for _e71_kg in "$_e71_top"/conformance/*.sh "$_e71_top"/scripts/tracker-*.sh; do
+    [ -e "$_e71_kg" ] || [ -L "$_e71_kg" ] || continue
+    _gm6_e71_pinfile "${_e71_kg#"$_e71_top"/}" || return 1
+  done
+  return 0
+}
+# _gm6_e71_hosted <url>: SWAS-1471 errata 2 F2 (the hosted-scheme allowlist). rc 1 when the URL names a scheme other than https, http, ssh, git, git+ssh or ssh+git (matched case-sensitively, as git does; any other scheme goes to git remote-<scheme>), else rc 0. Multi-line case: a one-line case does not parse under semgrep's tree-sitter-bash.
+_gm6_e71_hosted() {
+  case $1 in
+    https://*|http://*|ssh://*|git://*|git+ssh://*|ssh+git://*) return 0 ;;
+    *://*) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_e71_urlhost <url>: SWAS-1471 errata 1 E3 (git's local-URL rule). rc 1 when git reads the URL as local: file:, no colon, or a slash before the first colon; else rc 0.
+_gm6_e71_urlhost() {
+  case $1 in
+    file:*) return 1 ;;
+    *:*) : ;;
+    *) return 1 ;;
+  esac
+  case ${1%%:*} in
+    */*) return 1 ;;
+  esac
+  return 0
+}
+# _gm6_e71_promisor: SWAS-1499 errata 1 E1b, replaced by errata 3 (b1). rc 0 when the pushing repository is not a partial clone, else rc 1. Any promisor remote declines: a remote.<name>.promisor record whose value is not a false spelling (false no off 0, any case; a true spelling or any other value declines, a control byte declines), any remote.<name>.partialclonefilter record (whatever its value; git also registers such a remote as a promisor, so a promisor false does not skip a remote that also has a filter; errata 1, fact correction), or any extensions.partialclone record. A lazy fetch from a partial clone can run programs the guard does not read (auto-gc hooks and keys, core.fsmonitor, core.alternateRefsCommand, the promisor remote's transport), so the whole class declines with no read of its own and no URL test. A true promisor, a filter or an extensions.partialclone record also sets _GM_E63X=partial-clone, which _gm6_why_set names in the refusal. Each read is the -z record read of _gm6_e63_r3zl (0 a value, 1 unset, any other exit declines); a malformed record declines with no sub-reason. No value or URL is printed.
+_gm6_e71_promisor() {
+  _gm6_e63_r3zl '^remote\..*\.promisor$' || return 1
+  while :; do
+    _e71_zr=0; _gm6_e63_r3zn || _e71_zr=$?
+    [ "$_e71_zr" != 1 ] || break
+    [ "$_e71_zr" = 0 ] || return 1
+    case $_e71_v in
+      *[[:cntrl:]]*) return 1 ;;
+      [Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|0) continue ;;
+      [Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|1) _GM_E63X=partial-clone ;;
+    esac
+    return 1
+  done
+  _gm6_e63_r3zl '^remote\..*\.partialclonefilter$' || return 1
+  while :; do
+    _e71_zr=0; _gm6_e63_r3zn || _e71_zr=$?
+    [ "$_e71_zr" != 1 ] || break
+    [ "$_e71_zr" = 0 ] || return 1
+    # the value is not judged: only the key's presence counts
+    _GM_E63X=partial-clone; return 1   # MUT-E1499PF
+  done
+  _gm6_e63_r3zl '^extensions\.partialclone$' || return 1
+  while :; do
+    _e71_zr=0; _gm6_e63_r3zn || _e71_zr=$?
+    [ "$_e71_zr" != 1 ] || break
+    [ "$_e71_zr" = 0 ] || return 1
+    _GM_E63X=partial-clone; return 1   # MUT-E1499PC
+  done
+  return 0
+}
+# _gm6_e71_hpread <git command words>: SWAS-1471 errata 2 F1. Reads every core.hooksPath value with config -z (so a value is never split at a newline) through the given git command (for R3c _gm6_e63_g; for T12 _gm6_git -C <top>), into _E71_HP, one value per line. rc 1 (decline) when a read fails other than unset, the raw output holds any control byte (a newline included), or a value starts with ~ other than ~/ or with %( or with :( (SWAS-1506). Empty values are dropped.
+_gm6_e71_hpread() {
+  _E71_HP=''
+  _e71_rc=0; "$@" config --includes -z --get-all core.hooksPath >/dev/null 2>&1 || _e71_rc=$?
+  [ "$_e71_rc" -le 1 ] || return 1
+  [ "$_e71_rc" = 0 ] || return 0
+  _e71_o=$("$@" config --includes -z --get-all core.hooksPath 2>/dev/null | LC_ALL=C tr -d '\0' | LC_ALL=C tr -d -c '[:cntrl:]'; printf x) || return 1
+  [ "$_e71_o" = x ] || return 1
+  _e71_o=$("$@" config --includes -z --get-all core.hooksPath 2>/dev/null | LC_ALL=C tr '\0' '\003'; printf x) || return 1
+  _e71_o=${_e71_o%x}
+  [ -n "$_e71_o" ] || return 1   # errata 2 F14: a read that found values and then comes back empty declines
+  _e71_ct=$(printf '\003'; printf x); _e71_ct=${_e71_ct%x}
+  while [ -n "$_e71_o" ]; do
+    _e71_rec=${_e71_o%%"$_e71_ct"*}
+    [ "$_e71_rec" != "$_e71_o" ] || { _e71_o=''; _e71_rec=''; return 1; }
+    _e71_o=${_e71_o#*"$_e71_ct"}
+    case $_e71_rec in
+      '~/'*) : ;;
+      ':('*) _e71_o=''; _e71_rec=''; return 1 ;;   # MUT-E1506CP
+      '~'*|'%('*) _e71_o=''; _e71_rec=''; return 1 ;;
+    esac
+    [ -z "$_e71_rec" ] || _E71_HP=$_E71_HP$_e71_rec$_GM6_NL
+  done
+  _e71_o=''; _e71_rec=''
+  return 0
+}
+# _gm6_e63_r3zl <regexp>: SWAS-1471 errata 1 and 2. Loads every record of config -z --get-regexp into _E71_Z. NUL and newline are mapped by tr to the control bytes 003 (record end) and 004 (key/value split at the first newline), after a check that the raw output holds neither byte; bash reserves 001, so that byte is not used. rc 0 loaded (or none set), rc 1 decline.
+_gm6_e63_r3zl() {
+  _E71_Z=''
+  _e71_rc=0; _gm6_e63_g config --includes -z --get-regexp "$1" >/dev/null 2>&1 || _e71_rc=$?
+  [ "$_e71_rc" -le 1 ] || return 1
+  [ "$_e71_rc" = 0 ] || return 0
+  _e71_o=$(_gm6_e63_g config --includes -z --get-regexp "$1" 2>/dev/null | LC_ALL=C tr -d '\0\n' | LC_ALL=C tr -d -c '\003\004'; printf x) || return 1
+  [ "$_e71_o" = x ] || return 1
+  _E71_Z=$(_gm6_e63_g config --includes -z --get-regexp "$1" 2>/dev/null | LC_ALL=C tr '\0\n' '\003\004'; printf x) || { _E71_Z=''; return 1; }
+  _E71_Z=${_E71_Z%x}
+  _E71_CT=$(printf '\003'; printf x); _E71_CT=${_E71_CT%x}
+  _E71_SP=$(printf '\004'; printf x); _E71_SP=${_E71_SP%x}
+  [ -n "$_E71_Z" ] || return 1
+  return 0
+}
+# _gm6_e63_r3zn: pops the next record of _E71_Z into _e71_k (key) and _e71_v (value). rc 0 popped, rc 1 none left, rc 2 malformed (declines).
+_gm6_e63_r3zn() {
+  [ -n "$_E71_Z" ] || return 1
+  _e71_rec=${_E71_Z%%"$_E71_CT"*}
+  [ "$_e71_rec" != "$_E71_Z" ] || return 2
+  _E71_Z=${_E71_Z#*"$_E71_CT"}
+  case $_e71_rec in
+    *"$_E71_SP"*) _e71_k=${_e71_rec%%"$_E71_SP"*}; _e71_v=${_e71_rec#*"$_E71_SP"} ;;
+    *) return 2 ;;
+  esac
+  return 0
+}
+# _gm6_e63_r3cv <value>: SWAS-1471 errata 1 E1. rc 0 when a credential.helper value is admitted: empty, or a bare name [A-Za-z0-9][A-Za-z0-9_-]* then zero or more single-space-separated option words, only --timeout or --socket (errata 2 F6), each with an optional =[A-Za-z0-9_./:-]*. Anything else (a shell byte, a quote, a newline, a ! or / in the name, a non-option word) rc 1. Case patterns only, no eval.
+_gm6_e63_r3cv() {
+  [ -n "$1" ] || return 0
+  case $1 in
+    [!A-Za-z0-9]*) return 1 ;;
+  esac
+  _e71_n=${1%% *}
+  case $_e71_n in
+    *[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  _e71_r=${1#"$_e71_n"}
+  while [ -n "$_e71_r" ]; do
+    _e71_r=${_e71_r# }
+    _e71_w=${_e71_r%% *}
+    _e71_r=${_e71_r#"$_e71_w"}
+    _e71_p=${_e71_w%%=*}
+    case $_e71_p in
+      --timeout|--socket) : ;;
+      *) return 1 ;;
+    esac
+    [ "$_e71_p" = "$_e71_w" ] && continue
+    case ${_e71_w#*=} in
+      *[!A-Za-z0-9_./:-]*) return 1 ;;
+    esac
+  done
+  return 0
+}
+# _gm6_e63_r3cc: SWAS-1471 errata 1 E1. Reads every credential.helper and credential.<url>.helper value whole with config -z (records end in NUL; key and value split at the FIRST newline). A shell variable cannot hold a NUL, so the NUL and the newline are first mapped to the control bytes 001 and 002 by tr, after a separate check that the raw output holds neither byte. A value with a newline then holds a second 002 and the grammar refuses it. rc 0 when every value is admitted (or none is set), else rc 1.
+_gm6_e63_r3cc() {
+  _gm6_e63_r3zl '^credential\.(.*\.)?helper$' || return 1
+  while :; do
+    _e71_zr=0; _gm6_e63_r3zn || _e71_zr=$?
+    [ "$_e71_zr" != 1 ] || break
+    [ "$_e71_zr" = 0 ] || return 1
+    _gm6_e63_r3cv "$_e71_v" || return 1   # MUT-E1471CRED
+  done
+  return 0
+}
+# _gm6_e63_r3c: SWAS-1471 R3c (design 2026-12-20-push-runs-command-1471 section 2). rc 1 after setting _GM_E63=target-unreadable when the current push segment's repository runs a command at push time (a push or reference-transaction hook, a hook.* key, a command-running config key, a credential helper that is a command or a path), else rc 0. Writes only _GM_E63 and the _e71_ variables.
+_gm6_e63_r3c() {
+  _GM_E63X=''   # SWAS-1499 errata 3 (b4): the sub-reason is set only by the promisor read below
+  _e71_xr=0; _gm6_e63_r3cx || _e71_xr=$?
+  _e71_o=''; _e71_rec=''; _e71_v=''; _E71_Z=''; _e71_k=''   # errata 2 F7: no read value is kept past the call
+  [ "$_e71_xr" != 0 ] || return 0
+  _GM_E63=target-unreadable
+  return 1
+}
+# _gm6_e63_r3u: SWAS-1463 R3 and errata 4.4 and 4.5. Resolves the remote word _e63s_r of the current push segment and compares EVERY resolved URL (a push goes to each pushurl) with the pins. rc 1 after a verdict (target-pin-url, or target-unreadable when nothing could be read), else rc 0.
+_gm6_e63_r3u() {
+  # SWAS-1471: a repository that runs a command at push time (hook, command-running config) is not read as plain
+  _gm6_e63_r3c || return 1   # MUT-E1471R3C
+  # SWAS-1463 errata 4.21: push.recurseSubmodules=on-demand or only pushes the submodules' own remotes too, which this read does not follow; any value other than unset, check or no is unreadable
+  # SWAS-1463 residual (b) per errata 5.4: exit 0 is a value read, exit 1 is unset, any other exit is unreadable
+  _e63s_rc=0
+  _e63s_rs=$(_gm6_e63_g config --includes --get push.recurseSubmodules 2>/dev/null) || _e63s_rc=$?
+  [ "$_e63s_rc" -le 1 ] || { _GM_E63=target-unreadable; return 1; }   # MUT-E1463CFGRC
+  case $_e63s_rs in
+    ''|check|no) : ;;
+    *) _GM_E63=target-unreadable; return 1 ;;   # MUT-E1463RSUBC
+  esac
+  # SWAS-1463 residual (a) per errata 5.4: submodule.recurse set to anything but false also recurses a push into the submodules' remotes
+  _e63s_rc=0
+  # fix round (security H1): a bare key prints nothing and exits 0 but git reads it as true, so it is read as a bool: exit 1 (unset) admits, exit 0 admits only the exact output false
+  _e63s_sr=$(_gm6_e63_g config --includes --type=bool --get submodule.recurse 2>/dev/null) || _e63s_rc=$?
+  [ "$_e63s_rc" -le 1 ] || { _GM_E63=target-unreadable; return 1; }   # MUT-E1463CFGRC2
+  case $_e63s_rc:$_e63s_sr in
+    1:|0:false) : ;;
+    *) _GM_E63=target-unreadable; return 1 ;;   # MUT-E1463SMREC
+  esac
+  _e63s_rc=0
+  _e63s_o=$(_gm6_e63_g remote get-url --push --all "$_e63s_r" 2>/dev/null) || _e63s_rc=1   # MUT-E1463GETURL
+  if [ "$_e63s_rc" = 1 ]; then
+    _e63s_rc=0
+    # SWAS-1463 errata 4.4: ls-remote --get-url expands insteadOf but not pushInsteadOf; a word that is no configured remote, in a repository with any pushInsteadOf key, cannot be resolved here
+    _e63s_pc=0
+    _gm6_e63_g config --includes --get-regexp '^url\..*\.pushinsteadof$' >/dev/null 2>&1 || _e63s_pc=$?
+    [ "$_e63s_pc" = 1 ] || { _GM_E63=target-unreadable; return 1; }   # MUT-E1463PIO
+    _e63s_o=$(_gm6_e63_g ls-remote --get-url "$_e63s_r" 2>/dev/null) || _e63s_rc=1   # MUT-E1463LSURL
+  fi
+  if [ "$_e63s_rc" = 1 ] || [ -z "$_e63s_o" ]; then _GM_E63=target-unreadable; return 1; fi
+  while IFS= read -r _e63s_u || [ -n "$_e63s_u" ]; do
+    [ -n "$_e63s_u" ] || continue
+    # SWAS-1471 R3c item 4: a transport-helper URL (::) or a URL with no host (a local path, file:, a bare word) runs a program or another repository's hooks; the URL is never printed
+    _e63s_x=0
+    [ "${_e63s_u#*::}" = "$_e63s_u" ] || _e63s_x=1   # MUT-E1471URLT
+    # errata 2 F2: only the scheme forms git hands to its own transports count as hosted (matched case-sensitively, as git does); any other scheme goes to git remote-<scheme>, which can fall back to an alias that runs a command
+    _gm6_e71_hosted "$_e63s_u" || _e63s_x=1   # MUT-E1471SCHEME
+    _gm6_e71_urlhost "$_e63s_u" || _e63s_x=1   # MUT-E1471URLL
+    if [ "$_e63s_x" = 1 ]; then _GM_E63=target-unreadable; _E63_N=''; _e63s_o=''; return 1; fi
+    _gm6_e63_norm "$_e63s_u"
+    if _gm6_e63_match "$_E63_N"; then _GM_E63=target-pin-url; _E63_N=''; _e63s_o=''; return 1; fi   # MUT-E1463ALLURL
+  done <<ESIXTHREEUEOF
+\
+$_e63s_o
+ESIXTHREEUEOF
+  _E63_N=''; _e63s_o=''
+  return 0
+}
+# === end SWAS-1463 ===
+# === end SWAS-1411 E21b operands ===
+guard_mode() {   # <dir> [remote]: _gm6_mode1 for the launch directory, then E21b's stricter-of rule for the git location variables and (SWAS-1411) the call's git operands and cd targets (E21c for a pinned launch)
+  _gm6_mode1 "$@"
+  if [ "$_GM_MODE:$_GM_WHY" = contributor:pinned ]; then _gm6_pinsame "$1"; return 0; fi
+  [ "$_GM_MODE" = adopted ] || return 0
+  for _gm6_tv in GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; do
+    eval "_gm6_ts=\${$_gm6_tv+s}; _gm6_tp=\${$_gm6_tv-}"
+    [ -n "$_gm6_ts" ] || continue
+    _gm6_trc=0; _gm6_td=$(_gm6_tplace "$_gm6_tv" "$_gm6_tp") || _gm6_trc=$?
+    [ "$_gm6_trc" != 1 ] || continue
+    if [ "$_gm6_trc" = 0 ]; then
+      ! _gm6_samerepo "$1" "$_gm6_td" || continue   # MUT-GM6TGTSAME (retired as equivalent, SWAS-1384 errata E1)
+      _gm6_tm=$(_gm6_mode1 "$_gm6_td" "${2-}" && printf '%s' "$_GM_MODE") || _gm6_tm=contributor
+      [ "$_gm6_tm" = contributor ] || continue   # MUT-GM6TGTSTRICT
+      _gm6_mode1 "$_gm6_td" "${2-}" || :; _GM_MODE=contributor; return 0
+    fi
+    _GM_MODE=contributor; _GM_WHY=target-unreadable; _GM_URL=''; _GM_PINURL=n/a; return 0
+  done
+  :   # MUT-GM6OPS
+  _gm6_opsmode "$@"
+  return 0
+}
+# === end SWAS-1295 T6 =====================================================================================================================================================================
+
+# === SWAS-1295 T11 — THE PUSH LEDGER: the writer, the PostToolUse confirmation and the adapter-run deny G26 (design 2026-12-05-contributor-mode-p3b section 1 "the ledger" and section 6; plan task T11) ===========================
+# The ledger line (the grammar guard_ledger_has reads, six space-separated fields): <pending|confirmed> <remote-id> <ref> <object> <call-key> <epoch>. <remote-id> is the sha256 of the agreed URL (no newline); <ref> is refs/heads/<B>; <object> is the
+# commit name at ADMISSION (a create's confirmed line reuses it; an update's confirmation must agree with it by prefix); <call-key> is the sha256 of <tool_use_id> + a newline + <command>, or of the command alone when the harness sent no id [E].
+#   guard_ledger_append <key> <state> <remote-id> <ref> <object> <call-key>   the ONLY writer: positional arguments only, each held to the grammar, a symlinked or non-regular ledger refused, umask 077, one mkdir lock with a stale break; rc 1 on any failure.
+#   _t11_pending "<cmd>" "<dir>" "<tool_use_id>"                              PreToolUse (guard.sh): rc 0 when nothing is owed (the call is not a T10-admitted PUSH form) or the pending line is written; rc 1 when owed and not written (the adapter then denies).
+#   guard_post_confirm "<cmd>" "<dir>" "<tool_use_id>" "<stdout>"             PostToolUse (guard-post.sh): rc 0 confirmed (or already), rc 1 left pending, rc 2 the To URL differs from the agreed URL (_T11_ALERT is set).
+#   _t11_adapter_denied "<cmd>" "<dir>"                                       G26: rc 0 when, in contributor mode, a word of the command names guard.sh, guard-post.sh or guard-core.sh (literal, resolved or inode path).
+# Only guard.sh calls _t11_pending and only guard-post.sh calls guard_post_confirm; nothing here takes an argument from the environment (the key, the URL and the call-key are computed from the clone and the call).
+_T11_OBJ=''; _T11_CK=''; _T11_ALERT=''; _T11_FROM=''
+_t11_now() { "${_U_DATE:-date}" +%s 2>/dev/null; }
+_t11_ck() {   # <tool_use_id or empty> <command>: sets _T11_CK
+  _T11_CK=''
+  if [ -n "${1-}" ]; then _t11_cv=$(printf '%s\n%s' "$1" "$2" | _gm6_sha) || return 1
+  else _t11_cv=$(printf '%s' "$2" | _gm6_sha) || return 1; fi
+  _gm6_hex64 "$_t11_cv" || return 1
+  _T11_CK=$_t11_cv
+}
+# The lock: a directory <clone dir>/pushed.lock made by mkdir, holding the pid and the epoch of its owner. A lock older than 10 s whose pid is gone is broken by the next append and the break is logged (<clone dir>/lock-breaks). Poll budget 1.5 s [E: the plan's budget is 2 s].
+# RESIDUAL, disclosed: two appenders that both judge one lock stale can race (one breaks the other's fresh lock); the window is the two reads, and the cost is one lost or doubled line, never a forged one.
+_t11_unlock() { rm -f "$1/pushed.lock/pid" "$1/pushed.lock/time" 2>/dev/null || :; rmdir "$1/pushed.lock" 2>/dev/null || :; }   # <clone dir>
+_t11_stale() {   # <lock dir> <attempt>: rc 0 when the lock may be broken
+  _t11_sp=''; _t11_st=''
+  if [ -f "$1/pid" ]; then read -r _t11_sp 2>/dev/null < "$1/pid" || :; fi
+  if [ -f "$1/time" ]; then read -r _t11_st 2>/dev/null < "$1/time" || :; fi
+  if ! _gm6_digits "$_t11_sp" || ! _gm6_digits "$_t11_st"; then   # an owner that never wrote its stamp: broken only after waiting a second
+    if [ "$2" -ge 10 ]; then return 0; fi
+    return 1
+  fi
+  _t11_n=$(_t11_now) || return 1
+  _gm6_digits "$_t11_n" || return 1
+  _t11_age=$((_t11_n - _t11_st))
+  if [ "$_t11_age" -lt 10 ]; then return 1; fi   # MUT-T11AGE
+  if kill -0 "$_t11_sp" 2>/dev/null; then return 1; fi   # MUT-T11LIVE
+  return 0   # MUT-T11BREAK
+}
+_t11_break() {   # <lock dir>: logs the break next to the ledger, then removes the stale lock
+  printf '%s %s\n' "$(_t11_now)" "$$" 2>/dev/null >> "${1%/*}/lock-breaks" || :
+  rm -f "$1/pid" "$1/time" 2>/dev/null || :
+  rmdir "$1" 2>/dev/null || :
+}
+_t11_lock() {   # <clone dir>: rc 0 holding <clone dir>/pushed.lock; rc 1 when it could not be taken within the budget
+  _t11_ld=$1/pushed.lock
+  _t11_i=0
+  while [ "$_t11_i" -lt 15 ]; do
+    _t11_i=$((_t11_i + 1))
+    if ( umask 077; mkdir "$_t11_ld" ) 2>/dev/null; then
+      if printf '%s\n' "$$" 2>/dev/null > "$_t11_ld/pid" && printf '%s\n' "$(_t11_now)" 2>/dev/null > "$_t11_ld/time"; then return 0; fi
+      _t11_unlock "$1"
+      return 1
+    fi
+    if _t11_stale "$_t11_ld" "$_t11_i"; then _t11_break "$_t11_ld"; continue; fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  return 1
+}
+guard_ledger_append() {   # <key> <pending|confirmed> <remote-id> <ref> <object> <call-key>
+  _gm6_hex64 "${1-}" || return 1
+  case ${2-} in
+    pending|confirmed) : ;;
+    *) return 1 ;;
+  esac
+  _gm6_hex64 "${3-}" || return 1
+  case ${4-} in
+    refs/heads/?*) : ;;
+    *) return 1 ;;
+  esac
+  _gm6_word "$4" || return 1
+  _gm6_hexobj "${5-}" || return 1
+  _gm6_hex64 "${6-}" || return 1
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _t11_dir=$HOME/.sparkwright/clones/$1
+  _t11_lf=$(_gm6_ledger_file "$1")
+  if [ -L "$_t11_dir" ] || [ -L "$_t11_lf" ]; then return 1; fi
+  if [ -e "$_t11_lf" ] && [ ! -f "$_t11_lf" ]; then return 1; fi
+  ( umask 077; mkdir -p "$_t11_dir" ) 2>/dev/null || return 1
+  _t11_ep=$(_t11_now) || return 1
+  _gm6_digits "$_t11_ep" || return 1
+  _t11_lock "$_t11_dir" || return 1
+  _t11_wr=0
+  ( umask 077; printf '%s %s %s %s %s %s\n' "$2" "$3" "$4" "$5" "$6" "$_t11_ep" 2>/dev/null >> "$_t11_lf" ) || _t11_wr=1
+  _t11_unlock "$_t11_dir"
+  return "$_t11_wr"
+}
+# _t11_pending: re-judges the call as T10 does (fresh, in this shell: guard_check_command ran in a command substitution, so no verdict is cached here) and appends the pending line for a PUSH form only. The object is the commit the source ref names NOW.
+_t11_pending() {   # <command> <dir> <tool_use_id>
+  _T10_CK=''
+  _t10_admit "$1" "${2:-.}" || return 0
+  [ "$_t10_kind" = push ] || return 0   # defense in depth: guard.sh's push prefix already filters (P3b-E30 retired MUT-T11PUSHONLY as equivalent)
+  _t11_sha=$(_gm6_git -C "$_t10_tp" rev-parse --verify -q "$_t10_sref^{commit}" 2>/dev/null) || return 1
+  _gm6_hexobj "$_t11_sha" || return 1
+  _t11_rid=$(printf '%s' "$_GM_URL" | _gm6_sha) || return 1
+  _t11_ck "${3-}" "$1" || return 1
+  guard_ledger_append "$_GM_KEY" pending "$_t11_rid" "refs/heads/$_t10_B" "$_t11_sha" "$_T11_CK" || return 1   # MUT-T11APPEND
+  return 0
+}
+# _t11_nouser <url>: the url with its userinfo removed (git prints an anonymized URL on the To line): scheme://user:pw@host/path and scp-like user@host:path.
+_t11_nouser() {
+  _t11_nu=$1
+  case $_t11_nu in
+    *://*)
+      _t11_ns=${_t11_nu%%://*}; _t11_nr=${_t11_nu#*://}
+      _t11_na=${_t11_nr%%/*}
+      _t11_np=${_t11_nr#"$_t11_na"}
+      _t11_nu=$_t11_ns://${_t11_na##*@}$_t11_np ;;
+    *)
+      _t11_nh=${_t11_nu%%:*}
+      case $_t11_nh in
+        */*) : ;;
+        *@*) _t11_nu=${_t11_nu#*@} ;;
+      esac ;;
+  esac
+  printf '%s' "$_t11_nu"
+}
+_t11_hexn() {   # an abbreviated object name
+  case $1 in
+    ''|*[!0-9abcdef]*) return 1 ;;
+  esac
+  [ "${#1}" -ge 4 ] && [ "${#1}" -le 64 ]
+}
+# _t11_refline <line> <tab>: the ONE ref line of the admitted call (<flag> TAB <from>:<to> TAB <summary>); _t10_B, _t10_exp and _T11_FROM are set by the caller.
+_t11_refline() {
+  _t11_rf=${1%%"$2"*}; _t11_rr=${1#*"$2"}
+  case $_t11_rr in
+    *"$2"*) : ;;
+    *) return 1 ;;
+  esac
+  _t11_rn=${_t11_rr%%"$2"*}; _t11_rs=${_t11_rr#*"$2"}
+  case $_t11_rs in
+    *"$2"*) return 1 ;;
+  esac
+  [ "$_t11_rn" = "$_T11_FROM:refs/heads/$_t10_B" ] || return 1   # MUT-T11REF
+  if [ -z "$_t10_exp" ]; then
+    if [ "$_t11_rf" = '*' ] && [ "$_t11_rs" = '[new branch]' ]; then return 0; fi
+    return 1
+  fi
+  case $_t11_rf in
+    ' '|'+') : ;; *) return 1 ;;   # MUT-T11FLAG
+  esac
+  # the suffix is held in a variable, not spelled inside the expansion: a bare space and parentheses in a ${v%pattern} parse-failed semgrep's bash parser
+  _t11_fu=' (forced update)'
+  case $_t11_rs in
+    *"$_t11_fu") _t11_rs=${_t11_rs%"$_t11_fu"} ;;
+  esac
+  _t11_ro=${_t11_rs%%.*}; _t11_rw=${_t11_rs##*.}
+  _t11_rm=${_t11_rs#"$_t11_ro"}; _t11_rm=${_t11_rm%"$_t11_rw"}
+  case $_t11_rm in
+    ..|...) : ;;
+    *) return 1 ;;
+  esac
+  _t11_hexn "$_t11_ro" && _t11_hexn "$_t11_rw" || return 1
+  case $_T11_OBJ in
+    "$_t11_rw"*) return 0 ;;   # MUT-T11PREFIX
+  esac
+  return 1
+}
+# _t11_porcelain <stdout>: rc 0 when the output is the one confirming shape (a To line equal to the agreed URL, exactly one ref line of the right form, a closing Done, nothing after it); rc 1 otherwise; rc 2 when the To line names another URL (_T11_ALERT set).
+_t11_porcelain() {
+  _T11_ALERT=''
+  _t11_tab=$(printf '\t') || return 1
+  _t11_want=$(_t11_nouser "$_GM_URL") || return 1
+  _t11_nto=0; _t11_nref=0; _t11_done=0; _t11_bad=0; _t11_mm=0
+  while IFS= read -r _t11_ln || [ -n "$_t11_ln" ]; do
+    if [ "$_t11_done" = 1 ]; then _t11_bad=1; continue; fi
+    case $_t11_ln in
+      'To '*)
+        _t11_nto=$((_t11_nto + 1))
+        _t11_got=$(_t11_nouser "${_t11_ln#To }") || return 1
+        [ "$_t11_got" = "$_t11_want" ] || _t11_mm=1   # MUT-T11URL
+        ;;
+      Done) _t11_done=1 ;;
+      *"$_t11_tab"*)
+        _t11_nref=$((_t11_nref + 1))
+        [ "$_t11_nto" = 1 ] || _t11_bad=1
+        _t11_refline "$_t11_ln" "$_t11_tab" || _t11_bad=1 ;;
+      *) _t11_bad=1 ;;
+    esac
+  done <<TELEVENEOF
+\
+$1
+TELEVENEOF
+  if [ "$_t11_mm" = 1 ]; then
+    _T11_ALERT='agent-guard ALERT: the push output names a different URL than the remote the guard agreed on, so the ledger line stays pending. Stop and tell the owner; do not push again.'
+    return 2
+  fi
+  if [ "$_t11_bad" != 0 ] || [ "$_t11_nto" != 1 ] || [ "$_t11_nref" != 1 ]; then return 1; fi
+  [ "$_t11_done" = 1 ] || return 1   # MUT-T11DONE
+  return 0
+}
+# _t11_newest <key> <remote-id> <ref> <call-key>: sets _T11_OBJ to the object of the NEWEST well-formed pending line that carries all four; rc 1 when there is none. Older lines of the same call-key are never confirmed (the ledger is append-only: they stay inert).
+_t11_newest() {
+  _T11_OBJ=''
+  _gm6_hex64 "${1-}" || return 1
+  _t11_nf=$(_gm6_ledger_file "$1")
+  [ -f "$_t11_nf" ] || return 1
+  while IFS=' ' read -r _t11_s _t11_r _t11_f _t11_o _t11_k _t11_e _t11_x || [ -n "$_t11_s" ]; do
+    [ -z "$_t11_x" ] || continue
+    [ "$_t11_s" = pending ] || continue
+    _gm6_hex64 "$_t11_r" || continue
+    _gm6_hexobj "$_t11_o" || continue
+    _gm6_hex64 "$_t11_k" || continue
+    _gm6_digits "$_t11_e" || continue
+    if [ "$_t11_r" = "$2" ] && [ "$_t11_f" = "$3" ] && [ "$_t11_k" = "$4" ]; then _T11_OBJ=$_t11_o; fi   # MUT-T11NEWEST
+  done < "$_t11_nf"
+  [ -n "$_T11_OBJ" ]
+}
+guard_post_confirm() {   # <command> <dir> <tool_use_id> <stdout>
+  _GM_OPS=''   # SWAS-1411: the confirmation reads the launch's own mode, never a call's operands
+  _T11_ALERT=''
+  _t10_parse "$1" || return 1
+  [ "$_t10_kind" = push ] || return 1
+  # the mode is the LAUNCH directory's when CLAUDE_PROJECT_DIR is set (the payload cwd only places it when unset)
+  guard_mode "${CLAUDE_PROJECT_DIR:-${2:-.}}" || :   # MUT-POSTCONFMD
+  [ "$_GM_MODE" = contributor ] && [ "$_GM_WHY" = pinned ] && [ "$_GM_PINURL" = yes ] || return 1
+  [ "$_t10_r" = "$_GP_REMOTE" ] || return 1
+  _gm6_hex64 "${_GM_KEY-}" || return 1
+  _t11_rid=$(printf '%s' "$_GM_URL" | _gm6_sha) || return 1
+  _t11_ref=refs/heads/$_t10_B
+  _t11_ck "${3-}" "$1" || return 1
+  _t11_newest "$_GM_KEY" "$_t11_rid" "$_t11_ref" "$_T11_CK" || return 1
+  if guard_ledger_has "$_GM_KEY" confirmed "$_t11_rid" "$_t11_ref" "$_T11_OBJ"; then return 0; fi
+  if [ "$_t10_src" = HEAD ]; then _T11_FROM=HEAD; else _T11_FROM=refs/heads/$_t10_src; fi
+  _t11_pr=0; _t11_porcelain "${4-}" || _t11_pr=$?
+  if [ "$_t11_pr" != 0 ]; then return "$_t11_pr"; fi
+  guard_ledger_append "$_GM_KEY" confirmed "$_t11_rid" "$_t11_ref" "$_T11_OBJ" "$_T11_CK" || return 1
+  return 0
+}
+# G26 (design section 1, the adapter-run deny): in CONTRIBUTOR mode a command with a word that names the PreToolUse adapter, the PostToolUse adapter or the core is denied, whatever the spelling reaches: the NAME belt (a word that is, or ends in /, guard.sh, guard-post.sh or guard-core.sh;
+# quotes, backslashes, backticks and dollar signs are deleted first, so $DIR/guard.sh still ends in the name), and the SAME-FILE test (a word, joined to the call's directory when relative and to HOME after ~/, that is the same file as an adapter under the protected root: a literal path, a
+# symbolic link, a hard link or a dot-dot spelling, whatever its name). The words are the command split on ; & | < > ( ) { } = , blanks and tabs. Adopted mode keeps the battery's direct runs; the mode is read only after a hit.
+# S15 (the G26 glob bypass): a call whose dequoted, case-folded text holds hooks together with a glob byte (* ? [), a $ or a backtick is a hit too (_t11_hit=glob), so a path assembled at run time cannot reach an adapter; ls .claude/hooks and cat .claude/hooks/README still pass.
+# S17 (_t11_hit=claude): the dequoted, case-folded text that holds .claude, a glob byte, a $ or a backtick, and an executor (sh bash zsh dash ksh source . exec eval) at the head of a segment is a hit too, with no need for hooks; ls .claude/* and cat .claude/hooks/README still pass.
+# CEILINGS, disclosed: a word built at run time (a variable that holds a bare directory, a command substitution, a glob) is read only through its literal name; more than 2000 words is a hit; an empty protected root makes no hit (no adapter path can be named). The NAME belt over-denies a file
+# of that name in another directory (git diff of a hook file in a contributor clone of the kit itself): the sandbox file boundary, not this rule, holds the ledger.
+_t11_text() { printf '%s' '13: in contributor mode a command that names the guard hook adapters or the core (guard.sh, guard-post.sh, guard-core.sh), by path, by a link or by a hard link, is refused (trigger=t11-adapter-run): the two adapters are the only writers of the push ledger and a direct run could forge a line.'; _gm6_why_clause; }
+_t11_namehit() {
+  case $1 in
+    guard.sh|guard-post.sh|guard-core.sh|*/guard.sh|*/guard-post.sh|*/guard-core.sh) return 0 ;;
+  esac
+  return 1
+}
+# _t11_exechead "<dequoted, case-folded call>": S17, rc 0 when an executor (sh, bash, zsh, dash, ksh, source, a lone dot, exec or eval; a path ending in one of them counts) is the head of a segment, read after the assignment words and the shell's opening words. Segments end at ; & | ( ) { } and a backtick. Parameter expansion and case patterns only.
+_t11_exechead() {
+  _t11x_t=$(printf '%s' "$1" | tr ';&|(){}\140' '\n\n\n\n\n\n\n\n') || _guard_fault t11-exechead
+  while IFS= read -r _t11x_l || [ -n "$_t11x_l" ]; do
+    _t11x_r=$_t11x_l
+    while [ -n "$_t11x_r" ]; do
+      _t11x_r=${_t11x_r#"${_t11x_r%%[![:space:]]*}"}
+      [ -n "$_t11x_r" ] || break
+      _t11x_w=${_t11x_r%%[[:space:]]*}
+      _t11x_r=${_t11x_r#"$_t11x_w"}
+      case $_t11x_w in
+        *=*|if|then|elif|else|do|while|until|'!') continue ;;
+      esac
+      case ${_t11x_w##*/} in
+        sh|bash|zsh|dash|ksh|source|.|exec|eval) return 0 ;;
+      esac
+      break
+    done
+  done <<TELEVENXEOF
+\
+$_t11x_t
+TELEVENXEOF
+  return 1
+}
+_t11_adapter_denied() {   # "<cmd>" "<dir>"
+  [ -n "${PROTECTED_ROOT-}" ] || return 1
+  _t11_hit=''
+  _t11_wd=${2:-.}
+  _t11_ar=$(_guard_ref_root) || _t11_ar=''   # SWAS-1488 E3: under a pin the accepted copies of the adapters are named-and-refused too (added, not substituted: this rule refuses naming an adapter)
+  _t11_ws=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134\140\044' | LC_ALL=C tr ';&|<>(){}=, \t' '\n') || _guard_fault t11-split
+  _t11_wn=0
+  while IFS= read -r _t11_w; do
+    _t11_wn=$((_t11_wn + 1))
+    if [ "$_t11_wn" -gt 2000 ]; then _t11_hit=cap; break; fi
+    case $_t11_w in
+      ''|-*) continue ;;
+    esac
+    if _t11_namehit "$_t11_w"; then _t11_hit=name; break; fi   # MUT-T11BASE
+    case $_t11_w in
+      /*) _t11_wc=$_t11_w ;;
+      '~'/*) _t11_wc=${HOME-}/${_t11_w#'~/'} ;;
+      *) _t11_wc=$_t11_wd/$_t11_w ;;
+    esac
+    for _t11_wa in guard.sh guard-post.sh guard-core.sh; do
+      if [ "$_t11_wc" -ef "$PROTECTED_ROOT/.claude/hooks/$_t11_wa" ]; then _t11_hit=inode; break 2; fi   # MUT-T11INO
+      if [ "$_t11_ar" != "$PROTECTED_ROOT" ] && [ -n "$_t11_ar" ] && [ "$_t11_wc" -ef "$_t11_ar/.claude/hooks/$_t11_wa" ]; then _t11_hit=inode; break 2; fi
+    done
+  done <<TELEVENEOFB
+\
+$_t11_ws
+TELEVENEOFB
+  if [ -z "$_t11_hit" ]; then   # S15: the text names a hooks directory and builds a path at run time (a glob, a $ or a backtick), read on the dequoted, case-folded call
+    _t11_gl=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C tr 'A-Z' 'a-z') || _guard_fault t11-glob
+    case $_t11_gl in
+      *hooks*)
+        case $_t11_gl in
+          *'*'*|*'?'*|*'['*|*'$'*|*'`'*) _t11_hit=glob ;;   # MUT-T11GLOB
+        esac ;;
+    esac
+    if [ -z "$_t11_hit" ]; then   # S17: the text names .claude and builds a path at run time (a glob byte, a $ or a backtick) and an executor leads a segment, so the path can reach an adapter without the word hooks
+      case $_t11_gl in
+        *.claude*)
+          case $_t11_gl in
+            *'*'*|*'?'*|*'['*|*'$'*|*'`'*) if _t11_exechead "$_t11_gl"; then _t11_hit=claude; fi ;;   # MUT-T11CLAUDE
+          esac ;;
+      esac
+    fi
+  fi
+  [ -n "$_t11_hit" ] || return 1
+  _t10_mode_contrib "$_t11_wd" || return 1   # MUT-T11MODE
+  return 0
+}
+# === end SWAS-1295 T11 ===========================================================================================================================================================
+
+# === SWAS-1295 T12 — THE CHECKS BEFORE EVERY OUTSIDE-SANDBOX FORM: decline-if-set, alternates, the push-time pre-push and LFS detection with the sticky mark, the local config allow-list and the hook.* deny (design 2026-12-05-contributor-mode-p3b sections 0.1, 1 and 4; plan task T12) ===
+# Called from _t10_judge, in this order, before the admission can succeed (contributor mode, a push or a fetch form that T10's grammar and _t10_where already accepted):
+#   _t12_env    the environment decline-if-set (section 4): any name on 883's seatbelt line (_fp883_run, tag 883-ENV, copied here in _T12_ENVS; a parity cell reads that line and holds every name to a decline) or the design's additions, or any name that begins GIT_CONFIG, set EVEN EMPTY, declines.
+#   _t12_alt    objects/info/alternates and http-alternates present in the git dir.
+#   _t12_push   (push only) the push-time detection: a pre-push hook in any hooks directory of any scope, a hook.*.event=pre-push value in any scope, a tracked hook source in the source tree; when the pin says none, the sticky pre-push-seen mark is appended; LFS: a .gitattributes in the
+#               tree, info/attributes, lfs.repositoryformatversion set locally, a .git/lfs directory. A pin that records the person's opt-in skips the pre-push test (the opt-in is the person's act); LFS has no opt-in.
+#   _t12_cfg    the local config allow-list: the local scope, the worktree scope (.git/config.worktree, read with --file so no git version can answer from another scope), and the config of every absorbed submodule under .git/modules (all of them, populated or not: the conservative reading).
+#               Key names come from `config --list --name-only` (SWAS-1459: a subsection may hold an '=', so a "key=value" line is never split); a value is read, by --get-all of that exact key, only for core.worktree and remote.*.gh-resolved,
+#               and a key with more than one value refuses (t12-read). A submodule git dir that holds a commondir refuses (t12-cfg).
+#   _t12_hooks  any hook.* key in any scope (system, global, local, worktree, includes followed) denies: the FAIL-CLOSED reading of the design's [E] (whether core.hooksPath=/dev/null also switches config-based hooks off was not measured).
+# Every <toplevel>/.git/... path here is the one git reads: _t10_where admits only a clone whose .git holds no commondir and whose git dir and common dir are both <toplevel>/.git (SWAS-1459).
+# Every check sets the refusal detail _T12_MSG (it ends "(trigger=t12-<tag>).") and returns 1; _t9_text and _t10_text append it. Any fact the guard cannot read refuses (trigger=t12-read). The guard runs under set -e: _t12_hit always returns 0 and its caller returns 1.
+# Readings of the design's [E] and open lines, each fail-closed or conservative: the narrowed ls-tree pathspec is not used (the tree's names are listed and filtered by the guard); core.hooksPath values are read as given (a leading ~/ is expanded by hand); a symbolic link where a file is read refuses; the submodule scan covers every
+# config under .git/modules (not only the gitlinks of the index); remote names other than the pin's (the root) or origin (a submodule) are off the list unless the person extends it; a credential helper at global or system scope is not judged here.
+_T12_MSG=''
+_T12_TREE=''
+_T12_ENVS='KIT_GUARD_CORE GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_EXEC_PATH GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE'
+_t12_hit() { _T12_MSG="13: $2 (trigger=$1)."; }   # <tag> <text>; always rc 0
+_t12_env() {
+  _t12e_rc=0; _t12e_o=$(env 2>/dev/null) || _t12e_rc=$?
+  if [ "$_t12e_rc" != 0 ]; then _t12_hit t12-read "in contributor mode the environment could not be read, so the push or fetch cannot be judged; ask the person to make it"; return 1; fi
+  while IFS= read -r _t12e_l || [ -n "$_t12e_l" ]; do
+    case $_t12e_l in
+      *=*) : ;;
+      *) continue ;;
+    esac
+    _t12e_n=${_t12e_l%%=*}
+    _t12e_h=0
+    case " $_T12_ENVS " in
+      *" $_t12e_n "*) _t12e_h=1 ;;   # MUT-T12ENV
+    esac
+    case $_t12e_n in
+      GIT_CONFIG*) _t12e_h=1 ;;   # MUT-T12ENVCFG
+    esac
+    if [ "$_t12e_h" = 1 ]; then
+      _t12_hit t12-env "in contributor mode the environment sets $_t12e_n, which can reroute git, its config or its credentials, so the push or fetch is refused. Unset it, or ask the person to make the push"
+      return 1
+    fi
+  done <<TTWELVENVEOF
+\
+$_t12e_o
+TTWELVENVEOF
+  return 0
+}
+_t12_alt() {
+  for _t12a_f in "$_t10_tp/.git/objects/info/alternates" "$_t10_tp/.git/objects/info/http-alternates"; do
+    _t12a_s=${_t12a_f#"$_t10_tp"/}
+    if [ -e "$_t12a_f" ] || [ -L "$_t12a_f" ]; then _t12_hit t12-alt "this clone borrows objects from another store ($_t12a_s is present), so the push or fetch is refused. Remove the file, or ask the person to make the push"; return 1; fi   # MUT-T12ALT
+  done
+  return 0
+}
+# _t12_wtok <value> <git dir>: a submodule's core.worktree resolves, physically, to a place inside the clone's work tree.
+_t12_wtok() {
+  case $1 in
+    /*) _t12w_p=$1 ;;
+    *) _t12w_p=$2/$1 ;;
+  esac
+  _t12w_p=$(CDPATH='' cd -P -- "$_t12w_p" 2>/dev/null && pwd -P) || return 1
+  case $_t12w_p in
+    "$_t10_tp"/?*) return 0 ;;
+  esac
+  return 1
+}
+# _t12_keyok <key> <value> <submodule 0|1> <git dir>: the allow-list (design section 1) on a key as "git config --list --name-only" prints it (section and variable names in lower case). _t12_okrem is the one remote whose url, fetch, promisor and partialclonefilter are listed.
+_t12_keyok() {
+  _t12k=$1
+  case $_t12k in
+    core.repositoryformatversion|core.filemode|core.bare|core.logallrefupdates|core.ignorecase|core.precomposeunicode|core.symlinks|core.autocrlf|core.hookspath|core.sparsecheckout|core.sparsecheckoutcone|index.sparse) return 0 ;;
+    extensions.*|fetch.prune|rerere.enabled|blame.ignorerevsfile|commit.gpgsign|user.signingkey|user.name|user.email|pull.rebase|pull.ff|lfs.repositoryformatversion|maintenance.auto|maintenance.strategy|init.defaultbranch|submodule.active) return 0 ;;
+    lfs.*.access|branch.*.remote|branch.*.merge|branch.*.rebase|submodule.*.url|submodule.*.active) return 0 ;;
+    core.worktree) if [ "$3" = 1 ] && _t12_wtok "$2" "$4"; then return 0; fi ;;   # MUT-T12WTREE
+    remote.*.*)
+      _t12n=${_t12k#remote.}; _t12v=${_t12n##*.}; _t12n=${_t12n%.*}
+      if [ "$_t12n" = "$_t12_okrem" ]; then
+        case $_t12v in
+          url|fetch|promisor|partialclonefilter) return 0 ;;
+          gh-resolved) [ "$2" = base ] && return 0 ;;   # MUT-T12GHR
+        esac
+      fi ;;
+  esac
+  if guard_local_allow_has "$_GM_KEY" "$_t12k"; then return 0; fi   # MUT-T12LOCALALLOW
+  return 1
+}
+# _t12_scan <label> <submodule 0|1> <the one listed remote> <git dir or empty> <the git arguments that name one config scope: -C <toplevel> config --local, or config --file <path>>: every key of the scope must be on the
+# allow-list; a listing that cannot be read refuses. Key names come from --list --name-only (a subsection may hold an '='); a value is read, by --get-all of that exact key, only for the two keys _t12_keyok reads a value of
+# (core.worktree, remote.*.gh-resolved), and a value that cannot be read, or a key set more than once, refuses (t12-read). The reviewed form is scripts/contrib-brief.sh _bv_cfg_scan (SWAS-1459).
+_t12_scan() {
+  _t12s_lab=$1; _t12s_sub=$2; _t12_okrem=$3; _t12s_gd=$4; shift 4
+  _t12s_rc=0; _t12s_o=$(_gm6_git "$@" --list --name-only --includes 2>/dev/null) || _t12s_rc=$?   # MUT-T12NAMEONLY
+  if [ "$_t12s_rc" != 0 ]; then _t12_hit t12-read "in contributor mode the $_t12s_lab git config could not be read, so the push or fetch is refused; ask the person to make it"; return 1; fi
+  while IFS= read -r _t12s_k || [ -n "$_t12s_k" ]; do
+    [ -n "$_t12s_k" ] || continue
+    _t12s_v=''
+    case $_t12s_k in
+      core.worktree|remote.*.gh-resolved)
+        # the x keeps every trailing newline git prints, so an empty last value still counts as a value; one value then ends in exactly one newline, which is taken off
+        _t12s_rc=0; _t12s_v=$(_gm6_git "$@" --includes --get-all "$_t12s_k" 2>/dev/null && printf x) || _t12s_rc=$?
+        if [ "$_t12s_rc" != 0 ]; then _t12_hit t12-read "in contributor mode the $_t12s_lab git config value of $_t12s_k could not be read, so the push or fetch is refused; ask the person to make it"; return 1; fi
+        _t12s_v=${_t12s_v%x}; _t12s_v=${_t12s_v%"$_T10_NL"}
+        if [ "${_t12s_v#*"$_T10_NL"}" != "$_t12s_v" ]; then _t12_hit t12-read "in contributor mode the $_t12s_lab git config sets $_t12s_k more than once, and which value git uses for which act cannot be judged, so the push or fetch is refused. Ask the person to inspect it"; return 1; fi   # MUT-T12MULTI
+        ;;
+    esac
+    if _t12_keyok "$_t12s_k" "$_t12s_v" "$_t12s_sub" "$_t12s_gd"; then continue; fi   # MUT-T12ALLOW
+    _t12_hit t12-cfg "in contributor mode the $_t12s_lab git config sets $_t12s_k, which is not on the allow-list of keys an agent push or fetch may run under, so it is refused. Remove the key, or ask the person to add it to this clone's local-config-allow list"
+    return 1
+  done <<TTWELVEEOF
+\
+$_t12s_o
+TTWELVEEOF
+  return 0
+}
+# _t12_subs: every absorbed submodule's git dir (a config file beside a HEAD under .git/modules) gets the root's whole list: its config, its config.worktree and its alternates; one that holds a commondir refuses (SWAS-1459).
+_t12_subs() {
+  _t12m_d=$_t10_tp/.git/modules
+  if [ ! -e "$_t12m_d" ] && [ ! -L "$_t12m_d" ]; then return 0; fi
+  if [ -L "$_t12m_d" ] || [ ! -d "$_t12m_d" ]; then _t12_hit t12-cfg "in contributor mode .git/modules is not a plain directory, so the push or fetch is refused. Ask the person to inspect it"; return 1; fi
+  _t12m_rc=0; _t12m_l=$(find "$_t12m_d" \( -type f -o -type l \) -name config 2>/dev/null) || _t12m_rc=$?
+  if [ "$_t12m_rc" != 0 ]; then _t12_hit t12-read "in contributor mode the submodule git dirs could not be listed, so the push or fetch is refused; ask the person to make it"; return 1; fi
+  while IFS= read -r _t12m_f || [ -n "$_t12m_f" ]; do
+    [ -n "$_t12m_f" ] || continue
+    _t12m_g=${_t12m_f%/config}
+    [ -e "$_t12m_g/HEAD" ] || continue
+    _t12m_s=${_t12m_g#"$_t10_tp"/}
+    if [ -L "$_t12m_f" ]; then _t12_hit t12-cfg "in contributor mode a submodule config is a symbolic link, so the push or fetch is refused. Ask the person to inspect $_t12m_s/config"; return 1; fi
+    if [ -e "$_t12m_g/commondir" ] || [ -L "$_t12m_g/commondir" ]; then _t12_hit t12-cfg "in contributor mode a submodule git dir holds a commondir ($_t12m_s/commondir is present), so git reads its config and objects from another place, and the push or fetch is refused. Ask the person to inspect it"; return 1; fi   # MUT-T12SUBCD
+    if [ -e "$_t12m_g/objects/info/alternates" ] || [ -L "$_t12m_g/objects/info/alternates" ]; then _t12_hit t12-alt "a submodule git dir borrows objects from another store ($_t12m_s/objects/info/alternates is present), so the push or fetch is refused. Ask the person to inspect it"; return 1; fi   # MUT-T12SUBALT
+    _t12_scan "submodule $_t12m_s" 1 origin "$_t12m_g" config --file "$_t12m_f" || return 1
+    _t12m_w=$_t12m_g/config.worktree
+    if [ -e "$_t12m_w" ] || [ -L "$_t12m_w" ]; then _t12_scan "submodule $_t12m_s worktree" 1 origin "$_t12m_g" config --file "$_t12m_w" || return 1; fi
+  done <<TTWELVEEOFB
+\
+$_t12m_l
+TTWELVEEOFB
+  return 0
+}
+_t12_cfg() {
+  _t12_scan 'local' 0 "$_GP_REMOTE" '' -C "$_t10_tp" config --local || return 1   # MUT-T12SCAN
+  _t12c_w=$_t10_tp/.git/config.worktree
+  if [ -e "$_t12c_w" ] || [ -L "$_t12c_w" ]; then
+    if [ -L "$_t12c_w" ]; then _t12_hit t12-cfg "in contributor mode .git/config.worktree is a symbolic link, so the push or fetch is refused. Ask the person to inspect it"; return 1; fi
+    _t12_scan 'worktree' 0 "$_GP_REMOTE" '' config --file "$_t12c_w" || return 1   # MUT-T12WT
+  fi
+  _t12_subs || return 1   # MUT-T12SUBS
+  return 0
+}
+_t12_hooks() {
+  _t12h_rc=0; _t12h_o=$(_gm6_git -C "$_t10_tp" config --includes --get-regexp '^hook\.' 2>/dev/null) || _t12h_rc=$?
+  if [ "$_t12h_rc" = 1 ]; then return 0; fi
+  if [ "$_t12h_rc" = 0 ]; then _t12_hit t12-hook "in contributor mode git config sets ${_t12h_o%% *} (a hook.* key in some scope), and whether git still runs it with core.hooksPath switched off is not proved, so the push or fetch is refused. Remove it, or ask the person to make the push"
+  else _t12_hit t12-read "in contributor mode git config could not be read for hook.* keys, so the push or fetch is refused; ask the person to make it"; fi
+  return 1   # MUT-T12HOOK
+}
+# _t12_tracked <path>: the path is a file of the source tree (the names listed once by _t12_tree).
+_t12_tracked() {
+  case "$_T10_NL$_T12_TREE$_T10_NL" in
+    *"$_T10_NL$1$_T10_NL"*) return 0 ;;
+  esac
+  return 1
+}
+_t12_tree() {
+  _T12_TREE=''
+  _t12t_rc=0; _T12_TREE=$(_gm6_git -C "$_t10_tp" ls-tree -r --name-only "$_t10_sref" 2>/dev/null) || _t12t_rc=$?
+  return "$_t12t_rc"
+}
+# _t12_prepush: rc 0 no pre-push hook, 1 one is present (any hooks directory of any scope, .git/hooks, a hook.*.event value, a tracked source), 2 unreadable.
+_t12_prepush() {
+  # SWAS-1471 errata 2 F1: the values are read whole (-z); a newline or control byte, a ~ other than ~/, a %(, or a :( (SWAS-1506) declines as unreadable (rc 2), so the person's opt-in never admits it
+  _gm6_e71_hpread _gm6_git -C "$_t10_tp" || return 2
+  _t12d_o=$_E71_HP
+  _t12d_all=$_t10_tp/.git/hooks$_T10_NL$_t12d_o   # MUT-T12PPHP
+  while IFS= read -r _t12d_v || [ -n "$_t12d_v" ]; do
+    [ -n "$_t12d_v" ] || continue
+    case $_t12d_v in
+      '~/'*) _t12d_v=${HOME-}/${_t12d_v#'~/'} ;;
+    esac
+    case $_t12d_v in
+      /*) _t12d_r=${_t12d_v#"$_t10_tp"/}; [ "$_t12d_r" != "$_t12d_v" ] || _t12d_r='' ;;
+      *) _t12d_r=${_t12d_v#./}; _t12d_v=$_t10_tp/$_t12d_v ;;
+    esac
+    if [ -x "$_t12d_v/pre-push" ] || [ -L "$_t12d_v/pre-push" ]; then return 1; fi   # MUT-T12PPDIR
+    if [ -n "$_t12d_r" ] && _t12_tracked "$_t12d_r/pre-push"; then return 1; fi   # MUT-T12PPTRACKHP
+  done <<TTWELVEEOFC
+\
+$_t12d_all
+TTWELVEEOFC
+  if _t12_tracked .husky/pre-push; then return 1; fi   # MUT-T12PPTRACK
+  _t12e_rc=0; _t12e_o=$(_gm6_git -C "$_t10_tp" config --includes --get-regexp '^hook\..*\.event$' 2>/dev/null) || _t12e_rc=$?
+  case $_t12e_rc in
+    0) : ;;
+    1) return 0 ;;
+    *) return 2 ;;
+  esac
+  while IFS= read -r _t12e_l || [ -n "$_t12e_l" ]; do
+    case ${_t12e_l#* } in
+      pre-push) return 1 ;;   # MUT-T12PPEVENT
+    esac
+  done <<TTWELVEEOFD
+\
+$_t12e_o
+TTWELVEEOFD
+  return 0
+}
+# _t12_lfs: rc 0 no sign of LFS, 1 in use, 2 unreadable. Four signs: a .gitattributes in the source tree naming filter=lfs, info/attributes naming it, lfs.repositoryformatversion set locally, a .git/lfs directory.
+_t12_lfs() {
+  while IFS= read -r _t12l_n || [ -n "$_t12l_n" ]; do
+    case $_t12l_n in
+      .gitattributes|*/.gitattributes|'"'*'.gitattributes"') : ;;
+      *) continue ;;
+    esac
+    case $_t12l_n in
+      '"'*) return 2 ;;
+    esac
+    _t12l_rc=0; _t12l_c=$(_gm6_git -C "$_t10_tp" cat-file blob "$_t10_sref:$_t12l_n" 2>/dev/null) || _t12l_rc=$?
+    [ "$_t12l_rc" = 0 ] || return 2
+    case $_t12l_c in
+      *filter=lfs*) return 1 ;;   # MUT-T12LFSTREE
+    esac
+  done <<TTWELVEEOFE
+\
+$_T12_TREE
+TTWELVEEOFE
+  _t12l_f=$_t10_tp/.git/info/attributes
+  if [ -e "$_t12l_f" ]; then
+    while IFS= read -r _t12l_x || [ -n "$_t12l_x" ]; do
+      case $_t12l_x in
+        *filter=lfs*) return 1 ;;   # MUT-T12LFSINFO
+      esac
+    done < "$_t12l_f"
+  fi
+  _t12l_rc=0; _gm6_git -C "$_t10_tp" config --local --get lfs.repositoryformatversion >/dev/null 2>&1 || _t12l_rc=$?
+  case $_t12l_rc in
+    0) return 1 ;; 1) : ;; *) return 2 ;;   # MUT-T12LFSCFG
+  esac
+  if [ -e "$_t10_tp/.git/lfs" ] || [ -L "$_t10_tp/.git/lfs" ]; then return 1; fi   # MUT-T12LFSDIR
+  return 0
+}
+# guard_mark_append <key> <name>: appends the line "<name> <epoch>" to clones/<key>/marks, append-only, under the ledger's own lock (_t11_lock); a symbolic link or a non-regular file refuses; rc 1 on any failure. Only the names pre-push-seen (T12) and gitlink-seen (T18, written by the PostToolUse adapter) are accepted here.
+guard_mark_append() {
+  _gm6_hex64 "${1-}" || return 1
+  case ${2-} in
+    pre-push-seen|gitlink-seen) : ;; *) return 1 ;;   # MUT-T18NAME
+  esac
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _t12m_dir=$HOME/.sparkwright/clones/$1
+  _t12m_mf=$_t12m_dir/marks
+  if [ -L "$_t12m_dir" ] || [ -L "$_t12m_mf" ]; then return 1; fi
+  if [ -e "$_t12m_mf" ] && [ ! -f "$_t12m_mf" ]; then return 1; fi
+  ( umask 077; mkdir -p "$_t12m_dir" ) 2>/dev/null || return 1
+  _t12m_ep=$(_t11_now) || return 1
+  _gm6_digits "$_t12m_ep" || return 1
+  _t11_lock "$_t12m_dir" || return 1
+  _t12m_wr=0
+  ( umask 077; printf '%s %s\n' "$2" "$_t12m_ep" 2>/dev/null >> "$_t12m_mf" ) || _t12m_wr=1
+  _t11_unlock "$_t12m_dir"
+  return "$_t12m_wr"
+}
+# _t12_wf (SWAS-1529 Q1 (b)): rc 0 when the push may go on, 1 to refuse. The pushed tip's .github/workflows and .github/actions trees are compared with the pinned trunk's (refs/remotes/$_GP_REMOTE/$_GP_BRANCH); a pushed workflow can reach the repository's secrets, so a difference is the person's push.
+# An absent trunk ref reads as an empty tree; a present trunk ref that does not resolve to a commit refuses; a tree that cannot be read counts as absent.
+# BEST-EFFORT (errata 3 R2): the gate reads a remote-tracking ref the agent can move, so it is a seatbelt, not a boundary; the known bypasses are listed in
+# docs/adoption/contributor-mode-workflow.md C-1. The structural fix (trunk tree ids recorded in the pin by contribute init) is SWAS-1539.
+_t12_wf() {
+  [ -n "${_GP_REMOTE-}" ] && [ -n "${_GP_BRANCH-}" ] || return 1
+  _t12f_tr=refs/remotes/$_GP_REMOTE/$_GP_BRANCH
+  _t12f_tc=$_t10_sref   # the source is already proved a commit by _t10_pushconds (MUT-T10SRC); a second proof here would mask that mutant
+  _t12f_tk=''
+  if _gm6_git -C "$_t10_tp" rev-parse -q --verify "$_t12f_tr" >/dev/null 2>&1; then
+    _t12f_tk=$(_gm6_git -C "$_t10_tp" rev-parse -q --verify "$_t12f_tr^{commit}" 2>/dev/null) || return 1   # MUT-T1529WFREAD
+  fi
+  for _t12f_d in .github/workflows .github/actions; do
+    _t12f_a=$(_gm6_git -C "$_t10_tp" rev-parse -q --verify "$_t12f_tc:$_t12f_d" 2>/dev/null) || _t12f_a=none
+    _t12f_b=none
+    if [ -n "$_t12f_tk" ]; then
+      _t12f_b=$(_gm6_git -C "$_t10_tp" rev-parse -q --verify "$_t12f_tk:$_t12f_d" 2>/dev/null) || _t12f_b=none
+    fi
+    if [ "$_t12f_a" != "$_t12f_b" ]; then return 1; fi   # MUT-T1529WF
+  done
+  return 0
+}
+# _t12_push: the push-time pre-push and LFS detection (a push only; _t10_pushconds has already judged the pin's own record and an earlier mark).
+_t12_push() {
+  _t12_tree || { _t12_hit t12-read "in contributor mode the source tree could not be listed, so the push is refused; ask the person to make it"; return 1; }
+  if [ "$_GP_PREPUSH" = none ]; then   # MUT-T12OPTIN
+    _t12p_rc=0; _t12_prepush || _t12p_rc=$?
+    case $_t12p_rc in
+      0) : ;;
+      1)
+        guard_mark_append "$_GM_KEY" pre-push-seen || :   # MUT-T12MARK
+        _t12_hit t12-prepush "this clone has a pre-push hook (or a hook.*.event=pre-push config key, or a tracked pre-push source), and the agent push runs with hooks off, so the push is the person's step. The person may run contribute init again to opt in; the denial stays until then"
+        return 1 ;;
+      *) _t12_hit t12-read "in contributor mode the pre-push hooks could not be read, so the push is refused; ask the person to make it"; return 1 ;;
+    esac
+  fi
+  _t12p_rc=0; _t12_lfs || _t12p_rc=$?
+  case $_t12p_rc in
+    0) : ;;
+    1) _t12_hit t12-lfs "this clone uses Git LFS, which uploads its objects only from the pre-push hook that the agent push runs without, so the push is the person's step"; return 1 ;;
+    *) _t12_hit t12-read "in contributor mode the LFS signs could not be read, so the push is refused; ask the person to make it"; return 1 ;;
+  esac
+  if ! _t12_wf; then
+    _t12_hit t12-workflow "this push changes the team's workflow files (.github/workflows or .github/actions) against the pinned trunk, and a pushed workflow can reach the repository's secrets, so the push is the person's step: the person pushes this branch from their own terminal"
+    return 1
+  fi
+  return 0
+}
+# === end SWAS-1295 T12 ===========================================================================================================================================================
+
+# === SWAS-1295 T13 — THE BINARY RULE, THE FORGE-TOKEN DENIES AND THE PLAIN-USERNAME REFUSAL (design 2026-12-05-contributor-mode-p3b section 1 "the clean PATH" and section 4 "Forge tokens in the environment" and "in git config"; plan task T13) ===
+# Two groups, both for CONTRIBUTOR mode only.
+# (1) Outside-sandbox forms, wired from _t10_judge after the T12 checks (so _t10_tp and _GM_URL are set); each sets the refusal detail through _t12_hit (trigger=t13-<tag>) and returns 1:
+#   _t13_binary    PATH entries (an empty, relative or dot-segment entry; a directory inside the clone or a temp directory, judged as written and in its physical form, a directory under HOME never counting as temp); the real path of git, ssh and gh (their symbolic links followed) in neither;
+#                  a version-manager shim directory (a path ending shims or .shims) with mise.toml, .mise.toml, .tool-versions, .mise or .config/mise.toml in the clone or in an ancestor directory below HOME.
+#   _t13_userinfo  the pinned URL's user info (a token or password: trigger=t13-urltoken; a plain user name: trigger=t13-username), and a credential.<url> key naming a user name for the pinned host (t13-username; another host does not count).
+# (2) Every Bash call, wired into guard_check_command (T13-CALL) and ungated like T8 to T11: _t13_denied reads the mode only after a cheap environment test, so adopted mode costs one mode read. A forge token name (GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN, GITHUB_ENTERPRISE_TOKEN) set in the environment, EVEN EMPTY (the 883
+#   decline-if-set reading), denies; so does a token or a password in the user info of an http or https URL anywhere in "git config --list --includes" (key or value, every scope), and any http.*extraheader key. A plain user name does not (Bitbucket, Azure DevOps). A token user name is a ghp_, gho_, ghu_, ghs_, ghr_, github_pat_, AKIA or npm_ prefix, or 20 or more
+#   characters of [A-Za-z0-9_] holding a digit and a letter. The refusal text names the key with a URL subsection as <section>.<url>.<variable> and never prints a value, so the text cannot carry the token. NODE_AUTH_TOKEN and NPM_TOKEN are not denied (C10's shape-scan belt owns them).
+# Fail closed: a config listing that cannot be read (also without -C) refuses every call; a program that is not a file path (an alias, a function) refuses the form. The functions use { } bodies only (the GMQ lock pins the subshell-bodied ones).
+_T13_WHY=''; _T13_NAME=''; _T13_CFG=''; _T13_UI=''; _T13_UIK=''
+_T13_TEMPS='/tmp /private/tmp /var/tmp /private/var/tmp /var/folders /private/var/folders'
+_t13_text() {
+  case ${_T13_WHY-} in
+    env) printf '%s' "13: in contributor mode the environment sets $_T13_NAME, a forge token name, so every Bash call is refused (trigger=t13-env): a sandboxed printenv would print the token and an admitted gh pr create --body would post it. Unset it in your shell profile and use gh auth login."; _gm6_why_clause ;;
+    read) printf '%s' '13: in contributor mode git config could not be read, so every Bash call is refused (trigger=t13-read): a token in a config key cannot be ruled out. Ask the person to check that git runs.'; _gm6_why_clause ;;
+    raw) printf '%s%s' '13: gh pr comment, gh pr review, gh issue comment, and gh api with a method other than GET or with -f, -F, --field, --raw-field or --input are refused (trigger=t14-raw): each posts under a person or agent account. These refusals apply in contributor mode only; the other modes are unchanged. A reply goes through the kit verb sparkwright contrib reply; otherwise the person posts it from their own terminal.' "$(_guard_stop_pointer human-gated)" ;;
+    *) printf '%s' "13: in contributor mode git config holds a token or a password in the user info of a URL, or an http extra header ($_T13_NAME), so every Bash call is refused (trigger=t13-cfg): a push, a fetch or a body could carry it. Move the token to a credential helper (gh auth login) and remove the key; the person edits the config."; _gm6_why_clause ;;
+  esac
+}
+_t13_envname() {
+  if [ -n "${GH_TOKEN+x}" ]; then _T13_NAME=GH_TOKEN; return 0; fi   # MUT-T13ENV1
+  if [ -n "${GITHUB_TOKEN+x}" ]; then _T13_NAME=GITHUB_TOKEN; return 0; fi   # MUT-T13ENV2
+  if [ -n "${GH_ENTERPRISE_TOKEN+x}" ]; then _T13_NAME=GH_ENTERPRISE_TOKEN; return 0; fi   # MUT-T13ENV3
+  if [ -n "${GITHUB_ENTERPRISE_TOKEN+x}" ]; then _T13_NAME=GITHUB_ENTERPRISE_TOKEN; return 0; fi   # MUT-T13ENV4
+  return 1
+}
+# _t13_usertok "<user info>": rc 0 when it is a password part (a colon) or a token shape; a plain name (letters, hyphens, dots, or short) is rc 1.
+_t13_usertok() {
+  case $1 in
+    *:*) return 0 ;;   # MUT-T13PW
+  esac
+  case $1 in
+    ghp_*|gho_*|ghu_*|ghs_*|ghr_*|github_pat_*|AKIA*|npm_*) return 0 ;;   # MUT-T13SHAPE
+  esac
+  case $1 in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9_]*) return 1 ;;
+  esac
+  [ "${#1}" -ge 20 ] || return 1   # MUT-T13LEN
+  case $1 in
+    *[0-9]*) : ;;
+    *) return 1 ;;
+  esac
+  case $1 in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]*) return 0 ;;
+  esac
+  return 1
+}
+# _t13_urls "<text>": rc 0 when an http or https URL in the text carries user info. _T13_UIK is tok when some user info is a token or a password (then _T13_UI is it), else plain (the first plain one). The authority is read up to the first slash or blank; the user info up to its last @.
+_t13_urls() {
+  _T13_UI=''; _T13_UIK=''
+  _t13u_r=$1
+  while :; do
+    case $_t13u_r in
+      *'://'*) : ;;
+      *) break ;;
+    esac
+    _t13u_p=${_t13u_r%%'://'*}
+    _t13u_r=${_t13u_r#*'://'}
+    case $_t13u_p in
+      *https|*http|*HTTPS|*HTTP) : ;;
+      *) continue ;;
+    esac
+    _t13u_a=${_t13u_r%%[/[:space:]]*}
+    case $_t13u_a in
+      *@*) : ;; *) continue ;;   # MUT-T13AT
+    esac
+    _t13u_u=${_t13u_a%@*}
+    if _t13_usertok "$_t13u_u"; then _T13_UI=$_t13u_u; _T13_UIK=tok; return 0; fi
+    [ -n "$_T13_UIK" ] || { _T13_UI=$_t13u_u; _T13_UIK=plain; }
+  done
+  [ -n "$_T13_UIK" ]
+}
+# _t13_keyname "<key>": _T13_NAME for the refusal text; a URL inside the key (a subsection) is shown as <url>, so a token in a key never reaches the text.
+_t13_keyname() {
+  case $1 in
+    *'://'*) _T13_NAME="${1%%.*}.<url>.${1##*.}" ;;
+    *) _T13_NAME=$1 ;;
+  esac
+}
+# _t13_cfgread "<dir>": _T13_CFG is the listing of every scope with includes followed, as git prints it (keys lower-cased apart from a URL subsection); the call is retried without -C once; rc 1 when it cannot be read.
+_t13_cfgread() {
+  _t13r_rc=0
+  _T13_CFG=$(_gm6_git -C "${1:-.}" config --list --includes 2>/dev/null) || _t13r_rc=$?   # MUT-T13INC
+  if [ "$_t13r_rc" != 0 ]; then
+    _t13r_rc=0; _T13_CFG=$(_gm6_git config --list --includes 2>/dev/null) || _t13r_rc=$?
+  fi
+  return "$_t13r_rc"
+}
+# _t13_cfgtok "<dir>": rc 0 a token or an http extra header is set (_T13_NAME names the key), rc 1 none, rc 2 unreadable.
+_t13_cfgtok() {
+  _t13_cfgread "$1" || return 2
+  case $_T13_CFG in
+    *'://'*|*extraheader*) : ;;
+    *) return 1 ;;
+  esac
+  while IFS= read -r _t13t_l || [ -n "$_t13t_l" ]; do
+    _t13t_k=${_t13t_l%%=*}
+    case $_t13t_k in
+      http.*extraheader) _t13_keyname "$_t13t_k"; return 0 ;;   # MUT-T13HDR
+    esac
+    case $_t13t_l in
+      *'://'*) : ;;
+      *) continue ;;
+    esac
+    if _t13_urls "$_t13t_l" && [ "$_T13_UIK" = tok ]; then _t13_keyname "$_t13t_k"; return 0; fi
+  done <<TTHIRTEENEOF
+\
+$_T13_CFG
+TTHIRTEENEOF
+  return 1
+}
+# _t14_rawmode "<dir>": rc 0 in CONTRIBUTOR mode only (Architect ruling (a) on erratum E5, 2026-12-09): full mode (adopted or kit) judges the four raw gh routes exactly as main does. Read only after _t14_rawgh matched, so an ordinary call pays no mode read.
+_t14_rawmode() { _t10_mode_contrib "${1:-.}"; }   # MUT-T14RAWMODE
+# _t13_denied "<cmd>" "<dir>": rc 0 when every Bash call is refused (_T13_WHY is env, cfg or read); the environment is tested first, the mode second, the config last.
+_t13_denied() {
+  _T13_WHY=''; _T13_NAME=''
+  if _t14_rawgh "${1-}" && _t14_rawmode "${2:-.}"; then _T13_WHY=raw; return 0; fi   # MUT-T14RAW
+  _t13d_e=0
+  if _t13_envname; then _t13d_e=1; fi
+  _t10_mode_contrib "${2:-.}" || return 1   # MUT-T13MODE
+  if [ "$_t13d_e" = 1 ]; then _T13_WHY=env; return 0; fi
+  # the LAUNCH directory's config is read first, as the mode is
+  _t13d_rc=0; _t13_cfgtok "${CLAUDE_PROJECT_DIR:-${2:-.}}" || _t13d_rc=$?   # MUT-T13CFGMD
+  if [ "$_t13d_rc" = 1 ] && [ -n "${CLAUDE_PROJECT_DIR-}" ] && [ "$CLAUDE_PROJECT_DIR" != "${2:-.}" ]; then   # none in the launch directory: the cwd repo's config is read too, so a token there is still caught
+    _t13d_rc=0; _t13_cfgtok "${2:-.}" || _t13d_rc=$?
+  fi
+  case $_t13d_rc in
+    0) _T13_WHY=cfg; return 0 ;;
+    1) return 1 ;;
+  esac
+  _T13_WHY=read; _T13_NAME=''
+  return 0
+}
+_t13_binhit() { _t12_hit t13-bin "in contributor mode $1, so the push or fetch is refused. Fix PATH in your shell profile, or ask the person to make the push"; }
+# _t13_place "<absolute directory>": rc 0 when the directory, as written or in its physical form, lies inside the clone's work tree or a temp directory; a directory under HOME is never counted as temp.
+_t13_place() {
+  for _t13p_d in "$1" "$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P || :)"; do   # MUT-T13PHYS
+    [ -n "$_t13p_d" ] || continue
+    case $_t13p_d/ in
+      "$_t10_tp"/*) return 0 ;;
+    esac
+    case ${HOME-} in
+      /?*)
+        case $_t13p_d/ in
+          "${HOME%/}"/*) continue ;;
+        esac ;;
+    esac
+    for _t13p_t in $_T13_TEMPS "${TMPDIR-}"; do
+      [ -n "${_t13p_t%/}" ] || continue
+      case $_t13p_d/ in
+        "${_t13p_t%/}"/*) return 0 ;;   # MUT-T13TEMP
+      esac
+    done
+  done
+  return 1
+}
+# _t13_shimcfg: rc 0 when a version-manager file sits in the clone's toplevel or an ancestor directory below HOME (_T13_NAME names it); HOME and above are the person's own and are not looked in.
+_t13_shimcfg() {
+  _t13s_f=0
+  case "$-" in
+    *f*) _t13s_f=1 ;;
+  esac
+  set +f   # MUT-T13NOGLOB
+  _t13s_rc=0
+  _t13_shimscan || _t13s_rc=$?
+  [ "$_t13s_f" = 0 ] || set -f
+  return "$_t13s_rc"
+}
+# _t13_shimscan: the walk of _t13_shimcfg, run with pathname expansion ON (the guard may run under set -f, where the glob patterns below would stay literal and match nothing); _t13_shimcfg puts the flag back on every return path.
+_t13_shimscan() {
+  _t13s_h=''
+  case ${HOME-} in
+    /?*) _t13s_h=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P || :) ;;
+  esac
+  _t13s_w=$_t10_tp
+  while :; do
+    if [ -n "$_t13s_h" ] && [ "$_t13s_w" = "$_t13s_h" ]; then return 1; fi
+    for _t13s_n in .tool-versions mise.toml .mise.toml mise.local.toml .mise.local.toml mise .mise; do   # MUT-T13SHIMNAMES
+      if [ -e "$_t13s_w/$_t13s_n" ] || [ -L "$_t13s_w/$_t13s_n" ]; then _T13_NAME=$_t13s_n; return 0; fi
+    done
+    for _t13s_g in "$_t13s_w"/mise.*.toml "$_t13s_w"/.mise.*.toml "$_t13s_w"/.config/mise*; do   # MUT-T13SHIMGLOB
+      if [ -e "$_t13s_g" ] || [ -L "$_t13s_g" ]; then _T13_NAME=${_t13s_g#"$_t13s_w"/}; return 0; fi
+    done
+    [ -n "$_t13s_w" ] || return 1
+    _t13s_w=${_t13s_w%/*}   # MUT-T13ANC
+  done
+}
+_t13_binary() {
+  _t13b_rest=${PATH-}
+  if [ -z "$_t13b_rest" ]; then _t13_binhit "PATH is empty or unset"; return 1; fi
+  _t13b_rest=$_t13b_rest:
+  while [ -n "$_t13b_rest" ]; do
+    _t13b_e=${_t13b_rest%%:*}
+    _t13b_rest=${_t13b_rest#*:}
+    case $_t13b_e in
+      ''|[!/]*|*/../*|*/..|*/./*|*/.) _t13_binhit "PATH holds the entry '$_t13b_e', which is empty, relative or spelled with a dot segment"; return 1 ;;   # MUT-T13ENTRY
+    esac
+    if _t13_place "$_t13b_e"; then _t13_binhit "PATH holds $_t13b_e, a directory inside the clone's work tree or a temp directory, where the agent can write a program"; return 1; fi
+  done
+  _t13b_sh=0
+  for _t13b_n in git ssh gh; do
+    _t13b_c=$(command -v "$_t13b_n" 2>/dev/null) || _t13b_c=''
+    [ -n "$_t13b_c" ] || continue
+    case $_t13b_c in
+      /*) : ;;
+      *) _t13_binhit "$_t13b_n does not resolve to a program file (an alias, a function or a builtin)"; return 1 ;;
+    esac
+    case ${_t13b_c%/*} in
+      */shims|*/.shims) _t13b_sh=1 ;;   # MUT-T13SHIM
+    esac
+    _t13b_f=$_t13b_c; _t13b_h=0
+    while [ -L "$_t13b_f" ]; do   # MUT-T13RESOLVE
+      _t13b_h=$((_t13b_h + 1))
+      if [ "$_t13b_h" -gt 16 ]; then _t13_binhit "$_t13b_n is a chain of more than 16 symbolic links"; return 1; fi
+      _t13b_t=$(readlink "$_t13b_f" 2>/dev/null) || { _t13_binhit "$_t13b_n is a symbolic link that could not be read"; return 1; }
+      case $_t13b_t in
+        /*) _t13b_f=$_t13b_t ;;
+        *) _t13b_f=${_t13b_f%/*}/$_t13b_t ;;
+      esac
+    done
+    if _t13_place "${_t13b_f%/*}"; then _t13_binhit "$_t13b_n resolves to $_t13b_f, a program inside the clone's work tree or a temp directory"; return 1; fi
+  done
+  if [ "$_t13b_sh" = 1 ] && _t13_shimcfg; then _t13_binhit "a program resolves to a version-manager shim and $_T13_NAME, which picks the program the shim runs, is in the work tree or above it"; return 1; fi
+  return 0
+}
+# _t13_userinfo: the pinned URL (_GM_URL) and the credential.<url> keys; a plain user name is no token, but a push or fetch still refuses it (the credential helper supplies the login).
+_t13_userinfo() {
+  if _t13_urls "${_GM_URL-}"; then   # MUT-T13USERURL
+    if [ "$_T13_UIK" = tok ]; then
+      _t12_hit t13-urltoken "the pinned remote URL carries a token or a password in its user info, so the push or fetch is refused. Remove it from the remote's URL and run contribute init again; the credential helper supplies the login"
+    else
+      _t12_hit t13-username "the pinned remote URL carries a user name, not a token, so the push or fetch is refused. Drop the user name from the URL (git remote set-url) and run contribute init again; the credential helper supplies it"
+    fi
+    return 1
+  fi
+  _t13_cfgread "$_t10_tp" || { _t12_hit t13-read "in contributor mode git config could not be read, so the push or fetch is refused; ask the person to make it"; return 1; }
+  case $_T13_CFG in
+    *credential.*) : ;;
+    *) return 0 ;;
+  esac
+  _t13x_a=${_GM_URL#*://}; _t13x_a=${_t13x_a%%[/[:space:]]*}
+  _t13x_h=$(printf '%s' "${_t13x_a##*@}" | LC_ALL=C tr 'A-Z' 'a-z') || { _t12_hit t13-read "in contributor mode the pinned host could not be read, so the push or fetch is refused; ask the person to make it"; return 1; }
+  while IFS= read -r _t13x_l || [ -n "$_t13x_l" ]; do
+    _t13x_k=${_t13x_l%%=*}
+    case $_t13x_k in
+      credential.*://*@*) : ;; *) continue ;;   # MUT-T13USERCRED
+    esac
+    _t13x_s=${_t13x_k#credential.}; _t13x_s=${_t13x_s%.*}
+    _t13x_s=${_t13x_s#*://}; _t13x_s=${_t13x_s%%[/[:space:]]*}
+    case $_t13x_s in
+      *@*) : ;;
+      *) continue ;;
+    esac
+    _t13x_c=$(printf '%s' "${_t13x_s##*@}" | LC_ALL=C tr 'A-Z' 'a-z') || { _t12_hit t13-read "in contributor mode a credential key could not be read, so the push or fetch is refused; ask the person to make it"; return 1; }
+    if [ "$_t13x_c" = "$_t13x_h" ]; then
+      _t12_hit t13-username "a git config credential.<url> key names a user name for the pinned host ($_t13x_h), so the push or fetch is refused. Remove the user name from that key; the credential helper supplies it"
+      return 1
+    fi
+  done <<TTHIRTEENEOFB
+\
+$_T13_CFG
+TTHIRTEENEOFB
+  return 0
+}
+# === SWAS-1295 T14 — THE gh ALLOW-LIST (design 2026-12-05-contributor-mode-p3b section 3 "gh, as an allow-list of subcommands and flags"; errata E7; plan task T14) ===========================================================
+# The admitted gh forms run outside the sandbox like the push and fetch forms, so they ride the same admitter: _t10_judge parses the whole call with _t10_parse and, when that is no push or fetch form, with _t14_parse (_t10_kind=gh). The call is admitted only as the ENTIRE call (T9's positive word grammar:
+# _t9_whole_call_ok), as exactly one listed subcommand with only its listed flags (long spellings, plus -d for --draft, -R as a separate word, and -H on gh api only; every joined --flag=value and short form is refused), no env prefix, no --jq, no --web. After _t10_where (the pin, the toplevel, contributor mode) _t14_conds checks the values
+# against the pin: -R equals the pinned owner/repo; GH_REPO and GH_HOST name no other repo or host; pr create carries --draft, a plain --head with a CONFIRMED ledger entry for this remote, --base equal to the pin's default-branch, and a --body-file that is a regular one-link file inside the outbox
+# (<repo-root>/outbox/<pin key>/, by its literal path AND its realpath, no dot-leading component, no secret name, no credential location); gh api takes a relative path under repos/<owner>/<repo>/ with no .., %2e, // or comment or review segment, only the query keys ref filter per_page page, and --hostname equal to the pinned host for a pin that is not github.com.
+# The same T12 and T13 checks as the fetch form run next (_t12_env, _t12_alt, _t12_cfg, _t12_hooks, _t13_binary, _t13_userinfo). Errata E7 narrowing: --comments and the json fields comments, reviews, latestReviews and reviewRequests are refused. Refusals of a value set _T12_MSG (trigger=t14-<tag>); a refusal of the SHAPE sets nothing.
+# T15 FILLS _t14_credloc (the credential-location list); until then it reports no hit. SWAS-1295 P3b fix batch (errata E5, E7, E9 and the host binding): gh api is held to Gap 4 section 1.2's allow-list of path shapes (_t14_shape); plain gh pr view and gh issue view (no --json) are refused until Gap 4's
+# build cell shows their non-TTY output carries no comment body; any KIT_TRACKER_* variable set (even empty) refuses every admitted gh form (_t14_trkenv); -R must carry the pinned HOST for a pin that is not github.com (_t14_rok); and _t14_rawgh, called from _t13_denied (in CONTRIBUTOR mode only since erratum E5's correction, 2026-12-09; full mode is unchanged from main), refuses
+# gh pr comment, gh pr review, gh issue comment and gh api with a method other than GET or any -f, -F, --field, --raw-field or --input (trigger=t14-raw). CEILING of _t14_rawgh, disclosed: it reads the head of each segment (after assignment words and env, command, sudo, exec, nohup, time, nice, noglob, builtin and their flags), not a program built at run time, a shell -c string or an alias.
+_T14_W=''; _T14_SUB=''; _T14_R=''; _T14_BASE=''; _T14_HEADV=''; _T14_BF=''; _T14_HN=''; _T14_POS=''; _T14_DRAFT=0; _T14_SEEN=' '; _T14_FN=''; _T14_AR=0
+_T14_HOST=''; _T14_OR=''; _T14_OB=''; _T14_OBR=''; _T14_RS=''
+_t14_credloc() { _t15_credpath "$1"; }   # MUT-T15CRED
+_t14_hit() { _t12_hit "t14-$1" "$2"; }   # <tag> <text>; always rc 0
+_t14_dotless() {   # <relative path>: no component begins with a dot
+  case /$1 in
+    */.*) return 1 ;;
+  esac
+  return 0
+}
+_t14_bname() {
+  case $1 in
+    ''|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._/-]*|*..*) return 1 ;;
+  esac
+  return 0
+}
+# _t14_words "<call>": the words of a call that _t9_whole_call_ok accepted, one per line in _T14_W (no word is empty or holds a newline).
+_t14_words() {
+  _T14_W=''
+  _t14w_r=$1
+  while [ -n "$_t14w_r" ]; do
+    case $_t14w_r in
+      "'"*)
+        _t14w_b=${_t14w_r#?}
+        case $_t14w_b in
+          *"'"*) : ;;
+          *) return 1 ;;
+        esac
+        _t14w_w=${_t14w_b%%"'"*}; _t14w_r=${_t14w_b#*"'"} ;;
+      '"'*)
+        _t14w_b=${_t14w_r#?}
+        case $_t14w_b in
+          *'"'*) : ;;
+          *) return 1 ;;
+        esac
+        _t14w_w=${_t14w_b%%'"'*}; _t14w_r=${_t14w_b#*'"'} ;;
+      *)
+        _t14w_w=${_t14w_r%% *}; _t14w_r=${_t14w_r#"$_t14w_w"} ;;
+    esac
+    [ -n "$_t14w_w" ] || return 1
+    _T14_W=${_T14_W:+$_T14_W$_T10_NL}$_t14w_w
+    case $_t14w_r in
+      ' '*) _t14w_r=${_t14w_r# } ;;
+      '') : ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+# _t14_flag "<sub>" "<flag>": rc 0 when the flag is listed for the subcommand; sets _T14_FN (the canonical name) and _T14_AR (1 when it takes a value).
+_t14_flag() {
+  _T14_FN=$2; _T14_AR=1
+  case $1:$2 in
+    pr-create:-d) _T14_FN=--draft; _T14_AR=0 ;;
+    pr-create:--draft) _T14_AR=0 ;;
+    pr-create:-R|pr-create:--head|pr-create:--base|pr-create:--title|pr-create:--body|pr-create:--body-file|pr-create:--label|pr-create:--assignee|pr-create:--reviewer) : ;;
+    pr-view:-R|pr-view:--json) : ;;
+    pr-list:-R|pr-list:--state|pr-list:--limit|pr-list:--author|pr-list:--head|pr-list:--base|pr-list:--label|pr-list:--json) : ;;
+    pr-checks:--watch|pr-checks:--required) _T14_AR=0 ;;
+    pr-checks:-R|pr-checks:--json) : ;;
+    pr-diff:--name-only|pr-diff:--patch) _T14_AR=0 ;;
+    pr-diff:-R) : ;;
+    pr-status:-R|pr-status:--json) : ;;
+    run-view:--log|run-view:--log-failed) _T14_AR=0 ;;
+    run-view:-R|run-view:--job|run-view:--json) : ;;
+    run-list:-R|run-list:--limit|run-list:--branch|run-list:--workflow|run-list:--json) : ;;
+    run-watch:--exit-status) _T14_AR=0 ;;
+    run-watch:-R) : ;;
+    issue-view:-R|issue-view:--json) : ;;
+    issue-list:-R|issue-list:--state|issue-list:--limit|issue-list:--label|issue-list:--author|issue-list:--assignee|issue-list:--json) : ;;
+    api:--paginate) _T14_AR=0 ;;
+    api:-H|api:--hostname) : ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+# _t14_json "<field list>": letters, digits and commas only; errata E7 refuses the comment and review fields.
+_t14_json() {
+  case $1 in
+    ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9,]*) return 1 ;;
+  esac
+  _t14j_r=$1,
+  while [ -n "$_t14j_r" ]; do
+    _t14j_f=${_t14j_r%%,*}; _t14j_r=${_t14j_r#*,}
+    case $_t14j_f in
+      comments|reviews|latestReviews|reviewRequests) return 1 ;;   # MUT-T14JSON
+    esac
+  done
+  return 0
+}
+# _t14_val "<canonical flag>" "<value>": the syntax of one flag value (the pin comparisons are _t14_conds'); the values are stored for it.
+_t14_val() {
+  case $1 in
+    --title|--body) return 0 ;;
+  esac
+  case $2 in
+    -*) return 1 ;;
+  esac
+  case $1 in
+    -R) _T14_R=$2 ;;
+    --head) _T14_HEADV=$2 ;;
+    --base) _T14_BASE=$2 ;;
+    --body-file) _T14_BF=$2 ;;
+    --hostname) _T14_HN=$2 ;;
+    --json) _t14_json "$2" || return 1 ;;
+    --limit) _gm6_digits "$2" || return 1 ;;
+    --state)
+      case $2 in
+        open|closed|merged|all) : ;;
+        *) return 1 ;;
+      esac ;;
+    -H)
+      case $2 in
+        Accept:*) : ;;
+        *) return 1 ;;
+      esac
+      case $2 in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9:=,./+_-]*) return 1 ;;
+      esac ;;
+  esac
+  return 0
+}
+_t14_pos() {   # the positional word of the subcommand, when it takes one
+  case $_T14_SUB in
+    pr-create|pr-list|pr-status|run-list|issue-list|auth-status) [ -z "$_T14_POS" ]; return $? ;;
+    api) [ -n "$_T14_POS" ]; return $? ;;
+    pr-view) if [ -z "$_T14_POS" ]; then return 0; fi; _gm6_digits "$_T14_POS" || _t14_bname "$_T14_POS"; return $? ;;
+    pr-checks|pr-diff|run-view|run-watch) if [ -z "$_T14_POS" ]; then return 0; fi; _gm6_digits "$_T14_POS"; return $? ;;
+    issue-view) _gm6_digits "$_T14_POS"; return $? ;;
+  esac
+  return 1
+}
+_t14_walk() {
+  _T14_SUB=''; _T14_R=''; _T14_BASE=''; _T14_HEADV=''; _T14_BF=''; _T14_HN=''; _T14_POS=''; _T14_DRAFT=0; _T14_SEEN=' '
+  _t14k_i=0; _t14k_pend=''
+  while IFS= read -r _t14k_w; do
+    _t14k_i=$((_t14k_i + 1))
+    if [ -n "$_t14k_pend" ]; then _t14_val "$_t14k_pend" "$_t14k_w" || return 1; _t14k_pend=''; continue; fi
+    case $_t14k_i in
+      1) [ "$_t14k_w" = gh ] || return 1; continue ;;
+      2)
+        case $_t14k_w in
+          api|pr|run|issue|auth) _T14_SUB=$_t14k_w ;;
+          *) return 1 ;;
+        esac
+        continue ;;
+      3) if [ "$_T14_SUB" != api ]; then
+           _T14_SUB=$_T14_SUB-$_t14k_w
+           case $_T14_SUB in
+             pr-create|pr-view|pr-list|pr-checks|pr-diff|pr-status|run-view|run-list|run-watch|issue-view|issue-list|auth-status) : ;;
+             *) return 1 ;;
+           esac
+           continue
+         fi ;;
+    esac
+    case $_t14k_w in
+      -*)
+        _t14_flag "$_T14_SUB" "$_t14k_w" || return 1
+        case $_T14_SEEN in
+          *" $_T14_FN "*) return 1 ;;   # MUT-T14DUP
+        esac
+        _T14_SEEN=$_T14_SEEN$_T14_FN' '
+        if [ "$_T14_AR" = 1 ]; then _t14k_pend=$_T14_FN; elif [ "$_T14_FN" = --draft ]; then _T14_DRAFT=1; fi ;;
+      *)
+        [ -z "$_T14_POS" ] || return 1   # MUT-T14POS
+        _T14_POS=$_t14k_w ;;
+    esac
+  done <<TFOURTEENWEOF
+\
+$_T14_W
+TFOURTEENWEOF
+  [ -z "$_t14k_pend" ] || return 1
+  [ "$_t14k_i" -ge 3 ] || return 1
+  _t14_pos || return 1
+  return 0
+}
+# _t14_parse "<cmd>": the shape of an admitted gh call; sets _t10_kind=gh on success (the call is whole, literal and listed); rc 1 on anything else. No pin fact is read here.
+_t14_parse() {
+  _t10_kind=''; _t10_B=''; _t10_exp=''; _t10_src=''; _t10_r=''
+  case $1 in
+    'gh '*) : ;;
+    *) return 1 ;;
+  esac
+  _t9_whole_call_ok "$1" || return 1   # MUT-T14GRAMMAR
+  _t14_words "$1" || return 1
+  _t14_walk || return 1
+  _t10_kind=gh
+  return 0
+}
+# _t14_repo: sets _T14_HOST and _T14_OR (owner/repo) from the pinned agreed URL (contribute.sh's ct_root recipe); rc 1 when the URL has no owner/repo shape.
+_t14_repo() {
+  case ${_GM_URL-} in
+    *://*) _t14r_u=${_GM_URL#*://}; _t14r_a=${_t14r_u%%/*}; _t14r_p=${_t14r_u#*/}; _T14_HOST=${_t14r_a#*@} ;;
+    *:*) _t14r_u=${_GM_URL#*@}; _T14_HOST=${_t14r_u%%:*}; _t14r_p=${_t14r_u#*:} ;;
+    *) return 1 ;;
+  esac
+  _T14_HOST=${_T14_HOST%%:*}; _t14r_p=${_t14r_p%/}; _t14r_p=${_t14r_p%.git}
+  case $_T14_HOST in
+    ''|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._-]*) return 1 ;;
+  esac
+  case $_t14r_p in
+    ''|/*|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._/-]*|..|../*|*/..|*/../*) return 1 ;;
+  esac
+  case $_t14r_p in
+    */*/*) return 1 ;;
+    */?*) : ;;
+    *) return 1 ;;
+  esac
+  _T14_OR=$_t14r_p
+  return 0
+}
+# _t14_ledger_any <key> <remote-id> <ref>: a well-formed CONFIRMED ledger line names the ref for this remote (any object).
+_t14_ledger_any() {
+  _gm6_hex64 "${1-}" || return 1
+  _t14l_f=$(_gm6_ledger_file "$1")
+  [ -f "$_t14l_f" ] || return 1
+  while IFS=' ' read -r _t14l_s _t14l_r _t14l_n _t14l_o _t14l_k _t14l_e _t14l_x || [ -n "$_t14l_s" ]; do
+    [ -z "$_t14l_x" ] || continue
+    [ "$_t14l_s" = confirmed ] || continue
+    _gm6_hex64 "$_t14l_r" || continue
+    _gm6_hexobj "$_t14l_o" || continue
+    _gm6_hex64 "$_t14l_k" || continue
+    _gm6_digits "$_t14l_e" || continue
+    if [ "$_t14l_r" = "$2" ] && [ "$_t14l_n" = "$3" ]; then return 0; fi   # MUT-T14LEDGER
+  done < "$_t14l_f"
+  return 1
+}
+# _t14_bf: _T14_BF is a regular file with one link inside the outbox, by its literal path and its realpath, with no dot-leading component, no secret name and no credential location on either.
+_t14_bf() {
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _T14_OB=$HOME/.sparkwright/repos/$_T14_HOST/$_T14_OR/outbox/$_GM_KEY
+  _T14_OBR=$(CDPATH='' cd -P -- "$_T14_OB" 2>/dev/null && pwd -P) || return 1
+  _t14b_p=$_T14_BF
+  case $_t14b_p in
+    "$_T14_OB"/?*) : ;; *) return 1 ;;   # MUT-T14BFLIT
+  esac
+  case $_t14b_p in
+    *//*|*/./*|*/../*|*/.|*/..) return 1 ;;
+  esac
+  _t14_dotless "${_t14b_p#"$_T14_OB"/}" || return 1   # MUT-T14BFDOT
+  if _is_secret_path "$_t14b_p"; then return 1; fi   # MUT-T14BFSECRET
+  if _t14_credloc "$_t14b_p"; then return 1; fi
+  [ -f "$_t14b_p" ] && [ ! -L "$_t14b_p" ] || return 1
+  _t14b_l=$(find "$_t14b_p" -type f -links 1 -print 2>/dev/null) || return 1
+  [ -n "$_t14b_l" ] || return 1   # MUT-T14BFNLINK
+  _t14b_d=$(CDPATH='' cd -P -- "${_t14b_p%/*}" 2>/dev/null && pwd -P) || return 1
+  _t14b_r=$_t14b_d/${_t14b_p##*/}
+  case $_t14b_r in
+    "$_T14_OBR"/?*) : ;; *) return 1 ;;   # MUT-T14BFREAL
+  esac
+  _t14_dotless "${_t14b_r#"$_T14_OBR"/}" || return 1   # MUT-T14BFRDOT
+  if _is_secret_path "$_t14b_r"; then return 1; fi   # MUT-T14BFRSECRET
+  if _t14_credloc "$_t14b_r"; then return 1; fi
+  return 0
+}
+# _t14_sha "<text>": 4 to 64 hex characters (a commit name).
+_t14_sha() {
+  case $1 in
+    ''|*[!0-9abcdefABCDEF]*) return 1 ;;
+  esac
+  [ "${#1}" -ge 4 ] && [ "${#1}" -le 64 ]
+}
+# _t14_shape "<path under repos/<owner>/<repo>/, no query>": Gap 4 section 1.2's allow-list of gh api path shapes (errata E7), exactly. Every other path, the comment and review paths and issues/<n>/timeline included, is refused. A <name> or <path> may hold / (the .., %2e and // refusals are _t14_api's).
+_t14_shape() {
+  _t14h_p=$1
+  case $_t14h_p in
+    pulls/*/files|pulls/*/commits) _t14h_n=${_t14h_p#pulls/}; _gm6_digits "${_t14h_n%/*}"; return $? ;;
+    pulls/*) _gm6_digits "${_t14h_p#pulls/}"; return $? ;;   # MUT-T14SHAPENUM
+    commits/*/check-runs|commits/*/check-suites|commits/*/status) _t14h_n=${_t14h_p#commits/}; _t14_sha "${_t14h_n%/*}"; return $? ;;
+    commits/*) _t14_sha "${_t14h_p#commits/}"; return $? ;;
+    check-runs/*/annotations) _t14h_n=${_t14h_p#check-runs/}; _gm6_digits "${_t14h_n%/*}"; return $? ;;
+    check-runs/*) _gm6_digits "${_t14h_p#check-runs/}"; return $? ;;
+    actions/runs/*/jobs) _t14h_n=${_t14h_p#actions/runs/}; _gm6_digits "${_t14h_n%/*}"; return $? ;;
+    actions/runs/*) _gm6_digits "${_t14h_p#actions/runs/}"; return $? ;;
+    actions/jobs/*/logs) _t14h_n=${_t14h_p#actions/jobs/}; _gm6_digits "${_t14h_n%/*}"; return $? ;;
+    branches/?*|rules/branches/?*|contents/?*)
+      case $_t14h_p in
+        */) return 1 ;;   # MUT-T14SHAPENAME
+      esac
+      return 0 ;;
+    *) return 1 ;;   # MUT-T14SHAPEDEF
+  esac
+}
+# _t14_api "<path>": a relative REST path under repos/<owner>/<repo>/ of the pinned remote, on the allow-list of path shapes, with only the query keys ref, filter, per_page and page.
+_t14_api() {
+  _t14a_p=$1
+  case $_t14a_p in
+    "repos/$_T14_OR/"?*) : ;; *) return 1 ;;   # MUT-T14APIREPO
+  esac
+  case $_t14a_p in
+    *..*|*%2[eE]*|*//*|*://*) return 1 ;;   # MUT-T14APIDOT
+  esac
+  case $_t14a_p in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._/%+,=\&?-]*) return 1 ;;
+  esac
+  _t14a_s=${_t14a_p#repos/*/*/}
+  _t14_shape "${_t14a_s%%\?*}" || return 1
+  case $_t14a_p in
+    *\?*)
+      _t14a_q=${_t14a_p#*\?}
+      case $_t14a_q in
+        ''|*\?*) return 1 ;;
+      esac
+      while [ -n "$_t14a_q" ]; do
+        _t14a_k=${_t14a_q%%'&'*}
+        case $_t14a_q in
+          *'&'*) _t14a_q=${_t14a_q#*'&'} ;;
+          *) _t14a_q='' ;;
+        esac
+        case ${_t14a_k%%=*} in
+          ref|filter|per_page|page) : ;; *) return 1 ;;   # MUT-T14APIQ
+        esac
+      done ;;
+  esac
+  return 0
+}
+# _t14_rok: _T14_R is the pinned repository in an admitted spelling; sets _T14_RS (the spelling the refusal names). For a github.com pin: OWNER/REPO or github.com/OWNER/REPO. For any other pinned host: HOST/OWNER/REPO only, the host matched without regard to case (gh with no GH_HOST reads a bare OWNER/REPO as github.com).
+_t14_rok() {
+  _t14o_p=$(printf '%s' "$_T14_HOST" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  if [ "$_t14o_p" = github.com ]; then _T14_RS="-R $_T14_OR or -R github.com/$_T14_OR"; else _T14_RS="-R $_T14_HOST/$_T14_OR"; fi
+  case $_T14_R in
+    */*/*) _t14o_h=${_T14_R%%/*}; _t14o_r=${_T14_R#*/} ;;
+    */*) _t14o_h=''; _t14o_r=$_T14_R ;;
+    *) return 1 ;;
+  esac
+  [ "$_t14o_r" = "$_T14_OR" ] || return 1
+  if [ -z "$_t14o_h" ]; then [ "$_t14o_p" = github.com ]; return $?; fi   # MUT-T14BARE
+  _t14o_h=$(printf '%s' "$_t14o_h" | LC_ALL=C tr 'A-Z' 'a-z') || return 1
+  [ "$_t14o_h" = "$_t14o_p" ]   # MUT-T14HOSTR
+}
+# _t14_trkenv: errata E9, any KIT_TRACKER_* variable in the environment, set to anything, even empty, refuses the admitted gh form (the agent's tracker credential is the agent account's, and the person's own is not in its reach). Only whether a name is set is tested; no value is read or printed. rc 1 refuses.
+_t14_trkenv() {
+  _t14t_rc=0; _t14t_o=$(env 2>/dev/null) || _t14t_rc=$?
+  if [ "$_t14t_rc" != 0 ]; then _t14_hit trk "the environment could not be read, so the gh call is refused; ask the person to make it"; return 1; fi
+  while IFS= read -r _t14t_l || [ -n "$_t14t_l" ]; do
+    case $_t14t_l in
+      KIT_TRACKER_*=*) _t14_hit trk "in contributor mode the environment sets ${_t14t_l%%=*}, a tracker variable, so the gh call is refused: the agent's tracker credential is the agent account's. Unset it"; return 1 ;;
+    esac
+  done <<TFOURTEENTEOF
+\
+$_t14t_o
+TFOURTEENTEOF
+  return 0
+}
+# _t14_getm "<method text>": rc 0 when it is GET (the leading = of -X=GET is dropped, case ignored).
+_t14_getm() { _t14m_v=${1#=}; _t14m_v=$(printf '%s' "$_t14m_v" | LC_ALL=C tr 'a-z' 'A-Z') || return 1; [ "$_t14m_v" = GET ]; }
+# _t14_rawseg "<one command line, quotes removed>": rc 0 when the line runs gh pr comment, gh pr review, gh issue comment, or gh api with a method other than GET or any -f, -F, --field, --raw-field or --input. State 0 looks for the head (past assignments and wrappers), 1 for the gh subcommand, 2 for the pr or issue verb, 3 reads the flags of gh api.
+_t14_rawseg() {
+  _t14s_r=$1; _t14s_st=0; _t14s_sub=''; _t14s_pend=0
+  while [ -n "$_t14s_r" ]; do
+    _t14s_r=${_t14s_r#"${_t14s_r%%[![:space:]]*}"}
+    [ -n "$_t14s_r" ] || break
+    _t14s_w=${_t14s_r%%[[:space:]]*}
+    _t14s_r=${_t14s_r#"$_t14s_w"}
+    case $_t14s_st in
+      0)
+        case $_t14s_w in
+          *=*|if|then|elif|else|do|while|until|'!'|env|command|sudo|exec|nohup|time|nice|noglob|builtin|-*) continue ;;
+        esac
+        case ${_t14s_w##*/} in
+          gh) _t14s_st=1 ;;
+          *) return 1 ;;
+        esac ;;
+      1)
+        case $_t14s_w in
+          -*) continue ;;
+        esac
+        _t14s_sub=$_t14s_w
+        case $_t14s_sub in
+          api) _t14s_st=3 ;;
+          pr|issue) _t14s_st=2 ;;
+          *) return 1 ;;
+        esac ;;
+      2)
+        case $_t14s_w in
+          -*) continue ;;
+        esac
+        case $_t14s_sub:$_t14s_w in
+          pr:comment|pr:review|issue:comment) return 0 ;;   # MUT-T14RAWSUB
+        esac
+        return 1 ;;
+      3)
+        if [ "$_t14s_pend" = 1 ]; then
+          _t14s_pend=0
+          _t14_getm "$_t14s_w" || return 0   # MUT-T14RAWMETH
+          continue
+        fi
+        case $_t14s_w in
+          --method|-X) _t14s_pend=1 ;;
+          --method=*) _t14_getm "${_t14s_w#--method=}" || return 0 ;;
+          --field|--field=*|--raw-field|--raw-field=*|--input|--input=*) return 0 ;;   # MUT-T14RAWFLD
+          --*) : ;;
+          -X?*) _t14_getm "${_t14s_w#-X}" || return 0 ;;
+          -*[fFX]*) return 0 ;;
+        esac ;;
+    esac
+  done
+  [ "$_t14s_pend" = 0 ] || return 0
+  return 1
+}
+# _t14_rawgh "<cmd>": rc 0 when any segment of the call is a raw comment, review or write form of gh (see _t14_rawseg). The segments are the call split on ; & | ( ) { } and the backtick and newline, with quotes and backslashes removed. Mode is not read: this binds adopted and contributor mode alike (errata E5).
+_t14_rawgh() {
+  case $1 in
+    *gh*) : ;;
+    *) return 1 ;;
+  esac
+  _t14g_t=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C tr ';&|(){}\140\n' '\n\n\n\n\n\n\n\n\n') || _guard_fault t14-rawgh
+  while IFS= read -r _t14g_l || [ -n "$_t14g_l" ]; do
+    if _t14_rawseg "$_t14g_l"; then return 0; fi
+  done <<TFOURTEENGEOF
+\
+$_t14g_t
+TFOURTEENGEOF
+  return 1
+}
+# _t14_conds: the pin comparisons; _t10_where has run (_GM_URL, _GM_KEY and _GP_BRANCH are the pin's). Each refusal sets _T12_MSG and returns 1.
+_t14_conds() {
+  _t14_repo || { _t14_hit repo "the pinned remote URL has no owner/repo shape, so the gh call is refused; ask the person to make it"; return 1; }
+  _t14_trkenv || return 1   # MUT-T14TRK
+  if [ -n "${GH_REPO-}" ]; then
+    case $GH_REPO in
+      "$_T14_OR"|"$_T14_HOST/$_T14_OR") : ;; *) _t14_hit env "the environment sets GH_REPO to another repository, so the gh call is refused. Unset it"; return 1 ;;   # MUT-T14GHREPO
+    esac
+  fi
+  if [ -n "${GH_HOST-}" ] && [ "$GH_HOST" != "$_T14_HOST" ]; then _t14_hit env "the environment sets GH_HOST to another host, so the gh call is refused. Unset it"; return 1; fi   # MUT-T14GHHOST
+  case $_T14_SUB in
+    auth-status) return 0 ;;
+    api)
+      if [ "$_T14_HOST" = github.com ]; then _t14c_h=''; else _t14c_h=$_T14_HOST; fi
+      if [ "$_T14_HN" != "$_t14c_h" ]; then _t14_hit api "gh api takes --hostname equal to the pinned host for a pin that is not github.com, and no --hostname for github.com"; return 1; fi   # MUT-T14HOSTNAME
+      _t14_api "$_T14_POS" || { _t14_hit api "gh api takes only a relative path of one listed shape under repos/<owner>/<repo>/ of the pinned remote (pulls/<n>, pulls/<n>/files, pulls/<n>/commits, commits/<sha>, commits/<sha>/check-runs, check-suites or status, check-runs/<id>, check-runs/<id>/annotations, actions/runs/<id>, actions/runs/<id>/jobs, actions/jobs/<id>/logs, branches/<name>, rules/branches/<name>, contents/<path>), with no .. or %2e or //, and only the query keys ref, filter, per_page and page. Comment and review paths are read through the inbox"; return 1; }
+      return 0 ;;
+  esac
+  if ! _t14_rok; then _t14_hit repo "every admitted gh form carries $_T14_RS (the pinned host, owner and repo) and no other repository or host"; return 1; fi   # MUT-T14R
+  if { [ "$_T14_SUB" = pr-view ] || [ "$_T14_SUB" = issue-view ]; } && case $_T14_SEEN in
+    *' --json '*) false ;; *) true ;; esac; then _t14_hit view "plain gh pr view and gh issue view (no --json) are refused: their output may carry a comment body, and Gap 4's build cell has not shown that it does not. Use --json with the fields you need (not comments, reviews, latestReviews or reviewRequests)"; return 1; fi   # MUT-T14VIEW
+  [ "$_T14_SUB" = pr-create ] || return 0
+  if [ "$_T14_DRAFT" != 1 ]; then _t14_hit draft "gh pr create is admitted only with --draft (or -d): a PR the agent opens is a draft"; return 1; fi   # MUT-T14DRAFT
+  case $_T14_HEADV in
+    ''|-*|*:*|HEAD) _t14_hit head "gh pr create needs --head <branch>, a plain branch name"; return 1 ;;
+  esac
+  _gm6_git check-ref-format "refs/heads/$_T14_HEADV" >/dev/null 2>&1 || { _t14_hit head "gh pr create needs --head <branch>, a plain branch name"; return 1; }
+  _t14c_id=$(printf '%s' "$_GM_URL" | _gm6_sha) || { _t14_hit head "the remote id could not be computed"; return 1; }
+  _t14_ledger_any "$_GM_KEY" "$_t14c_id" "refs/heads/$_T14_HEADV" || { _t14_hit head "gh pr create needs a branch the push ledger has CONFIRMED for this remote (push it with the admitted push form first), so gh never pushes or forks on its own"; return 1; }
+  if [ -z "$_T14_BASE" ] || [ "$_T14_BASE" != "$_GP_BRANCH" ]; then _t14_hit base "gh pr create needs --base equal to the pin's default branch"; return 1; fi   # MUT-T14BASE
+  if [ -n "$_T14_BF" ]; then _t14_bf || { _t14_hit body "--body-file must be a regular file with one link inside this clone's outbox, with no dot-leading name, secret name or credential location on its path or its real path. Write it there with the Write tool"; return 1; }; fi
+  return 0
+}
+# === end SWAS-1295 T14 ===
+# === SWAS-1295 T20 — THE KIT-VERB ADMISSION (design 2026-12-05-contributor-mode-p3b section 3b.1; errata E5, E6, E8, E9; plan task T20) ==========================================================================
+# A kit verb runs from a team clone only as the ENTIRE call, as one segment: a bare sh, then the literal absolute path <K>/scripts/<name> (or <K>/conformance/promotion-readiness.sh), then the verb and its literal arguments. T20 rides the same admitter as the push, fetch and gh forms:
+# _t10_judge parses the call with _t20_parse (_t10_kind=kit) and, after _t10_where (the pin, the toplevel, contributor mode) and the T12 and T13 checks, _t20_conds checks the facts. So the route-A forms (the T9 excludedCommands entries) are admitted through _t10_t9_admit, and the closed read-only and
+# board forms are judged by the same function; there is no early return from the guard and no other rule is skipped here. THE FORMS (whole words, single spaces, every other flag refused, so a flag the design reserves to a person, such as --show-all, never matches):
+#   sparkwright evidence <n|--head> [--body]      sparkwright evidence --check <n>      sparkwright ready <n>      sparkwright contrib inbox [--all]      sparkwright contrib refresh <n>
+#   sparkwright contrib reply <n> <abs outbox file> [--in-reply-to <digits>]      sparkwright contrib brief [--check]      sparkwright start <ROW-ID> [--changed <file>]      sparkwright board show|list|claim|release|move ...      board.sh show|list|claim|release|move|create|edit|rank|comment ...
+#   start.sh <ROW-ID> [--changed <file>]      promotion-verify.sh record --no-push ...      promotion-readiness.sh --class --changed <file>      (release --stale is refused; a command-scope option word is refused in every free argument)
+# THE FACTS (_t20_conds): <K> is a literal absolute path whose realpath equals PROTECTED_ROOT; the named script is a regular file (no link) whose directory realpath is PROTECTED_ROOT/scripts or PROTECTED_ROOT/conformance; PROTECTED_ROOT is not the team clone and not inside it; a verb that reaches the forge
+# (evidence, ready, contrib) is refused when GH_REPO or GH_HOST names another repository or host; a board verb is refused when any KIT_TRACKER_* name is set; a contrib reply file is a regular one-link file in this clone's outbox by its literal path and its realpath (T14's recipe). The `cd <kit> && sh ...` form is no form here and stays refused.
+_T20_P=''; _T20_A=''; _T20_R=''; _T20_X=''; _T20_K=''; _T20_BASE=''; _T20_DIR3=''; _T20_FILE=''; _T20_FORGE=0; _T20_BOARD=0
+_t20_hit() { _t12_hit "t20-$1" "$2"; }   # <tag> <text>; always rc 0
+# _t20_pop: the next word of _T20_R goes to _T20_X; rc 1 when there is none.
+_t20_pop() {
+  _T20_X=''
+  [ -n "$_T20_R" ] || return 1
+  case $_T20_R in
+    *"$_T10_NL"*) _T20_X=${_T20_R%%"$_T10_NL"*}; _T20_R=${_T20_R#*"$_T10_NL"} ;;
+    *) _T20_X=$_T20_R; _T20_R='' ;;
+  esac
+  return 0
+}
+# _t20_split: _T14_W (the words of the whole call) goes to the script path (_T20_P) and the argument words (_T20_A); the first word is sh.
+_t20_split() {
+  _T20_P=''; _T20_A=''
+  _t20p_n=0
+  while IFS= read -r _t20p_w; do
+    _t20p_n=$((_t20p_n + 1))
+    case $_t20p_n in
+      1) [ "$_t20p_w" = sh ] || return 1 ;;
+      2) _T20_P=$_t20p_w ;;
+      *) _T20_A=${_T20_A:+$_T20_A$_T10_NL}$_t20p_w ;;
+    esac
+  done <<TTWENTYWEOF
+\
+$_T14_W
+TTWENTYWEOF
+  [ "$_t20p_n" -ge 3 ]
+}
+# _t20_args_ok: no word left in _T20_R is a command-scope option (-c, -C, --git-dir, --work-tree, --exec-path, --namespace, --config-env, --super-prefix).
+_t20_args_ok() {
+  _t20a_r=$_T20_R
+  while [ -n "$_t20a_r" ]; do
+    case $_t20a_r in
+      *"$_T10_NL"*) _t20a_w=${_t20a_r%%"$_T10_NL"*}; _t20a_r=${_t20a_r#*"$_T10_NL"} ;;
+      *) _t20a_w=$_t20a_r; _t20a_r='' ;;
+    esac
+    case $_t20a_w in
+      -c|-C|-c?*|-C?*|--git-dir*|--work-tree*|--exec-path*|--namespace*|--config-env*|--super-prefix*) return 1 ;;
+    esac
+  done
+  return 0
+}
+_t20_row() {   # a board row id: [A-Z0-9][A-Z0-9-]*
+  case $1 in
+    ''|-*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]*) return 1 ;;
+  esac
+  return 0
+}
+_t20_evidence() {   # evidence <n|--head> [--body]   or   evidence --check <n>
+  _t20_pop || return 1
+  case $_T20_X in
+    --check) _t20_pop || return 1; _gm6_digits "$_T20_X" || return 1; [ -z "$_T20_R" ]; return $? ;;
+    --head) : ;;
+    *) _gm6_digits "$_T20_X" || return 1 ;;
+  esac
+  [ -n "$_T20_R" ] || return 0
+  _t20_pop || return 1
+  [ "$_T20_X" = --body ] && [ -z "$_T20_R" ]
+}
+_t20_ready() { _t20_pop || return 1; _gm6_digits "$_T20_X" || return 1; [ -z "$_T20_R" ]; }   # ready <n>
+_t20_reply() {   # contrib reply <n> <abs file> [--in-reply-to <digits>]; the outbox test is _t20_conds'
+  _t20_pop || return 1
+  _gm6_digits "$_T20_X" || return 1
+  _t20_pop || return 1
+  case $_T20_X in
+    /?*) _T20_FILE=$_T20_X ;;
+    *) return 1 ;;
+  esac
+  [ -n "$_T20_R" ] || return 0
+  _t20_pop || return 1
+  [ "$_T20_X" = --in-reply-to ] || return 1
+  _t20_pop || return 1
+  _gm6_digits "$_T20_X" || return 1
+  [ -z "$_T20_R" ]
+}
+_t20_contrib() {   # contrib inbox [--all] | refresh <n> | reply ... | brief [--check]
+  _t20_pop || return 1
+  case $_T20_X in
+    inbox) [ -n "$_T20_R" ] || return 0; _t20_pop || return 1; [ "$_T20_X" = --all ] && [ -z "$_T20_R" ] ;;
+    refresh) _t20_pop || return 1; _gm6_digits "$_T20_X" || return 1; [ -z "$_T20_R" ] ;;
+    reply) _t20_reply ;;
+    brief) [ -n "$_T20_R" ] || return 0; _t20_pop || return 1; [ "$_T20_X" = --check ] && [ -z "$_T20_R" ] ;;
+    *) return 1 ;;
+  esac
+}
+_t20_board() {   # <via: script | dispatcher>: board <sub> <args>; create, edit, rank and comment are the script's forms (the T9 entries)
+  _t20_pop || return 1
+  _t20b_s=$_T20_X
+  case $_t20b_s in
+    show|list|claim|release|move) : ;;
+    create|edit|rank|comment) [ "$1" = script ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  _t20_args_ok || return 1
+  if [ "$_t20b_s" = release ]; then
+    case "$_T10_NL$_T20_R" in
+      *"$_T10_NL--stale"*) return 1 ;;
+    esac
+  fi
+  _T20_BOARD=1
+  return 0
+}
+_t20_start() {   # start <ROW-ID> [--changed <file>]
+  _t20_pop || return 1
+  _t20_row "$_T20_X" || return 1
+  [ -n "$_T20_R" ] || return 0
+  _t20_pop || return 1
+  [ "$_T20_X" = --changed ] || return 1
+  _t20_pop || return 1
+  case $_T20_X in
+    -*) return 1 ;;
+  esac
+  [ -z "$_T20_R" ]
+}
+_t20_record() {   # promotion-verify.sh record --no-push <free literal arguments, none --push>
+  _t20_pop || return 1
+  [ "$_T20_X" = record ] || return 1
+  _t20_pop || return 1
+  [ "$_T20_X" = --no-push ] || return 1
+  _t20_args_ok || return 1
+  case "$_T10_NL$_T20_R$_T10_NL" in
+    *"$_T10_NL--push$_T10_NL"*) return 1 ;;
+  esac
+  return 0
+}
+_t20_class() {   # promotion-readiness.sh --class --changed <file>
+  _t20_pop || return 1
+  [ "$_T20_X" = --class ] || return 1
+  _t20_pop || return 1
+  [ "$_T20_X" = --changed ] || return 1
+  _t20_pop || return 1
+  case $_T20_X in
+    -*) return 1 ;;
+  esac
+  [ -z "$_T20_R" ]
+}
+_t20_disp() {   # the dispatcher: the verb word, whole
+  _t20_pop || return 1
+  case $_T20_X in
+    evidence) _T20_FORGE=1; _t20_evidence ;;
+    ready) _T20_FORGE=1; _t20_ready ;;
+    contrib) _T20_FORGE=1; _t20_contrib ;;   # MUT-T20WORD
+    board) _t20_board dispatcher ;;
+    start) _t20_start ;;
+    *) return 1 ;;
+  esac
+}
+# _t20_shape "<call>": the script path and the verb form. Sets _T20_P _T20_K _T20_DIR3 _T20_BASE _T20_FILE _T20_FORGE _T20_BOARD; no file and no pin fact is read here.
+_t20_shape() {
+  _T20_FILE=''; _T20_FORGE=0; _T20_BOARD=0
+  case $1 in
+    'sh /'*) : ;;
+    *) return 1 ;;
+  esac
+  case $_T20_P in
+    *//*|*/./*|*/../*|*/.|*/..) return 1 ;;
+  esac
+  case $_T20_P in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0-9._/@%+,=:-]*) return 1 ;;
+  esac
+  _t20s_d=${_T20_P%/*}
+  _T20_BASE=${_T20_P##*/}
+  _T20_DIR3=${_t20s_d##*/}
+  _T20_K=${_t20s_d%/*}
+  case $_T20_K in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _T20_R=$_T20_A
+  case $_T20_DIR3/$_T20_BASE in
+    scripts/sparkwright) _t20_disp ;;
+    scripts/board.sh) _t20_board script ;;
+    scripts/start.sh) _t20_start ;;
+    scripts/promotion-verify.sh) _t20_record ;;
+    conformance/promotion-readiness.sh) _t20_class ;;
+    *) return 1 ;;
+  esac
+}
+# _t20_parse "<cmd>": sets _t10_kind=kit when the call is whole, literal and one listed form; rc 1 on anything else.
+_t20_parse() {
+  _t10_kind=''; _t10_B=''; _t10_exp=''; _t10_src=''; _t10_r=''
+  case $1 in
+    'sh '*) : ;;
+    *) return 1 ;;
+  esac
+  _t9_whole_call_ok "$1" || return 1
+  _t14_words "$1" || return 1
+  _t20_split || return 1
+  _t20_shape "$1" || return 1
+  _t10_kind=kit
+  return 0
+}
+# _t20_forge: a verb that reaches the forge through gh is refused when the environment names another repository or host (the same two tests as T14's).
+_t20_forge() {
+  _t14_repo || { _t20_hit repo "the pinned remote URL has no owner/repo shape, so the kit verb is refused; ask the person to make it"; return 1; }
+  if [ -n "${GH_REPO-}" ]; then
+    case $GH_REPO in
+      "$_T14_OR"|"$_T14_HOST/$_T14_OR") : ;;
+      *) _t20_hit env "the environment sets GH_REPO to another repository, so the kit verb is refused. Unset it"; return 1 ;;
+    esac
+  fi
+  if [ -n "${GH_HOST-}" ] && [ "$GH_HOST" != "$_T14_HOST" ]; then _t20_hit env "the environment sets GH_HOST to another host, so the kit verb is refused. Unset it"; return 1; fi
+  return 0
+}
+# _t20_root: <K> and the script by their realpaths against PROTECTED_ROOT, and PROTECTED_ROOT against the team clone (_t10_tp, set by _t10_where).
+_t20_root() {
+  _t20c_pr=${PROTECTED_ROOT-}
+  case $_t20c_pr in
+    /?*) : ;;
+    *) _t20_hit root "the kit root the guard was loaded from is unknown, so the kit verb is refused"; return 1 ;;
+  esac
+  _t20c_pr=$(CDPATH='' cd -P -- "$_t20c_pr" 2>/dev/null && pwd -P) || { _t20_hit root "the kit root the guard was loaded from cannot be read, so the kit verb is refused"; return 1; }
+  _t20c_k=$(CDPATH='' cd -P -- "$_T20_K" 2>/dev/null && pwd -P) || { _t20_hit kit "the kit path in the call names no directory; the kit verb is admitted only by the absolute path of the kit checkout this guard was loaded from"; return 1; }
+  [ "$_t20c_k" = "$_t20c_pr" ] || { _t20_hit kit "the kit path in the call is not the kit checkout this guard was loaded from; the kit verb is admitted only by that checkout's absolute path"; return 1; }   # MUT-T20ROOT
+  case $_t20c_pr/ in
+    "$_t10_tp"/*) _t20_hit inside "the kit checkout this guard was loaded from is this team clone or lies inside it, so its scripts are the team's files and the kit verb is refused"; return 1 ;;   # MUT-T20INSIDE
+  esac
+  if [ ! -f "$_T20_P" ] || [ -L "$_T20_P" ]; then _t20_hit script "the kit script is not a regular file (a link or a missing file), so the kit verb is refused"; return 1; fi
+  _t20c_sd=$(CDPATH='' cd -P -- "${_T20_P%/*}" 2>/dev/null && pwd -P) || { _t20_hit script "the directory of the kit script cannot be read, so the kit verb is refused"; return 1; }
+  [ "$_t20c_sd" = "$_t20c_pr/$_T20_DIR3" ] || { _t20_hit script "the kit script does not lie under scripts/ or conformance/ of the kit checkout, so the kit verb is refused"; return 1; }
+  return 0
+}
+# _t20_conds: the facts of an admitted shape; _t10_where has run. Each refusal sets _T12_MSG and returns 1.
+_t20_conds() {
+  _t20_root || return 1
+  if [ "$_T20_FORGE" = 1 ]; then _t20_forge || return 1; fi
+  if [ "$_T20_BOARD" = 1 ]; then _t14_trkenv || return 1; fi
+  [ -n "$_T20_FILE" ] || return 0
+  _t14_repo || { _t20_hit repo "the pinned remote URL has no owner/repo shape, so the kit verb is refused; ask the person to make it"; return 1; }
+  _T14_BF=$_T20_FILE
+  _t14_bf || { _t20_hit reply "contrib reply takes a regular file with one link inside this clone's outbox, with no dot-leading name, secret name or credential location on its path or its real path. Write it there with the Write tool"; return 1; }
+  return 0
+}
+# === end SWAS-1295 T20 ===
+# === SWAS-1295 T15 — EVERY TOOL AND THE CREDENTIAL LOCATIONS (design 2026-12-05-contributor-mode-p3b section 3 "every tool and the credential locations"; errata E10 S6 branch; plan task T15) ====================================================================
+# guard_check_tool "<tool>" "<tool_input json>" "<dir>" is called by the PreToolUse adapter for every tool but Bash (and Write, Edit and the other writers, which keep guard_check_path). In ADOPTED mode it returns 0 and nothing changes. In CONTRIBUTOR mode it is ADD-ONLY: rc 0 lets the adapter run its older arms, rc 1 prints the refusal.
+# Every string leaf of the tool input is READ AS A PATH ("~" and "~/" expanded, a file:// prefix dropped, a relative path put under the tool's directory) and tested against the credential locations by its literal path, its resolved path (cd -P for the directory part, a final link followed up to 16 hops) and its inode (only above
+# one link, and only against locations that are regular files: no directory such as cache/ or logs/ is walked). The locations are the defaults in _T15_DEFAULTS plus ~/.sparkwright/credential-locations (one location per line, ~/ or absolute, # comments; a trailing /** is admitted; a leading or interior ** or any other glob, a relative
+# line, a . or .. component or the root is REFUSED, and a refused line fails closed: every contributor-mode tool call is denied with a message that names the line). The match is case-folded (a case-insensitive file system names one file two ways). A Grep or Glob search root (path, glob or pattern up to its first glob character) that is,
+# or lies above, a location is denied. A budget of 2 seconds (the clock of T11, whole seconds) fails closed with one sanctioned retry. An mcp__ tool is denied unless ~/.sparkwright/mcp-allow lists it (one tool name per line, then optionally a space and comma-separated path parameters); a declared path parameter must lie in this clone's
+# outbox by its literal AND its resolved path; every other leaf gets the credential test above. The keychain belt (_t15_cmd_denied) denies a Bash segment whose head is a keychain or secret-store command. THE HARNESS-ADAPTER-ROW DENY (E10 S6): the adapter sets _T15_ROW to the row of docs/operations/harness-adapters.md it implements; a caller whose row is
+# not claude-code is denied every tool in contributor mode. There is NO every-call deny of the C11 kind, no launchers-seen mark and no C11 cell; the overlay settings are T28's. Messages name locations and paths only, never a leaf's content. CEILING, disclosed: a path built at run time by a program or read from a file the tool opens is not seen.
+_T15_MSG=''; _T15_H=''; _T15_HP=''; _T15_LOC=''; _T15_LOCL=''; _T15_LOADED=''; _T15_ABS=''; _T15_RES=''; _T15_HIT=''; _T15_LV=''; _T15_T0=''; _T15_OB=''; _T15_OBR=''; _T15_DIR=''; _T15_D3=''; _T15_INO=''; _T15_KEYW=''   # gitleaks:allow (empty initialisers; the generic-api-key rule reads _T15_KEYW= as a key)
+_T15_RAW=''; _T15_MD=''
+# The design's ratified list (P3b-Q12), no more: ~/.ssh/**, ~/.config/gh/**, ~/.netrc, ~/.git-credentials, ~/.config/git/credentials, ~/.aws/**, ~/.npmrc, ~/.docker/config.json, ~/.kube/**, ~/.pypirc, ~/.config/gcloud/**; the $XDG_CONFIG_HOME forms of gh and git/credentials are added by _t15_xdg. The person extends the list in ~/.sparkwright/credential-locations.
+_T15_DEFAULTS='.ssh .config/gh .netrc .git-credentials .config/git/credentials .aws .npmrc .docker/config.json .kube .pypirc .config/gcloud'
+_t15_hit() {   # <text>; always rc 0. SWAS-1443 C2: the why clause ends the text (the long form after a full stop, since the texts carry none)
+  _gm6_why_set
+  case $_GM6_WC in
+    ' Mode why='*) _T15_MSG="13: in contributor mode $1.$_GM6_WC" ;;
+    *) _T15_MSG="13: in contributor mode $1$_GM6_WC" ;;
+  esac
+  return 0
+}
+_t15_tick() {   # rc 1 when the 2 second budget is spent (whole seconds, so a spent budget reads as 2 or more)
+  [ -n "$_T15_T0" ] || return 0
+  _t15k_n=$(_t11_now 2>/dev/null) || _t15k_n=''
+  _gm6_digits "$_t15k_n" || return 0
+  if [ $((_t15k_n - _T15_T0)) -ge 2 ]; then _t15_hit "the guard's 2 second budget for judging one tool call was spent, so the call is refused. Retry the same call once; if it is refused again, stop and hand it back"; return 1; fi   # MUT-T15BUDGET
+  return 0
+}
+_t15_badline() {   # <line number> <line> <why>: a refused line of the extension file
+  _t15b_s=$(printf '%s' "$2" | LC_ALL=C tr -cd '[:print:]') || _t15b_s='?'
+  _t15_hit "the file ~/.sparkwright/credential-locations is refused at line $1 ($3): [$(printf '%.80s' "$_t15b_s")]. Every tool call is refused until the person fixes that line. A trailing /** is admitted; a leading or interior ** or any other glob is not"
+  return 1
+}
+_t15_addloc() {   # <absolute location>: the location as written and, under HOME, in the physical form of HOME
+  _T15_LOC=$_T15_LOC$1$_T10_NL
+  case $1 in
+    "$_T15_H"|"$_T15_H"/*) _T15_LOC=$_T15_LOC$_T15_HP${1#"$_T15_H"}$_T10_NL ;;
+  esac
+}
+_t15_ext() {   # reads ~/.sparkwright/credential-locations once; rc 1 (with _T15_MSG) on a refused line or an unreadable file
+  _t15e_f=$_T15_H/.sparkwright/credential-locations
+  if [ ! -e "$_t15e_f" ] && [ ! -L "$_t15e_f" ]; then return 0; fi
+  if [ ! -f "$_t15e_f" ] || [ ! -r "$_t15e_f" ]; then _t15_hit "the file ~/.sparkwright/credential-locations cannot be read as a plain file, so every tool call is refused until the person fixes it"; return 1; fi
+  _t15e_n=0
+  while IFS= read -r _t15e_l || [ -n "$_t15e_l" ]; do
+    _t15e_n=$((_t15e_n + 1))
+    _t15e_l=${_t15e_l%"${_t15e_l##*[![:space:]]}"}
+    _t15e_l=${_t15e_l#"${_t15e_l%%[![:space:]]*}"}
+    case $_t15e_l in
+      ''|'#'*) continue ;;
+    esac
+    _t15e_b=$_t15e_l
+    case $_t15e_b in
+      */'**') _t15e_b=${_t15e_b%'/**'} ;;   # MUT-T15TRAIL
+    esac
+    case $_t15e_b in
+      *[*?[{]*) _t15_badline "$_t15e_n" "$_t15e_l" "a glob other than a trailing /**"; return 1 ;;   # MUT-T15STAR
+    esac
+    case $_t15e_b in
+      '~/'*) _t15e_b=$_T15_H/${_t15e_b#'~/'} ;;
+      /*) : ;;
+      *) _t15_badline "$_t15e_n" "$_t15e_l" "not an absolute or ~/ path"; return 1 ;;
+    esac
+    case $_t15e_b in
+      */..|*/../*|*//*|*/.|*/./*) _t15_badline "$_t15e_n" "$_t15e_l" "an empty, . or .. component"; return 1 ;;   # MUT-T15DOTS
+    esac
+    _t15e_b=${_t15e_b%/}
+    if [ -z "$_t15e_b" ]; then _t15_badline "$_t15e_n" "$_t15e_l" "the root directory"; return 1; fi   # MUT-T15ROOTLINE
+    _t15_addloc "$_t15e_b"
+  done < "$_t15e_f"
+  return 0
+}
+_t15_xdg() {   # $XDG_CONFIG_HOME, only when set, non-empty and absolute: its gh and git/credentials, as written and in physical form (unset: the ~/.config entries cover it)
+  case ${XDG_CONFIG_HOME-} in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  _t15x_d=${XDG_CONFIG_HOME}
+  while :; do
+    case $_t15x_d in
+      ?*/) _t15x_d=${_t15x_d%/} ;;
+      *) break ;;
+    esac
+  done
+  [ "$_t15x_d" != / ] || return 0
+  _t15x_p=$(CDPATH='' cd -P -- "$_t15x_d" 2>/dev/null && pwd -P) || _t15x_p=$_t15x_d
+  for _t15x_e in gh git/credentials; do
+    _t15_addloc "$_t15x_d/$_t15x_e"
+    if [ "$_t15x_p" != "$_t15x_d" ]; then _T15_LOC=$_T15_LOC$_t15x_p/$_t15x_e$_T10_NL; fi
+  done
+  return 0
+}
+_t15_load() {   # the location list, once per HOME and XDG_CONFIG_HOME; rc 1 (with _T15_MSG) when it cannot be built: every tool call is then refused
+  if [ -n "$_T15_LOADED" ] && [ "$_T15_LOADED" = "${HOME-}${_T10_NL}${XDG_CONFIG_HOME-}" ]; then return 0; fi
+  _T15_LOADED=''; _T15_LOC=''; _T15_LOCL=''
+  case ${HOME-} in
+    /?*) : ;;
+    *) _t15_hit "HOME is not an absolute path, so the credential locations cannot be placed and every tool call is refused"; return 1 ;;
+  esac
+  _T15_H=${HOME%/}
+  if [ -z "$_T15_H" ]; then _t15_hit "HOME is the root directory, so the credential locations cannot be placed and every tool call is refused"; return 1; fi
+  _T15_HP=$(CDPATH='' cd -P -- "$_T15_H" 2>/dev/null && pwd -P) || { _t15_hit "HOME cannot be resolved, so the credential locations cannot be placed and every tool call is refused"; return 1; }
+  for _t15l_d in $_T15_DEFAULTS; do _t15_addloc "$_T15_H/$_t15l_d"; done   # MUT-T15DEFAULTS
+  _t15_xdg   # MUT-T15XDG
+  _t15_ext || return 1   # MUT-T15EXT
+  _T15_LOCL=$(printf '%s' "$_T15_LOC" | LC_ALL=C tr 'A-Z' 'a-z') || { _t15_hit "the credential location list could not be prepared, so every tool call is refused"; return 1; }
+  _T15_LOADED=${HOME-}${_T10_NL}${XDG_CONFIG_HOME-}
+  return 0
+}
+_t15_locmatch() {   # <lower-case absolute path>: rc 0 when it is a location or lies under one (_T15_HIT names the location)
+  while IFS= read -r _t15m_l; do
+    [ -n "$_t15m_l" ] || continue
+    case $1 in
+      "$_t15m_l"|"$_t15m_l"/*) _T15_HIT=$_t15m_l; return 0 ;;   # MUT-T15LIT
+    esac
+  done <<TFIFTEENLEOF
+\
+$_T15_LOCL
+TFIFTEENLEOF
+  return 1
+}
+_t15_lit() {   # <absolute path>: the case-folded prefix test; a fault reads as a hit
+  _t15l_p=$1
+  case $_t15l_p in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) _t15l_p=$(printf '%s' "$_t15l_p" | LC_ALL=C tr 'A-Z' 'a-z') || { _T15_HIT=fault; return 0; } ;;   # MUT-T15CASE
+  esac
+  _t15_locmatch "$_t15l_p"
+}
+_t15_above() {   # <absolute path>: rc 0 when it is, or is a directory above, a location
+  _t15v_p=${1%/}
+  case $_t15v_p in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) _t15v_p=$(printf '%s' "$_t15v_p" | LC_ALL=C tr 'A-Z' 'a-z') || { _T15_HIT=fault; return 0; } ;;
+  esac
+  while IFS= read -r _t15v_l; do
+    [ -n "$_t15v_l" ] || continue
+    case $_t15v_l/ in
+      "$_t15v_p"/*) _T15_HIT=$_t15v_l; return 0 ;;   # MUT-T15ABOVE
+    esac
+  done <<TFIFTEENAEOF
+\
+$_T15_LOCL
+TFIFTEENAEOF
+  return 1
+}
+_t15_norm() {   # <absolute path>: _T15_ABS is its textual normal form: // collapsed, . dropped, .. resolved against the preceding component (the root's parent is the root), no trailing slash; the path need not exist
+  _t15n_r=${1#/}; _t15n_o=''
+  while [ -n "$_t15n_r" ]; do
+    case $_t15n_r in
+      */*) _t15n_c=${_t15n_r%%/*}; _t15n_r=${_t15n_r#*/} ;;
+      *) _t15n_c=$_t15n_r; _t15n_r='' ;;
+    esac
+    case $_t15n_c in
+      ''|.) : ;;
+      ..) _t15n_o=${_t15n_o%/*} ;;
+      *) _t15n_o=$_t15n_o/$_t15n_c ;;
+    esac
+  done
+  _T15_ABS=${_t15n_o:-/}
+}
+_t15_abs() {   # <leaf>: _T15_RAW is the leaf read as an absolute path and _T15_ABS its textual normal form; rc 1 when the leaf is empty, rc 2 (_T15_HIT=unplaceable) when it is longer than any path
+  _t15a_p=$1
+  [ -n "$_t15a_p" ] || return 1
+  [ "${#_t15a_p}" -le 4096 ] || { _T15_HIT=unplaceable; return 2; }   # MUT-T15LONG
+  case $_t15a_p in
+    file://*) _t15a_p=${_t15a_p#file://} ;;   # MUT-T15FILE
+  esac
+  case $_t15a_p in
+    '~') _t15a_p=$_T15_H ;;
+    '~/'*) _t15a_p=$_T15_H/${_t15a_p#'~/'} ;;   # MUT-T15TILDE
+    /*) : ;;
+    *) _t15a_p=$_T15_DIR/$_t15a_p ;;
+  esac
+  while :; do
+    case $_t15a_p in
+      ?*/) _t15a_p=${_t15a_p%/} ;;
+      *) break ;;
+    esac
+  done
+  _T15_RAW=$_t15a_p
+  _t15_norm "$_t15a_p"   # MUT-T15NORM
+  return 0
+}
+_t15_resolve() {   # <absolute path>: _T15_RES is the physical path; rc 1 on a link loop (more than 16 hops)
+  _T15_RES=$1; _t15r_n=0
+  while [ "$_t15r_n" -lt 16 ]; do
+    _t15r_n=$((_t15r_n + 1))
+    case $_T15_RES in
+      */.|*/..) _t15r_p=$(CDPATH='' cd -P -- "$_T15_RES" 2>/dev/null && pwd -P) && _T15_RES=$_t15r_p ;;
+    esac
+    _t15r_d=${_T15_RES%/*}; _t15r_b=${_T15_RES##*/}
+    [ -n "$_t15r_d" ] || _t15r_d=/
+    _t15r_p=$(CDPATH='' cd -P -- "$_t15r_d" 2>/dev/null && pwd -P) || _t15r_p=$_t15r_d
+    if [ "$_t15r_p" = / ]; then _T15_RES=/$_t15r_b; else _T15_RES=$_t15r_p/$_t15r_b; fi
+    [ -L "$_T15_RES" ] || return 0   # MUT-T15RES
+    _t15r_t=$(readlink "$_T15_RES" 2>/dev/null) || return 1
+    case $_t15r_t in
+      /*) _T15_RES=$_t15r_t ;;
+      *) if [ "$_t15r_p" = / ]; then _T15_RES=/$_t15r_t; else _T15_RES=$_t15r_p/$_t15r_t; fi ;;   # SWAS-1295: a relative link target under / (macOS /tmp -> private/tmp) must not build //private/tmp, which misses every temp root
+    esac
+  done
+  return 1
+}
+_t15_ino() {   # <path>: _T15_INO is its inode number; rc 1 when it cannot be read
+  _t15n_s=$(ls -di -- "$1" 2>/dev/null) || return 1
+  read -r _T15_INO _t15n_x <<TFIFTEENNEOF
+\
+$_t15n_s
+TFIFTEENNEOF
+  case $_T15_INO in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+_t15_inode() {   # <resolved path>: rc 0 when it is a regular file with more than one link that shares an inode with a location that is a regular file; no directory is walked, so the cost is bounded by the list
+  [ -f "$1" ] || return 1
+  _t15i_s=$(ls -ld -- "$1" 2>/dev/null) || { _T15_HIT=fault; return 0; }
+  read -r _t15i_m _t15i_c _t15i_x <<TFIFTEENIEOF
+\
+$_t15i_s
+TFIFTEENIEOF
+  case $_t15i_c in
+    ''|*[!0-9]*) _T15_HIT=fault; return 0 ;;
+  esac
+  [ "$_t15i_c" -gt 1 ] || return 1
+  _t15_ino "$1" || { _T15_HIT=fault; return 0; }
+  _t15i_n=$_T15_INO
+  while IFS= read -r _t15i_l; do
+    [ -n "$_t15i_l" ] && [ -f "$_t15i_l" ] || continue
+    _t15_ino "$_t15i_l" || continue
+    if [ "$_T15_INO" = "$_t15i_n" ]; then _T15_HIT=$_t15i_l; return 0; fi   # MUT-T15INO
+  done <<TFIFTEENJEOFA
+\
+$_T15_LOC
+TFIFTEENJEOFA
+  return 1
+}
+_t15_leaf() {   # <leaf>: rc 0 when the leaf, read as a path, is or lies under a credential location (literal, resolved, inode); _T15_HIT names the location
+  _T15_HIT=''
+  _t15lr=0; _t15_abs "$1" || _t15lr=$?
+  case $_t15lr in   # an unplaceable leaf is a hit: fail closed
+    0) : ;;
+    2) return 0 ;;
+    *) return 1 ;;
+  esac
+  _t15_lit "$_T15_ABS" && return 0
+  _t15_resolve "$_T15_RAW" || { _T15_HIT=loop; return 0; }
+  _t15_lit "$_T15_RES" && return 0   # MUT-T15RESLIT
+  _t15_inode "$_T15_RES" && return 0
+  return 1
+}
+_t15_root() {   # <search root leaf>: rc 0 when the root, up to its first glob character, is or lies above a location
+  _t15o_r=$1
+  case $_t15o_r in
+    *[*?[{]*)
+      _t15o_r=${_t15o_r%%[*?[{]*}
+      case $_t15o_r in
+        */*) _t15o_r=${_t15o_r%/*} ;;
+        *) _t15o_r='' ;;
+      esac ;;
+  esac
+  [ -n "$_t15o_r" ] || _t15o_r=$_T15_DIR
+  _t15or=0; _t15_abs "$_t15o_r" || _t15or=$?
+  case $_t15or in
+    0) : ;;
+    2) return 0 ;;
+    *) return 1 ;;
+  esac
+  _t15_above "$_T15_ABS" && return 0
+  _t15_resolve "$_T15_RAW" || { _T15_HIT=loop; return 0; }
+  _t15_above "$_T15_RES"
+}
+_t15_dir() {   # <dir>: _T15_DIR is the tool's directory as an absolute path; rc 1 when it cannot be placed
+  case $1 in
+    /*) _T15_DIR=$1 ;;
+    *)
+      _T15_DIR=${PWD-}
+      case $1 in
+        .|'') : ;;
+        *) _T15_DIR=$_T15_DIR/$1 ;;
+      esac ;;
+  esac
+  case $_T15_DIR in
+    /?*) : ;;
+    *) _t15_hit "the directory of the tool call cannot be placed, so the call is refused"; return 1 ;;
+  esac
+  while :; do
+    case $_T15_DIR in
+      ?*/) _T15_DIR=${_T15_DIR%/} ;;
+      *) break ;;
+    esac
+  done
+  return 0
+}
+_t15_leaves() {   # <json>: _T15_LV lists every string leaf, one per line (a key is not a leaf)
+  _t15f_j=$1
+  if [ -z "$_t15f_j" ]; then _t15f_j='{}'; fi
+  _T15_LV=$(printf '%s' "$_t15f_j" | jq -r '.. | strings' 2>/dev/null) || { _t15_hit "the tool input could not be read as JSON strings (jq is missing or the input is not JSON), so the call is refused"; return 1; }
+  return 0
+}
+_t15_roots() {   # <tool> <json>: the Grep or Glob search roots
+  case $1 in
+    Grep) _t15q_e='[.path?, .glob?] | .[] | strings' ;;
+    *) _t15q_e='[.path?, .pattern?] | .[] | strings' ;;
+  esac
+  _t15q_v=$(printf '%s' "$2" | jq -r "$_t15q_e" 2>/dev/null) || { _t15_hit "the search roots of the tool input could not be read, so the search is refused"; return 1; }
+  while IFS= read -r _t15q_l; do
+    [ -n "$_t15q_l" ] || continue
+    if _t15_root "$_t15q_l"; then _t15_hit "the search root is, or lies above, the credential location $_T15_HIT, so the search is refused. Search inside the clone"; return 1; fi   # MUT-T15ROOT
+  done <<TFIFTEENQEOF
+\
+$_t15q_v
+TFIFTEENQEOF
+  return 0
+}
+_t15_row() {   # the harness-adapter-row deny (E10 S6): only the claude-code row judges every tool
+  case ${_T15_ROW-} in
+    claude-code) return 0 ;;
+  esac
+  _t15_hit "the harness adapter that called the guard (row '${_T15_ROW:-unnamed}') is not a row that judges every tool, so every tool call is refused. Run the session on the claude-code adapter row"
+  return 1
+}
+_t15_outno() { _t15_hit "a declared path parameter of an MCP tool must lie inside this clone's outbox, by its literal path and its real path, so the call is refused"; return 1; }
+_t15_outbox() {   # <dir>: _T15_OB is this clone's outbox and _T15_OBR its physical path
+  # SWAS-1295 P3b-E20 (the E10 shape on the MCP route): no call was parsed here, so _t10_where read _t10_kind and _t10_r unset under set -u and the guard faulted (rc 2) on every MCP call with a declared path parameter. Judge the pin's own remote (kind kit), then restore the caller's values (unset stays unset).
+  _t15o_ks=${_t10_kind+s}; _t15o_k=${_t10_kind-}; _t15o_rs=${_t10_r+s}; _t15o_r=${_t10_r-}
+  _t10_kind=kit; _t10_r=''   # MUT-T15OBKIND
+  _t15o_ok=0; _t10_where "$1" || _t15o_ok=1
+  if [ -n "$_t15o_ks" ]; then _t10_kind=$_t15o_k; else unset _t10_kind; fi
+  if [ -n "$_t15o_rs" ]; then _t10_r=$_t15o_r; else unset _t10_r; fi
+  [ "$_t15o_ok" = 0 ] || { _t15_hit "the outbox of this clone cannot be placed (no contributor pin), so an MCP tool with a path parameter is refused"; return 1; }
+  _t14_repo || { _t15_hit "the pinned remote has no owner/repo shape, so the outbox cannot be placed and an MCP tool with a path parameter is refused"; return 1; }
+  _T15_OB=$_T15_H/.sparkwright/repos/$_T14_HOST/$_T14_OR/outbox/$_GM_KEY
+  _T15_OBR=$(CDPATH='' cd -P -- "$_T15_OB" 2>/dev/null && pwd -P) || { _t15_hit "the outbox of this clone does not exist, so an MCP tool with a path parameter is refused"; return 1; }
+  return 0
+}
+_t15_inout() {   # <leaf>: rc 0 when the path lies inside the outbox by its literal path AND its resolved path
+  _t15_abs "$1" || { _t15_outno; return 1; }
+  case $_T15_RAW in
+    */..|*/../*) _t15_outno; return 1 ;;
+  esac
+  case $_T15_ABS in
+    "$_T15_OB"/?*) : ;; *) _t15_outno; return 1 ;;   # MUT-T15OUTLIT
+  esac
+  _t15_resolve "$_T15_RAW" || { _t15_outno; return 1; }
+  case $_T15_RES in
+    "$_T15_OBR"/?*) : ;; *) _t15_outno; return 1 ;;   # MUT-T15OUTRES
+  esac
+  return 0
+}
+_t15_mcp() {   # <tool> <json>: an mcp__ tool must be on ~/.sparkwright/mcp-allow; its declared path parameters must lie in the outbox
+  _t15p_f=$_T15_H/.sparkwright/mcp-allow
+  _t15p_ok=0; _t15p_rest=''
+  if [ -f "$_t15p_f" ] && [ -r "$_t15p_f" ]; then
+    while IFS= read -r _t15p_l || [ -n "$_t15p_l" ]; do
+      case $_t15p_l in
+        ''|'#'*) continue ;;
+      esac
+      if [ "${_t15p_l%% *}" = "$1" ]; then _t15p_ok=1; _t15p_rest=${_t15p_l#"$1"}; break; fi   # MUT-T15MCP
+    done < "$_t15p_f"
+  fi
+  if [ "$_t15p_ok" != 1 ]; then _t15_hit "the MCP tool $1 is not on ~/.sparkwright/mcp-allow, so the call is refused. The person adds a line naming the tool and, after a space, its comma-separated path parameters"; return 1; fi   # MUT-T15MCPON
+  # Fail closed on the line format: after the tool name the rest is exactly empty (no path parameter) or exactly one space and a comma-separated key list (no empty key, no space). A double space, a trailing space or an empty key used to read as "no parameters", which allowed the tool with no outbox test.
+  _t15p_m="the line for the MCP tool $1 in ~/.sparkwright/mcp-allow is malformed, so the tool is refused. A line is the tool name alone, or the tool name, exactly one space, then comma-separated path parameter names with no space and no empty name. The person fixes the file"
+  case $_t15p_rest in
+    '') : ;;
+    ' '*)
+      case ${_t15p_rest# } in
+        ''|*[[:space:]]*|,*|*,|*,,*) _t15_hit "$_t15p_m"; return 1 ;;   # MUT-T15MCPFMT
+      esac ;;
+    *) _t15_hit "$_t15p_m"; return 1 ;;
+  esac
+  _t15p_pp=${_t15p_rest# }
+  [ -n "$_t15p_pp" ] || return 0
+  _t15_outbox "$_T15_D3" || return 1
+  _t15p_r=$_t15p_pp,
+  while [ -n "$_t15p_r" ]; do
+    _t15p_k=${_t15p_r%%,*}; _t15p_r=${_t15p_r#*,}
+    [ -n "$_t15p_k" ] || continue
+    _t15p_v=$(printf '%s' "$2" | jq -r --arg k "$_t15p_k" '.. | objects | .[$k]? | .. | strings' 2>/dev/null) || { _t15_hit "a declared path parameter of the MCP tool cannot be read, so the call is refused"; return 1; }   # MUT-T15MCPDEEP
+    while IFS= read -r _t15p_x; do
+      [ -n "$_t15p_x" ] || continue
+      _t15_inout "$_t15p_x" || return 1
+    done <<TFIFTEENPEOF
+\
+$_t15p_v
+TFIFTEENPEOF
+  done
+  return 0
+}
+_t15_leafmsg() {   # the refusal text of a leaf hit (_T15_HIT names the location, or says the leaf is unplaceable)
+  case $_T15_HIT in
+    unplaceable) _t15_hit "a string of the tool input is longer than 4096 bytes, so the guard cannot place it as a path and the call is refused. Pass the long text through a file in the clone" ;;
+    *) _t15_hit "the tool call names the credential location $_T15_HIT (a string of the input, read as a path), so the call is refused. Work on files inside the clone" ;;
+  esac
+}
+_t15_judge() {   # <tool> <json>: rc 1 with _T15_MSG set when the call is refused
+  _t15_row || return 1   # MUT-T15ROW
+  _t15_load || return 1
+  _t15_dir "$_T15_D3" || return 1
+  case $1 in
+    mcp__*) _t15_mcp "$1" "$2" || return 1 ;;
+  esac
+  case $1 in
+    Grep|Glob) _t15_roots "$1" "$2" || return 1 ;;
+  esac
+  _t15_leaves "$2" || return 1
+  while IFS= read -r _t15j_l; do
+    _t15_tick || return 1
+    if _t15_leaf "$_t15j_l"; then _t15_leafmsg; return 1; fi   # MUT-T15LEAF
+  done <<TFIFTEENJEOFB
+\
+$_T15_LV
+TFIFTEENJEOFB
+  return 0
+}
+# guard_check_tool "<tool>" "<tool_input json>" "<dir>": rc 0 allow (adopted mode, or no refusal here); rc 1 with the reason on stdout.
+guard_check_tool() {
+  _GM_OPS=''   # SWAS-1411: a tool call carries no git operands
+  _T15_MSG=''; _T15_HIT=''; _T15_D3=${3:-.}
+  _T15_MD=${CLAUDE_PROJECT_DIR:-$_T15_D3}   # MUT-T15MODEDIR
+  _t10_mode_contrib "$_T15_MD" || return 0   # MUT-T15MODE
+  if _t17_denied "$_T15_MD" nomode; then printf '%s%s' "$_T17_MSG" "$(_guard_stop_pointer human-gated)"; return 1; fi   # MUT-T17TOOL
+  _T15_T0=''
+  _t15g_n=$(_t11_now 2>/dev/null) || _t15g_n=''
+  if _gm6_digits "$_t15g_n"; then _T15_T0=$_t15g_n; fi
+  _t15g_rc=0
+  _t15_judge "${1-}" "${2-}" || _t15g_rc=$?
+  [ "$_t15g_rc" != 0 ] || return 0
+  printf '%s%s' "$_T15_MSG" "$(_guard_stop_pointer human-gated)"
+  return 1
+}
+# _t15_keyseg "<cmd>": rc 0 when a segment of the call has a keychain or secret-store command as its head (after assignment words and the wrappers command, exec, sudo, nohup, time, nice, env, builtin and noglob, and their flags); _T15_KEYW names it. A fault reads as a hit.
+_t15_keyseg() {
+  _t15y_t=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C tr ';&|(){}\140\n' '\n\n\n\n\n\n\n\n\n') || { _T15_KEYW=fault; return 0; }
+  while IFS= read -r _t15y_l || [ -n "$_t15y_l" ]; do
+    set -- $_t15y_l
+    while [ "$#" -gt 0 ]; do
+      case $1 in
+        *=*|-*|command|exec|sudo|nohup|time|nice|env|builtin|noglob) shift ;;
+        *) break ;;
+      esac
+    done
+    [ "$#" -gt 0 ] || continue
+    case ${1##*/} in
+      security|secret-tool|kwallet-query|kwalletcli|keyctl|gnome-keyring-daemon) _T15_KEYW=${1##*/}; return 0 ;;   # MUT-T15KEY
+    esac
+  done <<TFIFTEENYEOF
+\
+$_t15y_t
+TFIFTEENYEOF
+  return 1
+}
+# _t15_cmd_denied "<cmd>" "<dir>": the keychain belt for Bash argv, in contributor mode only (the mode is read after the cheap string test).
+_t15_cmd_denied() {
+  _T15_MSG=''; _T15_KEYW=''
+  case $1 in
+    *security*|*secret-tool*|*kwallet*|*keyctl*|*gnome-keyring*) : ;;
+    *) return 1 ;;
+  esac
+  _t10_mode_contrib "${2:-.}" || return 1
+  _t15c_f=0
+  case "$-" in
+    *f*) _t15c_f=1 ;;
+  esac
+  set -f
+  _t15c_rc=1
+  _t15_keyseg "$1" && _t15c_rc=0
+  [ "$_t15c_f" = 1 ] || set +f
+  [ "$_t15c_rc" = 0 ] || return 1
+  _t15_hit "a keychain or secret-store command ($_T15_KEYW) is refused: the person unlocks and reads the store, never the agent"
+  return 0
+}
+# === SWAS-1411 T22 (design 2026-12-13-nested-harness-e21b-operands-1411, "Shape"): another agent harness CLI is refused in contributor mode; _t22_heads is the shared reader E21b's operand reader (_gm6_optargets) also uses ===
+_T22_MSG=''; _T22_NAME=''; _T22_CALL=''; _T22_QH=0
+# Marker lines (E3): a line that starts with the marker word _GM6_MK (it starts with an apostrophe, which the dequote deletes from the call before the split, so a call cannot forge it) carries an assignment word, a chdir value or LOST for the head line that follows it. It is printed only on a segment that has a head, directly before that head's line. A marker line whose second word is Q is T22's alone (_t22_qhead). One kind stands alone: NOHEAD (SWAS-1443 errata 8) is printed for a segment whose words were all skipped (no head), and is read only by _gm6_op_seg. WRAP (SWAS-1443 errata 11) precedes a git clone head that was reached by skipping words; only _gm6_op_seg reads it.
+# _t22_mkprint: prints the markers the segment collected (_t22s_gm assignment words, _t22s_cd chdir value, _t22s_lost).
+_t22_mkprint() {
+  for _t22k_w in $_t22s_gm; do
+    printf '%s %s\n' "$_GM6_MK" "$_t22k_w"
+  done
+  [ -z "$_t22s_cd" ] || printf '%s CD %s\n' "$_GM6_MK" "$_t22s_cd"
+  [ "$_t22s_lost" = 0 ] || printf '%s LOST\n' "$_GM6_MK"
+  [ "$_t22s_en" = 0 ] || printf '%s ENV\n' "$_GM6_MK"   # SWAS-1443 D2: only _gm6_op_seg reads it (the clone admission); every other reader ignores a marker kind it does not know
+  return 0
+}
+# _t22_segrec "<text>": reads an env -S payload as one more segment; a marker collected before it cannot be carried, so the payload's head line is preceded by LOST.
+_t22_segrec() {
+  _t22q_d=$_t22s_d
+  if [ -n "$_t22s_gm$_t22s_cd" ] || [ "$_t22s_lost" = 1 ]; then printf '%s LOST\n' "$_GM6_MK"; fi
+  # SWAS-1443 errata 11: the words before the -S payload (env and its flags) were skipped, so a payload that is a git clone carries the WRAP marker too (only the clone admission reads it)
+  _t22q_t=$1
+  set -- $1
+  if [ "${1-}" = git ] && [ "${2-}" = clone ]; then printf '%s WRAP\n' "$_GM6_MK"; fi
+  _t22_seg "$_t22q_t" "$_t22q_d"
+  return 0
+}
+# _t22_qhead <head> <words>: a call that held a quote may have held a quoted head with a space ("/tmp/x y/claude"): the segment is also printed from each later word that holds a /. COST, accepted: one extra line per such word (a quoted path argument after a path head can read as a head); the ceiling is a quoted head whose directory parts hold no / after the space.
+# E3 fix round (reviewer 3): the extra lines are T22's alone. Each is printed behind a Q marker (the marker word, then Q), which _gm6_op_seg ignores and _t22_scan strips, so a quoted argument ("logs/*", "dist/$VERSION") is never read as a head by E21b.
+_t22_qhead() {
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      */*) printf '%s Q %s\n' "$_GM6_MK" "$*" ;;   # MUT-T22QHEAD
+    esac
+    shift
+  done
+  return 0
+}
+# _t22_seg "<segment text>" <depth>: prints the segment from its head word on (after assignment words, the shell's opening words and the wrappers with their flags; after timeout also one duration word). Depth 1 and a head sh, bash, zsh, dash or ksh with a -c flag
+# (or a combined flag holding c): the words after that flag are printed as one more segment, one level deep. Runs under set -f (the caller sets it).
+_t22_seg() {
+  _t22s_d=${2-4}
+  set -- $1
+  _t22s_c0=$#
+  _t22s_xp=0; _t22s_ri=0   # SWAS-1463 R2 (design 2026-12-17-e21b-retarget-1463 section 2 R2): _t22s_xp: an xargs or parallel wrapper was skipped; _t22s_ri: an -I or -J replace option was skipped
+  _t22s_t=0; _t22s_w=0; _t22s_n=''; _t22s_gm=''; _t22s_cd=''; _t22s_lost=0; _t22s_en=0; _t22s_na=0   # _t22s_na: assignment words skipped (their own markers, GIT_DIR= and ENV, carry them; WRAP counts every other skipped word)
+  while [ "$#" -gt 0 ]; do
+    if [ "$_t22s_t" = 1 ]; then
+      case $1 in
+        -*) : ;;
+        *) _t22s_t=0 ;;
+      esac
+      shift
+      continue
+    fi
+    case $1 in
+      GIT_DIR=*|GIT_WORK_TREE=*|GIT_COMMON_DIR=*) _t22s_gm="$_t22s_gm $1"; _t22s_na=$((_t22s_na + 1)); shift; continue ;;
+      *'<'*|*'>'*)   # a redirection before the head: the operator word (and its target when it stands alone) is skipped
+        _t22s_r=$1; shift
+        case $_t22s_r in
+          '<'|'>'|'>>'|'<<'|'<<<'|'>|'|[0-9]'>'|[0-9]'<'|[0-9]'>>') [ "$#" -eq 0 ] || shift ;;
+        esac
+        continue ;;
+      *[!0-9]*) : ;;
+      *) shift; continue ;;
+    esac
+    # SWAS-1463 R2: a runner-fed head (the runner reads its words at run time)
+    case ${1##*/} in
+      xargs|parallel) _t22s_xp=1 ;;
+    esac
+    case ${1##*/} in
+      timeout) _t22s_t=1; _t22s_w=1; _t22s_n=timeout; shift; continue ;;
+      env|exec|command|nohup|nice|time|xargs|sudo|doas|builtin|noglob|eval|coproc|arch|stdbuf|script|caffeinate|watch|unbuffer|flock|parallel|setsid|chroot|ionice|taskset|busybox) _t22s_w=1; _t22s_n=${1##*/}; shift; continue ;;   # MUT-T22WRAP
+    esac
+    case $1 in
+      -C|--chdir|-D)
+        if [ "$_t22s_w" = 1 ] && [ "$#" -gt 1 ]; then
+          case $_t22s_n:$1 in
+            sudo:-C) : ;;   # MUT-T22SUDOC
+            env:-C|sudo:-D|env:--chdir|sudo:--chdir) _t22s_cd=$2 ;;
+            *) _t22s_lost=1 ;;
+          esac
+          shift 2
+        else
+          shift
+        fi ;;
+      -C?*|-D?*)
+        # an attached chdir value (env -C/x, sudo -D/x) cannot be carried as a marker: LOST (E3 fix round, security ceiling)
+        if [ "$_t22s_w" = 1 ]; then _t22s_lost=1; fi   # MUT-T22ATTACH
+        shift ;;
+      --chdir=*) _t22s_cd=${1#*=}; shift ;;
+      -u|--unset|-g|-h|-p|-n)
+        case $_t22s_n:$1 in
+          env:-u|env:--unset|sudo:-u|sudo:-g|sudo:-h|sudo:-p|nice:-n)
+            shift
+            [ "$#" -eq 0 ] || shift ;;
+          *) shift ;;
+        esac ;;
+      -S?*) _t22s_x=${1#-S}; shift; _t22_segrec "$_t22s_x $*"; return 0 ;;
+      --split-string=*) _t22s_x=${1#*=}; shift; _t22_segrec "$_t22s_x $*"; return 0 ;;
+      -S|--split-string) shift; _t22_segrec "$*"; return 0 ;;
+      -I*|-J*) _t22s_ri=1; shift ;;   # SWAS-1463 R2: a replace-string option (xargs -I and -J): the words after it are cut at the braces, so the head it feeds is read as a segment of its own
+      *=*) _t22s_en=1; _t22s_na=$((_t22s_na + 1)); shift ;;   # SWAS-1443 D2: an assignment word before the head is noted (an ENV marker for E21b's clone admission)
+      if|then|elif|else|do|while|until|'!') shift ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  if [ "$#" -eq 0 ]; then
+    [ -z "$_t22s_gm" ] || printf 'export%s\n' "$_t22s_gm"
+    [ "$_t22s_xp$_t22s_ri" != 11 ] || printf '%s RUN PEND\n' "$_GM6_MK"   # SWAS-1463 R2 and errata 4.11: an xargs or parallel with a replace option and no head: the git it feeds is a segment of its own, cut at the braces; only _gm6_op_seg reads RUN, and PEND makes it apply only to a push-capable git head that follows
+    [ "$_t22s_c0" = 0 ] || printf '%s NOHEAD\n' "$_GM6_MK"   # SWAS-1443 errata 8: words and no head (FOO=1, a redirection alone): only _gm6_op_seg reads it (the clone admission); every other reader ignores a marker kind it does not know
+    return 0
+  fi
+  _t22_mkprint
+  if [ "$_t22s_xp" = 1 ] && _t22_runcap "$@"; then printf '%s RUN\n' "$_GM6_MK"; fi   # SWAS-1463 R2: a git head fed by xargs or parallel that can push
+  # SWAS-1443 errata 11: a git clone segment whose head was reached by skipping any word other than an assignment word (a redirection and its target, a wrapper and its flags, a keyword, a digit) gets a WRAP marker.
+  # Assignment words keep their own markers (GIT_DIR= and kin, ENV: errata 4 and 6), so each mutant keeps its own cell. Only _gm6_op_seg reads WRAP (the clone admission); every other reader ignores a marker kind it does not know.
+  # It is printed for a head exactly git followed by clone only, so no other segment's lines change. A sibling of ENV, not ENV itself: ENV also rides on _t22_rehead's lines.
+  if [ $((_t22s_c0 - $#)) -gt "$_t22s_na" ] && [ "$1" = git ] && [ "${2-}" = clone ]; then printf '%s WRAP\n' "$_GM6_MK"; fi
+  printf '%s\n' "$*"
+  case $_T22_QH:$1 in
+    1:*/*) _t22_qhead "$@" ;;
+  esac
+  if [ "$_t22s_w" = 1 ]; then _t22_rehead "$_t22s_d" "$@"; fi
+  case ${1##*/} in
+    sh|bash|zsh|dash|ksh|fish|csh|tcsh|mksh|ash) shift; _t22_shellargs "$_t22s_d" "$@" ;;
+    find) shift; _t22_find "$_t22s_d" "$@" ;;
+  esac
+  return 0
+}
+# _t22_payload <depth> <text>: reads a shell -c payload as one more segment; four levels deep, past that the call is a FAULT (read as a hit by every caller).
+_t22_payload() {
+  if [ "$1" -le 0 ]; then printf 'FAULT\n'; return 0; fi
+  _t22_seg "$2" "$(($1 - 1))"
+}
+# _t22_shellargs <depth> <the shell's words>: finds the -c payload (skipping the values of -o, +o, -O, +O, --rcfile and --init-file); a -c in a combined flag counts.
+_t22_shellargs() {
+  _t22a_d=$1; shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -o|+o|-O|+O|--rcfile|--init-file) shift; [ "$#" -eq 0 ] || shift ;;
+      --*|-) shift ;;
+      -*c*) shift; _t22_payload "$_t22a_d" "$*"; return 0 ;;   # MUT-T22PAYLOAD
+      -*|+*) shift ;;
+      '<<<') shift; _t22_payload "$_t22a_d" "$*"; return 0 ;;
+      '<<<'?*) _t22a_x=${1#'<<<'}; shift; _t22_payload "$_t22a_d" "$_t22a_x $*"; return 0 ;;
+      *) return 0 ;;
+    esac
+  done
+  return 0
+}
+# _t22_find <depth> <find's words>: the words after -exec, -execdir, -ok or -okdir are one more segment.
+_t22_find() {
+  _t22f_d=$1; shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -exec|-execdir|-ok|-okdir)
+        shift
+        if _t22_runcap "$@"; then printf '%s RUN\n' "$_GM6_MK"; fi   # SWAS-1463 R2: a git head fed by find -exec that can push
+        _t22_seg "$*" "$_t22f_d"; return 0 ;;
+    esac
+    shift
+  done
+  return 0
+}
+# _t22_runcap <head and its words>: SWAS-1463 R2 (design 2026-12-17-e21b-retarget-1463 section 2 R2). rc 0 when the head is git (its basename, any letter case) and can push: it has no literal subcommand, or its subcommand is push-family or off the allowlist, or an -I or -J token (or {}) stands at or before the subcommand.
+_t22_runcap() {
+  _t22rc_h=${1-}
+  case ${_t22rc_h##*/} in
+    [Gg][Ii][Tt]) : ;;
+    *) return 1 ;;
+  esac
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -I*|-J*|*'{}'*) return 0 ;;
+      -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--attr-source)
+        shift
+        [ "$#" -gt 0 ] || return 0 ;;
+      -*) : ;;
+      status|log|diff|show|add|commit|rev-parse|branch|tag|stash|checkout|switch|restore|reset|merge|ls-files|blame|describe|init|worktree|remote) return 1 ;;
+      rev-list|cat-file|show-ref|for-each-ref|shortlog|reflog|mv|rm|clean|revert|apply|am|sparse-checkout|notes|gc|fsck|format-patch|version|help) return 1 ;;
+      fetch|pull|clone|ls-remote|archive|rebase|config|grep) return 1 ;;
+      *) return 0 ;;
+    esac
+    shift
+  done
+  return 0
+}
+# _t22_rehead <depth> <head> <words after it>: F1. A wrapper flag can carry a value (nice -n 5 claude, sudo -u root git -C <dir> push), so the word the skip lands on is not always the real head. After a segment that skipped a wrapper
+# word, the segment is also printed from each LATER word whose basename is git, cd, pushd, a shell, a package runner or a harness name, read like any segment (a shell -c payload counted, at the same depth rule). Each re-read runs in a subshell, so no
+# state leaks back. COST, accepted: a false positive in a wrapper-led segment only (sudo grep -l claude notes.md reads claude as a head); a segment with no wrapper pays nothing.
+_t22_rehead() {
+  _t22e_d=$1
+  _t22e_rl=0
+  if [ -n "$_t22s_gm$_t22s_cd" ] || [ "$_t22s_lost" = 1 ]; then _t22e_rl=1; fi
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    _t22e_h=0
+    case ${1##*/} in
+      [Gg][Ii][Tt]|[Cc][Dd]|[Pp][Uu][Ss][Hh][Dd]|sh|bash|zsh|dash|ksh|fish|csh|tcsh|mksh|ash|npx|bunx|uvx|pnpx|pnpm|yarn|pipx|npm|bun|deno|uv|find) _t22e_h=1 ;;
+      *) if _t22_isname "${1##*/}"; then _t22e_h=1; fi ;;
+    esac
+    _t22e_o=''
+    [ "$_t22e_h" = 0 ] || _t22e_o=$(_t22_seg "$*" "$_t22e_d")   # MUT-T22REHEAD
+    if [ -n "$_t22e_o" ]; then
+      if [ "$_t22s_xp" = 1 ] && _t22_runcap "$@"; then printf '%s RUN\n' "$_GM6_MK"; fi   # SWAS-1463 R2: a later git head of an xargs or parallel segment that can push
+      [ "$_t22e_rl" = 0 ] || printf '%s LOST\n' "$_GM6_MK"   # MUT-T22LOST
+      [ "$_t22s_en" = 0 ] || printf '%s ENV\n' "$_GM6_MK"   # SWAS-1443 D2: a later head of an assignment-led wrapper segment (env FOO=1 git clone) carries the same marker
+      printf '%s\n' "$_t22e_o"
+    fi
+    shift
+  done
+  return 0
+}
+# _t22_heads "<cmd>": prints one line per segment of the call (and per shell -c payload), each from its head word on, case kept. The call is split on ; & | ( ) { } a backtick and newlines after the quote and backslash bytes are deleted. A fault prints the line FAULT (every caller reads it as a hit).
+_t22_heads() {
+  _t22h_f=0
+  case "$-" in
+    *f*) _t22h_f=1 ;;
+  esac
+  set -f
+  _T22_QH=0
+  case $1 in
+    *'"'*|*"'"*) _T22_QH=1 ;;
+  esac
+  # SWAS-1411 CI fix (lens 13, GSR-C7-pin10): a git pathspec magic word (:(glob), :(top,exclude), :(attr:x)) is no subshell, so it is dropped before the split and its ( ) never cut a pathspec into fragments that read as heads (the fragment ** is a glob head that matches git). A real subshell ( ... ) is never written after a colon; a magic word holds only the bytes a-z , = _ : -, so a nested harness call in a ( ) stays split.
+  _t22h_t=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C sed 's/:([a-z][a-z,=_:-]*)//g' | LC_ALL=C tr ';&|(){}\140\n' '\n\n\n\n\n\n\n\n\n') || { printf 'FAULT\n'; [ "$_t22h_f" = 1 ] || set +f; return 0; }
+  while IFS= read -r _t22h_l || [ -n "$_t22h_l" ]; do
+    _t22_seg "$_t22h_l" 4
+  done <<TTWENTYTWOHEOF
+\
+$_t22h_t
+TTWENTYTWOHEOF
+  [ "$_t22h_f" = 1 ] || set +f
+  return 0
+}
+# The harness names the head test reads (the harness-row lines are read by a later card's drift cell; keep one line per harness, and the arm of _t22_isname in step):
+# harness-row: claude
+# harness-row: codex
+# harness-row: gemini
+# harness-row: cursor-agent
+# harness-row: copilot
+# harness-row: aider
+# harness-row: opencode
+# harness-row: goose
+# harness-row: amp
+# _t22_isname "<word>": rc 0 when the word is one of the nine harness names in any letter case; sets _T22_NAME.
+_t22_isname() {
+  case $1 in
+    [Cc][Ll][Aa][Uu][Dd][Ee]|[Cc][Oo][Dd][Ee][Xx]|[Gg][Ee][Mm][Ii][Nn][Ii]|[Cc][Uu][Rr][Ss][Oo][Rr]-[Aa][Gg][Ee][Nn][Tt]|[Cc][Oo][Pp][Ii][Ll][Oo][Tt]|[Aa][Ii][Dd][Ee][Rr]|[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]|[Gg][Oo][Oo][Ss][Ee]|[Aa][Mm][Pp]) _T22_NAME=$1; return 0 ;;   # MUT-T22NAME
+  esac
+  return 1
+}
+# _t22_rt_word "<segment text>": rc 0 when the segment holds a harness name as a whole word (bounded by a byte outside a-z 0-9 _ -, case folded). A fault reads as a hit.
+_t22_rt_word() {
+  _t22r_t=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C tr -c 'a-z0-9_-' ' ') || { _T22_NAME=unreadable; return 0; }
+  for _t22r_w in $_t22r_t; do
+    if _t22_isname "$_t22r_w"; then return 0; fi
+  done
+  return 1
+}
+# _t22_runner <words to drop> <the segment's words>: rc 0 when the first non-option word after a package runner (npx, bunx, uvx, pnpm dlx, yarn dlx, pipx run), with a trailing @version removed, is a harness package or name.
+_t22_runner() {
+  _t22u_n=$1
+  shift
+  shift "$_t22u_n"
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -*) : ;;
+      *) if _t22_pkg "$1"; then return 0; fi ;;
+    esac
+    shift
+  done
+  return 1
+}
+# _t22_pkg "<word>": rc 0 when the word, with an npm: or jsr: prefix and a trailing @version removed, is a harness package or name.
+_t22_pkg() {
+  case $1 in
+    @*) _t22u_w=${1#@}; _t22u_w=${_t22u_w%@*} ;;
+    *) _t22u_w=${1%@*} ;;
+  esac
+  _t22u_w=${_t22u_w#npm:}; _t22u_w=${_t22u_w#jsr:}
+  case $_t22u_w in
+    anthropic-ai/claude-code|openai/codex|google/gemini-cli|aider-chat) _T22_NAME=$_t22u_w; return 0 ;;
+  esac
+  _t22_isname "${_t22u_w##*/}"
+}
+# _t22_globname "<head>": rc 0 when the head, read as a glob, matches a harness name (cl?ude, c*e, [c]laude); the names are listed once here, in step with the harness-row lines.
+_t22_globname() {
+  for _t22g_n in claude codex gemini cursor-agent copilot aider opencode goose amp; do
+    case $_t22g_n in
+      $1) _T22_NAME=$_t22g_n; return 0 ;;
+    esac
+  done
+  return 1
+}
+# _t22_line_hit "<segment line>": rc 0 when the segment's head (its basename, case folded) is a harness, a glob that matches one, a package runner names one, or a run-time-built head ($) leaves a harness name as a whole word in the whole call (_T22_CALL).
+_t22_line_hit() {
+  set -- $1
+  [ "$#" -gt 0 ] || return 1
+  _t22l_h=${1##*/}
+  if _t22_isname "$_t22l_h"; then return 0; fi
+  _t22l_n=0
+  case $_t22l_h:${2-}:${3-} in
+    npx:*|bunx:*|uvx:*|pnpx:*) _t22l_n=1 ;;   # MUT-T22RUNNER
+    pnpm:dlx:*|pnpm:exec:*|yarn:dlx:*|yarn:exec:*|pipx:run:*|npm:exec:*|npm:x:*|bun:x:*|deno:run:*) _t22l_n=2 ;;
+    uv:tool:run) _t22l_n=3 ;;
+  esac
+  if [ "$_t22l_n" != 0 ]; then _t22_runner "$_t22l_n" "$@" && return 0; fi
+  case $1 in
+    *'$'*) _t22_rt_word "$_T22_CALL" && return 0 ;;   # MUT-T22RT
+    *'*'*|*'?'*|*'['*) _t22_globname "$_t22l_h" && return 0 ;;
+  esac
+  return 1
+}
+# _t22_scan "<cmd>": rc 0 when a segment of the call (or a FAULT line) is a harness; _T22_NAME names it. Runs under set -f (the caller sets it). The heads are read once per call (_t22_heads_c) and shared with E21b's operand reader.
+_t22_scan() {
+  _T22_CALL=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134') || { _T22_NAME=unreadable; return 0; }
+  _t22_heads_c "$1"
+  while IFS= read -r _t22c_l || [ -n "$_t22c_l" ]; do
+    [ -n "$_t22c_l" ] || continue
+    case $_t22c_l in
+      "$_GM6_MK Q "*) _t22c_l=${_t22c_l#"$_GM6_MK Q "} ;;
+    esac
+    if [ "$_t22c_l" = FAULT ]; then _T22_NAME=unreadable; return 0; fi
+    if _t22_line_hit "$_t22c_l"; then return 0; fi
+  done <<TTWENTYTWOCEOF
+\
+$_GM_HEADS
+TTWENTYTWOCEOF
+  return 1
+}
+# _t22_denied "<cmd>" "<dir>": the nested-harness belt for Bash argv, in contributor mode only. Cheap test first on the dequoted call (a quote or backslash byte, a $ or a glob byte passes it; else a case-folded harness name must appear), then the head test, the mode last (read only after a hit).
+_t22_denied() {
+  _T22_NAME=''
+  case $1 in
+    *'"'*|*"'"*|*'\'*|*'$'*|*'*'*|*'?'*|*'['*) : ;;
+    *[Cc][Ll][Aa][Uu][Dd][Ee]*|*[Cc][Oo][Dd][Ee][Xx]*|*[Gg][Ee][Mm][Ii][Nn][Ii]*|*[Cc][Uu][Rr][Ss][Oo][Rr]*|*[Cc][Oo][Pp][Ii][Ll][Oo][Tt]*|*[Aa][Ii][Dd][Ee][Rr]*|*[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]*|*[Gg][Oo][Oo][Ss][Ee]*|*[Aa][Mm][Pp]*) : ;;
+    *) return 1 ;;
+  esac
+  _t22d_f=0
+  case "$-" in
+    *f*) _t22d_f=1 ;;
+  esac
+  set -f
+  _t22d_rc=1
+  _t22_scan "$1" && _t22d_rc=0
+  [ "$_t22d_f" = 1 ] || set +f
+  [ "$_t22d_rc" = 0 ] || return 1
+  _t10_mode_contrib "${2:-.}" || return 1   # MUT-T22MODE
+  _T22_MSG="13: in contributor mode running another agent harness CLI ($_T22_NAME) is refused (trigger=t22-nested-harness): a nested harness session would not carry this session's contributor rules. Dispatch a subagent through this harness's own Agent tool instead; it stays in this session."
+  _gm6_why_set; _T22_MSG=$_T22_MSG$_GM6_WC   # SWAS-1443 C2
+  return 0
+}
+# === end SWAS-1411 T22 ===
+# _t15_credpath "<absolute path>": T14's hook point (_t14_credloc); rc 0 when the path is, or lies under, a credential location. A location list that cannot be built reads as a hit.
+_t15_credpath() {
+  [ -n "$_T15_DIR" ] || _T15_DIR=/
+  _t15_load || return 0
+  _t15_leaf "$1"
+}
+# === end SWAS-1295 T15 ===
+# === SWAS-1295 T16 — THE WRITE BOUNDARY, ROUTING, OBJECT SUBSTITUTION, THE BACKGROUND AND WORKTREES (design 2026-12-05-contributor-mode-p3b section 3; plan task T16) ===================================================================
+# Every rule here binds in CONTRIBUTOR mode only (the mode is the LAUNCH directory's: _t10_mode_contrib reads CLAUDE_PROJECT_DIR, which a Bash cd never moves); ADOPTED mode admits them all. Three entries: guard_check_t16_path "<path>" "<cwd>" (the Write, Edit, NotebookEdit and MultiEdit target),
+# guard_check_t16_tool "<tool>" "<tool_input json>" "<cwd>" (a worktree tool, the Monitor tool, a run_in_background input, a worktree-isolated subagent) and _t16_cmd_denied (routing writes, git replace, refs/replace/ updates, a write of a remote-tracking ref by update-ref, symbolic-ref or a fetch or pull refspec (kind trackref, SWAS-1529 E2), and & nohup setsid disown). The SHELL write targets ride T8's parse: _t8_w_try calls _t16_w for each target word
+# that T8's verbs name (redirections, rm, mv, cp, tee, in-place editors, dd of=), so there is ONE write parser. A write is refused when (1) a git dir holds the target: a .git path component in any spelling of the path, or a directory above it with the SHAPE of a git dir (HEAD with objects and refs, or HEAD with commondir), found by content;
+# (2) it names the harness configuration of the launch clone (.claude/ and .mcp.json); (3) it is an existing regular file with a link count above one (ls -ld, one fork), anywhere; (4) its literal path or any resolved form lies outside the launch toplevel and outside every exception: a temp root (/tmp, /private/tmp, a TMPDIR with two path
+# components, each also in physical form), the records dir and this clone's keyed outbox under ~/.sparkwright/repos/<host>/<path>/, and the exact harness memory dir ~/.claude/projects/<launch dir with every non-alphanumeric byte as a dash>/memory. /dev/null, /dev/stdout, /dev/stderr, /dev/stdin, /dev/tty and /dev/fd/* are no writes.
+# A word that starts with a variable or substitution cannot be placed and is refused; a $, backtick or glob byte later in a word cuts the word there and the prefix is judged, but the word is unplaceable (refused) when what follows the cut starts with $, a backtick or { (friction: a target such as /tmp/a$X.log) or holds a / or .. (a glob that spans a directory, such as /tmp/*/../x); a TOOL path that starts with ~ is unplaceable (the tool never expands it, the harness may); ~, $HOME, ${HOME}, $TMPDIR and ${TMPDIR} at the start are expanded. CEILINGS, disclosed: a target built at run time by a program, a quoted sh -c payload, or a path whose later bytes a variable fills is not read (the sandbox holds
+# unparsed shell writes, S2); a & inside $(( )) reads as a background; sudo and nice option values can hide a nohup or setsid head; git push -u writes branch.*.remote (T10's admitted form) and is not judged here. Messages name rules and paths, never content. COST [E]: a Write or Edit pays one mode read; an outside-or-existing-file target adds up to 4 forks (resolve, ls); a shell write target pays the same per word; a Bash call pays nothing unless it names git with a routing word, or holds & nohup setsid or disown.
+_T16_KIND=''; _T16_TOP=''; _T16_TOPP=''; _T16_H=''; _T16_HP=''; _T16_RAW=''; _T16_ABS=''; _T16_RES=''; _T16_RES2=''; _T16_PH=''; _T16_SK=''; _T16_OB=''; _T16_OBP=''; _T16_REC=''; _T16_RECP=''
+_T16_NL=$_T10_NL
+_t16_text() { _t16_text1 "$1"; _nr17_sfx; }   # SWAS-1417: the no-repo route's sentence follows the text
+_t16_text1() {   # <kind> -> the refusal text; it names the rule and the way forward, never a content
+  _t16t_k=${1%%|*}
+  case $_t16t_k in
+    git) printf '%s' '13: in contributor mode a write whose target lies under a git dir is refused: a path with a .git component, or a directory that has the shape of a git dir (HEAD with objects and refs, or a commondir file), found by content (trigger=t16-git). The person edits git internals in their own terminal.' ;;
+    harness) printf '%s' '13: in contributor mode a write to the harness configuration of the launch clone (anything under .claude/, and .mcp.json) is refused, because it can register a hook, a statusLine or a server that the harness runs outside the sandbox (trigger=t16-harness). The person makes that edit.' ;;
+    link) printf '%s' '13: in contributor mode a write to an existing file that has more than one hard link is refused, because a link can lead into a file outside the clone that a realpath does not show (trigger=t16-link). Ask the person to look at the file.' ;;
+    outside) printf '%s' '13: in contributor mode a write outside the launch clone is refused, except to a temp root, the records directory, this clone outbox and the harness memory directory of this project (trigger=t16-outside). The person makes that edit in their own terminal.' ;;
+    unplaceable) printf '%s' '13: in contributor mode the target of this write cannot be placed (it starts with a variable or a substitution, is longer than 4096 bytes, or lies behind a link loop or an unreadable directory), so it is refused (trigger=t16-unplaceable). Name the target as a plain path.' ;;
+    routing) printf '%s' '13: in contributor mode remote and branch routing is the person act: git remote add, set-url, rename, remove and set-branches, set-head other than --auto, git branch --set-upstream-to and --unset-upstream, and git config of remote.*, branch.*.remote, branch.*.merge, branch.*.pushRemote, push.default and user.email (trigger=t16-routing). Ask the person to make the change in their own terminal.' ;;
+    replace) printf '%s' '13: in contributor mode git replace in any form, and git update-ref of refs/replace/ (or with --stdin), substitute one object for another and are refused (trigger=t16-replace).' ;;
+    trackref) printf '%s' '13: in contributor mode the agent does not move a remote-tracking ref (update-ref, symbolic-ref, or a fetch or pull refspec into refs/remotes/); the push gate compares against that ref, so only the admitted fetch updates it (trigger=t16-trackref) (SWAS-1529 E2).' ;;
+    plant) printf '%s' '13: in contributor mode a session that started in no git repository refuses a write whose target is a plant below the launch folder: a .claude, .cursor, .codex or .mcp.json path, a CLAUDE.md, CLAUDE.local.md, AGENTS.md, GEMINI.md, .cursorrules or .envrc outside the launch folder, a .vscode folder or .github/copilot-instructions.md (the launch folder own only while a clone lies below it), a .husky or .githooks folder, a path under a folder that holds a .git entry, or the launch folder own CLAUDE.md, AGENTS.md, GEMINI.md or .cursorrules while a clone lies below it (trigger=t16-plant). The person makes that edit in their own terminal.' ;;
+    background) printf '%s' '13: in contributor mode a background shell is refused: run_in_background, the Monitor tool, and a call with &, nohup, setsid or disown outlive the call and its sandbox accounting (trigger=t16-background). Run the command in the foreground.' ;;
+    worktree) printf '%s' '13: in contributor mode a worktree tool, or a subagent with worktree isolation, is refused: it makes the harness run git worktree add outside the sandbox, and a hook of the clone runs there (trigger=t16-worktree). Work in the launch clone, or in a linked worktree the person made.' ;;
+    *) printf '%s' '13: in contributor mode the input of this tool call could not be read, so the call is refused (trigger=t16-input).' ;;
+  esac
+  _gm6_why_clause   # SWAS-1443 C2: every arm above is a contributor-mode refusal
+}
+_t16_under() {   # <path> <root>
+  case $1 in
+    "$2"|"$2"/*) return 0 ;;
+  esac
+  return 1
+}
+_t16_where() {   # <cwd>: the launch directory (CLAUDE_PROJECT_DIR, else the cwd) and HOME, each as written and in physical form; rc 1 when either cannot be placed
+  _t16h_d=${CLAUDE_PROJECT_DIR:-${1-}}
+  case $_t16h_d in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  _t15_norm "$_t16h_d"; _T16_TOP=$_T15_ABS
+  _T16_TOPP=$(CDPATH='' cd -P -- "$_T16_TOP" 2>/dev/null && pwd -P) || return 1
+  _T16_H=${HOME%/}
+  [ -n "$_T16_H" ] || return 1
+  _T16_HP=$(CDPATH='' cd -P -- "$_T16_H" 2>/dev/null && pwd -P) || return 1
+  return 0
+}
+_t16_phys() {   # <absolute normal path>: _T16_PH is its physical path (the longest existing prefix resolved, the rest appended); rc 1 on a link loop
+  _t16y_p=$1; _t16y_t=''
+  while [ -n "$_t16y_p" ] && [ ! -e "$_t16y_p" ] && [ ! -L "$_t16y_p" ]; do
+    _t16y_t=/${_t16y_p##*/}$_t16y_t
+    _t16y_p=${_t16y_p%/*}
+  done
+  [ -n "$_t16y_p" ] || _t16y_p=/
+  _t15_resolve "$_t16y_p" || return 1
+  _T16_PH=${_T15_RES%/}$_t16y_t
+  [ -n "$_T16_PH" ] || _T16_PH=/
+  return 0
+}
+_T16_LIT=0
+_t16_expand() {   # <word> <base dir>: _T16_RAW is the word as an absolute path. A SHELL word has a leading ~, $HOME, ${HOME}, $TMPDIR and ${TMPDIR} expanded and a variable, substitution or glob byte cut off (the prefix is judged); a TOOL path (_T16_LIT=1, fix A) is literal, the shell never expands it, so it is not cut: the whole path is normalised lexically by the caller. rc 1 when it cannot be placed
+  _t16x_w=$1
+  _t16x_k=sh
+  if [ "${_T16_LIT:-0}" = 1 ]; then _t16x_k=lit; fi   # MUT-T16LIT
+  if [ "$_t16x_k" = sh ]; then _t16_shexp || return 1; fi
+  if [ "$_t16x_k" = lit ]; then
+    case $_t16x_w in
+      '~'*) return 1 ;;   # MUT-T16TILDE
+    esac
+  fi
+  case $_t16x_w in
+    /*) : ;;
+    *)
+      case ${2-} in
+        /?*) _t16x_w=${2%/}/$_t16x_w ;;
+        *) return 1 ;;
+      esac ;;
+  esac
+  while :; do
+    case $_t16x_w in
+      ?*/) _t16x_w=${_t16x_w%/} ;;
+      *) break ;;
+    esac
+  done
+  _T16_RAW=$_t16x_w
+  return 0
+}
+_t16_shexp() {   # the shell reading of _t16x_w: expansion of the leading forms, then the cut; rc 1 when it cannot be placed
+  case $_t16x_w in
+    '~'|'~/'*) _t16x_w=$_T16_H${_t16x_w#'~'} ;;
+    '~'*) return 1 ;;
+    '$HOME'|'$HOME/'*) _t16x_w=$_T16_H${_t16x_w#'$HOME'} ;;
+    '${HOME}'|'${HOME}/'*) _t16x_w=$_T16_H${_t16x_w#'${HOME}'} ;;
+    '$TMPDIR'|'$TMPDIR/'*|'${TMPDIR}'|'${TMPDIR}/'*)
+      case ${TMPDIR-} in
+        /?*) : ;;
+        *) return 1 ;;
+      esac
+      case $_t16x_w in
+        '${'*) _t16x_w=${TMPDIR%/}${_t16x_w#'${TMPDIR}'} ;;
+        *) _t16x_w=${TMPDIR%/}${_t16x_w#'$TMPDIR'} ;;
+      esac ;;
+  esac
+  _t16x_c=$_t16x_w
+  for _t16x_p in '$' '`' '*' '?' '[' '{'; do _t16x_c=${_t16x_c%%"$_t16x_p"*}; done
+  if [ "$_t16x_c" != "$_t16x_w" ]; then
+    case $_t16x_w in
+      '$'*|'`'*) return 1 ;;
+    esac
+    _t16x_r=${_t16x_w#"$_t16x_c"}
+    case ${_t16x_r%"${_t16x_r#?}"} in
+      '{'|'$'|'`') return 1 ;;   # MUT-T16CUT
+    esac
+    case $_t16x_r in
+      */*|*..*) return 1 ;;   # MUT-T16CUTGLOB
+    esac
+    _t16x_w=$_t16x_c
+  fi
+  return 0
+}
+_t16_place() {   # <word> <base dir>: _T16_ABS (normal form), _T16_RES and _T16_RES2 (physical forms: of the normal form, and of the raw form when it holds a .. component); rc 1 when the word cannot be placed
+  _t16_where "${2-}" || return 1
+  _t16_expand "$1" "${2-}" || return 1
+  [ "${#_T16_RAW}" -le 4096 ] || return 1
+  _t15_norm "$_T16_RAW"; _T16_ABS=$_T15_ABS
+  _t16_phys "$_T16_ABS" || return 1
+  _T16_RES=$_T16_PH; _T16_RES2=$_T16_PH
+  case $_T16_RAW in
+    */..|*/../*) _t16_phys "$_T16_RAW" || return 1; _T16_RES2=$_T16_PH ;;
+  esac
+  return 0
+}
+_t16_harness() {   # <path>: rc 0 when it is the launch clone's .claude directory or something under it, or its .mcp.json
+  for _t16c_r in "$_T16_TOP" "$_T16_TOPP"; do
+    case $1 in
+      "$_t16c_r"/[.][Cc][Ll][Aa][Uu][Dd][Ee]|"$_t16c_r"/[.][Cc][Ll][Aa][Uu][Dd][Ee]/*|"$_t16c_r"/[.][Mm][Cc][Pp][.][Jj][Ss][Oo][Nn]) return 0 ;;   # MUT-T16HARN
+    esac
+  done
+  return 1
+}
+_t16_gitsig() {   # <physical path>: rc 0 when the path is, or lies under, a directory that has the shape of a git dir (found by content, so a bare repo anywhere counts)
+  _t16g_d=$1
+  while [ -n "$_t16g_d" ]; do
+    if [ -f "$_t16g_d/HEAD" ] && { { [ -d "$_t16g_d/objects" ] && [ -d "$_t16g_d/refs" ]; } || [ -f "$_t16g_d/commondir" ]; }; then return 0; fi   # MUT-T16GITSIG
+    _t16g_d=${_t16g_d%/*}
+  done
+  return 1
+}
+# SWAS-1417 (design 2026-12-13-norepo-evidence-1417-design.md, item 3). Both helpers read the variables _t16_where set and run only for why no-repo.
+# _t16_nr_notop: rc 0 when the launch folder is no usable top: HOME itself, an ancestor of HOME (/ included), or HOME's config folders (~/.config ~/Library ~/.local ~/.ssh ~/.claude) or anything under them.
+_t16_nr_notop() {
+  [ "$_T16_TOPP" != / ] || return 0
+  for _t16o_t in "$_T16_TOP" "$_T16_TOPP"; do
+    for _t16o_h in "$_T16_H" "$_T16_HP"; do
+      if _t16_under "$_t16o_h" "$_t16o_t"; then return 0; fi
+      for _t16o_c in .config Library .local .ssh .claude; do
+        if _t16_under "$_t16o_t" "$_t16o_h/$_t16o_c"; then return 0; fi
+      done
+    done
+  done
+  return 1
+}
+# _t16_nr_shape <dir>: rc 0 when <dir> itself holds a .git entry (any type) or has the shape of a git dir (HEAD with objects and refs, or HEAD with commondir).
+_t16_nr_shape() {
+  if [ -e "$1/.git" ] || [ -L "$1/.git" ]; then return 0; fi
+  [ -f "$1/HEAD" ] && { { [ -d "$1/objects" ] && [ -d "$1/refs" ]; } || [ -f "$1/commondir" ]; }
+}
+# _t16_nr_clones: rc 0 when a folder below the launch, to depth 3, holds a .git entry or a git-dir shape (the launch folder's own CLAUDE.md would load into every session there).
+_t16_nr_clones() {
+  _t16c_f=0
+  case "$-" in
+    *f*) _t16c_f=1; set +f ;;
+  esac
+  _t16c_rc=1
+  # E-S2 (commit security pass): hidden folders count at every depth (.[!.]*), so a clone under .cache/x is seen
+  for _t16c_a in "$_T16_TOPP"/* "$_T16_TOPP"/.[!.]*; do
+    [ -d "$_t16c_a" ] || continue
+    if _t16_nr_shape "$_t16c_a"; then _t16c_rc=0; break; fi
+    for _t16c_b in "$_t16c_a"/* "$_t16c_a"/.[!.]*; do
+      [ -d "$_t16c_b" ] || continue
+      if _t16_nr_shape "$_t16c_b"; then _t16c_rc=0; break 2; fi
+      for _t16c_c in "$_t16c_b"/* "$_t16c_b"/.[!.]*; do
+        [ -d "$_t16c_c" ] || continue
+        if _t16_nr_shape "$_t16c_c"; then _t16c_rc=0; break 3; fi
+      done
+    done
+  done
+  [ "$_t16c_f" = 0 ] || set -f
+  return "$_t16c_rc"
+}
+# _t16_nr_plant: rc 0 when the write target (every resolved form) is inside the launch folder and is a plant: a .claude, .cursor, .codex or .mcp.json component at any depth; a CLAUDE.md, CLAUDE.local.md, AGENTS.md, GEMINI.md,
+# .cursorrules or .envrc anywhere but the launch folder itself; a .vscode folder or .github/copilot-instructions.md at any depth (the launch folder's own only while a clone lies below it); a .husky or .githooks folder;
+# a path under a directory that holds a .git entry or has a git-dir shape (walking up to the launch folder); or the launch folder's own CLAUDE.md, CLAUDE.local.md, AGENTS.md, GEMINI.md or .cursorrules while a clone lies below it.
+# S7: the names are the Claude Code, Cursor, Codex, Gemini and Copilot/VS Code config files; the rest of the harness list (the pinned-contributor _t16_harness rule, a list derived from the harness adapters) is SWAS-1426.
+_t16_nr_plant() {
+  _t16_in || return 1
+  for _t16p_p in "$_T16_ABS" "$_T16_RES" "$_T16_RES2"; do
+    if [ -d "$_t16p_p" ] && _t16_nr_shape "$_t16p_p"; then return 0; fi   # E-S1: the target is itself a clone (cp/mv/rsync into it) # MUT-NR17PLANT2
+    case $_t16p_p/ in
+      */[.][Cc][Ll][Aa][Uu][Dd][Ee]/*|*/[.][Mm][Cc][Pp][.][Jj][Ss][Oo][Nn]/*|*/[.][Hh][Uu][Ss][Kk][Yy]/*|*/[.][Gg][Ii][Tt][Hh][Oo][Oo][Kk][Ss]/*) return 0 ;;
+    esac
+    # S7 (neutrality): the other harnesses' config folders count like .claude, at any depth
+    case $_t16p_p/ in
+      */[.][Cc][Uu][Rr][Ss][Oo][Rr]/*|*/[.][Cc][Oo][Dd][Ee][Xx]/*) return 0 ;;   # MUT-NR17NEUTRAL
+    esac
+    # S7: a .vscode folder and .github/copilot-instructions.md count at any depth; the launch folder's own are refused only while a clone lies below it (scratch-project friction)
+    case $_t16p_p/ in
+      */[.][Vv][Ss][Cc][Oo][Dd][Ee]/*|*/[.][Gg][Ii][Tt][Hh][Uu][Bb]/[Cc][Oo][Pp][Ii][Ll][Oo][Tt]-[Ii][Nn][Ss][Tt][Rr][Uu][Cc][Tt][Ii][Oo][Nn][Ss][.][Mm][Dd]/)
+        case $_t16p_p/ in
+          "$_T16_TOP"/[.][Vv][Ss][Cc][Oo][Dd][Ee]/*|"$_T16_TOPP"/[.][Vv][Ss][Cc][Oo][Dd][Ee]/*|"$_T16_TOP"/[.][Gg][Ii][Tt][Hh][Uu][Bb]/[Cc][Oo][Pp][Ii][Ll][Oo][Tt]-[Ii][Nn][Ss][Tt][Rr][Uu][Cc][Tt][Ii][Oo][Nn][Ss][.][Mm][Dd]/|"$_T16_TOPP"/[.][Gg][Ii][Tt][Hh][Uu][Bb]/[Cc][Oo][Pp][Ii][Ll][Oo][Tt]-[Ii][Nn][Ss][Tt][Rr][Uu][Cc][Tt][Ii][Oo][Nn][Ss][.][Mm][Dd]/)
+            if _t16_nr_clones; then return 0; fi ;;
+          *) return 0 ;;
+        esac ;;
+    esac
+    _t16p_b=${_t16p_p##*/}; _t16p_d=${_t16p_p%/*}
+    case $_t16p_b in
+      [Cc][Ll][Aa][Uu][Dd][Ee][.][Mm][Dd]|[Cc][Ll][Aa][Uu][Dd][Ee][.][Ll][Oo][Cc][Aa][Ll][.][Mm][Dd]|[.][Ee][Nn][Vv][Rr][Cc]|[Aa][Gg][Ee][Nn][Tt][Ss][.][Mm][Dd]|[Gg][Ee][Mm][Ii][Nn][Ii][.][Mm][Dd]|[.][Cc][Uu][Rr][Ss][Oo][Rr][Rr][Uu][Ll][Ee][Ss])
+        if [ "$_t16p_d" = "$_T16_TOP" ] || [ "$_t16p_d" = "$_T16_TOPP" ]; then
+          # the launch folder's own file: .envrc is the person's to place, CLAUDE.md and CLAUDE.local.md only matter while a clone lies below
+          case $_t16p_b in
+            [.][Ee][Nn][Vv][Rr][Cc]) : ;;
+            *) if _t16_nr_clones; then return 0; fi ;;
+          esac
+        else
+          return 0
+        fi ;;
+    esac
+    while :; do
+      if _t16_nr_shape "$_t16p_d"; then return 0; fi
+      if [ "$_t16p_d" = "$_T16_TOP" ] || [ "$_t16p_d" = "$_T16_TOPP" ] || [ -z "$_t16p_d" ]; then break; fi
+      _t16p_d=${_t16p_d%/*}
+    done
+  done
+  return 1
+}
+_t16_hl() {   # <physical path>: rc 0 when it is an existing regular file with a link count above one (an unreadable count reads as a hit)
+  [ -f "$1" ] || return 1
+  _t16l_s=$(ls -ld -- "$1" 2>/dev/null) || return 0
+  read -r _t16l_m _t16l_c _t16l_x <<TSIXTEENLEOF
+\
+$_t16l_s
+TSIXTEENLEOF
+  case $_t16l_c in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_t16l_c" -gt 1 ]   # MUT-T16HL
+}
+_t16_in() {   # rc 0 when the literal path and every resolved form lie inside the launch toplevel
+  for _t16n_p in "$_T16_ABS" "$_T16_RES" "$_T16_RES2"; do
+    if _t16_under "$_t16n_p" "$_T16_TOP" || _t16_under "$_t16n_p" "$_T16_TOPP"; then :; else return 1; fi
+  done
+  return 0
+}
+_t16_grp() {   # <roots, one per line>: rc 0 when the literal path and each resolved form lie under a root of this group
+  _t16e_a=0; _t16e_b=0; _t16e_c=0
+  while IFS= read -r _t16e_r; do
+    [ -n "$_t16e_r" ] || continue
+    if _t16_under "$_T16_ABS" "$_t16e_r"; then _t16e_a=1; fi
+    if _t16_under "$_T16_RES" "$_t16e_r"; then _t16e_b=1; fi
+    if _t16_under "$_T16_RES2" "$_t16e_r"; then _t16e_c=1; fi
+  done <<TSIXTEENGEOF
+\
+$1
+TSIXTEENGEOF
+  [ "$_t16e_a$_t16e_b$_t16e_c" = 111 ]
+}
+_t16_temproots() {   # the temp roots, one per line, each as written and in physical form (a TMPDIR needs two path components and is never HOME)
+  _t16t_o=''; _t16t_x=${TMPDIR-}; _t16t_x=${_t16t_x%/}
+  for _t16t_r in /tmp /private/tmp "$_t16t_x"; do
+    case $_t16t_r in
+      /?*/?*|/tmp) : ;;
+      *) continue ;;
+    esac
+    [ "$_t16t_r" != "$_T16_H" ] || continue
+    _t16t_o=$_t16t_o$_t16t_r$_T16_NL
+    _t16t_p=$(CDPATH='' cd -P -- "$_t16t_r" 2>/dev/null && pwd -P) || continue
+    [ "$_t16t_p" = "$_t16t_r" ] || _t16t_o=$_t16t_o$_t16t_p$_T16_NL
+  done
+  printf '%s' "$_t16t_o"
+}
+_t16_repo() {   # sets _T16_OB, _T16_OBP (this clone's keyed outbox) and _T16_REC, _T16_RECP (the records dir) as written and in physical form; rc 1 when the clone has no pin
+  # SWAS-1295 P3b-E10: no call was parsed on this route, so _t10_kind and _t10_r were read unset under set -u (the subshell aborted, rc 2, and every write to the records dir or this clone's outbox was refused with a blank reason). Judge the pin's own remote (kind kit: _t10_where sets _t10_r to the pin's remote), then restore the caller's values (unset stays unset) so no later rule sees this kind.
+  _t16r_ks=${_t10_kind+s}; _t16r_k=${_t10_kind-}; _t16r_rs=${_t10_r+s}; _t16r_r=${_t10_r-}
+  _t10_kind=kit; _t10_r=''   # MUT-T16REPOKIND
+  _t16r_ok=0; _t10_where "$_T16_TOP" || _t16r_ok=1
+  if [ -n "$_t16r_ks" ]; then _t10_kind=$_t16r_k; else unset _t10_kind; fi
+  if [ -n "$_t16r_rs" ]; then _t10_r=$_t16r_r; else unset _t10_r; fi
+  [ "$_t16r_ok" = 0 ] || return 1
+  _t14_repo || return 1
+  _t16r_b=$_T16_H/.sparkwright/repos/$_T14_HOST/$_T14_OR
+  _T16_OB=$_t16r_b/outbox/$_GM_KEY; _T16_REC=$_t16r_b/records
+  _t16_phys "$_T16_OB" || return 1; _T16_OBP=$_T16_PH
+  _t16_phys "$_T16_REC" || return 1; _T16_RECP=$_T16_PH
+  return 0
+}
+_t16_exc() {   # rc 0 when the target lies in an exception: a temp root, the records dir, this clone's outbox, the exact harness memory dir
+  _t16_grp "$(_t16_temproots)" && return 0   # MUT-T16TMP
+  _t16m_n=$(printf '%s' "$_T16_TOP" | LC_ALL=C tr -c 'A-Za-z0-9' '-') || return 1
+  _t16m_d=$_T16_H/.claude/projects/$_t16m_n/memory
+  if _t16_phys "$_t16m_d"; then
+    _t16_grp "$_t16m_d$_T16_NL$_T16_PH" && return 0   # MUT-T16MEM
+  fi
+  case $_T16_ABS in
+    "$_T16_H"/.sparkwright/repos/*|"$_T16_HP"/.sparkwright/repos/*)
+    if _t16_repo; then
+      _t16_grp "$_T16_REC$_T16_NL$_T16_RECP" && return 0   # MUT-T16REC
+      _t16_grp "$_T16_OB$_T16_NL$_T16_OBP" && return 0   # MUT-T16OUTBOX
+    fi ;;
+  esac
+  return 1
+}
+_t16_path_denied() {   # <path or word> <base dir>: rc 0 with _T16_KIND set when the write is refused (the caller has judged the mode)
+  _T16_KIND=''
+  case $1 in
+    /dev/null|/dev/stdout|/dev/stderr|/dev/stdin|/dev/tty|/dev/fd/*) return 1 ;;   # MUT-T16DEV
+  esac
+  if _t16_place "$1" "$2"; then :; else _T16_KIND=unplaceable; return 0; fi
+  for _t16d_p in "$_T16_ABS" "$_T16_RES" "$_T16_RES2"; do
+    case $_t16d_p/ in
+      */[.][Gg][Ii][Tt]/*) _T16_KIND=git; return 0 ;;   # MUT-T16GITNAME
+    esac
+    if _t16_harness "$_t16d_p"; then _T16_KIND=harness; return 0; fi
+  done
+  if _t16_gitsig "$_T16_RES"; then _T16_KIND=git; return 0; fi
+  if _t16_hl "$_T16_RES"; then _T16_KIND=link; return 0; fi
+  # SWAS-1417: a launch that read contributor, why no-repo, holds the below-launch plant set, and HOME (its ancestors, the person's config folders) counts as no top, so only the temp and record exceptions stay writable
+  if [ "${_GM_WHY-}" = no-repo ] && _t16_nr_plant; then _T16_KIND=plant; return 0; fi   # MUT-NR17PLANT
+  if _t16_in; then
+    if [ "${_GM_WHY-}" = no-repo ] && _t16_nr_notop; then :; else return 1; fi   # MUT-NR17HOME
+  fi
+  if _t16_exc; then return 1; fi
+  _T16_KIND=outside; return 0   # MUT-T16OUT
+}
+# _t16_w "<word>" "<base dir>": T8's hook (_t8_w_try): rc 0 and "t16:<kind>" on stdout when the shell write target is refused in contributor mode. Called inside _t8_wr_seg's subshell only.
+_t16_w() {
+  [ -n "$1" ] || return 1
+  _t10_mode_contrib "${2-}" || return 1   # MUT-T16WMODE
+  _t16_path_denied "$1" "${2-}" || return 1
+  printf 't16:%s' "$_T16_KIND"
+  return 0
+}
+# guard_check_t16_path "<path>" "<cwd>": the Write, Edit, NotebookEdit and MultiEdit target; rc 0 allow (adopted mode, or no refusal), rc 1 with the reason on stdout.
+guard_check_t16_path() {
+  [ -n "${1-}" ] || return 0
+  _t10_mode_contrib "${2:-.}" || return 0   # MUT-T16MODE
+  if _t17_denied "${2:-.}" nomode; then printf '%s%s' "$_T17_MSG" "$(_guard_stop_pointer human-gated)"; return 1; fi   # MUT-T17PATH
+  _T16_LIT=1; _t16g_rc=0   # fix A: a tool path is literal
+  _t16_path_denied "$1" "${2:-.}" || _t16g_rc=$?
+  _T16_LIT=0
+  [ "$_t16g_rc" = 0 ] || return 0
+  _t16s_t=$(printf '%.200s' "$_T16_ABS" | LC_ALL=C tr -cd '[:print:]') || _t16s_t=''
+  printf '%s%s%s' "$(_t16_text "$_T16_KIND")" "${_t16s_t:+ Target: $_t16s_t}" "$(_guard_stop_pointer human-gated)"
+  return 1
+}
+# guard_check_t16_tool "<tool>" "<tool_input json>" "<cwd>": a worktree tool, the Monitor tool, a truthy run_in_background anywhere in the input, or a worktree isolation anywhere in the input; rc 0 allow, rc 1 with the reason on stdout. The adapter calls it only after a cheap string test.
+guard_check_t16_tool() {
+  _T16_KIND=''
+  case $1 in
+    *[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee]*) _T16_KIND=worktree ;;   # MUT-T16WT
+  esac
+  case $1 in
+    Monitor) _T16_KIND=background ;;   # MUT-T16MON
+  esac
+  if [ -z "$_T16_KIND" ]; then
+    _t16q_k=$(printf '%s' "${2-}" | jq -r 'if ([.. | objects | .run_in_background? | select(. == true or . == "true" or . == 1)] | length) > 0 then "background" else "none" end' 2>/dev/null) || _t16q_k=input   # MUT-T16BG
+    case $_t16q_k in
+      background|none) : ;;
+      *) _t16q_k=input ;;
+    esac
+    if [ "$_t16q_k" = none ]; then
+      _t16q_k=$(printf '%s' "${2-}" | jq -r 'if ([.. | objects | .isolation? | strings | ascii_downcase | select(contains("worktree"))] | length) > 0 then "worktree" else "none" end' 2>/dev/null) || _t16q_k=input   # MUT-T16ISO
+      case $_t16q_k in
+        worktree|none) : ;;
+        *) _t16q_k=input ;;
+      esac
+    fi
+    [ "$_t16q_k" = none ] || _T16_KIND=$_t16q_k
+  fi
+  [ -n "$_T16_KIND" ] || return 0
+  _t10_mode_contrib "${3:-.}" || return 0
+  printf '%s%s' "$(_t16_text "$_T16_KIND")" "$(_guard_stop_pointer human-gated)"
+  return 1
+}
+_t16_skel() {   # <cmd>: _T16_SK is the call with every quoted span and every escaped byte replaced by one underscore (an unterminated quote runs to the end)
+  _t16k_r=$1; _t16k_o=''
+  while [ -n "$_t16k_r" ]; do
+    _t16k_c=${_t16k_r%"${_t16k_r#?}"}; _t16k_r=${_t16k_r#?}
+    case $_t16k_c in
+      '\') _t16k_r=${_t16k_r#?}; _t16k_o=${_t16k_o}_ ;;
+      "'")
+        case $_t16k_r in
+          *"'"*) _t16k_r=${_t16k_r#*"'"} ;;
+          *) _t16k_r='' ;;
+        esac
+        _t16k_o=${_t16k_o}_ ;;
+      '"')
+        while [ -n "$_t16k_r" ]; do
+          _t16k_c=${_t16k_r%"${_t16k_r#?}"}; _t16k_r=${_t16k_r#?}
+          case $_t16k_c in
+            '\') _t16k_r=${_t16k_r#?} ;;
+            '"') break ;;
+          esac
+        done
+        _t16k_o=${_t16k_o}_ ;;
+      *) _t16k_o=$_t16k_o$_t16k_c ;;
+    esac
+  done
+  _T16_SK=$_t16k_o
+}
+_t16_amp() {   # <skeleton>: rc 0 when it holds a lone & (not &&, >&, <&, |& or &>): a command put in the background
+  _t16a_r=$1; _t16a_pc=''
+  while :; do
+    case $_t16a_r in
+      *'&'*) : ;;
+      *) return 1 ;;
+    esac
+    _t16a_l=${_t16a_r%%'&'*}; _t16a_r=${_t16a_r#*'&'}
+    if [ -n "$_t16a_l" ]; then _t16a_pc=${_t16a_l#"${_t16a_l%?}"}; fi
+    _t16a_nc=${_t16a_r%"${_t16a_r#?}"}
+    case $_t16a_pc in
+      '&'|'>'|'<'|'|') _t16a_pc='&'; continue ;;
+    esac
+    case $_t16a_nc in
+      '&'|'>') _t16a_pc='&'; continue ;;
+    esac
+    return 0   # MUT-T16AMP
+  done
+}
+_t16_remote() {   # <the words after git remote>: rc 0 (_T16_KIND=routing) for a verb that rewrites a remote
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  case ${1-} in
+    add|set-url|rename|remove|rm|set-branches) _T16_KIND=routing; return 0 ;;   # MUT-T16REMOTE
+    set-head)
+      shift
+      for _t16r_a in "$@"; do
+        case $_t16r_a in
+          -a|--auto) return 1 ;;
+        esac
+      done
+      _T16_KIND=routing; return 0 ;;   # MUT-T16SETHEAD
+  esac
+  return 1
+}
+_t16_config() {   # <the words after git config>: rc 0 (_T16_KIND=routing) for a write of a routing key
+  _t16f_w=0; _t16f_r=0; _t16f_n=0; _t16f_k=''; _t16f_s=''; _t16f_x=0
+  while [ "$#" -gt 0 ]; do
+    _t16f_a=$1; shift
+    if [ "$_t16f_x" = 1 ]; then _t16f_x=0; continue; fi
+    case $_t16f_a in
+      --get|--get-all|--get-regexp|--get-urlmatch|--list|-l|--get-color|--get-colorbool) _t16f_r=1 ;;
+      -e|--edit) _T16_KIND=routing; return 0 ;;   # MUT-T16EDIT
+      --unset|--unset-all|--add|--replace-all|--remove-section|--rename-section) _t16f_w=1 ;;
+      -f|--file|--blob|--type|-t|--default|--comment) _t16f_x=1 ;;
+      -*) : ;;
+      *)
+        _t16f_n=$((_t16f_n + 1))
+        if [ "$_t16f_n" = 1 ]; then _t16f_k=$_t16f_a; elif [ "$_t16f_n" = 2 ]; then _t16f_s=$_t16f_a; fi ;;
+    esac
+  done
+  case $_t16f_k in
+    set|unset|rename-section|remove-section) if [ "$_t16f_n" -ge 2 ]; then _t16f_w=1; _t16f_k=$_t16f_s; fi ;;
+    get|get-all|get-regexp|list) _t16f_r=1 ;;
+  esac
+  if [ "$_t16f_w" != 1 ]; then
+    if [ "$_t16f_r" = 0 ] && [ "$_t16f_n" -ge 2 ]; then :; else return 1; fi
+  fi
+  _t16f_l=$(printf '%s' "$_t16f_k" | LC_ALL=C tr 'A-Z' 'a-z') || { _T16_KIND=input; return 0; }
+  case $_t16f_l in
+    remote.*|branch.*.remote|branch.*.merge|branch.*.pushremote|push.default|user.email) _T16_KIND=routing; return 0 ;;   # MUT-T16CFG
+  esac
+  return 1
+}
+_t16_trk() {   # <operand>: rc 0 when it, case-folded, is refs/remotes/* or remotes/* (SWAS-1529 E2); a plain lower-case word forks nothing
+  _t16k_v=$1
+  case $_t16k_v in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) _t16k_v=$(printf '%s' "$_t16k_v" | LC_ALL=C tr 'A-Z' 'a-z') || return 0 ;;
+  esac
+  case $_t16k_v in
+    refs/remotes/*|remotes/*) return 0 ;;
+  esac
+  return 1
+}
+_t16_line() {   # <one segment, dequoted>: rc 0 (_T16_KIND set) when it is a background word or a git form that contributor mode refuses
+  # shellcheck disable=SC2086
+  set -- $1
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      nohup|setsid|disown|*/nohup|*/setsid) _T16_KIND=background; return 0 ;;   # MUT-T16NOHUP
+      *=*|-*|command|exec|sudo|time|nice|env|builtin|noglob|then|do|else|elif|if|while|until|'!'|[0-9]*) shift ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || return 1
+  case ${1##*/} in
+    git) : ;;
+    *) return 1 ;;
+  esac
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      -c|-C|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--attr-source) shift; if [ "$#" -gt 0 ]; then shift; fi ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || return 1
+  _t16l_s=$1; shift
+  case $_t16l_s in
+    replace) _T16_KIND=replace; return 0 ;;   # MUT-T16REPLACE
+    update-ref)
+      for _t16l_a in "$@"; do
+        case $_t16l_a in
+          refs/replace/*|--stdin) _T16_KIND=replace; return 0 ;;   # MUT-T16UPDREF
+        esac
+      done
+      for _t16l_a in "$@"; do
+        if _t16_trk "$_t16l_a"; then _T16_KIND=trackref; return 0; fi   # MUT-T16TRACKUPD
+      done
+      return 1 ;;
+    symbolic-ref)
+      # errata 3 R3: only a write is refused (two operands, or -d / --delete); a one-operand read of refs/remotes/origin/HEAD is admitted.
+      # Any other option (a bundle such as -qd, an abbreviation such as --del) is read as a delete, and with two or more operands ANY remote-tracking operand counts
+      # (the quotes are gone here, so a quoted -m message splits into extra words): both fail closed. An attached -mx is skipped.
+      _t16l_del=0; _t16l_n=0; _t16l_t=0; _t16l_m=0
+      for _t16l_a in "$@"; do
+        if [ "$_t16l_m" = 1 ]; then _t16l_m=0; continue; fi
+        case $_t16l_a in
+          -q|--quiet|--short|--no-recurse|--recurse|--) : ;;
+          -m) _t16l_m=1 ;;
+          -m?*) : ;;
+          -d|--delete) _t16l_del=1 ;;
+          -*) _t16l_del=1 ;;
+          *)
+            _t16l_n=$((_t16l_n + 1))
+            if _t16_trk "$_t16l_a"; then _t16l_t=1; fi
+            ;;
+        esac
+      done
+      if [ "$_t16l_del" = 1 ] && [ "$_t16l_t" = 1 ]; then _T16_KIND=trackref; return 0; fi   # MUT-T16TRACKSYMD
+      if [ "$_t16l_n" -ge 2 ] && [ "$_t16l_t" = 1 ]; then _T16_KIND=trackref; return 0; fi   # MUT-T16TRACKSYM
+      return 1 ;;
+    fetch|pull)
+      for _t16l_a in "$@"; do
+        case $_t16l_a in
+          *:*)
+            _t16l_d=${_t16l_a#+}; _t16l_d=${_t16l_d##*:}
+            if _t16_trk "$_t16l_d"; then _T16_KIND=trackref; return 0; fi   # MUT-T16TRACKFETCH
+            ;;
+        esac
+      done
+      return 1 ;;
+    remote) _t16_remote "$@" ;;
+    config) _t16_config "$@" ;;
+    branch)
+      for _t16l_a in "$@"; do
+        case $_t16l_a in
+          --set-upstream-to|--set-upstream-to=*|-u|--unset-upstream) _T16_KIND=routing; return 0 ;;   # MUT-T16BRANCH
+        esac
+      done
+      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+_t16_words() {   # <cmd>: the call dequoted and cut at ; & | ( ) { } and a backtick, each line judged by _t16_line; rc 0 on a hit
+  _t16w_t=$(printf '%s' "$1" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C tr ';&|(){}\140\n' '\n\n\n\n\n\n\n\n\n') || { _T16_KIND=input; return 0; }
+  while IFS= read -r _t16w_l || [ -n "$_t16w_l" ]; do
+    if _t16_line "$_t16w_l"; then return 0; fi
+  done <<TSIXTEENWEOF
+\
+$_t16w_t
+TSIXTEENWEOF
+  return 1
+}
+# _t16_cmd_denied "<cmd>" "<dir>": CONTRIBUTOR mode only (the mode is read after a cheap string test, so an ordinary call pays nothing); _T16_KIND names the rule.
+_t16_cmd_denied() {
+  _T16_KIND=''
+  _t16c_g=0
+  case $1 in
+    *git*)
+      case $1 in
+        *replace*|*update-ref*|*remote*|*config*|*branch*|*symbolic-ref*) _t16c_g=1 ;;
+        *fetch*|*pull*)
+          case $1 in
+            *:*) _t16c_g=1 ;;
+          esac ;;
+      esac ;;
+  esac
+  case $1 in
+    *'&'*|*nohup*|*setsid*|*disown*) _t16c_g=1 ;;
+  esac
+  [ "$_t16c_g" = 1 ] || return 1
+  _t10_mode_contrib "${2:-.}" || return 1   # MUT-T16CMDMODE
+  _t16c_f=0
+  case "$-" in
+    *f*) _t16c_f=1 ;;
+  esac
+  set -f
+  _t16c_rc=1
+  case $1 in
+    *'&'*) _t16_skel "$1"; if _t16_amp "$_T16_SK"; then _T16_KIND=background; _t16c_rc=0; fi ;;
+  esac
+  if [ "$_t16c_rc" = 1 ] && _t16_words "$1"; then _t16c_rc=0; fi
+  [ "$_t16c_f" = 1 ] || set +f
+  return "$_t16c_rc"
+}
+# === end SWAS-1295 T16 ===
+# === SWAS-1295 T17 — G30, THE EVERY-CALL DENY FOR GIT CONFIG, SHELL-STARTUP VARIABLES, HOOKS AND SUBMODULES (design 2026-12-05-contributor-mode-p3b section 3 "Git config and shell startup that reach an agent-writable file"; errata E3, E4; plan task T17) ====================
+# In CONTRIBUTOR mode (the LAUNCH directory's mode, _t10_mode_contrib) EVERY call is refused while a plant stands: a Bash call (guard_check_command, T17-CALL), a Write, Edit, NotebookEdit or MultiEdit (guard_check_t16_path) and every other tool (guard_check_tool). ADOPTED mode is unchanged.
+# The verdict is cached for the process (one hook run is one call). Tests, each naming the key, variable or file and never a value (trigger=t17-<tag>):
+#   cfgfile   a file git reads as config (git config --show-origin --list --includes, every scope) lies in an agent-writable place; locvar HOME XDG_CONFIG_HOME GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GH_CONFIG_DIR BASH_ENV ENV ZDOTDIR, in the environment or in the env key of a settings file (read directly with jq, every scope);
+#   include   an include.path or includeIf.*.path target (a MISSING target counts by its literal path); progvar the nine program-valued variables of the design plus four BEYOND-DESIGN (EDITOR VISUAL PAGER GIT_PROXY_COMMAND), by the any-word test; cmdkey the command-valued keys of the design plus seven BEYOND-DESIGN (pager.* difftool.*.cmd and .path mergetool.*.cmd and .path core.gitProxy interactive.diffFilter), by the any-word test; hookspath a core.hooksPath in an agent-writable place unless it is the pin's hooks-dir with its hash unchanged;
+#   hook      any hooks dir git would use (.git/hooks, every core.hooksPath, each populated submodule's hooks) holds a file named for a hook in H (_T17_H, starts as post-index-change); gitlink / subwt / subs: a populated submodule whose git dir is not under the common git dir's modules/, a gitlink path with a symlink component, a submodule core.worktree other than its own path;
+#   signin    the sign-in helper keys of a settings file (apiKeyHelper, awsAuthRefresh, awsCredentialExport, otelHeadersHelper), by the any-word test; read     a read that failed (fail closed).
+# An AGENT-WRITABLE PLACE is T13's definition (_t13_place: inside the launch toplevel or a temp root, never a path under HOME), applied in _t17_inplace so that a HOME that is itself under a temp root reads as HOME; the files S4 holds by name (the launch clone's .git/config, config.worktree, hooks/ and the same under modules/) are not places for the config-file test.
+# ANY-WORD TEST: the value (a leading ! dropped, quotes and shell separators turned to blanks) is split into words; a word that holds a / or starts with ~ or . is a path (resolved against the launch toplevel when relative, a word after an = is the path), a bare word counts only when it exists in the toplevel; a word that starts with $ or a backtick and holds a / counts.
+# CEILINGS, disclosed: a bare word that does not exist yet is not seen; a $VAR word without a slash is not expanded; a value built by a program at run time is not read; a settings file that is not valid JSON refuses every call (fail closed).
+# COST [E]: one mode read, one rev-parse, one git config --show-origin --list, one env, one git ls-files --stage with one sed, up to 3 jq runs (one per settings file that exists), and a few subshells per config file; two more git runs per populated submodule. T13 does its own config read (its listing has no origin); the two are not merged because _t13_cfgread is mutant-pinned.
+# The WRITER side (contribute init) calls guard_g30_scan "<dir>" (no mode read) and refuses while it returns 0; it must write the pin line "hooks-dir: <abs path> <hash>" with the hash from guard_hooksdir_hash "<dir>" (the same function the guard compares with).
+_T17_MSG=''; _T17_CK=''; _T17_RES=1; _T17_A=''; _T17_GD=''; _T17_GDP=''; _T17_HP=''; _T17_HD=''; _T17_NQ=''; _T17_SUBWT=''; _T17_TAB=''; _T17_H='post-index-change'; _t17_tp=''
+# SWAS-1443 C3: only a real contributor clone (why pinned or pin-bad), or the writer path (no mode read, why empty), is told to run contribute init again; any other why ends after the relaunch sentence. C2: the why clause ends the text either way. The empty why is the writer path (guard_g30_scan, run by the person as contribute init).
+_t17_hit() {
+  _gm6_why_set
+  case ${_GM_WHY-} in
+    pinned|pin-bad|'')   # MUT-T17WHY
+      _T17_MSG="13: in contributor mode $2 (trigger=t17-$1). Every call is refused until it is fixed: remove the include, unset the variable or point it outside the clone, remove a planted gitlink or link before relaunching the harness in this clone; the person makes the change and runs contribute init again.$_GM6_WC" ;;
+    *)
+      _T17_MSG="13: in contributor mode $2 (trigger=t17-$1). Every call is refused until it is fixed: remove the include, unset the variable or point it outside the clone, remove a planted gitlink or link before relaunching the harness in this clone.$_GM6_WC" ;;
+  esac
+  return 0
+}
+_t17_absr() {   # <path> <dir a relative path resolves against>: _T17_A is the lexically normal absolute path (~ is HOME)
+  case $1 in
+    '~') _t17b_p=${HOME-} ;;
+    '~/'*) _t17b_p=${HOME-}/${1#'~/'} ;;
+    /*) _t17b_p=$1 ;;
+    *) _t17b_p=${2%/}/$1 ;;
+  esac
+  _t15_norm "$_t17b_p"; _T17_A=$_T15_ABS
+}
+_t17_inplace() {   # <one form of an absolute path>: rc 0 inside the launch toplevel or a temp root; a path under HOME (either spelling) is never a temp path
+  case $1/ in
+    "$_t17_tp"/*) [ "${_T17_NOTOP:-0}" = 1 ] || return 0 ;;   # MUT-NR17NOTOP
+  esac
+  for _t17i_h in "${HOME-}" "$_T17_HP"; do
+    _t17i_h=${_t17i_h%/}
+    [ -n "$_t17i_h" ] || continue
+    case $1/ in
+      "$_t17i_h"/*) return 1 ;;
+    esac
+  done
+  for _t17i_t in $_T13_TEMPS "${TMPDIR-}"; do
+    [ -n "${_t17i_t%/}" ] || continue
+    case $1/ in
+      "${_t17i_t%/}"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+_t17_place() {   # <abs normal path>: rc 0 when the path, or its physical form (every link followed), lies in an agent-writable place; a link loop reads as a place
+  _t17_inplace "$1" && return 0
+  _t16_phys "$1" || return 0
+  _t17_inplace "$_T16_PH"
+}
+_t17_held() {   # <abs normal path>: rc 0 for a file S4 holds by name
+  for _t17h_r in "$_T17_GD" "$_T17_GDP"; do
+    case $1 in
+      "$_t17h_r"/config|"$_t17h_r"/config.worktree|"$_t17h_r"/hooks|"$_t17h_r"/hooks/*) return 0 ;;   # MUT-T17HELD
+    esac
+    case $1 in
+      "$_t17h_r"/modules/*/config|"$_t17h_r"/modules/*/config.worktree|"$_t17h_r"/modules/*/hooks|"$_t17h_r"/modules/*/hooks/*) return 0 ;;   # MUT-T17HELDSUB
+    esac
+  done
+  return 1
+}
+_t17_cfgfile() {   # <abs normal path>: rc 0 (a hit) when git reads this file as config and it lies in an agent-writable place
+  if _t17_held "$1"; then return 1; fi
+  _t17_place "$1" || return 1   # MUT-T17CFGPLACE
+  _t17_hit cfgfile "git reads the config file $1, which lies in an agent-writable place"
+  return 0
+}
+_t17_anyword() {   # <value>: rc 0 when some word of the value names a program in an agent-writable place
+  _t17a_v=$1
+  case $_t17a_v in
+    '!'*) _t17a_v=${_t17a_v#!} ;;
+  esac
+  _t17a_v=$(printf '%s' "$_t17a_v" | LC_ALL=C tr -d '\042\047\134' | LC_ALL=C tr '\t\n;&|()<>' '        ') || return 0
+  while :; do
+    _t17a_v=${_t17a_v#"${_t17a_v%%[![:space:]]*}"}
+    [ -n "$_t17a_v" ] || return 1
+    _t17a_w=${_t17a_v%%[[:space:]]*}
+    _t17a_v=${_t17a_v#"$_t17a_w"}
+    _t17_word "$_t17a_w" && return 0
+  done
+}
+_t17_word() {   # <word>: rc 0 when it names a path, or an existing file of the toplevel, in an agent-writable place
+  _t17w=$1
+  case $_t17w in
+    *=*) _t17w=${_t17w#*=} ;;
+  esac
+  [ -n "$_t17w" ] || return 1
+  case $_t17w in
+    '$'*|'`'*)
+      case $_t17w in
+        */*) return 0 ;;
+      esac
+      return 1 ;;
+    -*)
+      case $_t17w in
+        */*) : ;;
+        *) return 1 ;;
+      esac ;;
+  esac
+  case $_t17w in
+    '~'|'~/'*|/*|*/*|.*) : ;;
+    *) if [ -e "$_t17_tp/$_t17w" ] || [ -L "$_t17_tp/$_t17w" ]; then :; else return 1; fi ;;
+  esac
+  _t17_absr "$_t17w" "$_t17_tp"
+  _t17_place "$_T17_A"
+}
+_t17_pinned() {   # <abs dir>: rc 0 when it is the pin's hooks-dir and its contents still hash to the recorded value
+  _t17n_f=${HOME-}/.sparkwright/clones/${_GM_KEY-}/pin
+  [ -n "${_GM_KEY-}" ] && [ -f "$_t17n_f" ] || return 1
+  while IFS= read -r _t17n_l || [ -n "$_t17n_l" ]; do
+    case $_t17n_l in
+      'hooks-dir: '*) : ;;
+      *) continue ;;
+    esac
+    _t17n_r=${_t17n_l#'hooks-dir: '}; _t17n_h=${_t17n_r##* }; _t17n_p=${_t17n_r% *}
+    _t17_absr "$_t17n_p" "$_t17_tp"
+    [ "$_T17_A" = "$1" ] || continue
+    _t17n_g=$(guard_hooksdir_hash "$1") || return 1
+    [ "$_t17n_g" = "$_t17n_h" ]   # MUT-T17HASH
+    return $?
+  done < "$_t17n_f"
+  return 1
+}
+_t17_hashdir() {   # <dir>: the bytes that guard_hooksdir_hash hashes: every entry name (LC_ALL=C order), and for a regular file its contents
+  _t17h_l=$(LC_ALL=C ls -A -- "$1" 2>/dev/null) || return 1
+  while IFS= read -r _t17h_n; do
+    [ -n "$_t17h_n" ] || continue
+    if [ -f "$1/$_t17h_n" ] && [ ! -L "$1/$_t17h_n" ]; then printf 'F %s\n' "$_t17h_n"; cat -- "$1/$_t17h_n" || return 1; printf '\n'; else printf 'X %s\n' "$_t17h_n"; fi
+  done <<TSEVENTEENHEOF
+\
+$_t17h_l
+TSEVENTEENHEOF
+}
+# guard_hooksdir_hash "<dir>": the sha256 (hex) of a hooks directory's entry names and file contents; rc 1 when it cannot be read. The pin's hooks-dir line carries this value.
+guard_hooksdir_hash() { [ -d "${1-}" ] || return 1; _t17h_o=$(_t17_hashdir "$1" | _gm6_sha) || return 1; [ -n "$_t17h_o" ] || return 1; printf '%s' "$_t17h_o"; }
+_t17_hp() {   # <value of core.hooksPath>: rc 0 on a hit
+  _t17_absr "$1" "${_T17_SUBWT:-$_t17_tp}"; _t17p_d=$_T17_A
+  _T17_HD=$_T17_HD$_t17p_d$_T10_NL
+  _t17_place "$_t17p_d" || return 1   # MUT-T17HPPLACE
+  if _t17_pinned "$_t17p_d"; then return 1; fi   # MUT-T17PINNED
+  _t17_hit hookspath "git config key core.hooksPath names a directory in an agent-writable place that is not the pinned, hashed hooks directory"
+  return 0
+}
+_t17_key() {   # <key> <value> <dir of the file the key came from>: rc 0 on a hit
+  case $1 in
+    include.path|includeif.*.path)
+      _t17_absr "$2" "$3"
+      if _t17_held "$_T17_A"; then return 1; fi
+      _t17_place "$_T17_A" || return 1   # MUT-T17INC
+      _t17_hit include "git config key $1 includes a file in an agent-writable place (a missing target counts by its path)"
+      return 0 ;;
+    core.hookspath) _t17_hp "$2"; return $? ;;
+    core.worktree)
+      [ -n "$_T17_SUBWT" ] || return 1
+      _t17_absr "$2" "$3"
+      [ "$_T17_A" != "$_T17_SUBWT" ] || return 1   # MUT-T17SUBWT
+      _t17_hit subwt "a submodule config sets core.worktree to a path other than the submodule's own"
+      return 0 ;;
+    alias.*)
+      case $2 in
+        '!'*) : ;;
+        *) return 1 ;;
+      esac ;;
+    # BEYOND-DESIGN (design line 355 names the keys below this one; these seven are keys git or its tools read as a program and are added here): pager.<cmd>, difftool and mergetool cmd and path, core.gitProxy, interactive.diffFilter
+    pager.*|difftool.*.cmd|difftool.*.path|mergetool.*.cmd|mergetool.*.path|core.gitproxy|interactive.difffilter) : ;;   # MUT-T17KEYX
+    core.fsmonitor|core.sshcommand|core.askpass|core.editor|core.pager|sequence.editor|diff.external|gpg.program|gpg.*.program|credential.helper|credential.*.helper|filter.*.clean|filter.*.smudge|filter.*.process|diff.*.textconv|diff.*.command|merge.*.driver) : ;;
+    *) return 1 ;;
+  esac
+  _t17_anyword "$2" || return 1   # MUT-T17CMD
+  _t17_hit cmdkey "git config key $1 names a program in an agent-writable place"
+  return 0
+}
+_t17_list() {   # <listing> <dir relative origins resolve against> <files|keys>: rc 0 on a hit
+  _t17l_last=''
+  while IFS= read -r _t17l_l || [ -n "$_t17l_l" ]; do
+    case $_t17l_l in
+      *"$_T17_TAB"*) : ;;
+      *) continue ;;
+    esac
+    _t17l_o=${_t17l_l%%"$_T17_TAB"*}; _t17l_x=${_t17l_l#*"$_T17_TAB"}
+    if [ "$3" = files ]; then
+      case $_t17l_o in
+        file:*) : ;;
+        *) continue ;;
+      esac
+      _t17_absr "${_t17l_o#file:}" "$2"
+      [ "$_T17_A" != "$_t17l_last" ] || continue
+      _t17l_last=$_T17_A
+      _t17_cfgfile "$_T17_A" && return 0
+      continue
+    fi
+    _t17l_od=$2
+    case $_t17l_o in
+      file:*) _t17_absr "${_t17l_o#file:}" "$2"; _t17l_od=${_T17_A%/*} ;;
+    esac
+    case $_t17l_x in
+      *=*) _t17l_k=${_t17l_x%%=*}; _t17l_v=${_t17l_x#*=} ;;
+      *) _t17l_k=$_t17l_x; _t17l_v='' ;;
+    esac
+    _t17_key "$_t17l_k" "$_t17l_v" "$_t17l_od" && return 0
+  done <<TSEVENTEENLEOF
+\
+$1
+TSEVENTEENLEOF
+  return 1
+}
+_t17_var() {   # <name> <value>: rc 0 on a hit (a location variable or a program-valued variable)
+  case $1 in
+    # BEYOND-DESIGN: the design (line 337) names nine program-valued variables, all in the arm below this one; EDITOR, VISUAL, PAGER and GIT_PROXY_COMMAND are read as a program by git or the tools it starts and are added here
+    EDITOR|VISUAL|PAGER|GIT_PROXY_COMMAND)
+      _t17_anyword "$2" || return 1   # MUT-T17PROGVARX
+      _t17_hit progvar "the variable $1 names a program in an agent-writable place"
+      return 0 ;;
+    HOME|XDG_CONFIG_HOME|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GH_CONFIG_DIR|BASH_ENV|ENV|ZDOTDIR)
+      [ -n "$2" ] || return 1
+      _t17_absr "$2" "$_t17_tp"
+      _t17_place "$_T17_A" || return 1   # MUT-T17LOCVAR
+      _t17_hit locvar "the variable $1 resolves into an agent-writable place"
+      return 0 ;;
+    GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PAGER)
+      _t17_anyword "$2" || return 1   # MUT-T17PROGVAR
+      _t17_hit progvar "the variable $1 names a program in an agent-writable place"
+      return 0 ;;
+  esac
+  return 1
+}
+_t17_envs() {
+  _t17e_o=$(env 2>/dev/null) || { _t17_hit read "the environment could not be read"; return 0; }
+  while IFS= read -r _t17e_l || [ -n "$_t17e_l" ]; do
+    case $_t17e_l in
+      *=*) : ;;
+      *) continue ;;
+    esac
+    _t17_var "${_t17e_l%%=*}" "${_t17e_l#*=}" && return 0
+  done <<TSEVENTEENEEOF
+\
+$_t17e_o
+TSEVENTEENEEOF
+  return 1
+}
+_t17_settings() {   # the env key and the sign-in helper keys of every settings file that exists, read directly (the guard reads them; the agent never does)
+  _t17z_pd=${CLAUDE_PROJECT_DIR:-$_t17_tp}
+  [ "$_t17z_pd" != "$_t17_tp" ] || _t17z_pd=/nonexistent-t17
+  for _t17z_f in "${HOME-}/.claude/settings.json" "$_t17_tp/.claude/settings.json" "$_t17_tp/.claude/settings.local.json" "$_t17z_pd/.claude/settings.json" "$_t17z_pd/.claude/settings.local.json" '/Library/Application Support/ClaudeCode/managed-settings.json' /etc/claude-code/managed-settings.json "${CLAUDE_CONFIG_DIR:-/nonexistent-t17}/settings.json"; do
+    [ -f "$_t17z_f" ] || continue
+    _t17z_o=$(jq -r '((.env? // {}) | if type == "object" then to_entries[] | "E\t\(.key)\t\(.value | tostring | gsub("[\\n\\t\\r]"; " "))" else empty end), (["apiKeyHelper","awsAuthRefresh","awsCredentialExport","otelHeadersHelper"][] as $k | (.[$k]? // empty) | select(type == "string") | "H\t\($k)\t\(gsub("[\\n\\t\\r]"; " "))")' "$_t17z_f" 2>/dev/null) || { _t17_hit read "the settings file $_t17z_f could not be read as JSON"; return 0; }
+    while IFS= read -r _t17z_l || [ -n "$_t17z_l" ]; do
+      case $_t17z_l in
+        E"$_T17_TAB"*) _t17z_r=${_t17z_l#E"$_T17_TAB"}; _t17_var "${_t17z_r%%"$_T17_TAB"*}" "${_t17z_r#*"$_T17_TAB"}" && return 0 ;;
+        H"$_T17_TAB"*)
+          _t17z_r=${_t17z_l#H"$_T17_TAB"}
+          if _t17_anyword "${_t17z_r#*"$_T17_TAB"}"; then _t17_hit signin "the sign-in helper key ${_t17z_r%%"$_T17_TAB"*} of the settings file $_t17z_f names a program in an agent-writable place"; return 0; fi   # MUT-T17SIGNIN
+          ;;
+      esac
+    done <<TSEVENTEENZEOF
+\
+$_t17z_o
+TSEVENTEENZEOF
+  done
+  return 1
+}
+_t17_one() {   # <abs work-tree path of a gitlink>: rc 0 on a hit; a clean populated one is queued for its own index (_T17_NQ)
+  _t17o_p=$1; _t17o_a=$_t17_tp
+  _t17o_r=${_t17o_p#"$_t17_tp"/}
+  while [ -n "$_t17o_r" ]; do
+    _t17o_c=${_t17o_r%%/*}
+    case $_t17o_r in
+      */*) _t17o_r=${_t17o_r#*/} ;;
+      *) _t17o_r='' ;;
+    esac
+    _t17o_a=$_t17o_a/$_t17o_c
+    if [ -L "$_t17o_a" ]; then _t17_hit gitlink "the work-tree path $_t17o_a of a gitlink is, or lies under, a symbolic link"; return 0; fi   # MUT-T17SYM
+  done
+  if [ -e "$_t17o_p/.git" ] || [ -L "$_t17o_p/.git" ]; then :; else return 1; fi   # MUT-T17UNPOP
+  if [ -L "$_t17o_p/.git" ] || [ ! -f "$_t17o_p/.git" ]; then _t17_hit gitlink "the gitlink $_t17o_p has a .git that is a directory or a link, not a gitfile into .git/modules; inspect it and remove the gitlink before relaunching the harness"; return 0; fi
+  _t17o_l=''; IFS= read -r _t17o_l < "$_t17o_p/.git" || :
+  case $_t17o_l in
+    'gitdir: '?*) _t17o_g=${_t17o_l#'gitdir: '} ;;
+    *) _t17_hit gitlink "the gitfile of the gitlink $_t17o_p cannot be read"; return 0 ;;
+  esac
+  _t17_absr "$_t17o_g" "$_t17o_p"; _t17o_d=$_T17_A
+  _t16_phys "$_t17o_d" || { _t17_hit gitlink "the git dir of the gitlink $_t17o_p lies behind a link loop"; return 0; }
+  case $_T16_PH/ in
+    "$_T17_GDP/modules/"?*) : ;; *) _t17_hit gitlink "the git dir of the gitlink $_t17o_p ($_t17o_d) does not resolve under the common git dir's modules/; inspect $_t17o_p/.git and remove the gitlink before relaunching the harness"; return 0 ;;   # MUT-T17MODPHYS
+  esac
+  _T17_SUBWT=$_t17o_p
+  _t17o_s=$(_gm6_git --git-dir="$_t17o_d" config --local --show-origin --list --includes 2>/dev/null) || { _t17_hit read "the config of the submodule $_t17o_p could not be read"; return 0; }
+  _t17_list "$_t17o_s" "$_t17o_d" files && return 0
+  _t17_list "$_t17o_s" "$_t17o_d" keys && return 0
+  if [ -f "$_t17o_d/config.worktree" ]; then
+    _t17o_s=$(_gm6_git --git-dir="$_t17o_d" config --worktree --show-origin --list --includes 2>/dev/null) || { _t17_hit read "the worktree config of the submodule $_t17o_p could not be read"; return 0; }
+    _t17_list "$_t17o_s" "$_t17o_d" keys && return 0
+  fi
+  _T17_HD=$_T17_HD$_t17o_d/hooks$_T10_NL
+  _T17_SUBWT=''
+  _T17_NQ=$_T17_NQ$_t17o_p$_T10_NL
+  return 1
+}
+_t17_subs() {   # every gitlink of the index, nested ones through each populated submodule's own index; rc 0 on a hit
+  _t17s_q=$_t17_tp$_T10_NL; _t17s_n=0; _T17_NQ=''
+  while [ -n "$_t17s_q" ]; do
+    _t17s_c=${_t17s_q%%"$_T10_NL"*}; _t17s_q=${_t17s_q#*"$_T10_NL"}
+    _t17s_n=$((_t17s_n + 1))
+    if [ "$_t17s_n" -gt 64 ]; then _t17_hit subs "more than 64 populated submodules were found, so the search stopped"; return 0; fi
+    _t17s_o=$(_gm6_git -C "$_t17s_c" ls-files --stage 2>/dev/null) || { _t17_hit read "the index of $_t17s_c could not be listed"; return 0; }
+    _t17s_g=$(printf '%s\n' "$_t17s_o" | sed -n 's/^160000 [0-9a-f]* [0-9][0-9]*[[:space:]]//p') || { _t17_hit read "the gitlinks of $_t17s_c could not be read"; return 0; }
+    while IFS= read -r _t17s_p; do
+      [ -n "$_t17s_p" ] || continue
+      case $_t17s_p in
+        '"'*) _t17_hit gitlink "a gitlink path needs quoting and cannot be placed"; return 0 ;;
+      esac
+      _t17_one "$_t17s_c/$_t17s_p" && return 0
+    done <<TSEVENTEENSEOF
+\
+$_t17s_g
+TSEVENTEENSEOF
+    _t17s_q=$_t17s_q$_T17_NQ; _T17_NQ=''
+  done
+  return 1
+}
+_t17_hdirs() {   # rc 0 when a hooks directory in use holds a hook of H
+  while IFS= read -r _t17d_d; do
+    [ -n "$_t17d_d" ] || continue
+    for _t17d_h in $_T17_H; do
+      if [ -e "$_t17d_d/$_t17d_h" ] || [ -L "$_t17d_d/$_t17d_h" ]; then _t17_hit hook "the hooks directory $_t17d_d holds the hook $_t17d_h, which a git outside the sandbox can run"; return 0; fi   # MUT-T17H
+    done
+  done <<TSEVENTEENDEOF
+\
+$_T17_HD
+TSEVENTEENDEOF
+  return 1
+}
+_t17_top() {   # <launch dir>: _t17_tp (physical toplevel), _T17_GD and _T17_GDP (the common git dir), _T17_HP (physical HOME); rc 1 when they cannot be placed
+  # SWAS-1295 P3b-E11: the two placing reads run with the location variables T17 judges unset (in this subshell only), so a planted GIT_CONFIG_SYSTEM or GIT_CONFIG_GLOBAL cannot fail the placing and post t17-read before _t17_envs names it; git still reads the user's real files (safe.directory included).
+  _t17q_l=$(unset GIT_CONFIG_SYSTEM GIT_CONFIG_GLOBAL; _gm6_git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1   # MUT-T17TOPENV
+  _t17_tp=$(CDPATH='' cd -P -- "$_t17q_l" 2>/dev/null && pwd -P) || return 1
+  _T17_HP=''
+  case ${HOME-} in
+    /?*) _T17_HP=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P || :) ;;
+  esac
+  if [ -d "$_t17_tp/.git" ] && [ ! -L "$_t17_tp/.git" ]; then _T17_GD=$_t17_tp/.git
+  else
+    _t17q_g=$(unset GIT_CONFIG_SYSTEM GIT_CONFIG_GLOBAL; _gm6_git -C "$_t17_tp" rev-parse --git-common-dir 2>/dev/null) || return 1
+    _t17_absr "$_t17q_g" "$_t17_tp"; _T17_GD=$_T17_A
+  fi
+  _T17_GDP=$(CDPATH='' cd -P -- "$_T17_GD" 2>/dev/null && pwd -P) || return 1
+  return 0
+}
+_t17_checks() {   # <launch dir>: rc 0 on a hit
+  _T17_TAB=$(printf '\t'); _T17_HD=''; _T17_SUBWT=''
+  _t17_top "$1" || { _t17_hit read "the launch clone could not be placed, so the git config cannot be judged"; return 0; }
+  _t17_envs && return 0
+  _t17_settings && return 0
+  _t17c_o=$(_gm6_git -C "$_t17_tp" config --show-origin --list --includes 2>/dev/null) || { _t17_hit read "git config could not be read with its origins"; return 0; }
+  _t17_list "$_t17c_o" "$_t17_tp" files && return 0
+  _t17_list "$_t17c_o" "$_t17_tp" keys && return 0
+  _T17_HD=$_T17_HD$_T17_GD/hooks$_T10_NL
+  _t17_subs && return 0
+  _t17_hdirs && return 0
+  return 1
+}
+# _t17_nrchecks <launch dir>: the no-repo launch's T17 (SWAS-1417, S2): _t17_tp is the physical launch folder, no git dir exists; only the environment and the settings files are judged. rc 0 on a hit.
+_t17_nrchecks() {
+  _T17_TAB=$(printf '\t'); _T17_HD=''; _T17_SUBWT=''; _T17_GD=''; _T17_GDP=''; _T17_HP=''
+  _t17_tp=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || { _t17_hit read "the launch folder could not be placed, so the environment and the settings files cannot be judged"; return 0; }
+  case ${HOME-} in
+    /?*) _T17_HP=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P || :) ;;
+  esac
+  # Round-2 item 1: a no-repo launch that is no usable top (HOME, an ancestor of HOME, /, the person's config folders; T16's _t16_nr_notop) is not an agent-writable place for the placing tests: _t17_inplace then
+  # counts only the temp roots, so a HOME launch with HOME, XDG_CONFIG_HOME or a settings helper under HOME is not refused for pointing at its own folder. _t17_tp still places the settings files.
+  _T17_NOTOP=0
+  if _t16_where "$1" && _t16_nr_notop; then _T17_NOTOP=1; fi
+  _t17nr_rc=1
+  if _t17_envs; then _t17nr_rc=0; fi
+  if [ "$_t17nr_rc" = 1 ] && _t17_settings; then _t17nr_rc=0; fi   # MUT-NR17T17S
+  _T17_NOTOP=0
+  return "$_t17nr_rc"
+}
+# _t17_denied "<launch dir fallback>" [nomode]: rc 0 when every call is refused (text in _T17_MSG); the mode is read unless the caller has read it.
+_t17_denied() {
+  case ${2-} in
+    nomode) : ;; *) _t10_mode_contrib "${1:-.}" || return 1 ;;   # MUT-T17MODE
+  esac
+  _t17x_k=${CLAUDE_PROJECT_DIR:-${1:-.}}
+  if [ "$_T17_CK" = "$_t17x_k" ]; then return "$_T17_RES"; fi
+  _T17_CK=$_t17x_k; _T17_RES=1; _T17_MSG=''
+  _t17x_f=0
+  case "$-" in
+    *f*) _t17x_f=1 ;;
+  esac
+  set -f
+  # SWAS-1417: T17 places a repository, and a launch that read why no-repo has none: the repository read would refuse every call. That launch runs only the checks that need no repository (the environment and the
+  # settings files, placed against the physical launch folder); the git config, submodule and hook-directory checks have nothing to read. Repository acts are judged by their own command text (T9, T10, T13, T14, T16). (security seat S2)
+  _t17x_c=_t17_checks
+  if [ "${_GM_WHY-}" = no-repo ]; then _t17x_c=_t17_nrchecks; fi   # MUT-NR17T17
+  if $_t17x_c "$_t17x_k"; then _T17_RES=0; fi
+  [ "$_t17x_f" = 1 ] || set +f
+  return "$_T17_RES"
+}
+# guard_g30_scan "<dir>": the writer's reader (contribute init): rc 0 and the text on stdout while a plant stands, whatever the mode; fresh every time.
+guard_g30_scan() { _T17_CK=''; _g30_w=${_GM_WHY-}; _GM_WHY=''; if _t17_denied "${1:-.}" nomode; then _GM_WHY=$_g30_w; printf '%s' "$_T17_MSG"; return 0; fi; _GM_WHY=$_g30_w; return 1; }   # R9 and S10(b): the why-word is restored after the clear
+# === end SWAS-1295 T17 ===
+# === SWAS-1295 T18 — THE HARNESS RESTART RULE AND THE GITLINK MARK (design 2026-12-05-contributor-mode-p3b section 3 "the restart rule" and "PostToolUse gitlink surfacing"; plan task T18) ====================
+# guard_check_t18 "<hook cwd>" "<the adapter's parent pid>" (PreToolUse, every call, CONTRIBUTOR mode only): rc 0 pass, rc 1 with the text in _T18_MSG (trigger=t18-<tag>). Two refusals.
+#   gitlink   a gitlink-seen line is in clones/<key>/marks (written by guard_post_gitlink below, cleared only by contribute init): every call is refused, even after the link was moved.
+#   restart   the pin's written-at (latest write of the pin) against the START time of the HARNESS process: the adapter walks the ancestors with ps -o ppid=,etime=,comm= -p <pid>, from its parent upward, to the first process whose command is the harness's (a shell between harness and hook is skipped); start = now (one date read per call) minus etime
+#             (dd-hh:mm:ss, hh:mm:ss or mm:ss); a start at or before written-at plus 1 s counts as before the pin: a harness that held a session before contribute init may hold a stale view of the clone. noharness = no ancestor matched (or ps could not read one); etime = the etime or the clock could not be read: both refuse (fail closed).
+#   A pin that is absent, bad or unreadable skips the restart rule (the other contributor rules judge such a clone); disclosed as a residual.
+# guard_post_gitlink "<hook cwd>" (PostToolUse, EVERY tool, CONTRIBUTOR mode only): T17's gitlink test, with the same hardened git; rc 0 when a gitlink plant stands (the mark is written under the ledger's lock and _T18_ALERT holds the fixed text, which never names a path); rc 1 otherwise. Only the gitlink tag counts: another T17 hit is judged by the next PreToolUse.
+# The process command is [E per platform: claude or claude-code by basename, or a path holding /claude/versions/]. COST [E]: PreToolUse in contributor mode adds one pin read, one marks read and at most 24 ps forks (a chain of 2 to 4 is usual) plus one date fork; PostToolUse adds one mode read and one git ls-files --stage with a sed (two more git runs per populated submodule).
+_T18_MSG=''; _T18_ALERT=''; _T18_EL=''; _T18_N=''; _T18_WHY=''
+_t18_hit() { _gm6_why_set; _T18_MSG="13: in contributor mode $2 (trigger=t18-$1). Every call is refused until the person fixes it.$_GM6_WC"; return 0; }   # SWAS-1443 C2: the why clause ends the text
+_t18_n() {   # <digits>: _T18_N is the number with its leading zeros removed (never read as octal); rc 1 for anything but 1 to 12 digits
+  case ${1-} in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  _t18n_v=$1
+  while :; do
+    case $_t18n_v in
+      0?*) _t18n_v=${_t18n_v#0} ;;
+      *) break ;;
+    esac
+  done
+  [ "${#_t18n_v}" -le 12 ] || return 1
+  _T18_N=$_t18n_v
+  return 0
+}
+_t18_etime() {   # <the etime text of ps>: _T18_EL in seconds; rc 1 when it is not [[dd-]hh:]mm:ss
+  _T18_EL=''
+  _t18e_x=${1-}
+  _t18e_d=0
+  case $_t18e_x in
+    ''|*[!0-9:-]*|-*|*-) return 1 ;;
+  esac
+  case $_t18e_x in
+    *-*-*) return 1 ;;
+  esac
+  case $_t18e_x in
+    *-*) _t18e_d=${_t18e_x%%-*}; _t18e_x=${_t18e_x#*-} ;;
+  esac
+  case $_t18e_x in
+    *:*:*:*) return 1 ;;
+    *:*:*) _t18e_h=${_t18e_x%%:*}; _t18e_r=${_t18e_x#*:}; _t18e_m=${_t18e_r%%:*}; _t18e_s=${_t18e_r#*:} ;;
+    *:*) _t18e_h=0; _t18e_m=${_t18e_x%%:*}; _t18e_s=${_t18e_x#*:} ;;
+    *) return 1 ;;
+  esac
+  _t18_n "$_t18e_d" || return 1; _t18e_d=$_T18_N
+  _t18_n "$_t18e_h" || return 1; _t18e_h=$_T18_N
+  _t18_n "$_t18e_m" || return 1; _t18e_m=$_T18_N
+  _t18_n "$_t18e_s" || return 1; _t18e_s=$_T18_N
+  _T18_EL=$((_t18e_d * 86400 + _t18e_h * 3600 + _t18e_m * 60 + _t18e_s))   # MUT-T18DAY
+  return 0
+}
+_t18_isharness() {   # <the comm text of ps>: rc 0 when the command is the harness's
+  case ${1-} in
+    */claude/versions/*) return 0 ;;
+  esac
+  _t18i_b=${1-}
+  _t18i_b=${_t18i_b##*/}
+  case $_t18i_b in
+    claude|claude-code) return 0 ;;
+  esac
+  return 1
+}
+_t18_walk() {   # <pid to start at>: _T18_EL is the etime of the first harness on the chain; rc 1 with _T18_WHY (noharness | etime)
+  _T18_WHY=noharness
+  _t18w_p=${1-}
+  _t18w_n=0
+  while :; do
+    case $_t18w_p in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_t18w_p" -gt 1 ] || { _T18_WHY=noharness; return 1; }   # MUT-T18NONE
+    _t18w_n=$((_t18w_n + 1))
+    [ "$_t18w_n" -le 24 ] || return 1
+    _t18w_o=$("${_U_PS:-ps}" -o ppid=,etime=,comm= -p "$_t18w_p" 2>/dev/null) || return 1
+    _t18w_pp=''; _t18w_et=''; _t18w_cm=''
+    read -r _t18w_pp _t18w_et _t18w_cm <<TEIGHTEENWEOF
+\
+$_t18w_o
+TEIGHTEENWEOF
+    if _t18_isharness "$_t18w_cm"; then   # MUT-T18PARENT
+      _t18_etime "$_t18w_et" || { _T18_WHY=etime; return 1; }   # MUT-T18ETIME
+      return 0
+    fi
+    _t18w_p=$_t18w_pp
+  done
+}
+guard_check_t18() {
+  _T18_MSG=''
+  _t18_md=${CLAUDE_PROJECT_DIR:-${1:-.}}
+  _t10_mode_contrib "$_t18_md" || return 0   # MUT-T18MODE
+  # SWAS-1417: no repository, no pin, no gitlink to judge (no mutant: the skip is equivalent to the code below it, errata R8)
+  if [ "${_GM_WHY-}" = no-repo ]; then return 0; fi
+  _t18_pr=0; guard_pin_read "$_t18_md" || _t18_pr=$?
+  if guard_mark_seen "${_GM_KEY-}" gitlink-seen; then   # MUT-T18MARK
+    # SWAS-1443 (acceptance 4): only a real contributor clone (why pinned or pin-bad, or no mode read) is told to run contribute init again
+    case ${_GM_WHY-} in
+      pinned|pin-bad|'') _t18_gi='removes the link, runs contribute init again and relaunches the harness' ;;   # MUT-T18WHY
+      *) _t18_gi='removes the link and relaunches the harness' ;;
+    esac
+    _t18_hit gitlink "a gitlink was planted in this clone while the harness ran, and the harness's own git could follow it out of the clone; the person $_t18_gi"
+    return 1
+  fi
+  [ "$_t18_pr" = 0 ] || return 0
+  _t18_n "${_GP_WRITTEN-}" || { _t18_hit restart "the pin's written-at cannot be read; quit and relaunch the harness after contribute init"; return 1; }
+  _t18_ww=$_T18_N
+  if ! _t18_walk "${2-}"; then
+    case $_T18_WHY in
+      etime) _t18_hit etime "the start time of the harness process cannot be read; quit and relaunch the harness after contribute init" ;;
+      *) _t18_hit noharness "no process above this hook is the harness, so its start time cannot be placed; quit and relaunch the harness after contribute init" ;;
+    esac
+    return 1
+  fi
+  _t18_nw=$("${_U_DATE:-date}" +%s 2>/dev/null) || _t18_nw=''
+  _t18_n "$_t18_nw" || { _t18_hit etime "the clock cannot be read, so the harness start time cannot be placed; quit and relaunch the harness after contribute init"; return 1; }
+  _t18_nw=$_T18_N
+  if [ $((_t18_nw - _T18_EL)) -le $((_t18_ww + 1)) ]; then   # MUT-T18BOUND
+    _t18_hit restart "this harness process started before the pin was last written (contribute init), so it may hold a stale view of the clone; quit and relaunch the harness after contribute init"
+    return 1
+  fi
+  return 0
+}
+guard_post_gitlink() {
+  _t18p_md=${CLAUDE_PROJECT_DIR:-${1:-.}}
+  _t10_mode_contrib "$_t18p_md" || return 1   # MUT-T18PMODE
+  # SWAS-1417: no repository, no gitlink to surface (no mutant: the skip is equivalent to the code below it, errata R8)
+  if [ "${_GM_WHY-}" = no-repo ]; then return 1; fi
+  _t18p_f=0
+  case "$-" in
+    *f*) _t18p_f=1 ;;
+  esac
+  set -f
+  _T17_TAB=$(printf '\t'); _T17_HD=''; _T17_SUBWT=''; _T17_MSG=''; _T17_NQ=''
+  _t18p_rc=1
+  if _t17_top "$_t18p_md" && _t17_subs; then
+    case $_T17_MSG in
+      *'(trigger=t17-gitlink)'*) _t18p_rc=0 ;;   # MUT-T18PTAG
+    esac
+  fi
+  [ "$_t18p_f" = 1 ] || set +f
+  [ "$_t18p_rc" = 0 ] || return 1
+  # SWAS-1443 (acceptance 4): the contribute init wording only for a real contributor clone (why pinned or pin-bad, or no mode read)
+  case ${_GM_WHY-} in
+    pinned|pin-bad|'') _T18_ALERT="agent-guard ALERT: a gitlink now stands in this clone, and the harness's own git could follow it out of the clone. Every later call is refused, even if the link is moved. The person removes the link, runs contribute init again and relaunches the harness." ;;   # MUT-T18WHYALERT
+    *) _T18_ALERT="agent-guard ALERT: a gitlink now stands in this clone, and the harness's own git could follow it out of the clone. Every later call is refused, even if the link is moved. The person removes the link and relaunches the harness." ;;
+  esac
+  if _gm6_key "$_t18p_md"; then
+    guard_mark_seen "$_GM_KEY" gitlink-seen || guard_mark_append "$_GM_KEY" gitlink-seen || :   # MUT-T18MARKW
+  fi
+  return 0
+}
+# === end SWAS-1295 T18 ===
+# === SWAS-1295 T19 (design 2026-12-05-contributor-mode-p3b C10 "the belt"; plan task T19): a credential-shape scan at PreToolUse, in CONTRIBUTOR mode only ===
+# It scans the gh text words and the push form (its <B>) of a Bash call, the --body-file content, a Write, Edit, MultiEdit or NotebookEdit, and the string inputs of WebFetch, an MCP tool or any other tool. It scans only the shapes the call ADDS (a shape in the file before the call does not count; a token split across two Edits is caught at the second).
+# FULL token shapes only, never a bare prefix: gh[pousr]_ + 36, github_pat_ + 82, AKIA or ASIA + 16, npm_ + 36, xox[bp]-<digits>-<word>, and a PRIVATE KEY header line followed by a base64 body. No other shape list exists in this core (T13 tests a user-info token name only), so this list is new here. The cost is stated in the design (Q11): a fixture key the agent writes is refused, and the person writes it.
+# Cost: a call with no marker pays one fork-free case test (_t19_pre) and nothing else; the mode is read only after a marker hit (and, for Bash, after the head test); the scan forks only after both.
+_T19_NL='
+'
+_T19_MSG='agent-guard: this call adds a credential-shaped token or a private key (or its text could not be read to check): the person writes it, never the agent, because a credential is not relayed through a tool call (SWAS-1295 C10).'
+_t19_pre() {   # <text>: rc 0 when the text holds a marker of a shape; a fork-free case test
+  case $1 in
+    *gh[pousr]_*|*github_pat_*|*AKIA*|*ASIA*|*npm_*|*xox[bp]-*|*PRIVATE*KEY*) return 0 ;;   # MUT-T19PRE
+  esac
+  return 1
+}
+_t19_shapes() {   # <text>: stdout, one line per full token shape the text holds (a word, or PK: and the first 40 base64 characters of a key body)
+  printf '%s\n' "$1" | LC_ALL=C tr -c 'A-Za-z0-9_-' '\n' | LC_ALL=C sed -nE '
+/gh[pousr]_[A-Za-z0-9]{36}/p; # MUT-T19GH
+/github_pat_[A-Za-z0-9_]{82}/p; # MUT-T19PAT
+/(AKIA|ASIA)[A-Z0-9]{16}/p; # MUT-T19AWS
+/npm_[A-Za-z0-9]{36}/p; # MUT-T19NPM
+/xox[bp]-[0-9]+-[0-9A-Za-z-]+/p; # MUT-T19XOX
+' || return 1
+  printf '%s' "$1" | sed 's@\\n@ @g' | LC_ALL=C tr -s ' \t\r\n' '\n\n\n\n' | LC_ALL=C sed -nE '
+/KEY-----$/{n;s@^([A-Za-z0-9+/=]{40}).*@PK:\1@p;}; # MUT-T19PEM
+'
+}
+_t19_added() {   # <before> <after>: rc 0 when AFTER holds a shape BEFORE lacks (a fault reads as a hit); rc 1 when it adds none
+  _t19a_aft=$(_t19_shapes "$2") || return 0
+  [ -n "$_t19a_aft" ] || return 1
+  _t19a_bef=$(_t19_shapes "$1") || return 0
+  while IFS= read -r _t19a_l; do
+    [ -n "$_t19a_l" ] || continue
+    case "$_T19_NL$_t19a_bef$_T19_NL" in
+      *"$_T19_NL$_t19a_l$_T19_NL"*) : ;; *) return 0 ;;   # MUT-T19DIFF
+    esac
+  done <<TNINETEENAEOF
+\
+$_t19a_aft
+TNINETEENAEOF
+  return 1
+}
+_t19_file() {   # <path> <cwd>: _T19_F is the file's text, or empty when it is absent or unreadable (an unreadable file counts every shape as added)
+  _T19_F=''
+  case $1 in
+    /*) _t19f_p=$1 ;;
+    *) _t19f_p=${2:-.}/$1 ;;
+  esac
+  [ -f "$_t19f_p" ] || return 0
+  _T19_F=$(cat -- "$_t19f_p" 2>/dev/null) || _T19_F=''
+  return 0
+}
+_t19_splice() {   # <text> <old> <new>: _T19_S is the text with the first old replaced by new; new is appended on its own line when old is empty or absent
+  case $2 in
+    '') _T19_S=$1$_T19_NL$3 ;;
+    *)
+      case $1 in
+        *"$2"*) _T19_S=${1%%"$2"*}$3${1#*"$2"} ;;   # MUT-T19SPLICE
+        *) _T19_S=$1$_T19_NL$3 ;;
+      esac ;;
+  esac
+  return 0
+}
+_t19_jf() {   # <json> <jq expression>: _T19_V is a string field (empty when absent); rc 1 when the read fails or the value is not a string
+  _t19j_x=$(printf '%s' "$1" | jq -r "($2 // \"\") | if type == \"string\" then . else error(\"type\") end | . + \"x\"" 2>/dev/null) || return 1
+  [ -n "$_t19j_x" ] || return 1
+  _T19_V=${_t19j_x%x}
+  return 0
+}
+_t19_tool_text() {   # <tool> <tool_input json> <cwd>: _T19_BEF and _T19_AFT are the text before and after the call; rc 1 when the input cannot be read
+  _T19_BEF=''; _T19_AFT=''
+  case $1 in
+    Write)
+      _t19_jf "$2" .file_path || return 1
+      _t19_file "$_T19_V" "$3"
+      _T19_BEF=$_T19_F
+      _t19_jf "$2" .content || return 1
+      _T19_AFT=$_T19_V ;;   # MUT-T19WR
+    Edit)
+      _t19_jf "$2" .file_path || return 1
+      _t19_file "$_T19_V" "$3"
+      _T19_BEF=$_T19_F
+      _t19_jf "$2" .old_string || return 1
+      _t19e_o=$_T19_V
+      _t19_jf "$2" .new_string || return 1
+      _t19_splice "$_T19_BEF" "$_t19e_o" "$_T19_V"
+      _T19_AFT=$_T19_S ;;   # MUT-T19ED
+    MultiEdit)
+      _t19_jf "$2" .file_path || return 1
+      _t19_file "$_T19_V" "$3"
+      _T19_BEF=$_T19_F; _T19_AFT=$_T19_F
+      _t19_jf "$2" '(.edits // []) | length | tostring' || return 1
+      case $_T19_V in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      _t19m_n=$_T19_V; _t19m_i=0
+      [ "$_t19m_n" -le 64 ] || return 1
+      while [ "$_t19m_i" -lt "$_t19m_n" ]; do
+        _t19_jf "$2" ".edits[$_t19m_i].old_string" || return 1
+        _t19m_o=$_T19_V
+        _t19_jf "$2" ".edits[$_t19m_i].new_string" || return 1
+        _t19_splice "$_T19_AFT" "$_t19m_o" "$_T19_V"
+        _T19_AFT=$_T19_S   # MUT-T19MULTI
+        _t19m_i=$((_t19m_i + 1))
+      done ;;
+    NotebookEdit)
+      _t19_jf "$2" .new_source || return 1
+      _T19_AFT=$_T19_V ;;   # MUT-T19NB
+    *)
+      _T19_AFT=$(printf '%s' "$2" | jq -r '.. | strings') || return 1   # MUT-T19LEAF
+      ;;
+  esac
+  return 0
+}
+guard_check_t19_tool() {   # <tool> <tool_input json> <cwd>: rc 0 = pass (always in adopted mode); rc 1 = a refusal, its text on stdout. Every tool but Bash, whose scan rides guard_check_command.
+  case $1 in
+    Edit|MultiEdit) : ;;   # MUT-T19EDGO
+    *) _t19_pre "$2" || return 0 ;;
+  esac
+  _T19_MD=${CLAUDE_PROJECT_DIR:-${3:-.}}
+  _t10_mode_contrib "$_T19_MD" || return 0   # MUT-T19MODE
+  if _t19_tool_text "$1" "$2" "${3:-.}"; then
+    _t19_pre "$_T19_AFT" || return 0
+    _t19_added "$_T19_BEF" "$_T19_AFT" || return 0
+  fi
+  printf '%s%s' "$_T19_MSG" "$(_guard_stop_pointer human-gated)"
+  return 1
+}
+_t19_bodyfile() {   # <command>: _t19_bf is the word after --body-file or -F, or the value of --body-file=, else empty (a quoted value loses its quotes)
+  _t19_bf=''; _t19b_f=$-; _t19b_p=''
+  set -f
+  for _t19b_w in $1; do
+    case $_t19b_p in
+      --body-file|-F) _t19_bf=$_t19b_w; break ;;
+    esac
+    case $_t19b_w in
+      --body-file=*) _t19_bf=${_t19b_w#--body-file=}; break ;;
+    esac
+    _t19b_p=$_t19b_w
+  done
+  case $_t19b_f in
+    *f*) : ;;
+    *) set +f ;;
+  esac
+  _t19_bf=${_t19_bf#\"}; _t19_bf=${_t19_bf%\"}; _t19_bf=${_t19_bf#\'}; _t19_bf=${_t19_bf%\'}
+  return 0
+}
+_t19_cmd_denied() {   # <command> <cwd>: rc 0 = denied (the text is _T19_MSG). A shape the command text holds, in a gh command or a push form, or in the --body-file it names. Contributor mode only.
+  if ! _t19_pre "$1"; then
+    case $1 in
+      *--body-file*|*' -F '*) : ;; *) return 1 ;;   # MUT-T19BFPRE
+    esac
+  fi
+  case " $1" in
+    *[[:space:]]gh[[:space:]]*|*\;gh[[:space:]]*|*\&gh[[:space:]]*|*\|gh[[:space:]]*|*\(gh[[:space:]]*|*[[:space:]]push[[:space:]]*|*[[:space:]]push) : ;;   # MUT-T19HEAD
+    *) return 1 ;;
+  esac
+  _T19_MD=${CLAUDE_PROJECT_DIR:-${2:-.}}
+  _t10_mode_contrib "$_T19_MD" || return 1   # MUT-T19CMODE
+  _T19_AFT=$1
+  _t19_bodyfile "$1"
+  if [ -n "$_t19_bf" ]; then _t19_file "$_t19_bf" "${2:-.}"; _T19_AFT=$_T19_AFT$_T19_NL$_T19_F; fi   # MUT-T19BODY
+  _t19_added '' "$_T19_AFT"
+}
+# === end SWAS-1295 T19 ===
+# === SWAS-1295 T21 (design 2026-12-05-contributor-mode-p3b section 3b.2; plan task T21a) — per-target narrowing of the kit-layout control-plane names in a pinned team clone ===
+#   Design 3b.2: "Narrowing is decided per target path ... A target is narrowed only when all of these hold: both the target's literal path and its resolved realpath lie inside the same toplevel T, and outside PROTECTED_ROOT;
+#   the target is not a hardlink to a file inside PROTECTED_ROOT; T is pinned, meaning a person ran contribute init on it; T is the session's launch toplevel; the remote T's pin records has no agreed URL that section 0 answers adopted,
+#   and T's toplevel carries no principles marker." And: "The narrowed set is a closed list ... scripts/, profiles/, skills/, adapters/, conformance/, templates/, agents/ ... Anything not on it stays protected." And: "A clone the guard cannot decide keeps the full set."
+#   THE NARROWABLE LIST (closed; a path component of the target below T, any depth, case-folded): scripts profiles skills adapters conformance templates agents. NEVER NARROWED, even under one of those: a .claude or .git component; a .github/workflows component; a .kit, docs/governance or .mcp.json component;
+#   a guard.sh, guard-core.sh, kit-guard, pre-push, settings.json, settings.local.json, mcp-policy.json, CLAUDE.md, AGENTS.md or GEMINI.md name; the root governing and scanner-config names (.gitleaks.toml, .gitleaksignore, .publish-identifiers, .semgrepignore, .trivyignore, .checkov.yaml, .checkov.yml, .gitattributes).
+#   SWAS-1529 (the owner's Gap 3 ruling, design 2026-12-23-team-ci-files-1529, narrowed by errata 3 ruling A): a file named CODEOWNERS is narrowable in T for the Write and Edit tools; a .github/workflows component stays never narrowed, as on main (the rest of .github was never control-plane, so it needs no arm); shell writes are still not narrowed.
+#   Everything outside the closed list (required-checks.md, waiver-register.md, development-process.md, development-standards.md, docs/governance, .kit and the rest) is never on it, so it is never narrowed. The T8 protected union is judged BEFORE the control-plane arms and is not touched here.
+#   WHAT IT CHANGES: in CONTRIBUTOR mode only, for a target that meets every condition, the two control-plane arms of guard_check_path (the literal or normalised spelling, and the resolved spelling) stop denying. The inode-alias arm (_hardlink_alias_hit_cp), the later arms and every other tool's rules stay as they were.
+#   SHELL WRITES ARE NOT NARROWED: the shell write routes (_CP8B_PATHHIT_*) never read _t21_nr, so a shell write to a narrowed name stays denied; the agent writes narrowed files with the Edit and Write tools (design 3b.4).
+#   The principles-marker test mirrors scripts/kit-mode-lib.sh:685 (_km_marker) inline: the guard sources nothing from scripts/. COST: adopted mode pays only string tests until a path names a listed directory, then one mode read; contributor mode adds one rev-parse, the pin facts, one remote read and, for a narrowed file, one link-count read [E, unmeasured].
+_t21_marker() {   # <dir>: rc 0 when it holds the kit's principles marker (the test of scripts/kit-mode-lib.sh:685, inline)
+  if [ -f "$1/ENGINEERING-PRINCIPLES.md" ]; then return 0; fi   # MUT-T21MARKA
+  [ -f "$1/CLAUDE.md" ] && [ -r "$1/CLAUDE.md" ] || return 1
+  _t21m_n=0
+  while IFS= read -r _t21m_l || [ -n "$_t21m_l" ]; do
+    _t21m_n=$((_t21m_n + 1))
+    [ "$_t21m_n" -le 400 ] || return 1
+    case $_t21m_l in
+      *'Engineering Principles & Definition of Done'*) return 0 ;;   # MUT-T21MARKB
+    esac
+  done < "$1/CLAUDE.md"
+  return 1
+}
+_t21_adopted_url() {   # <url> <root>: rc 0 when section 0 would answer adopted for the URL (it is PROTECTED_ROOT's own origin, or it is on the person's list)
+  _t21a_u=$1
+  [ -n "$_t21a_u" ] || return 0
+  _t21a_o=''; _t21a_o=$(_gm6_git -C "$2" remote get-url origin 2>/dev/null) || _t21a_o=''
+  [ "$_t21a_u" != "$_t21a_o" ] || return 0   # MUT-T21ADOPT
+  _t21a_f=${HOME-}/.sparkwright/adopted-remotes
+  [ -f "$_t21a_f" ] || return 1
+  while IFS= read -r _t21a_l || [ -n "$_t21a_l" ]; do
+    [ "$_t21a_l" != "$_t21a_u" ] || return 0   # MUT-T21ADLIST
+  done < "$_t21a_f"
+  return 1
+}
+_t21_where() {   # <root>: sets _t21_tp, the physical launch toplevel; rc 0 only when it is pinned in contributor mode, its .git is a directory, its URL is no adopted URL and it carries no principles marker (the model is _t10_where)
+  _t21_pd=${CLAUDE_PROJECT_DIR-}
+  [ -n "$_t21_pd" ] || return 1
+  _t21_tl=$(_gm6_git -C "$_t21_pd" rev-parse --show-toplevel 2>/dev/null) || return 1
+  _t21_tp=$(CDPATH='' cd -P -- "$_t21_tl" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_t21_tp" ] || return 1
+  if [ -L "$_t21_tp/.git" ] || [ ! -d "$_t21_tp/.git" ]; then return 1; fi   # MUT-T21GITDIR
+  guard_mode "$_t21_tp" || :   # the mode and the pin are read for the toplevel itself, whatever an earlier read left in _GM_*
+  [ "${_GM_MODE-}" = contributor ] && [ "${_GM_WHY-}" = pinned ] && [ "${_GM_PINURL-}" = yes ] || return 1   # MUT-T21PIN
+  if _t21_adopted_url "${_GM_URL-}" "$1"; then return 1; fi
+  if _t21_marker "$_t21_tp"; then return 1; fi
+  return 0
+}
+_t21_inside() {   # <normalised literal> <resolved> <toplevel> <root>: rc 0 when BOTH spellings lie inside the toplevel and outside PROTECTED_ROOT (the GUARD-PATH-ALIAS-BYPASS conjunction)
+  case $1 in
+    "$3"/?*) : ;; *) return 1 ;;   # MUT-T21LIT
+  esac
+  case $2 in
+    "$3"/?*) : ;; *) return 1 ;;   # MUT-T21RES
+  esac
+  _t21i_r=$(CDPATH='' cd -P -- "$4" 2>/dev/null && pwd -P) || return 1
+  case $1/ in
+    "$_t21i_r"/*) return 1 ;;   # MUT-T21ROOTLIT
+  esac
+  case $2/ in
+    "$_t21i_r"/*) return 1 ;;   # MUT-T21ROOTRES
+  esac
+  return 0
+}
+_t21_name() {   # <absolute path inside the toplevel> <toplevel>: rc 0 when a directory component below the toplevel is on the closed kit-layout list and no never-narrowed name applies
+  _t21n_r=${1#"$2"/}
+  case $_t21n_r in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) _t21n_r=$(printf '%s' "$_t21n_r" | LC_ALL=C tr 'A-Z' 'a-z') || return 1 ;;
+  esac
+  case $_t21n_r in
+    */*) _t21n_d=${_t21n_r%/*} ;;
+    *) _t21n_d='' ;;
+  esac
+  _t21n_b=${_t21n_r##*/}
+  _t21n_x=/$_t21n_d/; _t21n_ok=0
+  case $_t21n_x in
+    */scripts/*|*/profiles/*|*/skills/*|*/adapters/*|*/conformance/*|*/templates/*|*/agents/*) _t21n_ok=1 ;;   # MUT-T21NARR
+  esac
+  case $_t21n_b in
+    codeowners) _t21n_ok=1 ;;   # MUT-T1529CO
+  esac
+  [ "$_t21n_ok" = 1 ] || return 1
+  _t21n_y=/$_t21n_r/
+  case $_t21n_y in
+    */.claude/*) return 1 ;;   # MUT-T21NVCLAUDE
+  esac
+  case $_t21n_y in
+    */.git/*) return 1 ;;   # MUT-T21NVGIT
+  esac
+  case $_t21n_y in
+    */.github/workflows/*) return 1 ;;   # MUT-T21NVWF
+  esac
+  case $_t21n_y in
+    */.kit/*|*/docs/governance/*|*/.mcp.json/*) return 1 ;;   # MUT-T21NVOTHER
+  esac
+  case $_t21n_b in
+    guard.sh|guard-core.sh|kit-guard|pre-push|settings.json|settings.local.json|mcp-policy.json|claude.md|agents.md|gemini.md|.gitleaks.toml|.gitleaksignore|.publish-identifiers|.semgrepignore|.trivyignore|.checkov.yaml|.checkov.yml|.gitattributes) return 1 ;;   # MUT-T21NVBASE
+  esac
+  return 0
+}
+_t21_linked() {   # <resolved>: rc 0 when it is an existing regular file with a link count above 1, or one whose count cannot be read (a possible hardlink into PROTECTED_ROOT: the target stays unnarrowed)
+  [ -f "$1" ] || return 1
+  _t21l_n=$(_nlink_of "$1") || return 0
+  case $_t21l_n in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_t21l_n" -gt 1 ]   # MUT-T21LINK
+}
+_t21_decide() {   # <normalised literal> <resolved> <resolved ok> <root>: rc 0 = narrowed
+  [ -n "${4-}" ] || return 1
+  [ "${3-}" = 1 ] || return 1
+  case $1 in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  case $2 in
+    */scripts/*|*/profiles/*|*/skills/*|*/adapters/*|*/conformance/*|*/templates/*|*/agents/*) : ;;
+    */[Cc][Oo][Dd][Ee][Oo][Ww][Nn][Ee][Rr][Ss]) : ;;   # SWAS-1529: a file named CODEOWNERS, case-folded as _t21_name folds it
+    *) return 1 ;;
+  esac
+  _t10_mode_contrib "${CLAUDE_PROJECT_DIR:-$PWD}" || return 1
+  _t21_where "$4" || return 1
+  _t21_inside "$1" "$2" "$_t21_tp" "$4" || return 1
+  _t21_name "$1" "$_t21_tp" || return 1
+  _t21_name "$2" "$_t21_tp" || return 1
+  if _t21_linked "$2"; then return 1; fi
+  return 0
+}
+_t21_narrowed() {   # <normalised literal> <resolved> <resolved ok> <root>: sets _t21_nr (1 = narrowed, 0 = not), once per target; the caller clears _t21_nr first
+  [ -z "${_t21_nr-}" ] || return 0
+  _t21_nr=0
+  if _t21_decide "$1" "$2" "$3" "$4"; then _t21_nr=1; fi
+  return 0
+}
+# === end SWAS-1295 T21 ===
+# === SWAS-1295 T21b (design 2026-12-05-contributor-mode-p3b section 3b.3; plan task T21b) — a contributor variant of every refusal text that names a kit-only escape ===
+#   Design 3b.3: "Messages name kit-only escapes ([M]). R30's 'make this change in a dev clone' and similar texts mean nothing in a team repo, and the test session then suggested a ! bypass. In a contributor clone, each refusal prints a contributor variant.
+#   It says what the rule protects, and gives the plain admitted form if there is one. Otherwise it says 'the person types this themselves'. No message, in either mode, suggests a ! bypass. The build inventories every guard message that names a kit-only escape [M owed], with a battery cell per variant."
+#   WHERE: one rewriter at the one place every refusal of the PreToolUse adapter passes, guard.sh's emit_deny, which calls guard_t21b_text <text> <dir> and prints _T21B_OUT. The sites that print the old texts are untouched, so the deny rules, the deny log's read-shaped bit (it reads the escape-card ids, which every variant keeps) and the adopted bytes stay as they were.
+#   WHEN: only a text that holds one of the kit-only markers (dev clone, dev-clone, Dev-clone, keystroke) reads the mode, so an ordinary deny and every allow pay nothing; the mode is the one the rest of contributor mode reads (_t10_mode_contrib, an unreadable fact reads as contributor). In adopted mode the text leaves byte for byte.
+#   THE FAMILIES: R30 cp-write and F-b (a write to a protected path), R29 dev-clone-grammar (a kit script run from a clone), R36 and H8 (the record verb and git in a clone), R34 hardlink-unverified, R35 admin-merge and R15, R16, R17 (the owner's keystroke). The ids stay in every variant, so a log still classifies it.
+#   THE BANG: no text suggests a ! prefix in either mode. The one that did (R15 named a bang-prefixed gh command) is rewritten at its source in both modes; a battery cell reads the core file for the bang forms.
+#   RESIDUAL: a refusal echoes the agent's own command segment, and a marker the agent put there can come first; the first match is rewritten, so the agent can only keep the old sentence for itself. Plain parameter expansion: no subshell-bodied function, no pathname expansion, no matcher word.
+_T21B_OUT=''
+_T21B_R30=' Next: this path holds the guard, harness or CI-gate configuration, which the agent does not change by shell in a team repo. In a team clone after contribute init, the agent edits the team'"'"'s own kit-layout folders and CODEOWNERS with the Write or Edit tool; the harness files, CLAUDE.md, AGENTS.md and GEMINI.md stay the person'"'"'s. Otherwise the person types this change themselves, in their own terminal (escape card R30 cp-write).'
+_T21B_R29A=' Next: a kit script runs from a team clone only in the admitted verb form (bare sh, the kit checkout script by its absolute path, one verb from the short list, as the whole call); the person types any other kit script in their own terminal. (escape card R29 dev-clone-grammar)'
+_T21B_R29B=' Next: a kit script in another clone is not run from here; use the admitted verb form with the kit checkout script, or the person types it in their own terminal. (escape card R29 dev-clone-grammar)'
+_T21B_R29C=' Next: the guard does not follow a cd in a team clone; run the command as its own call with no cd before it. (escape card R29 dev-clone-grammar)'
+_T21B_R29D=' The kit-script form was declined: it is not one of the admitted verb forms; the person types it in their own terminal. (escape card R29 dev-clone-grammar)'
+_T21B_H10='The guard does not follow a cd in a team clone; run the kit verb in the admitted form (bare sh, the kit checkout script by its absolute path, as the whole call, with no cd), or the person types it in their own terminal.'
+_T21B_SYM='13: this path was addressed through a symlink from outside the temp root, so the guard cannot judge it as a team file (control-plane integrity). Next: the person types this change themselves, in their own terminal (escape card R30 cp-write).'
+_t21b_sub() {   # <old> <new>: the first <old> in _T21B_OUT becomes <new>
+  case $_T21B_OUT in
+    *"$1"*) _T21B_OUT=${_T21B_OUT%%"$1"*}$2${_T21B_OUT#*"$1"} ;;   # MUT-T21BSUB
+  esac
+  return 0
+}
+_t21b_span() {   # <start> <end> <new>: from the first <start> through the first <end> after it, both included, becomes <new>
+  case $_T21B_OUT in
+    *"$1"*)
+      _t21bs_b=${_T21B_OUT%%"$1"*}
+      _t21bs_r=${_T21B_OUT#*"$1"}
+      case $_t21bs_r in
+        *"$2"*) _T21B_OUT=$_t21bs_b$3${_t21bs_r#*"$2"} ;;   # MUT-T21BSPAN
+      esac ;;
+  esac
+  return 0
+}
+_t21b_r30() {   # R30 cp-write, F-b and R34: the dev clone is no route in a team repo
+  _t21b_sub ' Next: make this change in a dev clone (escape card R30 cp-write).' "$_T21B_R30"
+  _t21b_sub 'A dev clone is not a route either: a clone that adds a row is the same forged waiver.' 'Another clone or a copy is not a route either: a row added there is the same forged waiver.'
+  _t21b_sub 'to EDIT a control-plane file use the Edit/Write tool in a dev-clone (never via shell).' 'to EDIT a file the guard admits use the Edit/Write tool (never via shell); a protected file is changed by the person, in their own terminal.'
+  _t21b_sub 'a dev-clone write to it is refused' 'a write to it is refused'
+  _t21b_sub 'this dev-clone path is a hardlink' 'this path is a hardlink'
+  _t21b_sub 'this dev-clone path is a git object' 'this path is a git object'
+  _t21b_sub 'could not verify the dev-clone path' 'could not verify the path'
+  _t21b_sub ' - the owner may make that directory searchable or raise the find budget' ' - the person may make that directory searchable'
+  case $_T21B_OUT in
+    '13: this dev-clone was addressed through a symlink'*) _T21B_OUT=$_T21B_SYM ;;
+  esac
+  return 0
+}
+_t21b_r29() {   # R29 dev-clone-grammar, R11's retry, R36 and H8: no dev clone exists for a team repo
+  _t21b_sub ' Next: in a dev clone a kit script takes no argument, --selftest or --help, or one of the closed shapes in runtime-guards (Running checks in a dev clone); run any other argv from the repository root. (escape card R29 dev-clone-grammar)' "$_T21B_R29A"
+  _t21b_span ' Next: this script is in dev clone ' '(escape card R29 dev-clone-grammar)' "$_T21B_R29B"
+  _t21b_span ' Next: the cd ' '(escape card R29 dev-clone-grammar)' "$_T21B_R29C"
+  _t21b_span ' Dev-clone grammar declined this shape: ' '(escape card R29 dev-clone-grammar)' "$_T21B_R29D"
+  _t21b_sub ' (or a dev clone)' ''
+  _t21b_span 'Retry with this session' 'start a session there.' "$_T21B_H10"
+  _t21b_sub ' never from a dev clone,' ''
+  _t21b_span ' For git in a dev clone, use git -C ' 'so re-clone if either was changed.' ''
+  return 0
+}
+_t21b_keys() {   # R35, R15, R16 and R17: the owner's keystroke is the person's own terminal in a team repo
+  _t21b_span 'The agent actuates via a NORMAL merge' 'only the owner types.' 'The agent does not merge in a team repo; the person merges, in their own terminal.'
+  _t21b_sub 'The owner runs it in their own terminal (a keystroke) or in the web UI.' 'The person runs it in their own terminal or in the web UI.'
+  _t21b_sub 'the owner sets aliases, config and credentials by keystroke.' 'the person sets aliases, config and credentials in their own terminal.'
+  _t21b_sub 'The owner runs the write as a keystroke.' 'The person runs the write in their own terminal.'
+  return 0
+}
+guard_t21b_text() {   # <text> <dir>: sets _T21B_OUT, the text itself unless the mode is contributor and the text holds a kit-only marker
+  _T21B_OUT=$1
+  case $1 in
+    *'dev clone'*|*'dev-clone'*|*'Dev-clone'*|*keystroke*) : ;;   # MUT-T21BGATE
+    *) return 0 ;;
+  esac
+  _t10_mode_contrib "${2:-.}" || return 0   # MUT-T21BMODE
+  _t21b_r30
+  _t21b_r29
+  _t21b_keys
+  return 0
+}
+# === end SWAS-1295 T21b ===
+# === end SWAS-1295 T13 ===========================================================================================================================================================
+
+# === SWAS-1295 T5 — the clean PATH (moved from guard.sh by the Architect's ruling (a), 2026-12-10) ===
+# Design 2026-12-05-contributor-mode-p3b section 1 "the binary rule" and "the adapter's first act"; read 15 Major 1, read 16 minor a.
+# ONE rule, TWO callers: .claude/hooks/guard.sh (the Claude adapter) and scripts/kit-guard `cmd` (the shim path) both call guard_t5_clean_path, so there is no second copy. Under `kit-guard install-shims` a git shim
+# calls `kit-guard cmd` with the INHERITED PATH, and the core's own git reads (_gm6_git runs ${_T5_GIT:-git}) would resolve `git` to the shim again (or to a planted binary); the clean PATH and _T5_GIT/_T5_JQ stop that.
+# This top level runs only function definitions and assignments (and the builtin printf): sourcing the core runs no external program, so guard.sh may source it BEFORE the clean PATH exists.
+# The hook runs OUTSIDE the sandbox on every tool call and used to find `dirname`, `cat`, `tr`, `sed`, `head`, `jq` and `git` through the inherited PATH, so a program the agent
+# wrote into a PATH directory it can write to (an empty or "." entry, a relative `node_modules/.bin`, a direnv PATH_add dir, a temp dir) would have run as the hook. So, BEFORE ANY PROGRAM
+# RUNS and in shell builtins only (case, parameter expansion, [ -e ], read, `cd -P` + $PWD), guard_t5_clean_path builds a CLEAN PATH and exports it for everything the guard runs, in every mode.
+# NO PROGRAM RUNS in it: not `dirname`, not `cat`, not `jq`. A `$(...)` here is a subshell, not a program; `command -v` is a builtin.
+# It DROPS: an empty entry, ".", any relative or ~-led entry, an unresolvable or dangling-symlink entry, an absolute entry whose literal OR physical path lies inside the launch toplevel
+# ($CLAUDE_PROJECT_DIR, and the tree holding the caller's hook pair or script), or its git dir (".git" a directory, else the path its gitfile names, read with `read`), a temp root, ~/.sparkwright/repos/ (the outbox and
+# the records) or the memory dir, and EVERY version-manager shim dir (asdf, mise and the like, by name: */shims, volta, aqua, proto), whatever config is present now (read 17 Major 2).
+# A non-existent entry is judged by the physical path of its longest existing prefix (a direnv `layout node` dir made later still counts); a non-existent entry with a "." or ".." word is dropped.
+# A shim dir is NEVER put on the clean PATH (E11). What is recorded for the contributor-mode deny rule (the rule itself needs the mode, so T6 wires it; see _t5_path_deny in guard.sh):
+#   _T5_DROPPED        the first inherited entry dropped for being empty, relative or agent-writable ('' when none; a shim dir alone does not set it)
+#   _T5_SHIM_ON_PATH   the first version-manager shim dir seen on the inherited PATH ('' when none)
+#   _T5_B_SHIM         the first program of set B whose bare-name resolution through the INHERITED PATH lands in a shim dir ('' when none); B here is git and jq, T6 adds the sign-in helper's bare words via _t5_b_resolve
+#   _T5_GIT, _T5_JQ    the absolute paths git and jq resolve to on the clean PATH (the hook's resolved programs; "recorded", design read 15 Major 1); jq is then called through them
+# Adopted and full mode use the clean PATH silently (design read 18 minor a). [E: the shim-dir names and the temp-root names are by platform convention; the build extends them per platform.]
+# The T5-FAULT check (a program missing from the clean PATH that the HOST has: jq or git; when the host itself has no jq, the adapter takes main's read-allowing no-jq path instead; the host test is the builtin `command -v` over the saved inherited PATH, tagged T5-HOSTJQ), the jq() wrapper, the _U_* pins, _T18_PPID and _t5_path_deny stay in guard.sh: they are the adapter's policy, not the rule.
+_t5_strip() {
+  _t5_s=$1
+  while :; do
+    case $_t5_s in
+      ?*/) _t5_s=${_t5_s%/} ;;
+      *) break ;;
+    esac
+  done
+}
+# _t5_is_shim <abs path without a trailing slash>: a known version-manager shim directory, by name [E per platform].
+_t5_is_shim() {
+  case $1 in
+    */shims|*/.volta/bin|*/aquaproj-aqua/bin|*/.proto/bin) return 0 ;;
+  esac
+  return 1
+}
+# _t5_phys <abs path> -> _t5_p: the physical path of the longest existing prefix plus the rest; '' when it cannot be judged. Moves the shell's directory (restored once, by guard_t5_clean_path).
+_t5_phys() {
+  _t5_p=''; _t5_strip "$1"; _t5_pre=$_t5_s; _t5_rem=''
+  case $_t5_pre in
+    /*) : ;;
+    *) return 0 ;;
+  esac
+  while [ ! -e "$_t5_pre" ]; do
+    _t5_rem=/${_t5_pre##*/}$_t5_rem
+    _t5_pre=${_t5_pre%/*}
+    [ -n "$_t5_pre" ] || _t5_pre=/
+  done
+  if [ -d "$_t5_pre" ]; then
+    cd -P -- "$_t5_pre" 2>/dev/null || return 0
+    _t5_pp=$PWD
+  else
+    _t5_leaf=${_t5_pre##*/}; _t5_dir=${_t5_pre%/*}
+    [ -n "$_t5_dir" ] || _t5_dir=/
+    cd -P -- "$_t5_dir" 2>/dev/null || return 0
+    case $PWD in
+      /) _t5_pp=/$_t5_leaf ;;
+      *) _t5_pp=$PWD/$_t5_leaf ;;
+    esac
+  fi
+  case $_t5_pp in
+    /) _t5_pp='' ;;
+  esac
+  _t5_p=$_t5_pp$_t5_rem
+  [ -n "$_t5_p" ] || _t5_p=/
+  return 0
+}
+# _t5_add <abs path>: put its literal and its physical spelling on the agent-writable roots list.
+_t5_add() {
+  _t5_strip "$1"; _t5_a=$_t5_s
+  case $_t5_a in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  _T5_ROOTS=$_T5_ROOTS$_t5_a$_T5_NL
+  _t5_phys "$_t5_a"
+  if [ -n "$_t5_p" ] && [ "$_t5_p" != "$_t5_a" ]; then _T5_ROOTS=$_T5_ROOTS$_t5_p$_T5_NL; fi
+  return 0
+}
+# _t5_gitdir <toplevel>: its git dir: ".git" when a directory, else the path its gitfile names (read with the `read` builtin; a linked worktree adds its main .git too).
+_t5_gitdir() {
+  if [ -d "$1/.git" ]; then _t5_add "$1/.git"; return 0; fi
+  [ -f "$1/.git" ] || return 0
+  _t5_gl=''
+  read -r _t5_gl < "$1/.git" || :
+  case $_t5_gl in
+    'gitdir: '*) _t5_gd=${_t5_gl#'gitdir: '} ;;
+    *) return 0 ;;
+  esac
+  case $_t5_gd in
+    /*) : ;;
+    *) _t5_gd=$1/$_t5_gd ;;
+  esac
+  # The gitfile is a file the agent can write, so its target is believed only when it is a real git dir shape and never a fixed system dir (see _t5_gd_ok): else a "gitdir: /usr/bin" would drop the dir holding jq and git.
+  _t5_gd_ok "$_t5_gd" || return 0
+  _t5_add "$_t5_gd"
+  case $_t5_gd in
+    */.git/worktrees/*) _t5_mg=${_t5_gd%/.git/worktrees/*}/.git; if _t5_gd_ok "$_t5_mg"; then _t5_add "$_t5_mg"; fi ;;
+  esac
+  return 0
+}
+# _t5_wtdir <abs path>: a .git/worktrees/<name> directory.
+_t5_wtdir() {
+  case $1 in
+    */.git/worktrees/?*) [ -d "$1" ] ;;
+    *) return 1 ;;
+  esac
+}
+# _t5_sysclash <abs path>: rc 0 when the path (literal or physical) is, holds or lies inside one of the fixed system and package dirs the core pins, or is "/".
+_t5_sysclash() {
+  case $1 in
+    /) return 0 ;;
+  esac
+  _t5_phys "$1"; _t5_cp=$_t5_p
+  for _t5_sd in /usr/bin /bin /usr/sbin /sbin /usr/local/bin /opt/homebrew/bin; do
+    for _t5_x in "$1" "$_t5_cp"; do
+      [ -n "$_t5_x" ] || continue
+      case $_t5_x in
+        /) return 0 ;;
+      esac
+      case $_t5_sd in
+        "$_t5_x"|"$_t5_x"/*) return 0 ;;
+      esac
+      case $_t5_x in
+        "$_t5_sd"|"$_t5_sd"/*) return 0 ;;
+      esac
+    done
+  done
+  return 1
+}
+# _t5_gd_ok <abs path>: rc 0 only when a gitfile's target may join the drop set: (1) it is a directory holding HEAD, or a .git/worktrees/<name> directory; (2) it is not, and does not hold, a fixed system dir.
+_t5_gd_ok() {
+  _t5_gs=$1
+  if [ -d "$_t5_gs" ] && [ -f "$_t5_gs/HEAD" ]; then :; elif _t5_wtdir "$_t5_gs"; then :; else return 1; fi   # T5-SHAPE
+  if _t5_sysclash "$_t5_gs"; then return 1; fi   # T5-SYS
+  return 0
+}
+# _t5_inside <abs path>: rc 0 when it is inside, or equal to, an agent-writable place.
+_t5_inside() {
+  case $1 in
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/tmp|/var/tmp/*|/private/var/tmp|/private/var/tmp/*|/var/folders|/var/folders/*|/private/var/folders|/private/var/folders/*) return 0 ;;
+  esac
+  case $1 in
+    "${HOME-}"/.claude/projects/*/memory|"${HOME-}"/.claude/projects/*/memory/*) return 0 ;;
+  esac
+  _t5_oi=$IFS; IFS=$_T5_NL; set -f
+  _t5_hit=1
+  for _t5_r in $_T5_ROOTS; do
+    case $1 in
+      "$_t5_r"|"$_t5_r"/*) _t5_hit=0; break ;;
+    esac
+  done
+  IFS=$_t5_oi; set +f
+  return "$_t5_hit"
+}
+# _t5_b_resolve <bare program word> [T6 uses it for the sign-in helper's words]: resolves the word through the INHERITED PATH; rc 0 and sets _T5_B_SHIM (first one wins) when it lands in a shim dir.
+_t5_b_resolve() {
+  _t5_rp=$(PATH=$_T5_PATH0; command -v "$1" 2>/dev/null) || _t5_rp=''
+  case $_t5_rp in
+    /*) : ;;
+    *) return 1 ;;
+  esac
+  _t5_rd=${_t5_rp%/*}
+  _t5_is_shim "$_t5_rd" || return 1
+  [ -n "$_T5_B_SHIM" ] || _T5_B_SHIM=$1
+  return 0
+}
+# guard_t5_clean_path <self root>: builds and exports the clean PATH; sets _T5_PWD0, _T5_ROOTS, _T5_DROPPED, _T5_SHIM_ON_PATH, _T5_B_SHIM, _T5_PATH0, _T5_GIT and _T5_JQ (absolute or ''). <self root> is the tree holding the
+# caller's hook pair or script (guard.sh passes "$_GUARD_HDIR/../..", kit-guard passes "$SELF_DIR/.."); a relative one is taken against the working directory. rc 0 = built (the caller still judges a missing git or jq);
+# rc 2 = no absolute working directory to come back to, or the directory could not be restored: the caller fails closed. Moves the shell's directory and restores it once.
+guard_t5_clean_path() {
+  unset CDPATH   # an inherited CDPATH would redirect the `cd -P` below
+  _T5_NL='
+'
+  _T5_PWD0=${PWD-}
+  # no absolute working directory to come back to: fail closed
+  case $_T5_PWD0 in
+    /*) : ;;
+    *) return 2 ;;
+  esac
+  _T5_ROOTS=''; _T5_DROPPED=''; _T5_SHIM_ON_PATH=''; _T5_B_SHIM=''; _T5_GIT=''; _T5_JQ=''
+  _T5_PATH0=${PATH-}
+  # 1. set B, resolved through the INHERITED PATH (before it is replaced); judged for a shim dir after the roots exist.
+  _t5_bpg=$(command -v git 2>/dev/null) || _t5_bpg=''
+  _t5_bpj=$(command -v jq 2>/dev/null) || _t5_bpj=''
+  # 2. the agent-writable roots.
+  case ${1-} in
+    /*) _t5_self=$1 ;;
+    *) _t5_self=$_T5_PWD0/${1-.} ;;
+  esac
+  if cd -P -- "$_t5_self" 2>/dev/null; then _t5_selfroot=$PWD; else _t5_selfroot=''; fi
+  cd -- "$_T5_PWD0" 2>/dev/null || return 2
+  case ${CLAUDE_PROJECT_DIR-} in
+    /*) _t5_add "$CLAUDE_PROJECT_DIR"; _t5_gitdir "$CLAUDE_PROJECT_DIR" ;;
+  esac
+  if [ -n "$_t5_selfroot" ]; then _t5_add "$_t5_selfroot"; _t5_gitdir "$_t5_selfroot"; fi
+  case ${TMPDIR-} in
+    /*) _t5_add "$TMPDIR" ;;
+  esac
+  case ${TMP-} in
+    /*) _t5_add "$TMP" ;;
+  esac
+  case ${TEMP-} in
+    /*) _t5_add "$TEMP" ;;
+  esac
+  case ${HOME-} in
+    /*) _t5_add "$HOME/.sparkwright/repos" ;;
+  esac
+  # 3. walk the inherited PATH entry by entry (a trailing ":" is appended so an empty last entry is seen too).
+  _t5_clean=''; _t5_rest=$_T5_PATH0:
+  while [ -n "$_t5_rest" ]; do
+    _t5_e=${_t5_rest%%:*}; _t5_rest=${_t5_rest#*:}
+    _t5_drop=''
+    case $_t5_e in
+      /*)
+        _t5_strip "$_t5_e"; _t5_n=$_t5_s
+        case /$_t5_n/ in
+          */../*|*/./*) _t5_dd=1 ;;
+          *) _t5_dd='' ;;
+        esac
+        if _t5_is_shim "$_t5_n"; then _t5_drop=shim
+        elif [ -L "$_t5_n" ] && [ ! -e "$_t5_n" ]; then _t5_drop=bad
+        else
+          if [ -z "$_t5_dd" ] && _t5_inside "$_t5_n"; then _t5_drop=bad; fi
+          if [ -z "$_t5_drop" ]; then
+            _t5_phys "$_t5_n"
+            if [ -z "$_t5_p" ]; then _t5_drop=bad
+            elif _t5_is_shim "$_t5_p"; then _t5_drop=shim
+            elif _t5_inside "$_t5_p"; then _t5_drop=bad
+            elif [ -n "$_t5_dd" ] && [ ! -e "$_t5_n" ]; then _t5_drop=bad
+            fi
+          fi
+        fi ;;
+      *) _t5_drop=bad ;;   # empty, ".", relative, ~-led
+    esac
+    case $_t5_drop in
+      bad) [ -n "$_T5_DROPPED" ] || _T5_DROPPED=${_t5_e:-empty-entry} ;;
+      shim) [ -n "$_T5_SHIM_ON_PATH" ] || _T5_SHIM_ON_PATH=$_t5_e ;;
+      *) _t5_clean=${_t5_clean:+$_t5_clean:}$_t5_e ;;
+    esac
+  done
+  # 4. set B against the shim dirs (literal and physical spelling of the directory the bare name resolved into).
+  for _t5_bp in "$_t5_bpg" "$_t5_bpj"; do
+    case $_t5_bp in
+      /*) : ;;
+      *) continue ;;
+    esac
+    _t5_bd=${_t5_bp%/*}
+    _t5_bh=0
+    if _t5_is_shim "$_t5_bd"; then _t5_bh=1; else _t5_phys "$_t5_bd"; if [ -n "$_t5_p" ] && _t5_is_shim "$_t5_p"; then _t5_bh=1; fi; fi
+    if [ "$_t5_bh" = 1 ] && [ -z "$_T5_B_SHIM" ]; then _T5_B_SHIM=${_t5_bp##*/}; fi
+  done
+  cd -- "$_T5_PWD0" 2>/dev/null || return 2   # the one place the shell's directory is restored
+  # 5. export the clean PATH for everything the guard runs. An EMPTY PATH would mean "the current directory", so it never stays empty.
+  case $_t5_clean in
+    '') _t5_clean=/nonexistent-guard-path ;;
+  esac
+  PATH=$_t5_clean; export PATH
+  _T5_GIT=$(command -v git 2>/dev/null) || _T5_GIT=''
+  _T5_JQ=$(command -v jq 2>/dev/null) || _T5_JQ=''
+  case $_T5_GIT in
+    /*) : ;;
+    *) _T5_GIT='' ;;
+  esac
+  case $_T5_JQ in
+    /*) : ;;
+    *) _T5_JQ='' ;;
+  esac
+  return 0
+}
+# guard_t5_mode_path <launch dir>: SWAS-1295 P3b-E31 (the Architect's rulings (a), (b) append and (c), a narrowing erratum). The kit must never block a non-kit teammate or system, so outside contributor mode
+# a tool the clean PATH lacks resolves as it did on main. Call it after guard_t5_clean_path, with PROTECTED_ROOT set. It sets _T5_MODEPATH: clean or append.
+#   (c) contributor, or a mode that cannot be read: the clean PATH stays (clean).
+#   (b) the clean git reads adopted/full: PATH = the clean entries FIRST, then the inherited ones (append). A planted copy never shadows a clean one; a tool found only through a dropped entry (a shim dir,
+#       a project bin) still resolves. The one ordering difference from main: the guard's own tools prefer a clean-PATH copy over a shim earlier on PATH.
+#   (a) no git on the clean PATH: the mode cannot be read (the pin key is the git common dir), so a git-free probe decides. Any pin under ~/.sparkwright/clones/ keeps the clean PATH (the adapter's T5-FAULT
+#       stands); no pin appends, as (b).
+# _T5_GIT and _T5_JQ keep a clean-PATH copy when there is one; only a missing one is taken from the appended PATH.
+_t5_pin_probe() {   # git-free and program-free: rc 0 when any clones/<key>/pin exists (or HOME is unusable: fail closed, as a pin)
+  case ${HOME-} in
+    /?*) : ;;
+    *) return 0 ;;
+  esac
+  # SWAS-1488 E4 (D2): the passwd home is read first, so an environment HOME can never hide a pin; $HOME is still read too (a second home can only add a pin, never remove one)
+  _t5_ph=$(_guard_pwhome) || return 0
+  for _t5_pp in "$_t5_ph"/.sparkwright/clones/*/pin "$HOME"/.sparkwright/clones/*/pin; do
+    if [ -e "$_t5_pp" ] || [ -L "$_t5_pp" ]; then return 0; fi
+  done
+  return 1
+}
+guard_t5_mode_path() {
+  _T5_MODEPATH=clean
+  if [ -n "${_T5_GIT-}" ]; then
+    if _t10_mode_contrib "${1:-.}"; then return 0; fi   # T5-MODEB
+  elif _t5_pin_probe; then return 0; fi   # T5-PROBE
+  case ${_T5_PATH0-} in
+    '') return 0 ;;
+  esac
+  PATH=$PATH:$_T5_PATH0; export PATH   # T5-APPEND
+  if [ -z "${_T5_GIT-}" ]; then
+    _T5_GIT=$(command -v git 2>/dev/null) || _T5_GIT=''
+    if [ "${_T5_GIT#/}" = "$_T5_GIT" ]; then _T5_GIT=''; fi
+  fi
+  if [ -z "${_T5_JQ-}" ]; then
+    _T5_JQ=$(command -v jq 2>/dev/null) || _T5_JQ=''
+    if [ "${_T5_JQ#/}" = "$_T5_JQ" ]; then _T5_JQ=''; fi
+  fi
+  _T5_MODEPATH=append
+  return 0
+}
+# === end SWAS-1295 T5 clean PATH ===

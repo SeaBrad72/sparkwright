@@ -52,6 +52,7 @@
         "files": [
           ".claude/agents/orchestrator.md",
           ".claude/agents/engineer.md",
+          ".claude/agents/builder.md",
           "agents/orchestrator.agent.md",
           "agents/engineer.agent.md"
         ]

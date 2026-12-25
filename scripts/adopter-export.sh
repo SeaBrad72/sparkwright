@@ -4,7 +4,7 @@
 # since an archive contains only committed tracked files). Optionally prunes unused stack profiles.
 #   sh scripts/adopter-export.sh <dest-dir> [--profile <stack>] [--brownfield <target-repo>] [--selftest]
 #   (--brownfield needs --profile.)
-# Operates on committed HEAD. NEVER writes inside the kit repo. Exit: 0 ok · 1 runtime · 2 usage.
+# Operates on committed HEAD. NEVER writes inside the kit repo. Exit: 0 ok · 1 runtime · 2 usage · 12 contributor mode: <dest> is inside a team's clone that has not adopted the kit (nothing written).
 # POSIX sh; dash-clean.
 # What it changes: Writes the exported kit distribution into <dest-dir> (creates it), including the .kit-manifest and .kit-digests records of what and which bytes it shipped, the .kit-source record of which kit commit it archived, and conformance/kit-release.sha256, the digests of the shipped files that conformance/selftest-inputs.tsv names; never writes inside the kit repo; with --brownfield it leaves out the greenfield-only profiles/<stack>/scaffold* folders that incept copies into a new project, and where the target repository has its own front-page file (matched by the name before its first dot, in any letter case) it leaves out the kit's README.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md or SECURITY.md and moves the kit's LICENSE to LICENSE-SPARKWRIGHT.
 # Guardrails: Operates on committed HEAD via `git archive`; refuses a non-empty <dest-dir> (no clobber); rejects an unknown --profile; never mutates the kit repo; the --brownfield target repository is only read (validated, never written; only its root file names are listed, and a name is printed only when it is plain text).
@@ -12,6 +12,29 @@ set -eu
 _BF_LATE=
 
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+KM_LIB="$(CDPATH='' cd "$(dirname "$0")" && pwd)/kit-mode-lib.sh"
+# shellcheck source=/dev/null
+. "$KM_LIB"
+kit_mode_kit_root "$0"   # before any cd
+
+km_refuse() {  # <verb> <destination> <answer> <reason> <instead>: contributor mode (SWAS-1291, design 3), status 12
+  _kr_dst=$(printf '%s' "$2" | tr -d '[:cntrl:]'); _kr_why=
+  case "$3" in "contributor unverified "*) _kr_why=", or: could not be read: ${3#contributor unverified }" ;; esac
+  printf "%s: contributor mode (%s's default branch does not carry the kit%s) — %s refused: %s. Instead: %s.\n" "$1" "$_kr_dst" "$_kr_why" "$1" "$4" "$5" >&2
+  exit 12
+}
+km_step0() {  # <verb> <destination> <reason> <instead>: step 0, once per call, after argument parsing
+  _k0_rc=0; _k0_ans=$(kit_mode_step0) || _k0_rc=$?
+  if [ "$_k0_rc" -eq 0 ]; then return 0; fi
+  kit_mode_valid_answer "$_k0_ans" || _k0_ans="contributor unverified env"
+  km_refuse "$1" "$2" "$_k0_ans" "$3" "$4"
+}
+km_judge() {  # <verb> <path> <destination> <reason> <instead>: only adopted, local and own go on
+  _kj_rc=0; _kj_ans=$(kit_mode_file "$2") || _kj_rc=$?
+  case "$_kj_rc" in 0|4|5) return 0 ;; esac
+  kit_mode_valid_answer "$_kj_ans" || _kj_ans="contributor unverified file"
+  km_refuse "$1" "$3" "$_kj_ans" "$4" "$5"
+}
 
 usage() { echo "usage: adopter-export.sh <dest-dir> [--profile <stack>] [--brownfield <target-repo>] [--selftest]  (--brownfield needs --profile)" >&2; exit 2; }
 
@@ -719,6 +742,7 @@ if [ "${1:-}" = "--selftest" ]; then
   _self=$(CDPATH='' cd "$(dirname "$0")" && pwd)/$(basename "$0")
   _g="$_t/twodecl"; mkdir -p "$_g/scripts" "$_g/docs"
   cp "$_self" "$_g/scripts/adopter-export.sh"
+  cp "$ROOT/scripts/kit-mode-lib.sh" "$_g/scripts/kit-mode-lib.sh"   # the verb sources the lib beside it
   cp "$ROOT/scripts/incept.sh" "$_g/scripts/incept.sh"   # B6 rider (c): _ae_is_kit_tree reads KIT_INTERNAL_MARKERS from here
   # B6 rider (c): this fixture asserts KIT-TREE carve behaviour (the over-carve loud-fail), so it
   # must actually LOOK like a kit tree — plant one KIT_INTERNAL_MARKERS file. Without it,
@@ -797,7 +821,7 @@ if [ "${1:-}" = "--selftest" ]; then
   # _a6_build_adopter <tree> : incept the exported tree in place, add the adopter files, git-init + commit.
   _a6_build_adopter() {
     ( cd "$1" && sh scripts/incept.sh --name A6Retain --intent-owner probe \
-        --stack typescript-node --backlog md --ci github --noninteractive >/dev/null 2>&1 ) || return 1
+        --agent-login agent-login --stack typescript-node --backlog md --ci github --noninteractive >/dev/null 2>&1 ) || return 1
     _a6_gov="docs/governance"; _a6_mcl="$_a6_gov/meta-control-log.md"
     ( cd "$1" \
         && printf '# ADR-001\n' > docs/architecture/ADR-001-x.md \
@@ -880,6 +904,7 @@ if [ "${1:-}" = "--selftest" ]; then
   # fixture with only clean names exports and writes the manifest; the same tree plus `conformance/a b.sh` does not.
   _b2="$_t/b2fix"; mkdir -p "$_b2/scripts" "$_b2/conformance"
   cp "$_self" "$_b2/scripts/adopter-export.sh"
+  cp "$ROOT/scripts/kit-mode-lib.sh" "$_b2/scripts/kit-mode-lib.sh"
   printf 'row\tconformance/*\n' > "$_b2/conformance/selftest-inputs.tsv"
   printf 'x\n' > "$_b2/conformance/a.sh"
   ( cd "$_b2" && git init -q && git add -A && git -c user.email=b@kit -c user.name=b commit -qm b2 >/dev/null 2>&1 )
@@ -913,6 +938,7 @@ if [ "${1:-}" = "--selftest" ]; then
   echo "--- B6 rider (c): a foreign tree's declarations survive export (no KIT_INTERNAL_MARKERS) ---"
   _fx="$_t/foreign"; mkdir -p "$_fx/scripts" "$_fx/conformance"
   cp "$_self" "$_fx/scripts/adopter-export.sh"
+  cp "$ROOT/scripts/kit-mode-lib.sh" "$_fx/scripts/kit-mode-lib.sh"
   cp "$ROOT/scripts/incept.sh" "$_fx/scripts/incept.sh"
   printf '# Foreign Project\n\n- **Backlog backend**: BACKLOG.md (repo-native)\n' > "$_fx/CLAUDE.md"
   printf '/src/\n/test/\nmy-own-rule\n' > "$_fx/.gitignore"
@@ -1172,6 +1198,7 @@ if [ "${1:-}" = "--selftest" ]; then
   _e9f="$_t/e9-fix"; _e9o="$_t/e9-outside"; _e9d="$_t/e9-exp"
   mkdir -p "$_e9f/scripts" "$_e9o/x/scaffold"
   cp "$_self" "$_e9f/scripts/adopter-export.sh"
+  cp "$ROOT/scripts/kit-mode-lib.sh" "$_e9f/scripts/kit-mode-lib.sh"
   cp "$ROOT/scripts/incept.sh" "$_e9f/scripts/incept.sh"
   printf 'outside\n' > "$_e9o/x/scaffold/a.txt"
   ln -s "$_e9o" "$_e9f/profiles"
@@ -1307,6 +1334,7 @@ if [ "${1:-}" = "--selftest" ]; then
     sed -e "$2" "$_self" > "$_bfmf/scripts/adopter-export.sh"
     if [ "$3" = mutates ] && cmp -s "$_self" "$_bfmf/scripts/adopter-export.sh"; then _bfm_red=" SED-CHANGED-NOTHING"; return 0; fi
     cp "$ROOT/scripts/incept.sh" "$_bfmf/scripts/incept.sh"
+    cp "$ROOT/scripts/kit-mode-lib.sh" "$_bfmf/scripts/kit-mode-lib.sh"
     printf '# fixture readme\n' > "$_bfmf/README.md"
     printf 'fixture licence\n' > "$_bfmf/LICENSE"
     printf '# fixture contributing\n' > "$_bfmf/CONTRIBUTING.md"
@@ -1448,6 +1476,71 @@ if [ "${1:-}" = "--selftest" ]; then
   fi
   rm -rf "$_gd" "$_gp" "$_gl" "$_gr" 2>/dev/null || true
 
+  # --- SX02 (SWAS-1291 S12b): contributor mode. A destination inside a team's clone is refused (12) before anything is written.
+  # Each fixture is a copy of this script beside a recording stub of the lib: it records every path judged and answers $KM_ANS,
+  # so no real probe runs. The fixture is not a git repo, so a destination that is NOT refused stops in do_export before its first write.
+  echo "--- SX02: adopter-export into a contributor tree ---"
+  _sx_mk() {  # <dir> -> a copy of this script beside the recording stub lib
+    mkdir -p "$1/scripts"
+    cp "$_self" "$1/scripts/adopter-export.sh"
+    kit_mode_stub_lib "$ROOT/scripts/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.sh" adopted
+    cat >> "$1/scripts/kit-mode-lib.sh" <<'RECEOF'
+
+kit_mode_step0() { return 0; }
+kit_mode_file() { printf '%s\n' "$1" >> "$KM_REC"; printf '%s\n' "$KM_ANS"; kit_mode_status "$KM_ANS"; }
+RECEOF
+  }
+  _sx_run() {  # <fixture> <answer> <dest> -> sets _sxrc and _sxout; the judged paths are in $_t/sx-rec
+    _sxrc=0; rm -f "$_t/sx-rec"
+    _sxout=$( cd "$1" && KM_REC="$_t/sx-rec" KM_ANS="$2" sh scripts/adopter-export.sh "$3" 2>&1 ) || _sxrc=$?
+  }
+  _sx_cell() {  # <fixture> -> sets _sx_bad to 1 when any assertion fails; every refusal asserts the status AND that nothing was created
+    _sx_bad=0; _sx_why=""; _sxteam="$_t/sx-team"; rm -rf "$_sxteam" "$_t/sx-link"; mkdir -p "$_sxteam"
+    _sx_run "$1" "contributor definite" "$_sxteam/tools/kit"
+    [ "$_sxrc" = 12 ] || _sx_no "definite: status is not 12"
+    [ -z "$(ls -A "$_sxteam")" ] || _sx_no "definite: something was created in the team's clone"
+    [ "$(cat "$_t/sx-rec" 2>/dev/null)" = "$_sxteam/tools/kit" ] || _sx_no "definite: the judged path is not the raw dest"
+    case "$_sxout" in *"Instead: export into a directory outside the team's clone."*) ;; *) _sx_no "definite: the refusal text lacks the Instead line" ;; esac
+    case "$_sxout" in *'!'*) _sx_no "definite: the refusal text carries a !" ;; esac
+    _sx_run "$1" "contributor unverified file" "$_sxteam/tools/kit"
+    [ "$_sxrc" = 12 ] || _sx_no "unverified: status is not 12"
+    case "$_sxout" in *"could not be read: file"*) ;; *) _sx_no "unverified: the refusal text lacks 'could not be read: file'" ;; esac
+    [ -z "$(ls -A "$_sxteam")" ] || _sx_no "unverified: something was created in the team's clone"
+    _sx_run "$1" local "$_sxteam/tools/kit"
+    [ "$_sxrc" != 12 ] || _sx_no "local: refused with 12"
+    [ "$(cat "$_t/sx-rec" 2>/dev/null)" = "$_sxteam/tools/kit" ] || _sx_no "local: the judged path is not the raw dest"
+    # a dest that is not refused goes on into do_export, whose parent-dir mkdir may create tools/; the export itself fails in this non-git fixture, so the dest never lands
+    [ ! -e "$_sxteam/tools/kit" ] || _sx_no "local: the dest was created (the export landed in a fixture with no kit repo)"
+    ln -s "$_sxteam/tools/kit" "$_t/sx-link"
+    _sx_run "$1" local "$_t/sx-link"
+    [ "$(grep -c '' "$_t/sx-rec" 2>/dev/null || true)" = 2 ] || _sx_no "link: the judge did not run exactly twice (dest, then its parent)"
+    [ "$(sed -n 2p "$_t/sx-rec" 2>/dev/null)" = "$_t" ] || _sx_no "link: the second judged path is not the dest's parent"
+    _sx_run "$1" "contributor definite" "$_t/sx-link"
+    [ "$_sxrc" = 12 ] || _sx_no "link-definite: status is not 12"
+    [ "$(ls -A "$1")" = scripts ] || _sx_no "link-definite: the fixture gained a file"
+  }
+  _sx_no() {  # <reason>: record one failed SX02 sub-assertion
+    _sx_bad=1; _sx_why="$_sx_why
+$1"
+  }
+  _sx_mut() {  # <tag> <sed script>: a one-line mutant of a copy of this script, which SX02 must red
+    _sxm="$_t/sx-m-$1"; _sx_mk "$_sxm"; sed "$2" "$_self" > "$_sxm/scripts/adopter-export.sh"
+    if cmp -s "$_self" "$_sxm/scripts/adopter-export.sh"; then echo "FAIL: SX02 mutant $1 changed nothing"; fail=1; return 0; fi
+    _sx_cell "$_sxm"
+    if [ "$_sx_bad" = 1 ]; then echo "PASS: SX02 mutant $1 killed"; else echo "FAIL: SX02 mutant $1 survived"; fail=1; fi
+  }
+  _sx_mk "$_t/sx-fix"; _sx_cell "$_t/sx-fix"
+  if [ "$_sx_bad" = 0 ]; then
+    echo "PASS: SX02 — a dest in a contributor tree is refused (12) before anything is written; local goes on; a link as dest also judges its parent"
+  else
+    printf '%s\n' "$_sx_why" | while IFS= read -r _sx_line; do
+      if [ -n "$_sx_line" ]; then echo "FAIL: SX02 — $_sx_line"; fi
+    done
+    fail=1
+  fi
+  _sx_mut "dest-not-judged" '/# MUT-AEJUDGE$/s/.*/  :/'
+  _sx_mut "link-parent-not-judged" '/# MUT-AEPARENT$/s/.*/  :/'
+
   rm -rf "$_t" 2>/dev/null || true
   [ "$fail" -eq 0 ] && { echo "OK: adopter-export selftest"; exit 0; } || { echo "FAIL: adopter-export selftest"; exit 1; }
 fi
@@ -1503,4 +1596,12 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$DEST" ] || usage
 [ "$BF_SEEN" = 0 ] || bf_validate "$BF_TARGET" "$DEST" "$PROFILE"
+# Contributor mode: the destination is judged before the first write (do_export's mkdir and its staging dir). A redirected git
+# environment is left to do_export, which refuses it with its own message before it writes anything.
+if ! git_env_redirected; then
+  km_step0 adopter-export "$DEST" "it would write the kit's files into that clone" "export into a directory outside the team's clone"
+  km_judge adopter-export "$DEST" "$DEST" "it would write the kit's files into that clone" "export into a directory outside the team's clone"   # MUT-AEJUDGE
+  # the staging dir is a sibling of <dest>: a <dest> that is itself a link must not let it land in a team's clone
+  if [ -L "$DEST" ]; then km_judge adopter-export "$(dirname "$DEST")" "$DEST" "it would write the kit's files into that clone" "export into a directory outside the team's clone"; fi   # MUT-AEPARENT
+fi
 do_export "$DEST" "$PROFILE" "$BF_TARGET"

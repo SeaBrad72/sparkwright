@@ -1,0 +1,114 @@
+# ci-local-map.tsv - the CI-to-local map: which local command stands for which CI job (SWAS-1450).
+# Design: docs/architecture/2026-12-17-ci-local-map-1450-design.md (with its -errata.md, E1-E4).
+# Read by: conformance/prepush-lane.sh --census (census_jobs), and by prepush-lane.sh --job (T4).
+#
+# COMMANDS ARE DERIVED, NEVER WRITTEN HERE. This table carries a label and a reason per job and nothing else.
+# What a job runs locally is read from the CI file by the lane's own derivation, so a command cannot drift from CI.
+#
+# Four columns, TAB-separated, one row per job of every PR-triggered workflow (pull_request or pull_request_target):
+#   workflow  the file name under .github/workflows/
+#   job       the job key (the id at column 2 of the file; a trailing comment on the key line is not part of it)
+#   local     job      every step of the job is derived by the lane, so --job runs it whole
+#             partial  some steps are derived and some are not; --job runs the derived ones
+#             ci-only  no step is derived; the job needs the forge, a secret, a sandbox or another job
+#   reason    required unless local is job (a job row carries - here). A word from the closed list, then optionally
+#             a colon and free text. The words:
+#               forge-api         needs the forge API or the PR context
+#               hosted-secret     needs a hosted secret or environment
+#               linux-sandbox     needs bwrap, sysctl or another Linux-only sandbox
+#               vendor-tool:NAME  needs a named external tool or service (NAME is the tool)
+#               cross-job-artifact  reads or writes another job's artifact
+#               base-commit       needs the PR base commit
+#               schedule-only     runs on a schedule or dispatch only
+#               aggregator        joins other jobs and runs no step of its own
+#               not-derived       its steps are outside what the lane derives (a scripts/ call, a block with a
+#                                 step-level if or env), but runnable by hand
+#
+# THE CENSUS (prepush-lane.sh --census) REDS, naming the row, on any of:
+#   MISSING                  a job of a PR-triggered workflow with no row here
+#   STALE                    a row here with no such job
+#   job-but-CI-only          a job row, but a step the lane cannot derive (the label overclaims)
+#   ci-only-but-derivable    a ci-only row, but a step the lane does derive (the label underclaims)
+#   a missing reason, a reason word outside the list, a duplicate row, a malformed row, a local label outside the three
+#   a duplicate job id across workflows, a malformed job key, an unreadable workflow (a symlink, or an on: key it cannot read)
+#   partial-but-nothing-runs a partial row whose job has no derived step, no twin row, no leg and no lane arm in SHARD_ARMS: label it ci-only
+#   a row of a workflow other than ci.yml that is not ci-only (--job derives ci.yml only), a job row whose reason is not -
+#   a job id outside [a-z0-9-]+ (--job cannot name it), a reason with a control byte, dollar sign, backtick or vertical bar
+#   a map or a doc block that is a symlink or not a regular file
+#   doc drift                the block between the ci-local-map markers in docs/operations/dev-inner-loop.md is not
+#                            the rendering of this table, byte for byte (red when the markers are missing too)
+# partial is never red, so prefer the honest stronger label: say job or ci-only only when the census agrees.
+#
+# Free text: no tab, no dollar sign, no backtick and no vertical bar (the table is rendered into a Markdown table).
+# Row order: workflow order, then file order.
+#
+ci.yml	gate	ci-only	forge-api: gh api reads the PR and its events; the base commit ci-gate-state decides
+ci.yml	changes	ci-only	forge-api: gh api PR files and run and jobs JSON; writes the job outputs
+ci.yml	conformance-core	partial	base-commit: union-ratchet needs the PR base; the rest runs under --job
+ci.yml	h2-face	partial	cross-job-artifact: matrix face leg, uploads records for h2-hermetic; unsharded = touched selftests
+ci.yml	h2-hermetic	ci-only	cross-job-artifact: joins the face records
+ci.yml	conformance-docs-1	job	-
+ci.yml	conformance-docs-2	partial	forge-api: security-channel-live needs a token; the incept loop is a block
+ci.yml	conformance-docs	partial	aggregator: shard-join of the two legs; --job runs conformance-docs-1 and -2
+ci.yml	records-checks	job	-
+ci.yml	conformance-selftests-1	partial	linux-sandbox: guard-wired --sandbox-enforce needs bwrap and sysctl
+ci.yml	conformance-selftests-2	partial	not-derived: scripts/ selftest steps are outside what the lane derives
+ci.yml	conformance-selftests-3	partial	not-derived: the gh-tls selftest is a scripts/ step outside what the lane derives
+ci.yml	conformance-selftests-4	partial	vendor-tool:semgrep: the SAST parse-coverage step; scripts/ steps are not derived
+ci.yml	conformance-selftests	partial	aggregator: shard-join; --job runs legs 1-4; the --legs check is a twin
+ci.yml	cf-doctor	job	-
+ci.yml	cf-export	ci-only	not-derived: the steps carry a step-level if on a changes output
+ci.yml	cf-verify-enforced-shard	ci-only	cross-job-artifact: matrix shard; unsharded = verify.sh --require
+ci.yml	cf-verify-enforced	ci-only	cross-job-artifact: merges the shard records
+ci.yml	cf-goc-rows	partial	cross-job-artifact: matrix shard; unsharded = the green-on-clone arm
+ci.yml	cf-goc-battery	partial	cross-job-artifact: as cf-goc-rows
+ci.yml	cf-green-on-clone	ci-only	cross-job-artifact: joins the rows and battery records
+ci.yml	cf-export-claims	ci-only	not-derived: a step-level if on a changes output; the --exports arm runs it
+ci.yml	cf-claims	partial	forge-api: the drift-green input comes from the drift-watch runs API
+ci.yml	guard-battery-shard	partial	cross-job-artifact: matrix shard; unsharded = the agent-autonomy heavy row
+ci.yml	guard-battery	ci-only	cross-job-artifact: joins the shard records and grades the cells
+ci.yml	guard-delta	ci-only	base-commit: the pristine guard core comes from HEAD^1
+ci.yml	boundary-redteam	ci-only	linux-sandbox: pinned sandbox runtime, bwrap, sysctl
+ci.yml	conformance	ci-only	aggregator: the required aggregator over needs
+ci.yml	ci-time-report	ci-only	forge-api: gh api run jobs
+ci.yml	nightly-report	ci-only	schedule-only: gh issue create and comment
+ci.yml	non-vacuity	ci-only	cross-job-artifact: matrix shard; unsharded = non-vacuity.sh
+ci.yml	bootstrap	ci-only	not-derived: git archive, incept and inception-done run in one block
+ci.yml	secret-scan	partial	vendor-tool:gitleaks: binary download; the range scan runs locally
+ci.yml	sast	partial	vendor-tool:semgrep: the network ruleset step; the sites check runs locally
+ci.yml	sbom	ci-only	vendor-tool:uv: setup-uv, export, incept
+ci.yml	artifact-gate-shard	ci-only	cross-job-artifact: matrix shard inside an incepted artifact
+ci.yml	artifact-gate	ci-only	cross-job-artifact: verify --merge join
+ci.yml	artifact-gate-gitlab-shard	ci-only	cross-job-artifact: as artifact-gate-shard
+ci.yml	artifact-gate-gitlab	ci-only	cross-job-artifact: join
+ci.yml	artifact-gate-brownfield-shard	ci-only	cross-job-artifact: as artifact-gate-shard
+ci.yml	artifact-gate-brownfield	ci-only	cross-job-artifact: join, PP-NEG, upload
+ci.yml	a1-premise	ci-only	not-derived: scripts/a1-premise.sh steps, runnable by hand
+ci.yml	a1-premise-full	ci-only	not-derived: as a1-premise, over every other profile
+ci.yml	plant-proof	ci-only	cross-job-artifact: planted-tree proof over merged records
+ci.yml	shape-c-proof	ci-only	cross-job-artifact: as plant-proof
+ci.yml	aa-undef-proof	ci-only	cross-job-artifact: unset-defer agent-autonomy
+ci.yml	repo-ownership	partial	not-derived: the second step runs on an export in a block
+ci.yml	docs-links	partial	not-derived: the changelog fragment check is a scripts/ step in a block
+ci.yml	backlog-presence	partial	forge-api: PR number and live contexts; the twin runs locally
+ci.yml	threat-obligation	job	-
+ci.yml	uat-obligation	job	-
+ci.yml	a11y-obligation	job	-
+ci.yml	ceremony-binding	partial	forge-api: PR scope and ls-remote; the twin runs locally
+ci.yml	review-lane	partial	forge-api: fetch of refs/pull/N/head; the twin runs locally
+ci.yml	loop-state	partial	forge-api: gh api contexts; the twin runs locally
+ratification.yml	control-plane-ratification	ci-only	forge-api: gh api PR files and reviews
+branch-protection-live.yml	branch-protection-live	ci-only	hosted-secret: the KIT_PROTECTION_READ secret
+golden-path.yml	golden-path	ci-only	vendor-tool:docker: incept, npm, docker build and boot
+golden-path.yml	golden-path-profiles	ci-only	vendor-tool:docker: 6-stack matrix boot
+golden-path.yml	go-paths	ci-only	base-commit: diff from the PR base sha
+golden-path.yml	go-first-push	ci-only	vendor-tool:golangci-lint-action
+golden-path.yml	generator-golden-path	ci-only	not-derived: new-profile runs in an export under a working directory
+golden-path.yml	containment-audit	ci-only	vendor-tool:docker
+golden-path.yml	orchestrator-loop	ci-only	not-derived: a block with scripts/ lines, runnable by hand
+golden-path.yml	image-vuln	ci-only	vendor-tool:trivy-action
+golden-path.yml	otlp-backend	ci-only	vendor-tool:docker: a real OTel collector
+golden-path.yml	trace-query	ci-only	vendor-tool:docker: Jaeger
+golden-path.yml	live-flip	ci-only	vendor-tool:docker
+adopter-tracker-gates.yml	tracker-board-gates	ci-only	hosted-secret: the tracker-live environment and Jira
+adopter-tracker-gates.yml	tracker-board-drift	ci-only	schedule-only: daily cron and dispatch

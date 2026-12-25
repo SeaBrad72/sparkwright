@@ -60,7 +60,8 @@
 #     shrinking the declaration greens it. Never call this gate unbypassable without those two clauses.
 #
 # ⚠️ THE HEAD DECLARATION DESCRIBES THE PULL REQUEST, NOT JUST THE LAST COMMIT. Kit-Class is
-# compared against the class derived from the WHOLE change-set (merge-base HEAD origin/main), so on
+# compared against the class derived from the WHOLE change-set (merge-base HEAD origin/main, or the
+# `--trunk NAME` branch's full ref when the caller passes it — SWAS-1258), so on
 # a control-plane PR the head commit must declare `control-plane` even when its own files are
 # ordinary — a version bump closing a control-plane slice is the common case, and it caught this
 # slice's own final commit. Comparing against the head commit's OWN diff instead would be a forgery
@@ -71,6 +72,14 @@
 #
 # Usage:
 #   sh conformance/loop-state.sh --head <sha>     (the PR head SHA — NEVER defaults to HEAD)
+#   sh conformance/loop-state.sh --head <sha> --trunk NAME   (SWAS-1258: a repo whose trunk is not `main`;
+#                                                 the class is derived against NAME, an argument only)
+#   sh conformance/loop-state.sh --head <sha> --target <abs toplevel>   (SWAS-1292, contributor mode: grade
+#                                                 that clone; the mode is read once at entry; --changed absolute)
+#   sh conformance/loop-state.sh --declaring <sha> [--trunk NAME] [--target <abs toplevel>]   (SWAS-1270, P6a: print
+#                                                 the sha the declaration is read at (stdout) and one note line (stderr);
+#                                                 the resolver acts in contributor mode only, else it prints <sha> and
+#                                                 `resolver off (mode <m>)`; review-lane reads Kit-Plan/Kit-Review through it)
 #   sh conformance/loop-state.sh --selftest
 #   sh conformance/loop-state.sh --help           (usage and the two required keys)
 #
@@ -93,6 +102,47 @@ DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 # inside selftest() has no external surface at all.
 LS_REPO="$DIR"
 
+# SWAS-1292 (P4a-1): --target <abs toplevel> grades a team clone in contributor mode. ALL of these stay
+# empty without --target, and every use below is guarded on LS_TARGET, so a run without it is
+# byte-identical to before (no kit-mode-lib.sh sourced, no kit_mode call, no network).
+#   LS_TARGET     the validated toplevel (empty = no --target)
+#   LS_G_MODE     adopted|contributor|union, decided ONCE at entry by ls_target_entry (never from the
+#                 caller or the environment)
+#   LS_G_REMOTE   the write remote kit_gate_remote named (empty = none: the mode is then union)
+#   LS_G_NOTE     kit_gate_remote's recovery line when it failed, printed with the verdict
+#   LS_TARGET_SHA the full sha the identity lines name
+LS_TARGET=""
+LS_G_MODE=""
+LS_G_REMOTE=""
+LS_G_NOTE=""
+LS_TARGET_SHA=""
+# SWAS-1297 (P4b-1): the records dir, read ONCE per run and only when a contributor-mode head carries a
+# Kit-Plan or Kit-Review (ls_contrib_recdir). Empty state = not yet read; ok = LS_RECDIR holds the path;
+# fail = LS_RECDIR_ERR holds the lib's one-line reason. ls_target_entry resets all three.
+LS_RECDIR_STATE=""
+LS_RECDIR=""
+LS_RECDIR_ERR=""
+# The test seams for kit-mode-lib.sh's two probes: plain script variables that only selftest() sets
+# (the LS_CLASS_FN precedent). UNSET here so nothing in the environment can reach them; the lib
+# supplies its own defaults when it is sourced.
+unset KIT_MODE_FN KIT_REMOTE_FN
+
+# SWAS-1270 (P6a): the declaring-commit resolver's results, set by ls_declaring_commit / ls_resolve_declaring (never in a
+# command substitution, so the state survives). Empty/0 without the resolver, which runs ONLY under --target in
+# CONTRIBUTOR mode (errata E1); every other run leaves these untouched and makes no resolver git call.
+#   LS_DECL_SHA    the full sha the declaration is read at (empty = the resolver never ran)
+#   LS_DECL_MOVED  1 when that sha is a parent reached through forge sync merges, not the graded head
+#   LS_DECL_NOTE   the one-line fail-closed reason when the resolver answered the head for a reason (else empty)
+#   LS_DECL_NEXT   scratch: the first parent ls_sync_leg reached
+LS_DECL_SHA=""
+LS_DECL_MOVED=0
+LS_DECL_NOTE=""
+LS_DECL_NEXT=""
+# The in-process test seam for `git merge-tree --write-tree` (R3b, R8): only selftest() assigns it, a plain
+# unconditional assignment here so no environment value can reach it (the KIT_MODE_FN precedent). '' = the real call;
+# rc1 = merge-tree answered rc 1 (a conflict) though it wrote the matching tree; nowrite = this git lacks --write-tree.
+LS_MT_SEAM=""
+
 # The gate-checked fields: what a head of ANY class owes. Read directly, no selector.
 LS_REQUIRED_KEYS="Kit-Row Kit-Class"
 
@@ -114,6 +164,15 @@ LS_REQUIRED_KEYS="Kit-Row Kit-Class"
 # THE CEILING, STATED: shape is not existence. This gate never opens the file; a head naming
 # `docs/reviews/does-not-exist.md` passes HERE and is refused by review-lane. Do not describe a
 # loop-state green as evidence that a review happened.
+# THE ONE EXCEPTION (SWAS-1297, P4b-1): under --target in CONTRIBUTOR mode a Kit-Plan or Kit-Review value
+# is not a tree path but `sha256:<64 lower-case hex>`, and this gate DOES open the records dir (outside the
+# clone) to resolve each value, by hash, to exactly one file (plans/ for Kit-Plan, reviews/ for Kit-Review;
+# kit_record_by_hash, scripts/kit-mode-lib.sh). A tree path is refused there (a tree path names a committed
+# artifact), and a malformed value is refused BEFORE any lookup. Resolving is still not grading: that is
+# review-lane's, and a green here still proves only that one file with that hash exists. In UNION mode (the
+# mode is unverified) a head of the sensitive or control-plane class carrying a sha256 value fails closed,
+# CONTRIB-MODE-UNVERIFIED (rc 2); an ordinary head prints a not-run line and passes nothing it did not read.
+# Adopted mode and a run without --target are byte-identical to the tree-path shape check below.
 LS_ARTIFACT_KEYS="Kit-Plan Kit-Review"
 # shellcheck disable=SC2034 # read INDIRECTLY (POSIX sh has no ${!name}) by check_declaration, which
 # builds the variable name from the key with `-` mapped to `_`. The keys are a fixed literal list, so
@@ -190,6 +249,14 @@ ls_dial_mode() {   # $1 = dial name
   case "$_ls_dn" in
     ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) printf 'observe\n'; return 0 ;;
   esac
+  # SWAS-1292 I8: under --target in contributor or union mode EVERY dial is pinned to its strict value.
+  # A team repo carries no .kit/dials.conf (absent reads observe), so no conf is read from the team
+  # tree and no env value is read. Dials this gate reads: KIT_SCOPE_MODE only (scope_leg), strict =
+  # enforce. A pin never turns a "not run" leg into a failure. Adopted mode (the kit grading itself)
+  # reads the dials as before.
+  if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" != adopted ]; then
+    printf 'enforce\n'; return 0
+  fi
   _ls_dconf="$LS_REPO/.kit/dials.conf"
   _ls_dval=''
   if [ -r "$_ls_dconf" ]; then
@@ -230,14 +297,247 @@ decl_count() {   # $1 = sha, $2 = key
   decl_field "$1" "$2" | grep -c . || true
 }
 
+# ls_scratch_cleanup — removes the one scratch dir ls_contrib_artifact holds while it looks records up (LS_SCRATCH). Installed as the
+# dispatch's EXIT/INT/TERM trap just before run_gate, so a signal mid-lookup leaves no directory behind.
+LS_SCRATCH=""
+ls_scratch_cleanup() { [ -n "$LS_SCRATCH" ] && [ -e "$LS_SCRATCH" ] && rm -rf "$LS_SCRATCH"; LS_SCRATCH=""; return 0; }
+
+# ls_contrib_recdir — SWAS-1297: the records dir, read ONCE per run (kit_records_dir, called here in THIS
+# shell, never inside a command substitution, so the state survives). rc 0 = LS_RECDIR is set; rc 1 =
+# LS_RECDIR_ERR holds the lib's one stderr line (it names the rule, never a path).
+ls_contrib_recdir() {
+  if [ -z "$LS_RECDIR_STATE" ]; then
+    # SWAS-1297 (security S4): the path is read from STDOUT only; stderr goes to a scratch file and is the reason (the ls_target_entry way).
+    # Nit 7: held in LS_SCRATCH while it lives, so the dispatch's signal cleanup (ls_scratch_cleanup) removes it.
+    _lcr_ef=$(mktemp 2>/dev/null) || _lcr_ef=/dev/null
+    [ "$_lcr_ef" = /dev/null ] || LS_SCRATCH=$_lcr_ef
+    if _lcr_o=$(kit_records_dir "$LS_TARGET" "$LS_G_REMOTE" 2>"$_lcr_ef"); then
+      LS_RECDIR=$_lcr_o
+      LS_RECDIR_STATE=ok
+    else
+      LS_RECDIR_ERR=$(cat "$_lcr_ef" 2>/dev/null) || LS_RECDIR_ERR=""
+      [ -n "$LS_RECDIR_ERR" ] || LS_RECDIR_ERR="the records dir could not be resolved"
+      LS_RECDIR_STATE=fail
+    fi
+    [ "$_lcr_ef" = /dev/null ] || rm -f "$_lcr_ef"
+    LS_SCRATCH=""
+  fi
+  [ "$LS_RECDIR_STATE" = ok ]
+}
+
+# ls_contrib_artifact — SWAS-1297 (design 3.4): the contributor-mode arm of ONE stage-artifact key on ONE
+# commit. $1 = sha, $2 = Kit-Plan | Kit-Review (cardinality is the caller's: exactly one occurrence).
+# rc 0 = every value in the (comma-separated) set resolved to exactly one file in the records dir; rc 1 =
+# refused, one stderr line per problem.
+#   1. THE SHAPE OF EVERY VALUE FIRST, before the records dir is read and before any lookup: each element
+#      must satisfy kit_hash_value_ok (`sha256:` + exactly 64 lower-case hex, nothing else; no trimming, an
+#      element is exact or it is refused). A tree path is its own refusal (it names a committed artifact); any
+#      other shape is "malformed". Neither value ever reaches the tree-path shape check of the adopted arm.
+#   2. THEN each value by hash: kit_record_by_hash copies every candidate, hashes the COPY and returns the one
+#      match; zero, many, a crowded dir (over 200) or a bad dir all refuse. Caps: plans 1 MB; reviews 16 KB
+#      (review-lane's RL_MAX_RECORD_BYTES, spelled out here: this gate sources no review-lane constant).
+# THE COMMA SPLIT NEVER TOUCHES $IFS and the heredoc is load-bearing: see check_declaration's note.
+ls_contrib_artifact() {   # $1 = sha, $2 = key
+  case "$2" in
+    Kit-Plan) _lca_sub=plans; _lca_cap=1048576 ;;
+    Kit-Review) _lca_sub=reviews; _lca_cap=16384 ;;
+    *) echo "loop-state: '$2' has no records dir in contributor mode" >&2; return 1 ;;
+  esac
+  _lca_vals=$(decl_field "$1" "$2" | head -1 | tr ',' '\n')
+  _lca_bad=0
+  while IFS= read -r _lca_pv; do
+    if kit_hash_value_ok "$_lca_pv"; then continue; fi
+    _lca_bad=1
+    case "$_lca_pv" in
+      sha256:*)
+        echo "loop-state: '$2' value '$(ls_safe "$_lca_pv")' is not sha256:<64 lower-case hex> — contributor mode binds by sha256" >&2 ;;
+      */*|*.md)
+        echo "loop-state: '$2' names a tree path; contributor mode binds by sha256 (sha256:<64 lower-case hex>) — got '$(ls_safe "$_lca_pv")'" >&2 ;;
+      *)
+        echo "loop-state: '$2' value '$(ls_safe "$_lca_pv")' is not sha256:<64 lower-case hex> — contributor mode binds by sha256" >&2 ;;
+    esac
+  done <<EOF
+$_lca_vals
+EOF
+  [ "$_lca_bad" -eq 0 ] || return 1
+  if ! ls_contrib_recdir; then
+    echo "loop-state: '$2' cannot be checked: $(ls_safe "$LS_RECDIR_ERR")" >&2
+    return 1
+  fi
+  _lca_tmp=$(mktemp -d 2>/dev/null) || { echo "loop-state: '$2' cannot be checked: no scratch directory" >&2; return 1; }
+  LS_SCRATCH=$_lca_tmp   # SWAS-1297 (security S6): the dispatch's EXIT/INT/TERM trap removes it if the run is signalled mid-lookup
+  _lca_rc=0
+  while IFS= read -r _lca_pv; do
+    # `</dev/null`: the lookup reads no stdin, and it must never eat the heredoc this loop is reading.
+    if _lca_err=$(kit_record_by_hash "$LS_RECDIR/$_lca_sub" "${_lca_pv#sha256:}" "$_lca_cap" "$_lca_tmp" 2>&1 >/dev/null </dev/null); then continue; fi
+    _lca_rc=1
+    echo "loop-state: '$2' value '$_lca_pv' did not resolve to exactly one file in the records dir: $(ls_safe "$(printf '%s' "$_lca_err" | tr '\n' ';')")" >&2
+  done <<EOF
+$_lca_vals
+EOF
+  rm -rf "$_lca_tmp"; LS_SCRATCH=""
+  return "$_lca_rc"
+}
+
+# ── SWAS-1270 (P6a): THE DECLARING-COMMIT RESOLVER (design 2026-12-10-contributor-mode-p6-1270-design.md §3, errata E1).
+# What a forge "Update branch" merge does to a PR head: the merge commit H carries no Kit-* trailers, so a declared PR reds
+# at H although every byte of it came through the declared first parent P1. The resolver answers WHICH commit the
+# declaration is read at: H itself when H carries a Kit-Row or Kit-Class key; otherwise P1, repeated at most 20 times,
+# while all five legs hold for the commit being left:
+#   (a) exactly two parents; (b) the committer is a built-in forge identity (GitHub / noreply@github.com, trimmed and
+#   lower-cased; CB_FORGE_COMMITTERS is NOT read here: the contributor-mode dials are pinned strict); (c) P2 is an
+#   ancestor of the trunk ref; (d) `git merge-tree --write-tree P1 P2` exits EXACTLY 0 and its tree equals H's tree
+#   (any non-zero rc is "not clean": a conflict is rc 1 and still writes a tree); (e) P1 is NOT an ancestor of the
+#   trunk ref (the declaration read belongs to this change, never to history already integrated: containment leg 2).
+# Fail closed to H, with a note: no `merge-tree --write-tree` in this git, a missing object, an unreadable trunk ref, an
+# octopus merge, or more than 20 steps. A leg that simply does not hold answers the commit reached so far, and the gate
+# reds on it as it does today. The class is still derived over the whole change-set at H (run_gate), never at P1.
+# Merge drivers: merge-tree runs the drivers .gitattributes names and config defines; containment is the guard's
+# local-config allow-list (design §3, L-5). P6a adds none.
+#
+# ls_decl_has_key — rc 0 when $1 carries a Kit-Row or Kit-Class trailer KEY (a present key counts even with an empty value).
+ls_decl_has_key() {   # $1 = sha
+  for _ldk in Kit-Row Kit-Class; do
+    _ldk_n=$(git -C "$LS_REPO" log -1 --format="%(trailers:key=$_ldk)" "$1" 2>/dev/null | grep -c . || true)
+    [ "${_ldk_n:-0}" -eq 0 ] || return 0
+  done
+  return 1
+}
+
+# ls_forge_norm / ls_forge_committer — leg (b): the built-in forge identities only, normalised as ceremony-binding's
+# _forge_norm does (trimmed, lower-cased). rc 0 = the committer name is `github` or the committer email `noreply@github.com`.
+# SWAS-1270 (P6a review): leg (b) reads a FORGEABLE committer string (anyone may set GIT_COMMITTER_NAME). It filters noise (a person's own
+# merge is never moved over) and is NOT the trust boundary; legs (c)-(e) bind the content: P2 is trunk history, the merge is the clean
+# re-merge of P1 and P2 (same tree), and P1 is not already integrated. That is why the user-facing wording says "clean trunk sync merge".
+ls_forge_norm() { printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]'; }
+ls_forge_committer() {   # $1 = sha
+  _lfc_n=$(ls_forge_norm "$(git -C "$LS_REPO" log -1 --format=%cn "$1" 2>/dev/null)")
+  _lfc_e=$(ls_forge_norm "$(git -C "$LS_REPO" log -1 --format=%ce "$1" 2>/dev/null)")
+  [ "$_lfc_n" = github ] && return 0
+  [ "$_lfc_e" = noreply@github.com ] && return 0
+  return 1
+}
+
+# ls_merge_tree — leg (d)'s one git call, behind the LS_MT_SEAM test seam. Prints merge-tree's first line (the tree id);
+# its rc is merge-tree's own (the seam value nowrite answers 125). SWAS-1270 (P6a review): a real status of 2 or more (128 or 129
+# from a git that does not know --write-tree, or any other failure) is NOT "not clean": ls_sync_leg fails closed on it.
+ls_merge_tree() {   # $1 = P1, $2 = P2
+  [ "$LS_MT_SEAM" != nowrite ] || return 125
+  _lmt_rc=0
+  _lmt_o=$(git -C "$LS_REPO" merge-tree --write-tree "$1" "$2" 2>/dev/null) || _lmt_rc=$?
+  [ "$LS_MT_SEAM" != rc1 ] || _lmt_rc=1
+  printf '%s\n' "$_lmt_o" | head -1
+  return "$_lmt_rc"
+}
+
+# ls_sync_leg — the five legs for ONE commit. rc 0 = all hold (LS_DECL_NEXT = P1); rc 1 = it is not a forge sync merge
+# (the answer stays here); rc 2 = fail closed (LS_DECL_NOTE says why; the answer is the graded head).
+ls_sync_leg() {   # $1 = commit, $2 = trunk ref
+  _lsl_ln=$(git -C "$LS_REPO" rev-list --parents -n 1 "$1" 2>/dev/null) || { LS_DECL_NOTE="commit object unreadable"; return 2; }
+  _lsl_c=""; _lsl_p1=""; _lsl_p2=""; _lsl_p3=""; _lsl_x=""
+  read -r _lsl_c _lsl_p1 _lsl_p2 _lsl_p3 _lsl_x <<EOF
+$_lsl_ln
+EOF
+  if [ -n "$_lsl_p3" ]; then LS_DECL_NOTE="octopus merge (more than two parents): the declaration is read at the head"; return 2; fi
+  [ -n "$_lsl_p2" ] || return 1                       # (a) exactly two parents
+  ls_forge_committer "$1" || return 1                 # (b) a forge committer
+  _lsl_ac=0; git -C "$LS_REPO" merge-base --is-ancestor "$_lsl_p2" "$2" >/dev/null 2>&1 || _lsl_ac=$?
+  case "$_lsl_ac" in
+    0) ;;                                             # (c) P2 is integrated trunk history
+    1) return 1 ;;
+    *) LS_DECL_NOTE="trunk ref unreadable (merge-base failed): the declaration is read at the head"; return 2 ;;
+  esac
+  _lsl_rc=0; _lsl_t=$(ls_merge_tree "$_lsl_p1" "$_lsl_p2") || _lsl_rc=$?
+  if [ "$_lsl_rc" -eq 125 ]; then LS_DECL_NOTE="this git has no merge-tree --write-tree (2.38 or later): the declaration is read at the head"; return 2; fi
+  # SWAS-1270 (P6a review): rc 1 is "not clean" (a conflict); any other status of 2 or more is a failed call, so fail closed with its number.
+  if [ "$_lsl_rc" -ge 2 ]; then LS_DECL_NOTE="merge-tree failed (rc $_lsl_rc; --write-tree needs git 2.38 or later): the declaration is read at the head"; return 2; fi
+  [ "$_lsl_rc" -eq 0 ] || return 1                    # (d) rc EXACTLY 0 ...
+  _lsl_ht=$(git -C "$LS_REPO" rev-parse --verify --quiet "$1^{tree}" 2>/dev/null) || { LS_DECL_NOTE="commit tree unreadable"; return 2; }
+  [ -n "$_lsl_t" ] && [ "$_lsl_t" = "$_lsl_ht" ] || return 1   # ... and the tree it wrote equals H's tree
+  _lsl_ae=0; git -C "$LS_REPO" merge-base --is-ancestor "$_lsl_p1" "$2" >/dev/null 2>&1 || _lsl_ae=$?
+  case "$_lsl_ae" in
+    0) return 1 ;;                                    # (e) P1 already integrated: not this change's declaration
+    1) ;;
+    *) LS_DECL_NOTE="trunk ref unreadable (merge-base failed): the declaration is read at the head"; return 2 ;;
+  esac
+  LS_DECL_NEXT=$_lsl_p1
+  return 0
+}
+
+# ls_declaring_commit — the resolver. Sets LS_DECL_SHA (full sha), LS_DECL_MOVED, LS_DECL_NOTE; always rc 0 (an answer
+# always exists: at worst the head). $1 = H, $2 = the trunk ref (a full ref).
+ls_declaring_commit() {   # $1 = H, $2 = trunk ref
+  LS_DECL_SHA=$1; LS_DECL_MOVED=0; LS_DECL_NOTE=""
+  _ldc_h=$(git -C "$LS_REPO" rev-parse --verify --quiet "$1^{commit}" 2>/dev/null) || { LS_DECL_NOTE="commit unreadable: the declaration is read at the head"; return 0; }
+  LS_DECL_SHA=$_ldc_h
+  _ldc_cur=$_ldc_h; _ldc_i=0
+  while ! ls_decl_has_key "$_ldc_cur"; do
+    _ldc_rc=0; ls_sync_leg "$_ldc_cur" "$2" || _ldc_rc=$?
+    [ "$_ldc_rc" -ne 1 ] || break
+    if [ "$_ldc_rc" -ne 0 ]; then LS_DECL_SHA=$_ldc_h; return 0; fi
+    _ldc_i=$((_ldc_i + 1))
+    if [ "$_ldc_i" -gt 20 ]; then LS_DECL_NOTE="more than 20 sync merges: the declaration is read at the head"; return 0; fi
+    _ldc_cur=$LS_DECL_NEXT
+  done
+  LS_DECL_SHA=$_ldc_cur
+  [ "$_ldc_cur" = "$_ldc_h" ] || LS_DECL_MOVED=1
+  return 0
+}
+
+# ls_trunk_cand — print $1 when it is an exact ref that resolves to a commit (rc 1 otherwise).
+ls_trunk_cand() {   # $1 = a full ref
+  [ -n "$1" ] || return 1
+  git -C "$LS_REPO" show-ref --verify --quiet -- "$1" 2>/dev/null || return 1
+  git -C "$LS_REPO" rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$1"
+}
+
+# ls_trunk_ref — the full trunk ref the resolver tests ancestry against, read as scope_base reads it under --target outside
+# adopted mode: refs/remotes/<write remote>/* only, with --trunk NAME naming the one candidate, else the write remote's HEAD
+# symref (inside its own namespace), main, master. No write remote, or no candidate that resolves: rc 1.
+ls_trunk_ref() {
+  [ -n "$LS_G_REMOTE" ] || return 1
+  if [ -n "$LS_TRUNK" ]; then ls_trunk_cand "refs/remotes/$LS_G_REMOTE/$LS_TRUNK"; return $?; fi
+  _ltr_dh=$(git -C "$LS_REPO" symbolic-ref --quiet "refs/remotes/$LS_G_REMOTE/HEAD" 2>/dev/null || true)
+  case "$_ltr_dh" in "refs/remotes/$LS_G_REMOTE/"*) ;; *) _ltr_dh="" ;; esac
+  for _ltr_c in "$_ltr_dh" "refs/remotes/$LS_G_REMOTE/main" "refs/remotes/$LS_G_REMOTE/master"; do
+    ls_trunk_cand "$_ltr_c" && return 0
+  done
+  return 1
+}
+
+# ls_resolve_declaring — the entry run_gate and the --declaring arm share (CONTRIBUTOR mode only, errata E1: the caller
+# checks `LS_TARGET` and `LS_G_MODE`). A head that carries its own key is answered with no further git call.
+ls_resolve_declaring() {   # $1 = H
+  LS_DECL_SHA=$1; LS_DECL_MOVED=0; LS_DECL_NOTE=""
+  if ls_decl_has_key "$1"; then return 0; fi
+  if ! _lrd_t=$(ls_trunk_ref); then
+    LS_DECL_NOTE="trunk ref unreadable (no write remote or no trunk ref): the declaration is read at the head"
+    return 0
+  fi
+  ls_declaring_commit "$1" "$_lrd_t"
+}
+
 # check_declaration — leg P: presence + parseability of the two required keys, and the shape of
 # the stage-artifact keys, on ONE named commit. The required set does not depend on the class
-# (SWAS-614), so there is no class argument and nothing here for a degraded classifier to relax.
+# (SWAS-614), so nothing here lets a degraded classifier relax it; the one optional class argument
+# (below) can only make a union head's sha256 value fail closed, never pass.
 # Base-independent by construction: it reads the SHA it is given and NEVER walks to a parent. A
 # declaration present only on an ancestor must FAIL, which is the negative that makes head-only
 # scope safe (design section 3.1; the any-ancestor-satisfies defect ceremony-binding closed).
-check_declaration() {   # $1 = sha
+# ⚠️ THE ONE EXCEPTION (SWAS-1270, errata E1): under --target in CONTRIBUTOR mode run_gate is handed the sha the
+# declaring-commit resolver chose (ls_resolve_declaring above), which is P1 of a forge sync merge when all five legs
+# hold (and the head otherwise). THIS FUNCTION STILL NEVER WALKS: the walk is the resolver's, bounded to 20 first
+# parents, and runs only in contributor mode. In full and adopted mode and with no --target nothing here changes: the
+# sha is the head, and a declaration on an ancestor FAILS as before.
+# $2 (optional) = the change class run_gate already derived. It is read ONLY by the union arm of the
+# stage-artifact loop (SWAS-1297, PE1): a union head that is not exactly `ordinary` (the class absent or
+# FAIL-SAFED included) fails closed on a sha256 value. Every other path ignores it.
+# rc 0 = valid; rc 1 = refused; rc 2 = CONTRIB-MODE-UNVERIFIED (a union sensitive or control-plane head
+# carrying a sha256 value; wins over rc 1 so run_gate can surface it).
+check_declaration() {   # $1 = sha, [$2 = class]
   _ls_rc=0
+  _ls_unv=0
   for _ls_k in $LS_REQUIRED_KEYS; do
     # EXACTLY ONE occurrence. More than one is a FAIL, never "take the first" — a commit carrying
     # both `Kit-Class: control-plane` and `Kit-Class: ordinary` yields both lines, and head -1 /
@@ -290,6 +590,28 @@ check_declaration() {   # $1 = sha
       echo "loop-state: $1 carries $_ls_n occurrences of '$_ls_k' — exactly one is required (a consolidated PR lists several records in ONE comma-separated value)" >&2
       _ls_rc=1; continue
     fi
+    # SWAS-1297 (P4b-1): under --target, contributor mode binds by hash through the records dir, and the
+    # tree-path shape check below is NEVER reached (a tree path is refused there, a malformed value too).
+    if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" = contributor ]; then
+      ls_contrib_artifact "$1" "$_ls_k" || _ls_rc=1
+      continue
+    fi
+    # Union (PE1): the mode is unverified, so a sha256 value is never read. A head that is not exactly
+    # ordinary fails closed (rc 2 through _ls_unv); an ordinary head prints a not-run line (rc 0, said
+    # not to be a pass). A tree-path value in union falls through to today's shape check, unchanged.
+    if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" = union ]; then
+      _ls_uv=$(decl_field "$1" "$_ls_k" | head -1)
+      case "$_ls_uv" in
+        *sha256:*)
+          if [ "${2:-}" = ordinary ]; then
+            echo "loop-state: '$_ls_k' not run (union mode: the mode is not verified, so a sha256 value is not read; this is not a pass)"
+          else
+            echo "loop-state: CONTRIB-MODE-UNVERIFIED: the mode is not known; rerun when the remote answers" >&2
+            _ls_unv=1
+          fi
+          continue ;;
+      esac
+    fi
     _ls_pfx=$(eval "printf '%s' \"\${LS_ARTIFACT_PREFIX_$(printf '%s' "$_ls_k" | tr - _)}\"")
     # ⚠️ THE COMMA SPLIT NEVER TOUCHES $IFS, and that is a blocking-gate constraint, not a style
     # preference: the exported artifact is scanned by semgrep and `bash.lang.security.ifs-tampering`
@@ -320,6 +642,7 @@ $_ls_vals
 EOF
   done
 
+  if [ "$_ls_unv" -ne 0 ]; then return 2; fi
   [ "$_ls_rc" -eq 0 ] || return 1
   return 0
 }
@@ -374,12 +697,20 @@ EOF
 # `KIT_UNION_LIB` is scrubbed in the same breath: it selects the matcher.
 # ⚠️ ARGUMENTS, NOT ENV — the same rule phase-gate applies to its own children. Do not "simplify"
 # this back to a bare `sh`.
+# ★ THE TRUNK IS AN ARGUMENT TOO (SWAS-1258). The live rung (no listing) passes `--trunk "$LS_TRUNK"`
+# when the caller gave `--trunk NAME` to THIS script, so a repo whose trunk is not `main` derives its
+# class against its own trunk instead of failing closed to `control-plane` on every PR. LS_TRUNK is a
+# plain script variable set only by the parser; the scrub lists carry `-u KIT_TRUNK` so a stray
+# environment variable can never reach the child (cell E3). With `--changed`, the child ignores a trunk.
 derive_class() {   # [$1 = fixture listing path]
   _ls_out=""
   if [ -n "${1:-}" ]; then
-    _ls_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" --changed "$1" --class 2>/dev/null | tail -1)" || _ls_out=""
+    # SWAS-1292: ${LS_TARGET:+...} adds --target and --mode (and --remote ONLY when the remote is
+    # non-empty, E5) in BOTH rungs, so the child grades the same clone in the same mode; empty without
+    # --target, which leaves the line as it was.
+    _ls_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB -u KIT_TRUNK sh "$DIR/conformance/promotion-readiness.sh" ${LS_TARGET:+--target "$LS_TARGET" --mode "$LS_G_MODE"} ${LS_TARGET:+${LS_G_REMOTE:+--remote "$LS_G_REMOTE"}} --changed "$1" --class 2>/dev/null | tail -1)" || _ls_out=""
   else
-    _ls_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB sh "$DIR/conformance/promotion-readiness.sh" --class 2>/dev/null | tail -1)" || _ls_out=""
+    _ls_out="$(env -u KIT_ADAPTERS_DIR -u KIT_UNION_LIB -u KIT_TRUNK sh "$DIR/conformance/promotion-readiness.sh" ${LS_TARGET:+--target "$LS_TARGET" --mode "$LS_G_MODE"} ${LS_TARGET:+${LS_G_REMOTE:+--remote "$LS_G_REMOTE"}} ${LS_TRUNK:+--trunk "$LS_TRUNK"} --class 2>/dev/null | tail -1)" || _ls_out=""
   fi
   case "$_ls_out" in
     ordinary|sensitive|control-plane) printf '%s\n' "$_ls_out"; return 0 ;;
@@ -442,6 +773,10 @@ LS_BOARDROOT="$DIR"
 LS_BASE_DIR=""
 LS_LIVE_CONTEXTS=""
 
+# SWAS-1258: the trunk the live class derivation diffs against, by ARGUMENT ONLY (`--trunk NAME`,
+# never env, never cwd). Empty means today's ladder (origin/main, then main). Read by derive_class.
+LS_TRUNK=""
+
 # check_row — Kit-Row resolves to a real board row, WHERE A BOARD APPLIES.
 #
 # N/A ROUTES (design section 10.2). .gitattributes marks BACKLOG.md export-ignore, so a fresh
@@ -453,6 +788,18 @@ LS_LIVE_CONTEXTS=""
 LS_ROW_STATE="unknown"
 
 check_row() {   # $1 = sha
+  # SWAS-1292 (P4a-1): in contributor mode under --target the board is the team's tracker, which this
+  # gate cannot read: the leg is NOT RUN, said so, rc 0. It never reads as a pass of the row (the word
+  # is "not run"), and check_declaration still requires Kit-Row and Kit-Class. UNION RUNS THE ROW LEG
+  # (ruling), on the TARGET's own board (ls_target_entry points LS_BOARDROOT at the target): union is
+  # not only "no write remote" but a local, own or unverified answer, so the gate cannot know the team's
+  # tracker and grades as the kit would, never weaker than adopted. A union target with NO board prints
+  # "not run (no board)" below: disclosed, rc 0, and never worded as a pass.
+  if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" = contributor ]; then
+    LS_ROW_STATE="not run (contributor mode: the row is on the team tracker; P9)"
+    echo "loop-state: row check $LS_ROW_STATE"
+    return 0
+  fi
   _ls_row=$(decl_field "$1" Kit-Row | head -1)
   # TBG-SEAM-MD-ARM: the ONLY board access this function performs, on any backend — SEAM_ROOT
   # tracks LS_BOARDROOT (which fixture legs re-point at throwaway trees) so the seam always
@@ -542,6 +889,13 @@ check_row() {   # $1 = sha
   # not be able to skip row-binding by deleting a field.
   _ls_board="$LS_BOARDROOT/BACKLOG.md"
   if [ ! -f "$_ls_board" ]; then
+    if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" = union ]; then
+      # SWAS-1292 ruling: a union target with no board is "not run", never "N/A" or a pass. rc 0 is the
+      # existing no-board rc (the leg could not run, so it cannot refuse); the state and line say so.
+      LS_ROW_STATE="not run (no board)"
+      echo "loop-state: row check not run (no board) — the target has no board; this is not a pass"
+      return 0
+    fi
     LS_ROW_STATE="N/A (no BACKLOG.md — fresh adopter export)"
     echo "loop-state: row check $LS_ROW_STATE"
     return 0
@@ -660,6 +1014,35 @@ scope_base() {   # $1 = sha
     git -C "$LS_REPO" merge-base "$LS_SCOPE_BASEREF" "$1" 2>/dev/null || return 1
     return 0
   fi
+  # SWAS-1292 (O11, errata E2): in contributor or union mode under --target the ladder reads FULL
+  # refs/remotes/<write remote>/* refs only: no short names (a local branch can shadow one), no local
+  # main/master fallback. No write remote (G_REMOTE empty) fails closed.
+  if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" != adopted ]; then
+    [ -n "$LS_G_REMOTE" ] || return 1
+    # E2: with --trunk NAME, ONLY that trunk's full ref is a candidate; if it does not resolve the base
+    # is unresolvable (return 1), never a fall-through to another branch.
+    if [ -n "$LS_TRUNK" ]; then
+      _ls_c="refs/remotes/$LS_G_REMOTE/$LS_TRUNK"
+      git -C "$LS_REPO" show-ref --verify --quiet -- "$_ls_c" 2>/dev/null || return 1
+      git -C "$LS_REPO" rev-parse --verify --quiet "$_ls_c^{commit}" >/dev/null 2>&1 || return 1
+      git -C "$LS_REPO" merge-base "$_ls_c" "$1" 2>/dev/null || return 1
+      return 0
+    fi
+    _ls_dh=$(git -C "$LS_REPO" symbolic-ref --quiet "refs/remotes/$LS_G_REMOTE/HEAD" 2>/dev/null || true)
+    # The symref target is accepted only when it lives under this write remote's own namespace: a HEAD
+    # symref pointing at a local branch or another remote's ref is never a base candidate.
+    case "$_ls_dh" in "refs/remotes/$LS_G_REMOTE/"*) ;; *) _ls_dh="" ;; esac
+    for _ls_c in "$_ls_dh" "refs/remotes/$LS_G_REMOTE/main" "refs/remotes/$LS_G_REMOTE/master"; do
+      [ -n "$_ls_c" ] || continue
+      git -C "$LS_REPO" show-ref --verify --quiet -- "$_ls_c" 2>/dev/null || continue
+      git -C "$LS_REPO" rev-parse --verify --quiet "$_ls_c^{commit}" >/dev/null 2>&1 || continue
+      if _ls_mb=$(git -C "$LS_REPO" merge-base "$_ls_c" "$1" 2>/dev/null); then
+        printf '%s\n' "$_ls_mb"
+        return 0
+      fi
+    done
+    return 1
+  fi
   _ls_dh=$(git -C "$LS_REPO" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
   for _ls_c in "$_ls_dh" origin/main origin/master main master; do
     [ -n "$_ls_c" ] || continue
@@ -694,10 +1077,11 @@ scope_covers() {   # $1 = path, $2 = the declared tokens
 }
 
 # scope_leg — the whole ladder. Called ONLY through check_scope, which owns the noglob window.
-scope_leg() {   # $1 = sha
+scope_leg() {   # $1 = sha (the change-set is measured at it), [$2 = the sha Kit-Scope is READ at: the resolver's answer, SWAS-1270; default $1]
   LS_SCOPE_STATE="unknown"
   LS_SCOPE_ESCAPED=""   # the escaping paths, captured for the run_gate scope-only epilogue (A3i)
-  _ls_sn=$(decl_count "$1" Kit-Scope)
+  _ls_sdsha=${2:-$1}
+  _ls_sn=$(decl_count "$_ls_sdsha" Kit-Scope)
 
   # ABSENT → disclosed N/A, never red. The trailer is OPTIONAL and this is first-run-green (the B6
   # precedent). Whether gated/control-plane changes should be REQUIRED to declare a Kit-Scope (the
@@ -718,7 +1102,7 @@ scope_leg() {   # $1 = sha
     LS_SCOPE_STATE="refused (duplicate Kit-Scope)"
     return 1
   fi
-  _ls_scope=$(decl_field "$1" Kit-Scope | head -1)
+  _ls_scope=$(decl_field "$_ls_sdsha" Kit-Scope | head -1)
 
   # HOSTILE INPUT FIRST — before the value can reach any matching. Each token is interpolated into
   # a `case` PATTERN below, where an unrejected `*` or `?` silently widens the declaration to match
@@ -740,7 +1124,11 @@ scope_leg() {   # $1 = sha
   # clone — the green-on-clone failure class — and a SILENT pass would be worse.
   if ! _ls_base=$(scope_base "$1"); then
     LS_SCOPE_STATE="N/A (scope basis unresolvable)"
-    echo "loop-state: scope check $LS_SCOPE_STATE — no merge base against a default branch (shallow clone / absent ref)"
+    if [ -n "$LS_TARGET" ] && [ -z "$LS_G_REMOTE" ]; then
+      echo "loop-state: scope check $LS_SCOPE_STATE — no write remote (graded union)"
+    else
+      echo "loop-state: scope check $LS_SCOPE_STATE — no merge base against a default branch (shallow clone / absent ref)"
+    fi
     return 0
   fi
 
@@ -798,10 +1186,10 @@ scope_leg() {   # $1 = sha
 # against the current directory before the hostile-token check ever saw it — the check would then
 # grade the expansion instead of the declaration. `set -f` closes that; `set +f` restores it for
 # every leg that follows.
-check_scope() {   # $1 = sha
+check_scope() {   # $1 = sha, [$2 = the declaring sha Kit-Scope is read at (SWAS-1270); default $1]
   set -f
   _ls_scope_rc=0
-  scope_leg "$1" || _ls_scope_rc=$?
+  scope_leg "$1" "${2:-$1}" || _ls_scope_rc=$?
   set +f
   return "$_ls_scope_rc"
 }
@@ -1255,11 +1643,18 @@ EOF
 # the very trailers this gate grades, so the gate answers the question itself. A bare invocation
 # still exits 2 (it never defaults to HEAD).
 print_help() {
-  echo "usage: sh conformance/loop-state.sh --head <sha> [--changed <listing>] [--base-dir <dir> --live-contexts <file>]"
+  echo "usage: sh conformance/loop-state.sh --head <sha> [--changed <listing>] [--base-dir <dir> --live-contexts <file>] [--trunk NAME]"
   echo "                                                 grade the Entry Declaration on that commit"
+  echo "       sh conformance/loop-state.sh --declaring <sha> [--trunk NAME] [--target <abs toplevel>]"
+  echo "                                                 print the sha the declaration is read at (stdout) and one note (stderr)"
   echo "       sh conformance/loop-state.sh --selftest     run this check's own fixtures"
   echo "       sh conformance/loop-state.sh --help         this text"
   echo
+  echo "--declaring <sha>          (SWAS-1270) the declaring-commit resolver: in CONTRIBUTOR mode under --target, a forge"
+  echo "                           'Update branch' merge with no trailers is read at its first parent when five legs hold"
+  echo "                           (two parents, forge committer, second parent on the trunk, a clean re-merge with the same"
+  echo "                           tree, first parent not already on the trunk). Anywhere else it prints <sha> and"
+  echo "                           'resolver off (mode <m>)'. review-lane reads Kit-Plan and Kit-Review through it."
   echo "--changed <listing>        a caller-built changed-paths listing (base..head), for a BASE-ONLY"
   echo "                           checkout with no local diff (trusted-job use)."
   echo "--base-dir / --live-contexts (LOOP-STATE-TRACKER-STEP-ASIDE): must be given TOGETHER. When"
@@ -1268,6 +1663,15 @@ print_help() {
   echo "                           on the base branch, the row leg stands aside with an N/A instead of"
   echo "                           NOT ENFORCED. Never fires inside the trusted job itself (no"
   echo "                           self-delegation) and never on the honest md path."
+  echo "--trunk NAME               the repo's trunk branch, for repos whose trunk is not 'main'. The"
+  echo "                           class is derived against merge-base(HEAD, origin/NAME, else NAME);"
+  echo "                           a name that does not resolve fails closed. An argument only: no"
+  echo "                           environment variable is read. Absent or empty: origin/main, then main."
+  echo "--target <abs toplevel>    (contributor mode) grade that clone instead of the kit. Absolute, the"
+  echo "                           repository's own toplevel, given once; --changed must then be absolute."
+  echo "                           Reads the write remote once; in contributor mode the row leg reads 'not run' (union runs it). Absent: nothing"
+  echo "                           changes (no network, no mode read). In contributor mode Kit-Plan and Kit-Review are"
+  echo "                           sha256:<64 lower-case hex> values, each resolved by hash in the records dir."
   echo
   echo "The Entry Declaration (CLAUDE.md S1, act 4) is a block of trailers that must be the LAST"
   echo "paragraph of the commit message, and contiguous — a blank line inside it truncates the block,"
@@ -1514,6 +1918,80 @@ selftest() {
     # commit declares `ordinary`, so an adapter-declared-only change-set must now be REFUSED.
     check_class "$LS_FX_OK" "$_st_fxd/changed-union.txt" >/dev/null 2>&1 \
       && { echo "selftest FAIL: declared ordinary vs an adapter-declared-only change-set must FAIL"; st_fail=1; }
+
+    # ── SWAS-1258 E1/E3: THE TRUNK IS AN ARGUMENT, NEVER THE ENVIRONMENT ─────────────────────────
+    # A real git fixture whose trunk is `trunk` (no `main`, no `master`), and a `feature` branch whose
+    # one change is README.md (ordinary, non-empty). The live derivation runs with the fixture as cwd.
+    _st_tr="$LS_FXDIR/trunk-repo"
+    # THE FIXTURE IS ITS OWN KIT ROOT: promotion-readiness.sh does `cd "$(dirname "$0")/.."` and so
+    # always classifies the repo that CONTAINS it, never the caller's cwd. The fixture therefore carries
+    # copies of the producer and the guard core (committed in the base, so the change stays README.md)
+    # and the cells point DIR at it.
+    mkdir -p "$_st_tr/conformance" "$_st_tr/.claude/hooks"
+    cp "$DIR/conformance/promotion-readiness.sh" "$_st_tr/conformance/promotion-readiness.sh"
+    cp "$DIR/.claude/hooks/guard-core.sh" "$_st_tr/.claude/hooks/guard-core.sh"
+    git -C "$_st_tr" init -q
+    git -C "$_st_tr" config user.email fixture@example.invalid
+    git -C "$_st_tr" config user.name "loop-state fixture"
+    git -C "$_st_tr" checkout -q -b trunk
+    echo base > "$_st_tr/README.md"; git -C "$_st_tr" add -A
+    printf 'base\n' | git -C "$_st_tr" commit -q -F -
+    git -C "$_st_tr" checkout -q -b feature
+    echo change > "$_st_tr/README.md"; git -C "$_st_tr" add README.md
+    printf 'an ordinary change\n' | git -C "$_st_tr" commit -q -F -
+
+    # E1 — END TO END: with LS_TRUNK=trunk the live class is `ordinary`, and check_class (the surface
+    # run_gate calls) agrees with a declared `ordinary`. The anchor beside it: with no trunk the same
+    # fixture has no base to resolve, so the class fails closed to control-plane. A derive_class that
+    # forgets to pass --trunk (M5) reads control-plane in the first leg and refuses in the second.
+    _st_e1=$( DIR="$_st_tr"; cd "$_st_tr" && LS_TRUNK=trunk && derive_class ) || _st_e1="<derive failure>"
+    _st_e1n=$( DIR="$_st_tr"; cd "$_st_tr" && LS_TRUNK="" && derive_class ) || _st_e1n="<derive failure>"
+    if [ "$_st_e1" = ordinary ] && [ "$_st_e1n" = control-plane ] \
+       && ( DIR="$_st_tr"; cd "$_st_tr" && LS_TRUNK=trunk && check_class "$LS_FX_OK" ) >/dev/null 2>&1; then
+      echo "selftest PASS: trunk/E1 — --trunk reaches the live derivation (ordinary with trunk, control-plane without)"
+    else
+      echo "selftest FAIL: trunk/E1 — with trunk='$_st_e1' (want ordinary), without='$_st_e1n' (want control-plane), or check_class refused a declared ordinary"; st_fail=1
+    fi
+
+    # E3 — THE SCRUB HOLDS: KIT_TRUNK in the environment and no flag must read as no flag. The stub
+    # stands in for promotion-readiness.sh and answers `ordinary` if it sees EITHER a --trunk argument
+    # or KIT_TRUNK in its environment, so it kills both a dropped `-u KIT_TRUNK` and a derive_class that
+    # reads the variable itself (M7). The last leg proves the stub is sensitive (LS_TRUNK passes --trunk).
+    _st_stub="$LS_FXDIR/trunk-stub"
+    mkdir -p "$_st_stub/conformance"
+    cat > "$_st_stub/conformance/promotion-readiness.sh" <<'STUB'
+#!/bin/sh
+case " $* " in *" --trunk "*) echo ordinary; exit 0 ;; esac
+if [ -n "${KIT_TRUNK:-}" ]; then echo ordinary; exit 0; fi
+echo control-plane
+STUB
+    _st_dir_saved_e3="$DIR"
+    DIR="$_st_stub"
+    _st_e3=$( KIT_TRUNK=trunk; export KIT_TRUNK; LS_TRUNK=""; derive_class ) || _st_e3="<derive failure>"
+    _st_e3p=$( LS_TRUNK=trunk; derive_class ) || _st_e3p="<derive failure>"
+    DIR="$_st_dir_saved_e3"
+    if [ "$_st_e3" = control-plane ] && [ "$_st_e3p" = ordinary ]; then
+      echo "selftest PASS: trunk/E3 — KIT_TRUNK in the environment decides nothing (scrubbed, never read); the argument does"
+    else
+      echo "selftest FAIL: trunk/E3 — env-only read '$_st_e3' (want control-plane), argument read '$_st_e3p' (want ordinary)"; st_fail=1
+    fi
+
+    # parser/env: KIT_TRUNK in the environment and NO --trunk flag leaves the parsed trunk (and LS_TRUNK)
+    # empty. A parser that read the environment (`_ls_p_trunk="${KIT_TRUNK:-}"`) fails this leg.
+    _st_pe=$( KIT_TRUNK=trunk; export KIT_TRUNK; LS_TRUNK=""; ls_parse_args --head x; printf '[%s][%s]' "$_ls_p_trunk" "$LS_TRUNK" ) || _st_pe="<parse failure>"
+    if [ "$_st_pe" = "[][]" ]; then
+      echo "selftest PASS: trunk/parser-env — KIT_TRUNK in the environment sets no trunk (arguments, not env)"
+    else
+      echo "selftest FAIL: trunk/parser-env — with KIT_TRUNK exported and no --trunk the parsed trunk was $_st_pe, want [][]"; st_fail=1
+    fi
+
+    # parser: --trunk needs a value, and is given at most once (rc 2, a usage anomaly).
+    if ( ls_parse_args --head x --trunk ) >/dev/null 2>&1 \
+       || ( ls_parse_args --head x --trunk a --trunk b ) >/dev/null 2>&1; then
+      echo "selftest FAIL: trunk/parser — a valueless or repeated --trunk must exit 2"; st_fail=1
+    else
+      echo "selftest PASS: trunk/parser — a valueless or repeated --trunk is refused"
+    fi
 
     # --- T6: Kit-Row resolution and the N/A routes --------------------------------------------
     # HERMETIC: every row leg runs against the fixture board, never the kit's live BACKLOG.md.
@@ -3468,6 +3946,547 @@ _seam_record_load 2>&1 1>/dev/null
     echo "selftest FAIL: delegate/changed-after-flags: order 3 failed: $_st_caf_err"; st_fail=1
   fi
 
+  # --- SWAS-1292 (P4a-1): the --target cells. kit_mode and the write-remote probe are stubbed IN-PROCESS
+  # (KIT_MODE_FN / KIT_REMOTE_FN, plain variables set only here), so no network and no forge read. The
+  # fixtures live under one mktemp -d (physical path: kit_target_ok refuses a symlinked root) and are
+  # removed at the end. Cells that need the class run the real promotion-readiness child.
+  # shellcheck disable=SC2329 # the stubs are invoked indirectly through KIT_MODE_FN / KIT_REMOTE_FN
+  _st_km_c() { echo x >> "$_st_tg/kmcalls"; echo "contributor definite"; return 1; }
+  # shellcheck disable=SC2329
+  _st_km_a() { echo x >> "$_st_tg/kmcalls"; echo adopted; return 0; }
+  # shellcheck disable=SC2329
+  _st_kr_o() { echo origin; return 0; }
+  # shellcheck disable=SC2329
+  _st_kr_f() { echo "no origin remote: run git remote add origin <url> (selftest recovery line)" >&2; return 1; }
+  _st_tchk() {   # $1 = label, $2 = text, $3... = needles; a needle starting with ! must be ABSENT
+    _stc_l=$1; _stc_h=$2; shift 2; _stc_ok=1
+    for _stc_n in "$@"; do
+      case "$_stc_n" in
+        '!'*) case "$_stc_h" in *"${_stc_n#!}"*) _stc_ok=0; echo "  unwanted: ${_stc_n#!}" ;; esac ;;
+        *) case "$_stc_h" in *"$_stc_n"*) ;; *) _stc_ok=0; echo "  missing: $_stc_n" ;; esac ;;
+      esac
+    done
+    if [ "$_stc_ok" -eq 1 ]; then echo "selftest PASS: $_stc_l"; else echo "selftest FAIL: $_stc_l — got <$_stc_h>"; st_fail=1; fi
+  }
+  _st_trun() {   # $1 = mode stub, $2 = remote stub, $3 = head, $4 = target: entry then the whole gate, rc appended
+    _str_rc=0
+    _str_o=$( trap - EXIT INT TERM; KIT_MODE_FN=$1; KIT_REMOTE_FN=$2
+      ls_target_entry "$4" "$3" "" 2>&1 || exit $?
+      run_gate "$3" "" 2>&1 ) || _str_rc=$?
+    printf '%s\nrc=%s\n' "$_str_o" "$_str_rc"
+  }
+  _st_tg=$(mktemp -d 2>/dev/null) || _st_tg=""
+  if [ -z "$_st_tg" ]; then
+    echo "selftest FAIL: target/fixture — mktemp -d failed"; st_fail=1
+  else
+    _st_tg=$(CDPATH='' cd -P -- "$_st_tg" && pwd -P)
+    _st_T="$_st_tg/team"; _st_T2="$_st_tg/adopted-marked"
+    mkdir -p "$_st_T" "$_st_T2"
+    : > "$_st_tg/kmcalls"
+    git -C "$_st_T" init -q
+    git -C "$_st_T" config user.email fixture@example.invalid
+    git -C "$_st_T" config user.name "loop-state fixture"
+    : > "$_st_T/README"; git -C "$_st_T" add README
+    printf 'team base\n' | git -C "$_st_T" commit -q -F -
+    _st_tA=$(git -C "$_st_T" rev-parse HEAD)
+    git -C "$_st_T" update-ref refs/remotes/origin/main "$_st_tA"
+    git -C "$_st_T" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    git -C "$_st_T" remote add origin https://example.invalid/team/repo.git
+    mkdir -p "$_st_T/auth"; echo x > "$_st_T/auth/login.txt"; git -C "$_st_T" add auth/login.txt
+    printf 'team change\n\nbody\n\nKit-Row: TEAM-ROW\nKit-Class: sensitive\n' | git -C "$_st_T" commit -q -F -
+    _st_tB=$(git -C "$_st_T" rev-parse HEAD)
+    git -C "$_st_T2" init -q
+    git -C "$_st_T2" config user.email fixture@example.invalid
+    git -C "$_st_T2" config user.name "loop-state fixture"
+    mkdir -p "$_st_T2/.claude/hooks"; : > "$_st_T2/.claude/hooks/guard-core.sh"; : > "$_st_T2/REQUIRED-CHECKS.md"
+    git -C "$_st_T2" add .claude REQUIRED-CHECKS.md
+    printf 'markers\n' | git -C "$_st_T2" commit -q -F -
+    _st_t2H=$(git -C "$_st_T2" rev-parse HEAD)
+
+    # target/wrong-repo — the declaration AND the class follow the TARGET: the head's trailers are the
+    # team's, its class is derived from the team's diff (auth/ = sensitive), never from the kit's tree.
+    # Also: the row leg is not run (rc 0), the five identity lines print, kit_mode is called ONCE.
+    : > "$_st_tg/kmcalls"
+    _st_o=$(_st_trun _st_km_c _st_kr_o "$_st_tB" "$_st_T")
+    _st_n=$(wc -l < "$_st_tg/kmcalls" | tr -d ' ')
+    _st_tchk "target/wrong-repo — declaration and class follow the target; identity lines; row not run" "$_st_o" \
+      "OK: loop-state" "class:         sensitive" "rc=0" \
+      "row:           not run (contributor mode: the row is on the team tracker; P9)" \
+      "target: $_st_T" "graded sha: $_st_tB" "mode: contributor" "team sensitive file:" "remote:"
+    if [ "$_st_n" = 1 ]; then echo "selftest PASS: target/mode-once — kit_mode was called exactly once for the run"
+    else echo "selftest FAIL: target/mode-once — kit_mode called $_st_n times, wanted 1"; st_fail=1; fi
+
+    # target/adopted-foreign — adopted + a target that is not the kit: rc 2, both messages, neither
+    # names a path in the target. kit_mode is still called once (the refusal is the mode's answer).
+    _st_o=$(_st_trun _st_km_a _st_kr_o "$_st_tB" "$_st_T")
+    _st_tchk "target/adopted-foreign (no markers) — refused, names no target path" "$_st_o" \
+      "rc=2" "detection says adopted, but this clone carries no kit: check the write remote (T6)." "!$_st_T" "!OK: loop-state"
+    _st_o=$(_st_trun _st_km_a _st_kr_o "$_st_t2H" "$_st_T2")
+    _st_tchk "target/adopted-foreign (both markers) — refused, names no target path" "$_st_o" \
+      "rc=2" "adopted target: run the target's own gates." "!$_st_T2" "!OK: loop-state"
+
+    # target/head-mismatch (O13) — --head is not the target's HEAD: rc 2, nothing graded.
+    _st_o=$(_st_trun _st_km_c _st_kr_o "$_st_tA" "$_st_T")
+    _st_tchk "target/head-mismatch — --head that is not the target's HEAD is refused (O13)" "$_st_o" \
+      "rc=2" "checked-out HEAD" "!OK: loop-state" "!graded sha:"
+
+    # target/refused-inputs — a relative target and a relative --changed are rc 2.
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+      ls_target_entry "team" "$_st_tB" "" 2>&1 && echo "rc=0" || echo "rc=$?" )
+    _st_tchk "target/relative-path — a relative --target is refused" "$_st_o" "rc=2" "refused"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+      ls_target_entry "$_st_T" "$_st_tB" "rel.txt" 2>&1 && echo "rc=0" || echo "rc=$?" )
+    _st_tchk "target/relative-changed — a relative --changed under --target is refused" "$_st_o" "rc=2" "must be an absolute path"
+    _st_o=$(ls_parse_args --head "$_st_pf_head" --target "$_st_T" --target "$_st_T" 2>&1 >/dev/null) && _st_pr=0 || _st_pr=$?
+    _st_tchk "target/dup-flag — --target twice is rc 2" "$_st_o rc=$_st_pr" "given more than once" "rc=2"
+    _st_o=$(ls_parse_args --head "$_st_pf_head" --target 2>&1 >/dev/null) && _st_pr=0 || _st_pr=$?
+    _st_tchk "target/no-value — --target without a value is rc 2" "$_st_o rc=$_st_pr" "needs an absolute repository path" "rc=2"
+
+    # target/dial-pin (I8) — KIT_SCOPE_MODE reads enforce with no team conf, with a team conf saying
+    # observe, and with the env saying observe; WITHOUT --target the same conf still reads observe
+    # (the control that proves the pin, not the fixture, made it enforce).
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+      ls_target_entry "$_st_T" "$_st_tB" "" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+      _d1=$(ls_dial_mode KIT_SCOPE_MODE)
+      mkdir -p "$_st_T/.kit"; printf 'KIT_SCOPE_MODE=observe\n' > "$_st_T/.kit/dials.conf"
+      _d2=$(ls_dial_mode KIT_SCOPE_MODE)
+      _d3=$(KIT_SCOPE_MODE=observe ls_dial_mode KIT_SCOPE_MODE)
+      rm -rf "$_st_T/.kit"
+      echo "pin:$_d1,$_d2,$_d3" )
+    _st_tchk "target/dial-pin — KIT_SCOPE_MODE is enforce: no conf, a team conf saying observe, env observe" "$_st_o" "pin:enforce,enforce,enforce"
+    _st_o=$( trap - EXIT INT TERM; LS_REPO="$_st_T"; unset KIT_SCOPE_MODE
+      mkdir -p "$_st_T/.kit"; printf 'KIT_SCOPE_MODE=enforce\n' > "$_st_T/.kit/dials.conf"
+      _c1=$(ls_dial_mode KIT_SCOPE_MODE)
+      printf 'KIT_SCOPE_MODE=observe\n' > "$_st_T/.kit/dials.conf"
+      _c2=$(ls_dial_mode KIT_SCOPE_MODE)
+      rm -rf "$_st_T/.kit"
+      echo "nopin:$_c1,$_c2" )
+    _st_tchk "target/no-target-dials — without --target the conf is read as before" "$_st_o" "nopin:enforce,observe"
+
+    # target/row-and-declaration — the row leg is not run (rc 0) while a head with no Kit-Row still
+    # refuses on the declaration; scope_base reads refs/remotes/<remote>/*, and an empty remote fails closed.
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+      ls_target_entry "$_st_T" "$_st_tB" "" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+      check_row "$_st_tB" >/dev/null 2>&1 && echo "row-rc=0" || echo "row-rc=1"
+      echo "state=$LS_ROW_STATE"
+      check_declaration "$_st_tA" 2>&1 >/dev/null || echo "decl-refused"
+      _sb=$(scope_base "$_st_tB") && echo "base=$_sb" || echo "base=none"
+      LS_G_REMOTE=""
+      scope_base "$_st_tB" >/dev/null 2>&1 && echo "empty-remote=resolved" || echo "empty-remote=closed" )
+    _st_tchk "target/row-not-run — rc 0, 'not run'; missing Kit-Row still refuses; scope base on refs/remotes/origin; empty remote closes" "$_st_o" \
+      "row-rc=0" "state=not run (contributor mode: the row is on the team tracker; P9)" "carries no parseable 'Kit-Row' trailer" \
+      "base=$_st_tA" "empty-remote=closed"
+
+    # target/union-row-runs — in UNION mode the row leg RUNS (only contributor says "not run") on the
+    # TARGET's own board (ls_target_entry points LS_BOARDROOT at the target; no override here): the
+    # target carries a BACKLOG.md without the head's Kit-Row, so it refuses "names no row", and no
+    # "not run" line is printed.
+    printf '# Fixture board\n\n## Ready\n\n| Item | Intent |\n|---|---|\n| `OTHER-ROW` — another row | why |\n' > "$_st_T/BACKLOG.md"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_f
+      ls_target_entry "$_st_T" "$_st_tB" "" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+      echo "mode=$LS_G_MODE"
+      check_row "$_st_tB" 2>&1 && echo "row-rc=0" || echo "row-rc=1"
+      echo "state=$LS_ROW_STATE" )
+    rm -f "$_st_T/BACKLOG.md"
+    _st_tchk "target/union-row-runs — union runs the row leg on the target's board (names no row, rc 1) and never prints 'not run'" "$_st_o" \
+      "mode=union" "names no row" "$_st_T/BACKLOG.md" "row-rc=1" "state=refused" "!not run"
+
+    # target/union-no-board — a union target with NO board: the row leg is disclosed "not run (no board)",
+    # rc 0 (the existing no-board rc: it could not run, so it cannot refuse), and it never reads as a
+    # pass: no "OK", "resolved" or "N/A" wording from the row leg, in the leg alone and in the whole gate.
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_f
+      ls_target_entry "$_st_T" "$_st_tB" "" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+      echo "mode=$LS_G_MODE"
+      check_row "$_st_tB" 2>&1 && echo "row-rc=0" || echo "row-rc=1"
+      echo "state=$LS_ROW_STATE" )
+    _st_tchk "target/union-no-board — the leg says 'not run (no board)', rc 0, never a pass" "$_st_o" \
+      "mode=union" "row check not run (no board)" "this is not a pass" "row-rc=0" "state=not run (no board)" \
+      "!OK" "!resolved" "!N/A" "!ENTRYFAIL"
+    # The whole-gate cell needs a head whose declared class equals the class the gate derives in union mode
+    # (control-plane for this diff: union has no contributor narrowing), so only the row leg is graded.
+    # tB declares sensitive (the contributor class, which target/wrong-repo needs), so this cell gets its own
+    # empty head, and HEAD goes back to tB straight after (O13: --head must be the checked-out HEAD).
+    printf 'team union head\n\nbody\n\nKit-Row: TEAM-ROW\nKit-Class: control-plane\n' | git -C "$_st_T" commit -q --allow-empty -F -
+    _st_tU=$(git -C "$_st_T" rev-parse HEAD)
+    _st_o=$(_st_trun _st_km_c _st_kr_f "$_st_tU" "$_st_T")
+    git -C "$_st_T" reset -q --hard "$_st_tB"
+    _st_tchk "target/union-no-board — in the whole gate the row line reads 'not run (no board)', never resolved" "$_st_o" \
+      "mode: union" "row:           not run (no board)" "rc=0" "!row:           resolved" "!row:           N/A"
+
+    # target/remote-fails — kit_gate_remote fails: the mode is union and its recovery line is printed.
+    _st_o=$(_st_trun _st_km_c _st_kr_f "$_st_tB" "$_st_T")
+    _st_tchk "target/remote-fails — union, and the recovery line is in the verdict" "$_st_o" \
+      "mode: union" "selftest recovery line"
+
+    # target/fail-identity — a REFUSED run also names the clone and sha it graded (the fail epilogue).
+    printf 'team follow-up\n\nbody\n\nKit-Row: TEAM-ROW\nKit-Class: ordinary\n' | git -C "$_st_T" commit -q --allow-empty -F -
+    _st_tC=$(git -C "$_st_T" rev-parse HEAD)
+    _st_o=$(_st_trun _st_km_c _st_kr_o "$_st_tC" "$_st_T")
+    _st_tchk "target/fail-identity — the refusal carries the identity lines" "$_st_o" \
+      "rc=1" "does not equal the derived class" "target: $_st_T" "graded sha: $_st_tC" "mode: contributor"
+
+    # target/listing-forwards — the LISTING rung of derive_class forwards --target/--mode/--remote to the
+    # classifier child. scripts/deploy.sh is ordinary for a contributor (kit_contrib_cp_path alone) but
+    # control-plane in the kit's own set, so a rung that drops the forwards classifies the listing against
+    # the kit and reads control-plane. Graded two ways: the derived class itself, and the whole gate on the
+    # head (declares ordinary), which a dropped forward refuses ("does not equal the derived class").
+    printf 'scripts/deploy.sh\n' > "$_st_tg/lst-deploy.txt"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+      ls_target_entry "$_st_T" "$_st_tC" "$_st_tg/lst-deploy.txt" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+      echo "mode=$LS_G_MODE"
+      echo "derived=$(derive_class "$_st_tg/lst-deploy.txt")"
+      _stl_rc=0; _stl_g=$(run_gate "$_st_tC" "$_st_tg/lst-deploy.txt" 2>&1) || _stl_rc=$?
+      printf '%s\nrc=%s\n' "$_stl_g" "$_stl_rc" )
+    _st_tchk "target/listing-forwards — a --changed listing under --target is classified in contributor mode (ordinary), never against the kit (control-plane)" "$_st_o" \
+      "mode=contributor" "derived=ordinary" "OK: loop-state" "class:         ordinary" "rc=0" \
+      "!derived=control-plane" "!does not equal the derived class" "!ENTRYFAIL"
+
+    # --- SWAS-1297 (P4b-1, Task D): in contributor mode Kit-Plan / Kit-Review bind by sha256 through the
+    # records dir. The home, the push URL and (for two cells) the copy are stubbed IN-PROCESS, AFTER
+    # ls_target_entry (it sources the lib, which resets those seams to their defaults). The key for
+    # https://example.invalid/team/repo.git is example.invalid/team/repo (kit_repo_key: host, path, no .git).
+    # shellcheck disable=SC2329 # the stubs are invoked indirectly through the KIT_*_FN seams
+    _st_hm() { echo x >> "$_st_tg/homecalls"; printf '%s\n' "$_st_tg/home"; }
+    # shellcheck disable=SC2329
+    _st_hm0() { printf '%s\n' "$_st_tg/home-empty"; }
+    # shellcheck disable=SC2329
+    _st_ru() { printf '%s\n' "https://example.invalid/team/repo.git"; }
+    # shellcheck disable=SC2329
+    _st_cpc() { echo x >> "$_st_tg/cpcalls"; cp -P -- "$1" "$2"; }
+    _st_hx() ( . "$DIR/scripts/kit-mode-lib.sh" || exit 1; kit_sha256 "$1" )
+    _st_rec="$_st_tg/home/.sparkwright/repos/example.invalid/team/repo"
+    mkdir -p "$_st_rec/records/plans" "$_st_rec/records/reviews" "$_st_rec/records/design" "$_st_tg/home-empty"
+    chmod 700 "$_st_rec"
+    printf 'plan one: a fixture plan record for the hash lookup\n' > "$_st_rec/records/plans/p1.md"
+    printf 'review one\n' > "$_st_rec/records/reviews/r1.md"
+    printf 'review two\n' > "$_st_rec/records/reviews/r2.md"
+    _st_hP=$(_st_hx "$_st_rec/records/plans/p1.md") || _st_hP=""
+    _st_hR1=$(_st_hx "$_st_rec/records/reviews/r1.md") || _st_hR1=""
+    _st_hR2=$(_st_hx "$_st_rec/records/reviews/r2.md") || _st_hR2=""
+    _st_hPU=$(printf '%s' "$_st_hP" | tr 'a-f' 'A-F')
+    _st_zero=aaaaaaaaaaaaaaaa; _st_zero=$_st_zero$_st_zero$_st_zero$_st_zero
+    : > "$_st_tg/homecalls"; : > "$_st_tg/cpcalls"
+    # Heads are made with commit-tree on HEAD's tree, so the checked-out HEAD (O13) never moves.
+    _st_tH=$(git -C "$_st_T" rev-parse HEAD)
+    _st_tTree=$(git -C "$_st_T" rev-parse 'HEAD^{tree}')
+    _st_mkh() {   # $@ = extra trailer lines after Kit-Row and Kit-Class (maybe none): prints the new commit's sha
+      { printf 'artifact head\n\nbody\n\nKit-Row: TEAM-ROW\nKit-Class: sensitive\n'
+        for _stm_l in "$@"; do printf '%s\n' "$_stm_l"; done
+      } | git -C "$_st_T" commit-tree "$_st_tTree" -p "$_st_tH" -F -
+    }
+    # $1 = mode stub, $2 = remote stub, $3 = head to grade, $4 = class, $5 = home stub (opt), $6 = copy stub (opt):
+    # the entry, the stubs, then check_declaration alone; its rc appended.
+    _st_tdecl() {
+      _std_rc=0
+      _std_o=$( trap - EXIT INT TERM; KIT_MODE_FN=$1; KIT_REMOTE_FN=$2
+        ls_target_entry "$_st_T" "$_st_tH" "" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+        KIT_HOME_FN=${5:-_st_hm}; KIT_REMOTE_URL_FN=_st_ru
+        if [ -n "${6:-}" ]; then KIT_COPY_FN=$6; fi
+        check_declaration "$3" "$4" 2>&1 ) || _std_rc=$?
+      printf '%s\nrc=%s\n' "$_std_o" "$_std_rc"
+    }
+    _st_hOK=$(_st_mkh "Kit-Plan: sha256:$_st_hP" "Kit-Review: sha256:$_st_hR1")
+    _st_hSET=$(_st_mkh "Kit-Review: sha256:$_st_hR1,sha256:$_st_hR2")
+    _st_hSETBAD=$(_st_mkh "Kit-Review: sha256:$_st_hR1,sha256:$_st_zero")
+    _st_hTREE=$(_st_mkh "Kit-Plan: docs/plans/x.md")
+    _st_hMAL=$(_st_mkh "Kit-Plan: sha256:xyz")
+    _st_hUP=$(_st_mkh "Kit-Plan: sha256:$_st_hPU")
+    _st_hZERO=$(_st_mkh "Kit-Review: sha256:$_st_zero")
+    _st_hNONE=$(_st_mkh)
+    _st_hDUP=$(_st_mkh "Kit-Plan: sha256:$_st_hP" "Kit-Plan: sha256:$_st_hP")
+    if [ -z "$_st_hP" ] || [ -z "$_st_hR1" ] || [ -z "$_st_hR2" ] || [ -z "$_st_hOK" ] || [ -z "$_st_hNONE" ]; then
+      echo "selftest FAIL: LSP4B/fixture — the records fixture or a head could not be built (hP='$_st_hP' hOK='$_st_hOK')"; st_fail=1
+    fi
+
+    # LSP4B-C01 — both hash values resolve to exactly one file: the declaration passes, silently.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hOK" sensitive)
+    _st_tchk "LSP4B-C01-resolve — a Kit-Plan and a Kit-Review by sha256 resolve in the records dir (rc 0)" "$_st_o" \
+      "rc=0" "!loop-state:" "!ENTRYFAIL"
+    # LSP4B-C02 — a comma set: every element resolves.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hSET" sensitive)
+    _st_tchk "LSP4B-C02-review-set — Kit-Review: sha256:<a>,sha256:<b>, both resolving, passes" "$_st_o" \
+      "rc=0" "!loop-state:" "!ENTRYFAIL"
+    # LSP4B-N01 — a tree path is refused as a tree path, and is not judged by the adopted arm's shape check.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hTREE" sensitive)
+    _st_tchk "LSP4B-N01-tree-path — Kit-Plan: docs/plans/x.md in contributor mode is refused as a tree path" "$_st_o" \
+      "rc=1" "'Kit-Plan' names a tree path; contributor mode binds by sha256" "!is not a usable path" "!did not resolve" "!ENTRYFAIL"
+    # LSP4B-N02 — a malformed value is refused BEFORE any lookup: the counting copy stub is never called.
+    : > "$_st_tg/cpcalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hMAL" sensitive "" _st_cpc)
+    _st_n=$(wc -l < "$_st_tg/cpcalls" | tr -d ' ')
+    _st_tchk "LSP4B-N02-malformed — sha256:xyz is refused before any lookup (no copy was made)" "$_st_o calls=$_st_n" \
+      "rc=1" "is not sha256:<64 lower-case hex>" "!names a tree path" "!did not resolve" "calls=0" "!ENTRYFAIL"
+    # LSP4B-N03 — upper-case hex is malformed: refused before any lookup.
+    : > "$_st_tg/cpcalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hUP" sensitive "" _st_cpc)
+    _st_n=$(wc -l < "$_st_tg/cpcalls" | tr -d ' ')
+    _st_tchk "LSP4B-N03-upper — upper-case hex is refused before any lookup" "$_st_o calls=$_st_n" \
+      "rc=1" "is not sha256:<64 lower-case hex>" "calls=0" "!ENTRYFAIL"
+    # LSP4B-K04 — the counting stub is live: the good head DOES copy (so calls=0 above is not a dead stub).
+    : > "$_st_tg/cpcalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hOK" sensitive "" _st_cpc)
+    _st_n=$(wc -l < "$_st_tg/cpcalls" | tr -d ' ')
+    _st_tchk "LSP4B-K04-stub-live — a resolving head calls the copy seam (the counter in N02 and N03 can move)" "$_st_o calls=$_st_n" \
+      "rc=0" "!calls=0" "!ENTRYFAIL"
+    # LSP4B-N04 — a crowded reviews/ (over 200 entries) refuses even a value that matches a file there.
+    _st_i=0
+    while [ "$_st_i" -lt 201 ]; do : > "$_st_rec/records/reviews/pad$_st_i.md"; _st_i=$((_st_i+1)); done
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hOK" sensitive)
+    rm -f "$_st_rec/records/reviews/pad"*.md
+    _st_tchk "LSP4B-N04-crowded — a reviews/ dir over 200 entries is refused with the prune sentence" "$_st_o" \
+      "rc=1" "'Kit-Review' value" "more than 200 files" "!ENTRYFAIL"
+    # LSP4B-N05 — a hash no file has.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hZERO" sensitive)
+    _st_tchk "LSP4B-N05-zero — a Kit-Review hash with no file is refused" "$_st_o" \
+      "rc=1" "did not resolve to exactly one file in the records dir" "$_st_zero" "!ENTRYFAIL"
+    # LSP4B-N07 — a set is only as good as its worst member.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hSETBAD" sensitive)
+    _st_tchk "LSP4B-N07-set-one-bad — one resolving and one missing element is refused" "$_st_o" \
+      "rc=1" "did not resolve to exactly one file" "!ENTRYFAIL"
+    # LSP4B-N08 — no records dir for the key (an empty home): refused, named as unable to check; no copy made.
+    : > "$_st_tg/cpcalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hOK" sensitive _st_hm0 _st_cpc)
+    _st_n=$(wc -l < "$_st_tg/cpcalls" | tr -d ' ')
+    _st_tchk "LSP4B-N08-no-records — no records dir: refused (cannot be checked), nothing copied" "$_st_o calls=$_st_n" \
+      "rc=1" "cannot be checked" "calls=0" "!ENTRYFAIL"
+    # LSP4B-N06 — union, a sensitive head carrying a sha256 value: fails closed, rc 2, nothing looked up.
+    : > "$_st_tg/cpcalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_f "$_st_hOK" sensitive "" _st_cpc)
+    _st_n=$(wc -l < "$_st_tg/cpcalls" | tr -d ' ')
+    _st_tchk "LSP4B-N06-union-hash — union, a sensitive head with sha256 values: CONTRIB-MODE-UNVERIFIED, rc 2, no lookup" "$_st_o calls=$_st_n" \
+      "rc=2" "CONTRIB-MODE-UNVERIFIED: the mode is not known; rerun when the remote answers" "calls=0" "!ENTRYFAIL"
+    # …and with the class unknown (empty): fail closed, never softened to the ordinary line.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_f "$_st_hOK" "")
+    _st_tchk "LSP4B-N06b-union-no-class — union with no class given fails closed too" "$_st_o" \
+      "rc=2" "CONTRIB-MODE-UNVERIFIED" "!not run" "!ENTRYFAIL"
+    # …and through the WHOLE gate: run_gate surfaces rc 2 (not 1) and no OK line. The head carries the class
+    # the union diff derives (control-plane, as the union-no-board cell above); HEAD goes back straight after.
+    printf 'team union artifact head\n\nbody\n\nKit-Row: TEAM-ROW\nKit-Class: control-plane\nKit-Plan: sha256:%s\n' "$_st_hP" \
+      | git -C "$_st_T" commit -q --allow-empty -F -
+    _st_tUA=$(git -C "$_st_T" rev-parse HEAD)
+    _st_o=$(_st_trun _st_km_c _st_kr_f "$_st_tUA" "$_st_T")
+    git -C "$_st_T" reset -q --hard "$_st_tH"
+    _st_tchk "LSP4B-N06c-union-whole-gate — run_gate returns rc 2 with the token and no OK line" "$_st_o" \
+      "rc=2" "CONTRIB-MODE-UNVERIFIED" "!OK: loop-state" "!does not carry a valid Entry Declaration"
+    # LSP4B-K06 — union, an ORDINARY head with a sha256 value: the not-run line, rc 0, never refused and never read as a pass.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_f "$_st_hOK" ordinary)
+    _st_tchk "LSP4B-K06-union-ordinary — an ordinary union head prints the not-run line (rc 0), not a refusal or a pass" "$_st_o" \
+      "rc=0" "'Kit-Plan' not run (union mode" "'Kit-Review' not run (union mode" "this is not a pass" \
+      "!CONTRIB-MODE-UNVERIFIED" "!usable path" "!did not resolve" "!ENTRYFAIL"
+    # LSP4B-K07 — union keeps today's shape check for a tree path (rc 0 for a well-formed one).
+    _st_o=$(_st_tdecl _st_km_c _st_kr_f "$_st_hTREE" sensitive)
+    _st_tchk "LSP4B-K07-union-tree-path — union judges a tree path as today (shape ok, rc 0)" "$_st_o" \
+      "rc=0" "!loop-state:" "!ENTRYFAIL"
+    # LSP4B-K01 — no artifact keys: N/A as today, and the records dir is never read (lazy, once).
+    : > "$_st_tg/homecalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hNONE" sensitive)
+    _st_n=$(wc -l < "$_st_tg/homecalls" | tr -d ' ')
+    _st_tchk "LSP4B-K01-absent — a head with no artifact keys passes and never reads the records dir" "$_st_o homecalls=$_st_n" \
+      "rc=0" "homecalls=0" "!loop-state:" "!ENTRYFAIL"
+    # LSP4B-K05 — two keys, one run: the records dir (the home) is read exactly once.
+    : > "$_st_tg/homecalls"
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hOK" sensitive)
+    _st_n=$(wc -l < "$_st_tg/homecalls" | tr -d ' ')
+    _st_tchk "LSP4B-K05-read-once — a Kit-Plan and a Kit-Review in one run read the records dir once" "$_st_o homecalls=$_st_n" \
+      "rc=0" "homecalls=1" "!ENTRYFAIL"
+    # LSP4B-K08 — cardinality is unchanged: two Kit-Plan trailers are refused on the count.
+    _st_o=$(_st_tdecl _st_km_c _st_kr_o "$_st_hDUP" sensitive)
+    _st_tchk "LSP4B-K08-cardinality — two Kit-Plan trailers are refused on the count, as before" "$_st_o" \
+      "rc=1" "occurrences of 'Kit-Plan'" "!ENTRYFAIL"
+    # LSP4B-K02 — without --target (LS_TARGET empty) a sha256 value is judged by the tree-path shape check, as before,
+    # even with a contributor-looking mode left over: the contributor arm needs LS_TARGET.
+    _st_o=$( trap - EXIT INT TERM; LS_REPO="$_st_T"; LS_TARGET=""; LS_G_MODE=contributor
+      check_declaration "$_st_hOK" sensitive 2>&1 && echo "rc=0" || echo "rc=$?" )
+    _st_tchk "LSP4B-K02-no-target — without --target a sha256 value is refused by the shape check, as today" "$_st_o" \
+      "rc=1" "is not a usable path" "!records dir" "!did not resolve"
+    # LSP4B-K03 — adopted mode (the predicate, set directly: a --target that is the kit itself) judges tree paths as today.
+    _st_o=$( trap - EXIT INT TERM; LS_REPO="$_st_T"; LS_TARGET="$_st_T"; LS_G_MODE=adopted
+      check_declaration "$_st_hTREE" sensitive 2>&1 && echo "rc=0" || echo "rc=$?" )
+    _st_tchk "LSP4B-K03-adopted-self — adopted mode takes a well-formed tree path (rc 0), as today" "$_st_o" \
+      "rc=0" "!names a tree path" "!loop-state:"
+    _st_o=$( trap - EXIT INT TERM; LS_REPO="$_st_T"; LS_TARGET="$_st_T"; LS_G_MODE=adopted
+      check_declaration "$_st_hOK" sensitive 2>&1 && echo "rc=0" || echo "rc=$?" )
+    _st_tchk "LSP4B-K03b-adopted-hash — adopted mode refuses a sha256 value by the shape check, never the records dir" "$_st_o" \
+      "rc=1" "is not a usable path" "!records dir" "!did not resolve"
+
+    # target/no-target — without --target nothing prints identity and kit_mode is never called.
+    : > "$_st_tg/kmcalls"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+      echo "identity=[$(ls_target_identity)]"; echo "mode=[$LS_G_MODE] target=[$LS_TARGET]" )
+    _st_n=$(wc -l < "$_st_tg/kmcalls" | tr -d ' ')
+    _st_tchk "target/no-target — no identity lines, no mode state, no kit_mode call" "$_st_o calls=$_st_n" \
+      "identity=[]" "mode=[] target=[]" "calls=0"
+
+    # --- SWAS-1270 (P6a): THE DECLARING-COMMIT RESOLVER (design §5, errata E1). One fixture repo, built with git here:
+    #   B0 (base) <- Dh (declared, ORDINARY, historic: it is on the trunk) <- T1 <- T2 (= refs/remotes/origin/main)
+    #   D  (B0 + auth/login.txt, declares sensitive; NOT on the trunk), O (B0 + other.txt, a non-trunk branch).
+    # Forge merges set the committer to GitHub / noreply@github.com, as ceremony-binding's selftest does; every merge message is
+    # trailer-free unless a cell says otherwise. Each head is checked out before it is graded (O13: --head is the checked-out HEAD).
+    # LS_MT_SEAM stands in for merge-tree's rc (R3b) and for a git without --write-tree (R8); LS_CLASS_FN pins the class for RA.
+    # The red cells assert the refusal REASON (the head carries no Kit-Row) and the ABSENCE of "declaration read from", so a red
+    # for another reason, or a resolver that moved, is a failure of the cell.
+    _st_R="$_st_tg/rs"; mkdir -p "$_st_R" "$_st_tg/noboard"
+    # shellcheck disable=SC2329 # the helpers are invoked below (shellcheck cannot see through the $( ) calls in this long function)
+    _st_rmsg() { printf 'feat\n\nbody\n\nKit-Row: TEAM-ROW\nKit-Class: %s' "$1"; shift; for _st_rl in "$@"; do printf '\n%s' "$_st_rl"; done; }
+    # The fixture builders print nothing (rc 0) when a git step fails, so a broken fixture shows as an empty sha in the guard below
+    # and never aborts the selftest under `set -e`.
+    _st_rcommit() {   # $1 = parent, $2 = file, $3 = message: prints the new commit's sha (HEAD is left detached on it)
+      git -C "$_st_R" checkout -q --detach "$1" || return 0
+      mkdir -p "$(dirname "$_st_R/$2")"; printf '%s\n' "$2" > "$_st_R/$2"
+      git -C "$_st_R" add -- "$2" || return 0
+      printf '%s\n' "$3" | git -C "$_st_R" commit -q -F - || return 0
+      git -C "$_st_R" rev-parse HEAD
+    }
+    _st_rmerge() {   # $1 = forge|person, $2 = P1, $3 = P2, [$4 = message]: prints the merge commit's sha
+      git -C "$_st_R" checkout -q --detach "$2" || return 0
+      if [ "$1" = forge ]; then
+        GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com git -C "$_st_R" merge -q --no-ff -m "${4:-Merge branch main}" "$3" >/dev/null 2>&1 || return 0
+      else
+        git -C "$_st_R" merge -q --no-ff -m "${4:-Merge branch main}" "$3" >/dev/null 2>&1 || return 0
+      fi
+      git -C "$_st_R" rev-parse HEAD
+    }
+    _st_rmerge_edit() {   # $1 = P1, $2 = P2: a forge-committed merge that ALSO adds a file (R3)
+      git -C "$_st_R" checkout -q --detach "$1" || return 0
+      git -C "$_st_R" merge -q --no-ff --no-commit "$2" >/dev/null 2>&1 || return 0
+      printf 'sneaked\n' > "$_st_R/extra.txt"; git -C "$_st_R" add -- extra.txt || return 0
+      GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com git -C "$_st_R" commit -q -m "Merge branch main" >/dev/null 2>&1 || return 0
+      git -C "$_st_R" rev-parse HEAD
+    }
+    # shellcheck disable=SC2329 # run through LS_CLASS_FN
+    _st_rcls() { echo sensitive; }
+    _st_rrun() {   # $1 = head: check it out, then the --target entry and the whole gate (contributor mode, write remote origin)
+      git -C "$_st_R" checkout -q --detach "$1" || { echo "FIXTURE-CHECKOUT-FAILED"; return 0; }
+      _st_trun _st_km_c _st_kr_o "$1" "$_st_R"
+    }
+    _st_rgate() {   # $1 = head, $2 = mode override ('' = none) , $3 = 'target' | 'none': the gate with the class pinned and no board
+      git -C "$_st_R" checkout -q --detach "$1" || { echo "FIXTURE-CHECKOUT-FAILED"; return 0; }
+      ( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o
+        if [ "$3" = target ]; then
+          ls_target_entry "$_st_R" "$1" "" >/dev/null 2>&1 || { echo ENTRYFAIL; exit 0; }
+          LS_G_MODE=$2
+        else
+          LS_REPO="$_st_R"
+        fi
+        LS_BOARDROOT="$_st_tg/noboard"; LS_CLASS_FN=_st_rcls
+        _srg_rc=0; _srg_o=$(run_gate "$1" "" 2>&1) || _srg_rc=$?
+        printf '%s\nrc=%s\n' "$_srg_o" "$_srg_rc" )
+    }
+    git -C "$_st_R" init -q
+    git -C "$_st_R" config user.email fixture@example.invalid
+    git -C "$_st_R" config user.name "loop-state fixture"
+    git -C "$_st_R" remote add origin https://example.invalid/team/repo.git
+    : > "$_st_R/README"; git -C "$_st_R" add README
+    printf 'resolver base\n' | git -C "$_st_R" commit -q -F -
+    _st_rB0=$(git -C "$_st_R" rev-parse HEAD)
+    _st_rDh=$(_st_rcommit "$_st_rB0" hist.txt "$(_st_rmsg ordinary)")
+    _st_rT1=$(_st_rcommit "$_st_rDh" trunk1.txt "trunk one")
+    _st_rT2=$(_st_rcommit "$_st_rT1" trunk2.txt "trunk two")
+    git -C "$_st_R" update-ref refs/remotes/origin/main "$_st_rT2"
+    git -C "$_st_R" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    _st_rD=$(_st_rcommit "$_st_rB0" auth/login.txt "$(_st_rmsg sensitive)")
+    _st_rO=$(_st_rcommit "$_st_rB0" other.txt "other branch")
+    _st_rH1=$(_st_rmerge forge "$_st_rD" "$_st_rT1")
+    _st_rH2=$(_st_rmerge person "$_st_rD" "$_st_rT1")
+    _st_rH3=$(_st_rmerge_edit "$_st_rD" "$_st_rT1")
+    _st_rH4=$(_st_rmerge forge "$_st_rD" "$_st_rO")
+    _st_rH5=$(_st_rmerge forge "$_st_rH1" "$_st_rT2")
+    _st_rD6=$(_st_rcommit "$_st_rB0" auth/other6.txt "$(_st_rmsg ordinary)")
+    _st_rH6=$(_st_rmerge forge "$_st_rD6" "$_st_rT1" "$(printf 'Merge branch main\n\nKit-Row: TEAM-ROW\nKit-Class: sensitive')")
+    _st_rDa=$(_st_rcommit "$_st_rB0" auth/login7.txt "plain first commit")
+    _st_rDb=$(_st_rcommit "$_st_rDa" notes7.txt "$(_st_rmsg ordinary)")
+    _st_rH7=$(_st_rmerge forge "$_st_rDb" "$_st_rT1")
+    _st_rH9=$(GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com git -C "$_st_R" commit-tree "$(git -C "$_st_R" rev-parse "$_st_rH1^{tree}")" -p "$_st_rD" -p "$_st_rT1" -p "$_st_rT2" -m octopus) || _st_rH9=""
+    _st_rH12=$(_st_rmerge forge "$_st_rDh" "$_st_rT2")
+    _st_rD10s=$(_st_rcommit "$_st_rB0" auth/login10.txt "$(_st_rmsg sensitive 'Kit-Scope: docs/')")
+    _st_rH10s=$(_st_rmerge forge "$_st_rD10s" "$_st_rT1")
+    _st_rD10p=$(_st_rcommit "$_st_rB0" auth/login11.txt "$(_st_rmsg sensitive 'Kit-Plan: docs/plans/x.md' 'Kit-Review: docs/reviews/y.md')")
+    _st_rH10p=$(_st_rmerge forge "$_st_rD10p" "$_st_rT1")
+    if [ -z "$_st_rH1" ] || [ -z "$_st_rH2" ] || [ -z "$_st_rH3" ] || [ -z "$_st_rH4" ] || [ -z "$_st_rH5" ] || [ -z "$_st_rH6" ] \
+       || [ -z "$_st_rH7" ] || [ -z "$_st_rH9" ] || [ -z "$_st_rH12" ] || [ -z "$_st_rH10s" ] || [ -z "$_st_rH10p" ]; then
+      echo "selftest FAIL: P6a/fixture — a resolver fixture head could not be built (H1='$_st_rH1' H5='$_st_rH5' H9='$_st_rH9')"; st_fail=1
+    fi
+    _st_rNP="carries no parseable 'Kit-Row' trailer"
+    _st_rFROM="declaration read from"
+
+    # R1a — a forge Update-branch merge over a declared commit passes loop-state in contributor mode; the identity lines name H
+    # and a further line names P1. Mutant: the resolver always answers H.
+    _st_o=$(_st_rrun "$_st_rH1")
+    _st_tchk "R1a — a forge sync merge over a declared P1 passes (contributor mode); identity names the head, one line names P1" "$_st_o" \
+      "OK: loop-state" "rc=0" "class:         sensitive" "graded sha: $_st_rH1" "mode: contributor" \
+      "$_st_rFROM $_st_rD (clean trunk sync merge)" "!$_st_rNP"
+    # R2 — a hand-made merge (a PERSON committed it) with no declaration reds. Mutant: drop leg (b).
+    _st_o=$(_st_rrun "$_st_rH2")
+    _st_tchk "R2 — a hand-made merge (person committer) with no declaration reds" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!OK: loop-state"
+    # R3 — a forge-committer merge that ALSO adds an edit reds (its tree is not the clean re-merge's). Mutant: drop the tree comparison in (d).
+    _st_o=$(_st_rrun "$_st_rH3")
+    _st_tchk "R3 — a forge-committer merge carrying an added edit reds" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!OK: loop-state"
+    # R3b — merge-tree answers rc 1 (a conflict) though the tree it wrote matches H's: reds. Mutant: the rc is ignored.
+    LS_MT_SEAM=rc1
+    _st_o=$(_st_rrun "$_st_rH1")
+    LS_MT_SEAM=""
+    _st_tchk "R3b — a conflicted re-merge (merge-tree rc 1) reds even when the tree it wrote matches" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!OK: loop-state"
+    # R4 — a forge-committer merge of a branch that is NOT on the trunk reds. Mutant: drop leg (c).
+    _st_o=$(_st_rrun "$_st_rH4")
+    _st_tchk "R4 — a forge-committer merge of a non-trunk branch reds" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!OK: loop-state"
+    # R5 — two stacked sync merges pass: H5 -> H1 -> D. Mutant: the resolver stops after one step.
+    _st_o=$(_st_rrun "$_st_rH5")
+    _st_tchk "R5 — two stacked forge sync merges pass; the declaration is read at the declared commit two steps down" "$_st_o" \
+      "OK: loop-state" "rc=0" "graded sha: $_st_rH5" "$_st_rFROM $_st_rD (clean trunk sync merge)" "!$_st_rNP"
+    # R6 — a merge head that DECLARES itself is read at H, never descended. P1 (D6) declares the wrong class, so a resolver that
+    # always descends reds on the class. Mutant: always descend.
+    _st_o=$(_st_rrun "$_st_rH6")
+    _st_tchk "R6 — a declared merge head is read at the head (no descent)" "$_st_o" "OK: loop-state" "rc=0" "!$_st_rFROM" "!does not equal the derived class"
+    # R7 — P1 declares ordinary, which matches P1's own diff (notes7.txt) but not the whole change-set (auth/login7.txt rides an
+    # undeclared earlier commit): the class is derived at H, so it is still red. Mutant: the class derived at P1's own diff.
+    _st_o=$(_st_rrun "$_st_rH7")
+    _st_tchk "R7 — P1 declares ordinary on a sensitive change-set: still red (the class is derived over the whole change-set)" "$_st_o" \
+      "rc=1" "does not equal the derived class" "$_st_rFROM $_st_rDb (clean trunk sync merge)" "!OK: loop-state"
+    # R8 — a git without merge-tree --write-tree reds, and says so. Mutant: unavailable read as clean.
+    LS_MT_SEAM=nowrite
+    _st_o=$(_st_rrun "$_st_rH1")
+    LS_MT_SEAM=""
+    _st_tchk "R8 — a git without merge-tree --write-tree reds with its note" "$_st_o" "rc=1" "$_st_rNP" \
+      "declaration resolver: this git has no merge-tree --write-tree" "!$_st_rFROM" "!OK: loop-state"
+    # R9 — an octopus merge reds, with its note. Mutant: the parent count is not checked.
+    _st_o=$(_st_rrun "$_st_rH9")
+    _st_tchk "R9 — an octopus merge (three parents) reds with its note" "$_st_o" "rc=1" "$_st_rNP" \
+      "declaration resolver: octopus merge" "!$_st_rFROM" "!OK: loop-state"
+    # R10 — Kit-Scope, Kit-Plan and Kit-Review are read at P1 too. A Kit-Scope of docs/ on P1 is escaped by auth/login10.txt
+    # (SCOPE LOUD, enforced under --target); a tree-path Kit-Plan and Kit-Review on P1 are refused as tree paths. Read at H, neither
+    # would be seen. Mutant: check_scope / check_declaration are handed the head instead of the resolved sha.
+    _st_o=$(_st_rrun "$_st_rH10s")
+    _st_tchk "R10 — Kit-Scope on P1 is read (SCOPE LOUD names it)" "$_st_o" "rc=1" "SCOPE LOUD" "declared Kit-Scope 'docs/'" "$_st_rFROM $_st_rD10s (clean trunk sync merge)"
+    _st_o=$(_st_rrun "$_st_rH10p")
+    _st_tchk "R10 — Kit-Plan and Kit-Review on P1 are read (refused as tree paths)" "$_st_o" "rc=1" \
+      "'Kit-Plan' names a tree path; contributor mode binds by sha256" "'Kit-Review' names a tree path; contributor mode binds by sha256" \
+      "$_st_rFROM $_st_rD10p (clean trunk sync merge)"
+    # R12 — a sync merge whose P1 is ALREADY on the trunk (a historic declared commit) reds. Mutant: drop leg (e).
+    _st_o=$(_st_rrun "$_st_rH12")
+    _st_tchk "R12 — a sync merge over a historic declared commit already on the trunk reds" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!OK: loop-state"
+    # RA (errata E1) — adopted mode, union mode and a run with no --target never call the resolver: the same R1 head reds as today,
+    # with no "declaration read from" line and no resolver note. Mutant: the mode condition is dropped (the resolver runs in every mode).
+    _st_o=$(_st_rgate "$_st_rH1" "" none)
+    _st_tchk "RA — no --target: the R1 head reds as today, the resolver never ran" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!declaration resolver:" "!OK: loop-state"
+    _st_o=$(_st_rgate "$_st_rH1" adopted target)
+    _st_tchk "RA — --target in adopted mode: the R1 head reds as today" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!declaration resolver:" "!OK: loop-state" "!ENTRYFAIL"
+    _st_o=$(_st_rgate "$_st_rH1" union target)
+    _st_tchk "RA — --target in union mode: the R1 head reds as today" "$_st_o" "rc=1" "$_st_rNP" "!$_st_rFROM" "!declaration resolver:" "!OK: loop-state" "!ENTRYFAIL"
+    # RB — the --declaring arm: contributor mode prints P1 (stdout) and its note (stderr); no --target and union print the given sha and `resolver off`.
+    git -C "$_st_R" checkout -q --detach "$_st_rH1"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o; ls_declaring_main "$_st_rH1" "$_st_R" "" 2>/dev/null )
+    _st_tchk "RB — --declaring, contributor mode: stdout is the declaring commit" "[$_st_o]" "[$_st_rD]"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_o; ls_declaring_main "$_st_rH1" "$_st_R" "" 2>&1 >/dev/null )
+    _st_tchk "RB — --declaring, contributor mode: the note names P1" "$_st_o" "declaration read from $_st_rD (clean trunk sync merge)"
+    _st_o=$( trap - EXIT INT TERM; LS_REPO="$_st_R"; ls_declaring_main "$_st_rH1" "" "" 2>&1 )
+    _st_tchk "RB — --declaring with no --target: the given sha and 'resolver off (mode none)'" "$_st_o" "$_st_rH1" "resolver off (mode none)" "!$_st_rD"
+    _st_o=$( trap - EXIT INT TERM; KIT_MODE_FN=_st_km_c; KIT_REMOTE_FN=_st_kr_f; ls_declaring_main "$_st_rH1" "$_st_R" "" 2>&1 )
+    _st_tchk "RB — --declaring in union mode: the given sha and 'resolver off (mode union)'" "$_st_o" "$_st_rH1" "resolver off (mode union)" "!$_st_rD"
+    rm -rf "$_st_tg"
+  fi
+  unset -f _st_km_c _st_km_a _st_kr_o _st_kr_f _st_tchk _st_trun _st_hm _st_hm0 _st_ru _st_cpc _st_hx _st_mkh _st_tdecl \
+    _st_rmsg _st_rcommit _st_rmerge _st_rmerge_edit _st_rcls _st_rrun _st_rgate
+
   if [ "$st_fail" -ne 0 ]; then echo "loop-state --selftest: FAIL" >&2; return 1; fi
   echo "loop-state --selftest: OK"
   echo "  declaration— positives: conformant, single-key, two keys on every class; negatives: no-decl,"
@@ -3486,6 +4505,9 @@ _seam_record_load 2>&1 1>/dev/null
   echo "               so a leg cannot pass because a LATER check rejected the fixture"
   echo "  meta       — the reason-assertion helper is itself checked against 5 synthetic subjects,"
   echo "               because it is structurally invisible to the CI mutation sweep"
+  echo "  resolver   — SWAS-1270: a forge sync merge reads its declaration at P1 in contributor mode (R1a, R5, R10);"
+  echo "               each leg is load-bearing (R2, R3, R3b, R4, R8, R9, R12); R6/R7 keep the head and the class;"
+  echo "               adopted, union and no --target never call it (RA); the --declaring arm (RB)"
   return 0
 }
 
@@ -3563,6 +4585,92 @@ ls_assert_reason_selfcheck() {
   return "$_lsc_fail"
 }
 
+# ls_target_entry — SWAS-1292 (P4a-1) I1/I3/O13: the --target entry. Runs ONCE, before run_gate, and
+# only when --target was given. rc 0 = LS_TARGET/LS_REPO/LS_G_* are set; rc 2 = refused (a stderr line).
+#   $1 = the --target value, $2 = the --head value, $3 = the --changed value (maybe empty)
+# kit-mode-lib.sh is sourced from the KIT root ($DIR), never from the target; a source failure is
+# fail-closed. The one kit_mode call happens inside kit_gate_mode.
+ls_target_entry() {
+  _lte_lib="$DIR/scripts/kit-mode-lib.sh"
+  _lte_km=${KIT_MODE_FN-}; _lte_kr=${KIT_REMOTE_FN-}
+  if [ ! -r "$_lte_lib" ]; then
+    echo "loop-state: --target needs the kit's scripts/kit-mode-lib.sh, which is not readable — refusing (fail-closed)" >&2
+    return 2
+  fi
+  # shellcheck disable=SC1090,SC1091 # a fixed kit path, resolved at runtime from $DIR
+  . "$_lte_lib" || { echo "loop-state: kit-mode-lib.sh failed to load — refusing (fail-closed)" >&2; return 2; }
+  # The lib may set its own defaults for the two seams; a value selftest() set before the call wins.
+  if [ -n "$_lte_km" ]; then KIT_MODE_FN=$_lte_km; fi
+  if [ -n "$_lte_kr" ]; then KIT_REMOTE_FN=$_lte_kr; fi
+  if ! _lte_top=$(kit_target_ok "$1") || [ -z "$_lte_top" ]; then
+    echo "loop-state: --target '$(ls_safe "$1")' refused: it must be an absolute path to a repository's own toplevel" >&2
+    return 2
+  fi
+  case "$3" in
+    ''|/*) ;;
+    *) echo "loop-state: under --target, --changed must be an absolute path" >&2; return 2 ;;
+  esac
+  LS_G_NOTE=""; LS_G_REMOTE=""
+  LS_RECDIR_STATE=""; LS_RECDIR=""; LS_RECDIR_ERR=""   # SWAS-1297: the records dir is read once per run, after this entry
+  # The name is read from STDOUT only; stderr is kept apart as the note. The lib's kit_gate_remote
+  # validates the name (kit_remote_name_ok) and returns 1 (union) on a bad one, so no charset check here.
+  _lte_ef=$(mktemp 2>/dev/null) || _lte_ef=/dev/null
+  _lte_ro=$(kit_gate_remote "$_lte_top" 2>"$_lte_ef") && _lte_rrc=0 || _lte_rrc=$?
+  _lte_er=$(cat "$_lte_ef" 2>/dev/null) || _lte_er=""
+  [ "$_lte_ef" = /dev/null ] || rm -f "$_lte_ef"
+  if [ "$_lte_rrc" -eq 0 ] && [ -n "$_lte_ro" ]; then
+    LS_G_REMOTE=$_lte_ro
+  else
+    LS_G_NOTE=${_lte_er:-"no write remote found; graded as union"}
+  fi
+  LS_G_MODE=$(kit_gate_mode "$_lte_top" "$LS_G_REMOTE") || LS_G_MODE=union
+  case "$LS_G_MODE" in adopted|contributor|union) ;; *) LS_G_MODE=union ;; esac
+  # Adopted + a target that is not the kit itself: refuse before any grading. Neither message names
+  # a path in the target (on a spoofed clone that path would be team code).
+  _lte_kit=$(CDPATH='' cd -P -- "$DIR" && pwd -P) || _lte_kit=$DIR
+  if [ "$LS_G_MODE" = adopted ] && [ "$_lte_top" != "$_lte_kit" ]; then
+    if kit_target_has_kit "$_lte_top"; then
+      echo "loop-state: adopted target: run the target's own gates." >&2
+    else
+      echo "loop-state: detection says adopted, but this clone carries no kit: check the write remote (T6)." >&2
+    fi
+    return 2
+  fi
+  # O13: the class child derives against the target's HEAD, so the graded sha must BE that HEAD, or
+  # the identity line would name a commit the class never saw.
+  case "$2" in -*) echo "loop-state: --head '$(ls_safe "$2")' is not a commit id" >&2; return 2 ;; esac
+  _lte_hh=$(git -C "$_lte_top" rev-parse --verify --quiet "$2^{commit}" 2>/dev/null) || _lte_hh=""
+  _lte_hd=$(git -C "$_lte_top" rev-parse --verify --quiet HEAD 2>/dev/null) || _lte_hd=""
+  if [ -n "$_lte_hh" ] && [ "$_lte_hh" != "$_lte_hd" ]; then
+    echo "loop-state: under --target, --head must be the target's checked-out HEAD (the class is derived on HEAD) — check out the commit to grade" >&2
+    return 2
+  fi
+  LS_TARGET=$_lte_top
+  LS_REPO=$_lte_top
+  # Union runs the row leg on the TARGET's board, never the kit's. Contributor (row not run, P9) and
+  # adopted (the target is the kit) are unchanged.
+  if [ "$LS_G_MODE" = union ]; then LS_BOARDROOT=$_lte_top; fi
+  LS_TARGET_SHA=${_lte_hh:-$2}
+  # The identity lines read the sensitive-glob state kit_sensitive_globs sets: call it HERE, in this
+  # shell (never inside a command substitution, which would drop the state), before the identity.
+  kit_sensitive_globs "$LS_TARGET" "$LS_G_REMOTE" >/dev/null || true
+  return 0
+}
+
+# ls_target_identity — I7: the five identity lines (kit_identity_lines) plus the remote recovery line
+# when kit_gate_remote failed, each safe-rendered. Prints nothing without --target.
+ls_target_identity() {
+  [ -n "$LS_TARGET" ] || return 0
+  kit_identity_lines "$LS_TARGET" "$LS_TARGET_SHA" "$LS_G_MODE" "$LS_G_REMOTE" | while IFS= read -r _lti_l; do
+    printf '%s\n' "$(ls_safe "$_lti_l")"
+  done || true
+  [ -z "$LS_G_NOTE" ] || printf 'remote note: %s\n' "$(ls_safe "$LS_G_NOTE")"
+  # SWAS-1270: the identity lines above name the head. When the resolver moved, say where the declaration was read.
+  [ -z "$LS_DECL_NOTE" ] || printf 'declaration resolver: %s\n' "$(ls_safe "$LS_DECL_NOTE")"
+  [ "$LS_DECL_MOVED" -ne 1 ] || printf 'declaration read from %s (clean trunk sync merge)\n' "$(ls_safe "$LS_DECL_SHA")"
+  return 0
+}
+
 # run_gate — the whole floor against ONE commit. Every leg runs so the author sees every problem
 # in one CI round rather than peeling them off one per push.
 run_gate() {   # $1 = sha, [$2 = optional changed-listing path — TBG-TRUSTED-JOB fix-round H-2]
@@ -3583,21 +4691,42 @@ run_gate() {   # $1 = sha, [$2 = optional changed-listing path — TBG-TRUSTED-J
   # job) has no local diff, so the live git-diff-against-trunk derivation would otherwise read an
   # empty change-set and fail OPEN to `ordinary` rather than FAIL-SAFED.
   _ls_class=$(ls_class_for_required "${2:-}")
-  check_declaration "$1" || { _ls_bad=1; _ls_decl_bad=1; }
-  check_class       "$1" "" "$_ls_class" || { _ls_bad=1; _ls_decl_bad=1; }
-  check_row        "$1" || { _ls_bad=1; _ls_row_bad=1; }
+  # SWAS-1270 (P6a, errata E1): the sha the DECLARATION is read at. The head itself in every run but one: under --target
+  # in CONTRIBUTOR mode the resolver may answer P1 of a forge sync merge (a teammate's "Update branch"). The class above
+  # is still derived over the whole change-set at the head, and every identity line still names the head.
+  # No other mode calls the resolver, so no other run makes a resolver git call or changes a byte of its output.
+  LS_DECL_SHA=""; LS_DECL_MOVED=0; LS_DECL_NOTE=""
+  _ls_dsha=$1
+  if [ -n "$LS_TARGET" ] && [ "$LS_G_MODE" = contributor ]; then
+    ls_resolve_declaring "$1"
+    if [ "$LS_DECL_MOVED" -eq 1 ]; then _ls_dsha=$LS_DECL_SHA; fi
+  fi
+  # SWAS-1297: $2 to check_declaration is the derived class; only its union arm reads it. rc 2 from it is
+  # CONTRIB-MODE-UNVERIFIED, which this function surfaces as its own rc 2 (never softened to 1).
+  _ls_decl_rc=0
+  check_declaration "$_ls_dsha" "$_ls_class" || { _ls_decl_rc=$?; _ls_bad=1; _ls_decl_bad=1; }
+  _ls_class_bad=0
+  check_class       "$_ls_dsha" "" "$_ls_class" || { _ls_bad=1; _ls_decl_bad=1; _ls_class_bad=1; }
+  check_row        "$_ls_dsha" || { _ls_bad=1; _ls_row_bad=1; }
   # B9: the scope leg. It runs inside the existing --head path, so the installed pre-push hook and
   # CI's bound gate both get it with ZERO wiring edits. It cannot change the rc of any commit that
   # carries no Kit-Scope trailer (the N/A arm), which is every PR shape that is green today. Runs
   # LAST so the decl/row flags already reflect every other leg when the epilogue mode is derived.
   _ls_scope_bad=0
-  check_scope "$1" || { _ls_bad=1; _ls_scope_bad=1; }
+  check_scope "$1" "$_ls_dsha" || { _ls_bad=1; _ls_scope_bad=1; }
   if [ "$_ls_bad" -ne 0 ]; then
     # I1/F4 + SWAS-204: the mode is computed on EVERY failure, from the facts held here, never parsed
     # from LS_SCOPE_STATE. Scope-ESCAPE (1) only when a REAL escape was captured; a boundary refusal
     # leaves LS_SCOPE_ESCAPED empty and gets mode 2; a row-only refusal gets mode 3.
     _ls_mode=$(ls_epilogue_mode "$_ls_decl_bad" "$_ls_row_bad" "${LS_SCOPE_ESCAPED:-}")
-    ls_fail_epilogue "$_ls_mode" "$1" "${LS_SCOPE_ESCAPED:-}" "$_ls_row_bad" "$_ls_scope_bad"
+    # SWAS-1297 (review R4): rc 2 from check_declaration is CONTRIB-MODE-UNVERIFIED, whose own line is the reason; the generic
+    # epilogue would blame the trailers, which are not what is wrong. Skipped, so the token line is the last verdict line.
+    # Skipped ONLY when nothing else failed (class, row, scope): another failed leg keeps its remedy text.
+    if [ "$_ls_decl_rc" -ne 2 ] || [ "$_ls_class_bad" -ne 0 ] || [ "$_ls_row_bad" -ne 0 ] || [ "$_ls_scope_bad" -ne 0 ]; then
+      ls_fail_epilogue "$_ls_mode" "$1" "${LS_SCOPE_ESCAPED:-}" "$_ls_row_bad" "$_ls_scope_bad"
+    fi
+    ls_target_identity >&2   # SWAS-1292 I7: a refusal names the clone and sha it graded too (stderr, like the verdict)
+    if [ "$_ls_decl_rc" -eq 2 ]; then return 2; fi
     return 1
   fi
   # The success line states EXACTLY what each leg established — never "all resolve". Security review
@@ -3619,6 +4748,39 @@ run_gate() {   # $1 = sha, [$2 = optional changed-listing path — TBG-TRUSTED-J
   echo "  row:           $LS_ROW_STATE"
   echo "  scope:         $LS_SCOPE_STATE"
   echo "                 (declaration<->diff consistency at THIS push; no ordering claim)"
+  ls_target_identity   # SWAS-1292 I7: empty without --target
+  return 0
+}
+
+# ls_declaring_main — SWAS-1270 (P6a): the `--declaring <sha> [--trunk NAME] [--target <dir>]` arm. Prints the sha the declaration
+# is read at on stdout and ONE note line on stderr. The resolver acts only under --target in contributor mode (errata E1);
+# anywhere else it prints the given sha and `resolver off (mode <m>)` (mode `none` without --target). review-lane calls this
+# arm so the two readers share one derivation. rc 2 = a usage or --target refusal (the reason on stderr, nothing on stdout).
+#   $1 = the sha, $2 = --target value ('' = none), $3 = --trunk value ('' = none)
+ls_declaring_main() {
+  case "$1" in
+    ''|-*) echo "loop-state: --declaring '$(ls_safe "$1")' is not a commit id" >&2; return 2 ;;
+  esac
+  LS_TRUNK=$3
+  if [ -n "$2" ]; then
+    _ldm_rc=0
+    ls_target_entry "$2" "$1" "" || _ldm_rc=$?
+    [ "$_ldm_rc" -eq 0 ] || return "$_ldm_rc"
+  fi
+  if [ -z "$LS_TARGET" ] || [ "$LS_G_MODE" != contributor ]; then
+    printf '%s\n' "$(ls_safe "$1")"
+    echo "loop-state: declaring: resolver off (mode ${LS_G_MODE:-none})" >&2
+    return 0
+  fi
+  ls_resolve_declaring "$1"
+  printf '%s\n' "$(ls_safe "$LS_DECL_SHA")"
+  if [ -n "$LS_DECL_NOTE" ]; then
+    echo "loop-state: declaring: $(ls_safe "$LS_DECL_NOTE")" >&2
+  elif [ "$LS_DECL_MOVED" -eq 1 ]; then
+    echo "loop-state: declaring: declaration read from $(ls_safe "$LS_DECL_SHA") (clean trunk sync merge)" >&2
+  else
+    echo "loop-state: declaring: declaration read at the given sha" >&2
+  fi
   return 0
 }
 
@@ -3634,8 +4796,8 @@ run_gate() {   # $1 = sha, [$2 = optional changed-listing path — TBG-TRUSTED-J
 # duplicating the parsing logic. No behaviour change: it sets the same globals it always did.
 ls_parse_args() {
 _ls_seen_selftest=0; _ls_seen_help=0; _ls_seen_head=0; _ls_seen_changed=0
-_ls_seen_basedir=0; _ls_seen_livecontexts=0
-_ls_p_head=""; _ls_p_changed=""; _ls_p_basedir=""; _ls_p_livecontexts=""
+_ls_seen_basedir=0; _ls_seen_livecontexts=0; _ls_seen_trunk=0; _ls_seen_target=0; _ls_seen_declaring=0
+_ls_p_head=""; _ls_p_changed=""; _ls_p_basedir=""; _ls_p_livecontexts=""; _ls_p_trunk=""; _ls_p_target=""; _ls_p_declaring=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --selftest)
@@ -3702,6 +4864,43 @@ while [ $# -gt 0 ]; do
       _ls_p_livecontexts=$2
       shift 2
       ;;
+    # --trunk NAME (SWAS-1258): the trunk branch the class is derived against. An ARGUMENT, never
+    # read from the environment. An EMPTY value reads as absent (today's ladder); a malformed or
+    # unresolvable name is refused by promotion-readiness.sh as a derive failure (fail-closed).
+    --trunk)
+      if [ "$_ls_seen_trunk" -ne 0 ]; then
+        echo "loop-state: --trunk given more than once" >&2
+        exit 2
+      fi
+      [ $# -ge 2 ] || { echo "loop-state: --trunk needs a branch name" >&2; exit 2; }
+      _ls_seen_trunk=1
+      _ls_p_trunk=$2
+      shift 2
+      ;;
+    # --target <abs toplevel> (SWAS-1292, P4a-1): grade that clone in contributor mode. An ARGUMENT,
+    # at most once; validated by ls_target_entry (through kit_target_ok) after parsing.
+    --target)
+      if [ "$_ls_seen_target" -ne 0 ]; then
+        echo "loop-state: --target given more than once" >&2
+        exit 2
+      fi
+      [ $# -ge 2 ] || { echo "loop-state: --target needs an absolute repository path" >&2; exit 2; }
+      _ls_seen_target=1
+      _ls_p_target=$2
+      shift 2
+      ;;
+    # --declaring <sha> (SWAS-1270, P6a): print the sha the declaration is read at. At most once; alone with --trunk and
+    # --target (it takes no --head and no --changed); the work is ls_declaring_main, after parsing.
+    --declaring)
+      if [ "$_ls_seen_declaring" -ne 0 ]; then
+        echo "loop-state: --declaring given more than once" >&2
+        exit 2
+      fi
+      [ $# -ge 2 ] || { echo "loop-state: --declaring needs a commit id" >&2; exit 2; }
+      _ls_seen_declaring=1
+      _ls_p_declaring=$2
+      shift 2
+      ;;
     *)
       echo "loop-state: unknown argument '$1' (--head <sha> or --selftest required; --help prints usage)" >&2
       exit 2
@@ -3733,6 +4932,18 @@ if [ "$_ls_seen_help" -eq 1 ]; then
   print_help; exit 0
 fi
 
+# SWAS-1270: the resolver arm. It answers a question about a sha and grades nothing, so it takes no --head, --changed,
+# --base-dir or --live-contexts (a mix is a usage anomaly, rc 2) and never reaches the --head requirement below.
+if [ "$_ls_seen_declaring" -eq 1 ]; then
+  if [ "$_ls_seen_head" -ne 0 ] || [ "$_ls_seen_changed" -ne 0 ] || [ "$_ls_seen_basedir" -ne 0 ]; then
+    echo "loop-state: --declaring takes only --trunk and --target" >&2
+    exit 2
+  fi
+  _ls_dm_rc=0
+  ls_declaring_main "$_ls_p_declaring" "$_ls_p_target" "$_ls_p_trunk" || _ls_dm_rc=$?
+  exit "$_ls_dm_rc"
+fi
+
 # NEVER defaults to HEAD. On pull_request, actions/checkout checks out refs/pull/N/merge —
 # GitHub's ephemeral merge commit, whose message carries NO trailers. A gate built on HEAD would
 # either false-RED every PR or get "fixed" into walking back until a trailer is found, at which
@@ -3744,5 +4955,15 @@ fi
 
 LS_BASE_DIR="$_ls_p_basedir"
 LS_LIVE_CONTEXTS="$_ls_p_livecontexts"
+LS_TRUNK="$_ls_p_trunk"
+# SWAS-1292: the --target entry (mode decided once, adopted foreign target refused, HEAD pinned to
+# --head). Without --target this block is skipped and nothing above or below changes.
+if [ "$_ls_seen_target" -eq 1 ]; then
+  _ls_te_rc=0
+  ls_target_entry "$_ls_p_target" "$_ls_p_head" "$_ls_p_changed" || _ls_te_rc=$?
+  [ "$_ls_te_rc" -eq 0 ] || exit "$_ls_te_rc"
+fi
+trap ls_scratch_cleanup EXIT
+trap 'ls_scratch_cleanup; exit 2' INT TERM
 run_gate "$_ls_p_head" "$_ls_p_changed"
 exit $?

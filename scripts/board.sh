@@ -56,17 +56,28 @@
 #   with --metric-file. `edit --metric-file` is the only edit form for the Success metric: it writes the conf's field.metric
 #   (the adapter allows that id because THIS file hands it over on argv) and the post-read proves it `present <bytes>`.
 #
+# SCOPE (SWAS-1228). When .kit/tracker.conf sets `scope.label=<label>` (jira only), several repos can share one Jira project:
+#   `list` and `rank` read only cards carrying that label; `create` always adds it (at most 9 --label values then, and a type
+#   whose create screen has no labels field is refused); `edit --label-remove <scope>` is refused; `claim` and `move` first read
+#   the card with `--scope` and refuse one that does not read `in-scope yes` (an unreadable answer refuses too). With no key
+#   nothing here changes: no pair is sent and no read is added. The scope is a team convention, not access control: anyone
+#   with Jira edit rights can still change a card's labels.
+#
 # `release --stale` on a TRACKER backend (today: jira) is the merged-PR close: with a claim ref held its proof is a merged
 #   PR (release-ref's P2), so the card ends at `state.done` (not `state.ready`), and the ref is deleted after the transition
 #   (S-5 order). EXCEPTION: with NO claim ref there is no proof to check — the card is moved on the caller's word, and a
 #   stderr line says UNPROVEN (a forge-UI hand-close must work). A card already at `state.done` gets no transition call.
 #   The holder's plain `release` (an abandoned claim) still ends at `state.ready`. `md` is unchanged: the Done row
 #   rides the PR. `land`/`actuate` call `release <ROW> --stale` after the merge; run it by hand after a forge-UI merge.
+#   SWAS-1409, opt-in with `land.keep_open=on` in .kit/tracker.conf: a card not already Done is first read with the
+#   adapter's `open-items`; one with unticked checklist items, the `kit-keep-open` label, or an unreadable answer ends at
+#   `state.ready` instead (an `OPEN` line says why; the claim is still released). Absent or `off`: unchanged.
 #
 # EXIT: 0 the verb succeeded AND its effect was PROVEN by a post-read · 1 the tracker-side write
 #   (or its proof) failed — for claim/release this is reported by board-claim.sh's claim-ref/
 #   release-ref, whose own compensation already ran (S-5) · 2 usage / undeclared or unsupported
-#   backend / missing .kit/tracker.conf keys · 3 claim: ALREADY CLAIMED (forwarded unchanged).
+#   backend / missing .kit/tracker.conf keys · 3 claim: ALREADY CLAIMED (forwarded unchanged)
+#   · 12 refused: contributor mode (see CONTRIBUTOR MODE below).
 #
 # What it changes: on `md`, claim/release DELEGATE WHOLESALE to board-claim.sh's own claim/
 #   release (which already sequence the git-ref lock with the BACKLOG.md row move) — this file
@@ -120,6 +131,13 @@
 #   * a successful `assign-self` followed by a FAILED `transition` (claim's `--then` step runs
 #     both) leaves the tracker's ASSIGNEE changed even though the failure compensates (deletes)
 #     the git claim ref — partial tracker state is not rolled back, only the ref is.
+#
+# CONTRIBUTOR MODE (SWAS-1291; scripts/kit-mode-lib.sh, design docs/architecture/2026-12-05-contributor-mode-p3-design.md §2-§3). Before its first
+#   write, each of these verbs judges where the write lands and refuses with STATUS 12 when that repo's default branch does not carry the kit (or cannot be
+#   read): `release` and `publish` (a push: the write remote), `move` on md, `create` on md, and `migrate --freeze` (a file write: the board file, judged
+#   with kit_mode_file). Adopted, `local` and `own` run as before. `claim` and `show`/`list` are not judged here: a claim pushes only through board-claim.sh,
+#   which judges it, and its refusal comes back unchanged; `show`/`list` write nothing. The tracker's own writes (Jira) are out of scope here: that target is
+#   the kit install's, not the clone's. This file makes no write before the board-claim.sh call it delegates to, so a nested refusal leaves nothing to undo.
 set -eu
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -127,11 +145,15 @@ BD_CLAIM_SH="$here/board-claim.sh"
 BD_JIRA_SH="$here/tracker-jira.sh"
 BD_CONF_SH="$here/tracker-conf.sh"
 BD_LIB_SH="$(dirname "$here")/conformance/backlog-lib.sh"
+# the contributor-mode library, sourced by this file's own location; KM_LIB is assigned (never taken from the environment) so the probe runs the file sourced here
+. "$here/kit-mode-lib.sh"
+KM_LIB="$here/kit-mode-lib.sh"
+kit_mode_kit_root "$0"
 
 bd_usage() {
   echo "usage:" >&2
   echo "  board.sh claim   <ROW-ID> [--branch <name>] [--lease-token <sha>]" >&2
-  echo "  board.sh release <ROW-ID> [--stale] [--lease-token <sha>]   (on a tracker, --stale = close after the merge: card ends Done; plain release ends Ready; no claim ref = UNPROVEN)" >&2
+  echo "  board.sh release <ROW-ID> [--stale] [--lease-token <sha>]   (on a tracker, --stale = close after the merge: card ends Done, or Ready when kept open (land.keep_open=on); plain release ends Ready; no claim ref = UNPROVEN)" >&2
   echo "  board.sh move    <ROW-ID> <state> [--retro-file <path> | --blocked-on-file <path> | --pr <number>]   (md: in-review (needs --pr), done (needs --retro-file), blocked (needs --blocked-on-file); the edit is left uncommitted)" >&2
   echo "  board.sh publish   (md: hand claims recorded before origin existed to origin; run it after the first push)" >&2
   echo "  board.sh create  --title <text> [--size <s>] [--risk <r>] [--type <issuetype>] [--parent <KEY>] [--description <text>] [--metric <text>]" >&2
@@ -158,6 +180,62 @@ bd_usage() {
 }
 
 bd_root() { git rev-parse --show-toplevel 2>/dev/null || pwd; }
+
+# ── contributor mode (SWAS-1291) ────────────────────────────────────────────────────────────────
+# bd_board_path: the board file an md write lands in, resolved as board-claim.sh does (BOARD_CLAIM_BOARD absolute as given, relative against the toplevel).
+bd_board_path() {
+  case "${BOARD_CLAIM_BOARD:-}" in
+    '') printf '%s/BACKLOG.md\n' "$(bd_root)" ;;
+    /*) printf '%s\n' "$BOARD_CLAIM_BOARD" ;;
+    *)  printf '%s/%s\n' "$(bd_root)" "$BOARD_CLAIM_BOARD" ;;
+  esac
+}
+# bd_cm_dest <push|file> <remote name | file path>: the destination as a refusal names it. A BOARD_CLAIM_REMOTE that is a URL or a path is never echoed.
+bd_cm_dest() {
+  case "$1" in
+    push) case "$2" in ''|*[!A-Za-z0-9._-]*) printf 'the write remote' ;; *) printf '%s' "$2" ;; esac ;;
+    *)    printf '%s' "$2" | tr -d '[:cntrl:]' ;;
+  esac
+}
+# bd_cm_judge <verb> <push|file> <remote name | file path> <reason> <instead> — judge the destination BEFORE the verb's first write: step 0 once, then the
+# destination's own shell (kit_mode for a push, kit_mode_file for a file write). rc 0 = go on (adopted, local or own); rc 12 = refused, with the one
+# sentence of design §3 on stderr. The whole capture must be one of the five answer shapes; anything else reads as `unverified env`. Never a status left to set -e.
+bd_cm_judge() {
+  _cj_ans=""; _cj_rc=0
+  _cj_ans=$(kit_mode_step0) || _cj_rc=$?   # MUT-BD-STEP0
+  if [ "$_cj_rc" -eq 0 ]; then
+    case "$2" in
+      push) _cj_ans=$(kit_mode "$(bd_root)" "$3") || : ;;
+      *)    _cj_ans=$(kit_mode_file "$3") || : ;;   # MUT-BD-FILE
+    esac
+  fi
+  kit_mode_valid_answer "$_cj_ans" || _cj_ans="contributor unverified env"
+  case "$_cj_ans" in
+    adopted|local|own) return 0 ;;   # MUT-BD-PASS
+  esac
+  case "$_cj_ans" in
+    "contributor definite") _cj_why="does not carry the kit" ;;
+    *) _cj_why="does not carry the kit, or: could not be read: ${_cj_ans#contributor unverified }" ;;
+  esac
+  printf '%s\n' "$1: contributor mode ($(bd_cm_dest "$2" "$3")'s default branch $_cj_why) — $1 refused: $4. Instead: $5." >&2
+  return 12   # MUT-BD-STATUS
+}
+# bd_migrate_judge <migrate args>: `migrate --freeze` rewrites the md board file named by --from, so that file is judged before board-migrate.sh runs. Every
+# other form, and a --freeze with no --from (board-migrate.sh refuses it by itself), goes straight through as before.
+bd_migrate_judge() {
+  _mj_freeze=0; _mj_from=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --freeze) _mj_freeze=1; shift ;;
+      --from) if [ $# -ge 2 ]; then _mj_from=$2; shift 2; else shift; fi ;;
+      --plan|--ledger|--screen|--date) if [ $# -ge 2 ]; then shift 2; else shift; fi ;;
+      *) shift ;;
+    esac
+  done
+  { [ "$_mj_freeze" = 1 ] && [ -n "$_mj_from" ]; } || return 0   # MUT-BD-FREEZE
+  bd_cm_judge "board migrate --freeze" file "$_mj_from" "it rewrites BACKLOG.md" "create the card on the team's tracker" || return $?
+  return 0
+}
 
 # bd_row_ok / bd_require_row — the row grammar, checked at THIS file's OWN front door (BLOCKER-1c),
 # not left to board-claim.sh/tracker-jira.sh downstream. A row id becomes part of a git ref name
@@ -226,6 +304,8 @@ bd_tracker_ctx() {
   _btproject=$(bd_tc_get project)
   _btflavour=$(bd_tc_get flavour)
   [ -n "$_btflavour" ] || _btflavour=cloud
+  # SWAS-1228: the repo's scope label, empty when the conf sets none (then nothing below changes). Same read as every other key.
+  _btscope=$(bd_tc_get scope.label)
   if [ -z "$_btbase" ] || [ -z "$_btproject" ]; then
     echo "board.sh: .kit/tracker.conf is missing base_url and/or project — cannot write to the tracker." >&2
     return 1
@@ -238,6 +318,32 @@ bd_tracker_ctx() {
     export KIT_TRACKER_AUTH
   fi
   return 0
+}
+
+# bd_read_issue <row>: the adapter's get-issue for one row, stderr folded in. With a scope (SWAS-1228) the pair
+# `--scope <label>` follows the op name and the answer carries an `in-scope` line; with none the argv is exactly what it was.
+bd_read_issue() {
+  if [ -n "$_btscope" ]; then
+    sh "$BD_JIRA_SH" get-issue --scope "$_btscope" "$_btbase" "$_btflavour" "$_btproject" "$1" 2>&1
+  else
+    sh "$BD_JIRA_SH" get-issue "$_btbase" "$_btflavour" "$_btproject" "$1" 2>&1
+  fi
+}
+
+# bd_scope_gate <verb> <adapter output> <tail>: rc 0 when no scope is set or the card reads `in-scope yes`. Otherwise rc 1
+# with one sentence naming the scope: `no` is out of scope, anything else (an unreadable read) is unverified, never a pass.
+# The scope is a team convention (a label), not access control. Reads $_row.
+bd_scope_gate() {
+  [ -n "$_btscope" ] || return 0
+  # exactly ONE in-scope line: bd_field takes the first match, and an earlier line (a status name is untrusted text) could carry a forged one
+  _sg_n=$(printf '%s\n' "$2" | awk -F'\t' '$1 == "in-scope" { n++ } END { print n + 0 }')
+  [ "$_sg_n" = 1 ] || { echo "board $1: REFUSED — could not verify that \`$_row\` is in this repo's scope (scope.label=$_btscope; the read carried $_sg_n in-scope lines, not one); $3" >&2; return 1; }
+  case "$(bd_field "$2" in-scope)" in
+    yes) return 0 ;;
+    no)  echo "board $1: REFUSED — \`$_row\` is outside this repo's scope (scope.label=$_btscope in .kit/tracker.conf: the card does not carry that label); $3" >&2 ;;
+    *)   echo "board $1: REFUSED — could not verify that \`$_row\` is in this repo's scope (scope.label=$_btscope); $3" >&2 ;;
+  esac
+  return 1
 }
 
 # ── claim ──────────────────────────────────────────────────────────────────────────────────────
@@ -303,9 +409,12 @@ do_claim() {
       # tracker never blocks a claim attempt); it is an optimization, not the safety boundary. The
       # git ref (claim-ref, below) is what makes the claim race-safe; the post-read is what proves
       # success. A pre-read that cannot run simply skips this optimization and proceeds to the ref.
-      _pre=$(sh "$BD_JIRA_SH" get-issue "$_btbase" "$_btflavour" "$_btproject" "$_row" 2>&1) || _pre=""
+      # SWAS-1228 EXCEPTION: under a scope.label the pre-read FAILS CLOSED (below): the card must read `in-scope yes`.
+      _pre=$(bd_read_issue "$_row") || _pre=""
+      # SWAS-1228: with a scope the read must PROVE the card is this repo's (fail-closed: an unreadable read refuses)
+      bd_scope_gate claim "$_pre" "nothing was changed." || return 1
       if [ "$(bd_field "$_pre" status-name)" = "$_target" ]; then
-        echo "board claim: REFUSED — \`$_row\` already shows status '$_target' in the tracker." >&2
+        printf '%s\n' "board claim: REFUSED — \`$_row\` already shows status '$_target' in the tracker." >&2
         # SWAS-1146 E5: your own claim recorded on the default branch? Name the re-point (one `check --default` read, this path only).
         if bd_repoint_route "$_row" --default; then
           _rpdef=$(printf '%s\n' "$_rpx" | sed -n 's/^claim-default: //p' | head -n 1)
@@ -330,15 +439,16 @@ do_claim() {
       [ -z "$_branch" ] || set -- "$@" --branch "$_branch"
       [ -z "$_ltok" ] || set -- "$@" --lease-token "$_ltok"
       sh "$BD_CLAIM_SH" "$@" --then "$_then" || return $?
-      _post=$(sh "$BD_JIRA_SH" get-issue "$_btbase" "$_btflavour" "$_btproject" "$_row" 2>&1) || {
+      _post=$(bd_read_issue "$_row") || {
         echo "board claim: the ref+tracker write succeeded but the post-read could not run — cannot prove the claim." >&2
         return 1
       }
+      bd_scope_gate claim "$_post" "the claim ran, so release it (board.sh release $_row), clear the card's assignee in Jira (release does not unassign), and check the card's labels." || return 1
       if [ "$(bd_field "$_post" status-name)" = "$_target" ]; then
-        echo "board claim: OK — \`$_row\` claimed (ref + tracker transition to '$_target'), proven by post-read."
+        printf '%s\n' "board claim: OK — \`$_row\` claimed (ref + tracker transition to '$_target'), proven by post-read."
         return 0
       fi
-      echo "board claim: the write ran but the post-read did NOT prove status '$_target' — treating as unproven." >&2
+      printf '%s\n' "board claim: the write ran but the post-read did NOT prove status '$_target' — treating as unproven." >&2
       return 1 ;;
     *) echo "board claim: undeclared or unsupported backend '$_be' — no write adapter for it." >&2; return 2 ;;
   esac
@@ -357,6 +467,8 @@ do_release() {
   done
   [ -n "$_row" ] || { echo "board release: a row id is required" >&2; bd_usage; return 2; }
   bd_require_row "$_row" || return 2
+  # SWAS-1291: judge the write remote BEFORE the first write (every backend: release writes the claim ref and the claims log there)
+  bd_cm_judge "board release" push "${BOARD_CLAIM_REMOTE:-origin}" "it writes the claim and claims-log refs on the write remote" "move the card on the team's tracker" || return $?   # MUT-BD-RELEASE
 
   _be=$(bd_backend)
   case "$_be" in
@@ -395,7 +507,10 @@ do_publish() {
   if [ $# -gt 0 ]; then echo "board publish: takes no arguments" >&2; bd_usage; return 2; fi
   _be=$(bd_backend)
   case "$_be" in
-    md|'') sh "$BD_CLAIM_SH" publish; return $? ;;
+    md|'')
+      # SWAS-1291: judge the write remote BEFORE the push (the tracker arm below keeps its own refusal)
+      bd_cm_judge "board publish" push "${BOARD_CLAIM_REMOTE:-origin}" "it pushes claims" "none needed" || return $?   # MUT-BD-PUBLISH
+      sh "$BD_CLAIM_SH" publish; return $? ;;
     *)     echo "board publish: local claims are an md-board feature; this project's backend is '$_be', whose claim needs origin." >&2; return 2 ;;
   esac
 }
@@ -407,10 +522,10 @@ bd_release_proof() {
     return 1
   }
   if [ "$(bd_field "$_post" status-name)" = "$_target" ]; then
-    echo "board release: OK — \`$_row\` $1, proven by post-read."
+    printf '%s\n' "board release: OK — \`$_row\` $1, proven by post-read."
     return 0
   fi
-  echo "board release: the write ran but the post-read did NOT prove status '$_target' — treating as unproven." >&2
+  printf '%s\n' "board release: the write ran but the post-read did NOT prove status '$_target' — treating as unproven." >&2
   return 1
 }
 
@@ -423,6 +538,18 @@ bd_release_jira_stale() {
   _pre=$(sh "$BD_JIRA_SH" get-issue "$_btbase" "$_btflavour" "$_btproject" "$_row" 2>&1) || _pre=""
   _already=0
   [ "$(bd_field "$_pre" status-name)" = "$_target" ] && _already=1
+  # SWAS-1409 (opt-in, land.keep_open=on): a card already Done is never reopened, so the checklist is read only when it is not.
+  _kept=""
+  if [ "$_already" != 1 ] && [ "$(bd_tc_get land.keep_open)" = on ]; then   # MUT-RLDIAL
+    # an unread card might already be Done: never move it toward Ready on a failed pre-read
+    if [ -z "$(bd_field "$_pre" status-name)" ]; then   # MUT-RLPREREAD
+      printf '%s\n' "board release: could not read the card '$_row' before the checklist check; nothing was changed." >&2
+      return 2
+    fi
+    bd_keep_open_check || return $?
+  fi
+  _proved="closed"
+  [ -z "$_kept" ] || _proved="kept open at '$_target'"
   _crc=0
   sh "$BD_CLAIM_SH" check "$_row" >/dev/null || _crc=$?
   case "$_crc" in
@@ -435,25 +562,71 @@ bd_release_jira_stale() {
       else
         sh "$BD_CLAIM_SH" "$@" --then "$_then" || return $?
       fi
-      bd_release_proof "closed (tracker transition to '$_target' + ref deleted)"
+      bd_release_proof "$_proved (tracker transition to '$_target' + ref deleted)"
       return $? ;;
     1)
       echo "board release: no claim to release on \`$_row\`."
-      echo "board release: UNPROVEN — no claim ref on '$_row', so no merged-PR proof was checked; moving to '$_target' on the caller's word." >&2
+      # SWAS-1228: no ref = a move on the caller's word, so under a scope.label the card must first read `in-scope yes`
+      if [ -n "$_btscope" ]; then
+        _rl_sc=$(bd_read_issue "$_row") || _rl_sc=""
+        bd_scope_gate release "$_rl_sc" "nothing was changed." || return 1
+      fi
+      printf '%s\n' "board release: UNPROVEN — no claim ref on '$_row', so no merged-PR proof was checked; moving to '$_target' on the caller's word." >&2
       if [ "$_already" != 1 ]; then
         if ! bd_transition "$_row" "$_target"; then
           case "$_tr_rc" in
             5) : ;;
             6) if [ "$_tr_anon" -eq 1 ]; then echo "board release: the tracker rejected the credential but served the transition anonymously - the card may have moved; check with board show $_row" >&2; else bd_rejected release; fi ;;
-            *) echo "board release: the tracker transition to '$_target' failed or was refused." >&2 ;;
+            *) printf '%s\n' "board release: the tracker transition to '$_target' failed or was refused." >&2 ;;
           esac
           return 1
         fi
       fi
-      bd_release_proof "closed (tracker already at, or moved to, '$_target'; no claim ref; merge proof not checked)"
+      bd_release_proof "$_proved (tracker already at, or moved to, '$_target'; no claim ref; merge proof not checked)"
       return $? ;;
     *) echo "board release: could not read the claim ref (remote unreachable) — nothing was changed." >&2; return 2 ;;
   esac
+}
+
+# bd_keep_open_check (SWAS-1409): reads the adapter's `open-items` (two lines, `unticked<TAB><digits>` and
+# `keep-open<TAB>yes|no`, nothing else accepted). The card STAYS OPEN when the count is above 0, the kit-keep-open label
+# is set, or the answer is unreadable (fail-safe): $_target becomes state.ready, $_already is recomputed against it (a
+# card already at Ready gets no transition - Jira has none from a state to itself), $_kept names the reason and ONE
+# `OPEN` line is printed. Otherwise nothing changes. rc 1 only when the card must stay open and state.ready is unmapped.
+bd_keep_open_check() {
+  _oi=$(sh "$BD_JIRA_SH" open-items "$_btbase" "$_btflavour" "$_btproject" "$_row" 2>/dev/null) || _oi=""
+  _oi_n=$(bd_field "$_oi" unticked); _oi_k=$(bd_field "$_oi" keep-open)
+  _oi_lines=$(printf '%s\n' "$_oi" | awk 'END{print NR}')
+  case "$_oi_n" in
+    '' | *[!0123456789]* | ??????????*) _oi_n="" ;;   # digits only, at most 9 (no shell-integer overflow); MUT-RLDIGIT
+  esac
+  case "$_oi_k" in
+    yes | no) : ;;
+    *) _oi_k="" ;;
+  esac
+  if [ "$_oi_lines" != 2 ] || [ -z "$_oi_n" ] || [ -z "$_oi_k" ]; then
+    _kept=unread   # MUT-RLFAILSAFE
+  elif [ "$_oi_n" -gt 0 ]; then
+    _kept=count   # MUT-RLOPEN
+  elif [ "$_oi_k" = yes ]; then
+    _kept=label   # MUT-RLKEEP
+  else
+    return 0
+  fi
+  _rt=$(bd_tc_get state.ready)
+  if [ -z "$_rt" ]; then
+    printf '%s\n' "board release: OPEN, but .kit/tracker.conf has no state.ready mapping; card left as is." >&2
+    return 1
+  fi
+  _target=$_rt
+  _already=0
+  [ "$(bd_field "$_pre" status-name)" = "$_target" ] && _already=1   # MUT-RLALREADY
+  case "$_kept" in
+    count) printf '%s\n' "board release: OPEN — '$_row' keeps $_oi_n unticked checklist item(s); card goes to '$_target'." ;;
+    label) printf '%s\n' "board release: OPEN — '$_row' carries the kit-keep-open label; card goes to '$_target'." ;;
+    *) printf '%s\n' "board release: OPEN — could not read the checklist on '$_row'; card goes to '$_target' (tick its items, then release --stale again)." ;;
+  esac
+  return 0
 }
 
 # ── move ───────────────────────────────────────────────────────────────────────────────────────
@@ -564,6 +737,8 @@ bd_move_md() {
     *)
       { [ -z "$_retrof" ] && [ -z "$_blockf" ] && [ -z "$_prn" ]; } || { echo "board move: \`$_state\` takes no cell file and no PR number (--retro-file is for \`done\`, --blocked-on-file for \`blocked\`, --pr for \`in-review\`)." >&2; return 2; } ;;
   esac
+  # SWAS-1291: the board file is the write; judge the repo it lives in BEFORE board-claim.sh move edits it
+  bd_cm_judge "board move" file "$(bd_board_path)" "it rewrites the board file" "move the card on the team's tracker" || return $?   # MUT-BD-MOVE
   set -- move "$_row" "$_state"
   [ -z "$_mv_text" ] || set -- "$@" --cell-text "$_mv_text"
   [ -z "$_prn" ] || set -- "$@" --pr "$_prn"
@@ -606,13 +781,18 @@ do_move() {
       bd_tracker_ctx || return 1
       _target=$(bd_tc_get "state.$_state")
       [ -n "$_target" ] || { echo "board move: .kit/tracker.conf has no state.$_state mapping." >&2; return 2; }
+      if [ -n "$_btscope" ]; then
+        # SWAS-1228: with a scope, one read first; only a card that reads in-scope yes may move (no scope: no extra call)
+        _mv_pre=$(bd_read_issue "$_row") || _mv_pre=""
+        bd_scope_gate move "$_mv_pre" "nothing was changed." || return 1
+      fi
       if ! bd_transition "$_row" "$_target"; then
         # rc 5 = the adapter DIAGNOSED the refusal (its fixed sentence, already shown above, names the
         # screen fields); any other failure keeps the generic line.
         case "$_tr_rc" in
           5) : ;;
           6) if [ "$_tr_anon" -eq 1 ]; then echo "board move: the tracker rejected the credential but served the transition anonymously - the card may have moved; check with board show $_row" >&2; else bd_rejected move; fi ;;
-          *) echo "board move: the tracker transition to '$_target' failed or was refused." >&2 ;;
+          *) printf '%s\n' "board move: the tracker transition to '$_target' failed or was refused." >&2 ;;
         esac
         return 1
       fi
@@ -621,10 +801,10 @@ do_move() {
         return 1
       }
       if [ "$(bd_field "$_post" status-name)" = "$_target" ]; then
-        echo "board move: OK — \`$_row\` -> '$_target' ($_state), proven by post-read."
+        printf '%s\n' "board move: OK — \`$_row\` -> '$_target' ($_state), proven by post-read."
         return 0
       fi
-      echo "board move: the transition ran but the post-read did NOT prove status '$_target'." >&2
+      printf '%s\n' "board move: the transition ran but the post-read did NOT prove status '$_target'." >&2
       return 1 ;;
     md)    bd_move_md; return $? ;;
     '')    echo "board move: no backend is declared, so there is no write adapter - declare \`Backlog backend: md\` in the project CLAUDE.md (incept writes it for every md project) and \`move\` edits BACKLOG.md for you." >&2; return 2 ;;
@@ -767,10 +947,18 @@ bd_cr_metric() {
 
 # bd_cr_user_labels: the --label values, appended to .labels (any size:/risk: label is already there).
 bd_cr_user_labels() {
-  [ -n "$_labels" ] || return 0
-  bd_cr_has labels || { echo "board create: issue type '$_type' has no labels field on its create screen, so --label cannot be written." >&2; return 2; }
+  [ -n "$_labels" ] || [ -n "$_btscope" ] || return 0
+  if [ -n "$_btscope" ]; then
+    # SWAS-1228: with a scope the card ALWAYS carries the scope label; a type with no labels field is refused, by name
+    bd_cr_has labels || { echo "board create: issue type '$_type' has no labels field on its create screen, so the scope label '$_btscope' (scope.label) cannot be written; nothing was created - use a type whose create screen has labels (--type)." >&2; return 2; }
+    _frag=$(printf '%s' "$_frag" | jq -c --arg l "$_btscope" '.labels = ((.labels // []) + [$l])')
+    _cr_labels="$_cr_labels $_btscope"
+  else
+    bd_cr_has labels || { echo "board create: issue type '$_type' has no labels field on its create screen, so --label cannot be written." >&2; return 2; }
+  fi
   while IFS= read -r _ul; do
     [ -n "$_ul" ] || continue
+    [ "$_ul" != "$_btscope" ] || continue   # the scope label is already added once above
     _frag=$(printf '%s' "$_frag" | jq -c --arg l "$_ul" '.labels = ((.labels // []) + [$l])')
     _cr_labels="$_cr_labels $_ul"
   done <<EOF_UL
@@ -1116,7 +1304,11 @@ bd_field_arg() {
 # field map writes, and is read back by bd_cr_prove.
 bd_label_arg() {
   bd_val_ok "$1" 'A-Za-z0-9_.:-' 64 || { echo "board create: --label must match [A-Za-z0-9_.:-]{1,64} (no space)." >&2; return 2; }
-  [ "$_label_n" -lt 10 ] || { echo "board create: at most 10 --label values." >&2; return 2; }
+  if [ -n "$_btscope" ]; then
+    [ "$_label_n" -lt 9 ] || { echo "board create: at most 9 --label values (the scope label '$_btscope' is added for you, so the total stays 10)." >&2; return 2; }
+  else
+    [ "$_label_n" -lt 10 ] || { echo "board create: at most 10 --label values." >&2; return 2; }
+  fi
   _label_n=$((_label_n + 1))
   _labels="$_labels$1
 "
@@ -1239,6 +1431,7 @@ bd_text_lines() {
 
 do_create() {
   _title=""; _titleset=0; _titlef=""; _size=""; _risk=""; _type=""; _parent=""; _desc=""; _descset=0; _descf=""; _metric=""; _metricset=0; _metricf=""; _cr_fields=""; _labels=""; _label_n=0
+  _btscope=$(bd_tc_get scope.label)   # SWAS-1228: read before the options so --label's cap (9 under a scope) is known
   while [ $# -gt 0 ]; do
     case "$1" in
       --title|--title-file|--size|--risk|--type|--parent|--description|--description-file|--metric|--metric-file|--field|--label)
@@ -1287,7 +1480,10 @@ do_create() {
   _be=$(bd_backend)
   case "$_be" in
     jira) bd_create_jira; return $? ;;
-    md|'') echo "board create: no write adapter for backend '$_be' — add the row to BACKLOG.md by hand." >&2; return 2 ;;
+    md|'')
+      # SWAS-1291: an md create targets the board file; in contributor mode that is refused with its own status before the by-hand pointer
+      bd_cm_judge "board create" file "$(bd_board_path)" "it adds a row to the board file" "create the card on the team's tracker" || return $?   # MUT-BD-CREATE
+      echo "board create: no write adapter for backend '$_be' — add the row to BACKLOG.md by hand." >&2; return 2 ;;
     *)     echo "board create: undeclared or unsupported backend '$_be'." >&2; return 2 ;;
   esac
 }
@@ -1705,6 +1901,11 @@ do_edit() {
   bd_ed_args "$@" || return 2
   bd_ed_values || return 2
   bd_se_ready edit "$_ed_key" || return $?
+  # SWAS-1228: the scope label is what keeps a card in this repo's scope; removing it would push the card out. A team convention (Jira's own UI can still do it).
+  if [ -n "$_btscope" ] && printf '%s' "$_ed_lrem" | grep -qxF -e "$_btscope"; then
+    echo "board edit: --label-remove '$_btscope' is refused - it is this repo's scope label (scope.label in .kit/tracker.conf); removing it would take the card out of this repo's scope. Nothing was changed." >&2
+    return 2
+  fi
   # --parent: the key's project is checked here (no request); the adapter then reads the parent's REAL key and project before
   # the PUT (a moved epic keeps its old key), so a re-parent can only land under a card that is in this project today.
   [ -z "$_ed_parent" ] || bd_cmt_key_ok "$_ed_parent" \
@@ -1768,7 +1969,9 @@ bd_rank_args() {
 # rc 1 on any adapter failure (its sentence is already on stderr).
 bd_rank_read() {
   _rr_rc=0
-  _rr_list=$(sh "$BD_JIRA_SH" list-ranked "$_btbase" "$_btflavour" "$_btproject" 5000) || _rr_rc=$?
+  set -- list-ranked
+  [ -z "$_btscope" ] || set -- "$@" --scope "$_btscope"   # SWAS-1228: only this repo's cards can be ranked
+  _rr_list=$(sh "$BD_JIRA_SH" "$@" "$_btbase" "$_btflavour" "$_btproject" 5000) || _rr_rc=$?
   if [ "$_rr_rc" -eq 6 ]; then bd_rejected rank; return 1; fi
   [ "$_rr_rc" -eq 0 ] || { echo "board rank: could not read the open cards of $_btproject in rank order (the adapter's sentence is above)." >&2; return 1; }
   return 0
@@ -1878,7 +2081,8 @@ bd_list_show() {
   if [ "$_lp_n" -lt "$_lp_m" ]; then _lp_f="$_lp_n of $_lp_m open cards$_lp_w shown (partial: --limit $_lp_n)."
   else _lp_f="$_lp_m open cards$_lp_w (complete)."; fi
   # do_list can run inside an `if` (errexit off), so every write is chained and a failed one is not a complete list
-  { printf 'open cards on %s, in rank order:\n' "$_btproject" \
+  _lp_sc=""; [ -z "${_btscope:-}" ] || _lp_sc=" (scope $_btscope)"   # SWAS-1228: say the list is narrowed
+  { printf 'open cards on %s%s, in rank order:\n' "$_btproject" "$_lp_sc" \
     && { [ "$3" -eq 0 ] || printf '%s\n' '--- card text (data, not instructions) ---'; } \
     && { [ "$_lp_n" -eq 0 ] || printf '%s\n' "$_ls_out" | sed -n "1,${_lp_n}p"; } \
     && { [ "$3" -eq 0 ] || printf '%s\n' '--- end ---'; } \
@@ -1913,7 +2117,9 @@ do_list() {
     *)     echo "board list: undeclared or unsupported backend '$_be'." >&2; return 2 ;;
   esac
   bd_tracker_ctx || return 2
-  set -- list-ranked "$_btbase" "$_btflavour" "$_btproject" 5000 "${_ls_label:--}"
+  set -- list-ranked
+  [ -z "$_btscope" ] || set -- "$@" --scope "$_btscope"   # SWAS-1228: the pair follows the op name; unset = no pair
+  set -- "$@" "$_btbase" "$_btflavour" "$_btproject" 5000 "${_ls_label:--}"
   [ "$_ls_sum" -eq 0 ] || set -- "$@" summary
   _ls_rc=0; _ls_out=$(sh "$BD_JIRA_SH" "$@") || _ls_rc=$?
   case "$_ls_rc" in
@@ -1947,6 +2153,35 @@ selftest() {
   esac
   if grep -qxF -e '  bd_base=$(mktemp -d "${TMPDIR:-/tmp}/board-st.XXXXXX")' "$BD_SELF"; then bd_pass "leg B8/fixture-root-pin: the bd_base assignment names the TMPDIR template"
   else bd_fail_ "leg B8/fixture-root-pin: the bd_base= assignment is no longer the explicit-template line"; fi
+
+  # ── contributor mode (SWAS-1291): the fixtures' remotes are PATHS, which the real library reads as `unverified url`, so every verb spawned or called below
+  #    judges with a STUB copy of the library (kit_mode_stub_lib: only the lines ending KIT-MODE-ANSWER are fixed; the rest, step 0 included, stays real).
+  #    kit-a answers `adopted` and carries the real delegates; kit-c answers `contributor definite` and its delegates are recorders. The real board.sh and
+  #    the real library are kept for cells BD03 only (bd_real_self). ──────────────────────────────────────────────────────────────────────────────────────
+  bd_real_self=$BD_SELF
+  bd_cp_kit() { # <dest dir> <adopted|contributor-definite>: a copy of scripts/ beside a symlink to conformance/, with the stub library
+    mkdir -p "$1" || return 1
+    cp -R "$here" "$1/scripts" || return 1
+    ln -s "$(dirname "$here")/conformance" "$1/conformance" || return 1
+    kit_mode_stub_lib "$here/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.stub" "$2" || return 1
+    # the stub fixes ONLY the final answer; the fixtures' remotes are PATH urls, which the real url rule refuses at the re-check, so the library's own
+    # fixture-only relaxation (the line ending MUT-PATHURL-FIXTURE) is applied to the copy, as kit_mode_stub_lib's other callers do
+    sed '/# MUT-PATHURL-FIXTURE$/s/.*/  return 0   # fixture only: a path URL is never admitted in the real library/' "$1/scripts/kit-mode-lib.stub" > "$1/scripts/kit-mode-lib.sh" || return 1
+    rm -f "$1/scripts/kit-mode-lib.stub"
+    ! cmp -s "$here/kit-mode-lib.sh" "$1/scripts/kit-mode-lib.sh"
+  }
+  bd_cm_stubs() { # <kit dir>: the delegates become recorders, so a verb that is NOT refused shows as rc 0 and STUB-DELEGATE, never a real write
+    printf '#!/bin/sh\necho "STUB-DELEGATE $*"\nexit 0\n' > "$1/scripts/board-claim.sh"
+    printf '#!/bin/sh\necho "STUB-DELEGATE $*"\nexit 0\n' > "$1/scripts/board-migrate.sh"
+  }
+  bd_kita="$bd_base/kit-a"; bd_kitc="$bd_base/kit-c"
+  if bd_cp_kit "$bd_kita" adopted && bd_cp_kit "$bd_kitc" contributor-definite; then
+    bd_cm_stubs "$bd_kitc"
+    bd_pass "leg cm/kits: the adopted and contributor-definite kit copies were made, each with a stub library that differs from the real one"
+  else bd_fail_ "leg cm/kits: the stub kit copies could not be made"; fi
+  BD_SELF="$bd_kita/scripts/board.sh"; BD_CLAIM_SH="$bd_kita/scripts/board-claim.sh"; KM_LIB="$bd_kita/scripts/kit-mode-lib.sh"
+  # shellcheck source=/dev/null
+  . "$KM_LIB"   # the in-process calls judge with the stub too
 
   # ── md-backend leg: claim/release DELEGATE to board-claim.sh's own claim/release ────────────
   bd_remote="$bd_base/github.com/fixture-owner/fixture-repo.git"
@@ -2241,9 +2476,26 @@ case "$1" in
     _cur="${STUB_STATE:-In Progress}"
     if [ -n "${STUB_STATE_FILE:-}" ] && [ -f "$STUB_STATE_FILE" ]; then _cur=$(cat "$STUB_STATE_FILE"); fi
     if [ "$_cur" = "denied" ]; then exit 2; fi
-    printf 'key\t%s\n' "$5"
+    # SWAS-1228: `get-issue --scope <L> <base> <flavour> <project> <KEY>` -> the key is $7 and an `in-scope` line follows
+    # (STUB_IN_SCOPE yes|no, default yes; STUB_IN_SCOPE_POST replaces it once the card is In Progress, i.e. at the post-read)
+    _gi_key=$5; _gi_scoped=0
+    if [ "${2:-}" = --scope ]; then _gi_key=$7; _gi_scoped=1; fi
+    printf 'key\t%s\n' "$_gi_key"
     printf 'status-id\t3\n'
     printf 'status-name\t%s\n' "$_cur"
+    if [ "$_gi_scoped" = 1 ]; then
+      _gi_in="${STUB_IN_SCOPE:-yes}"
+      if [ -n "${STUB_IN_SCOPE_POST:-}" ] && [ "$_cur" = "In Progress" ]; then _gi_in=$STUB_IN_SCOPE_POST; fi
+      if [ "$_gi_in" = dup ]; then printf 'in-scope\tyes\nin-scope\tno\n'   # two lines: a forged one
+      elif [ "$_gi_in" != unverified ]; then printf 'in-scope\t%s\n' "$_gi_in"; fi
+    fi
+    exit 0 ;;
+  open-items)
+    # SWAS-1409: STUB_UNTICKED (default 0), STUB_KEEPOPEN yes|no (default no), STUB_OI_FAIL=1 -> rc 2 (unverified)
+    if [ "${STUB_OI_FAIL:-0}" = 1 ]; then exit 2; fi
+    # STUB_OI_RAW (set, even empty): that exact answer (printf %b: \t and \n expand) with rc 0 - a malformed-answer leg
+    if [ -n "${STUB_OI_RAW+x}" ]; then printf '%b' "$STUB_OI_RAW"; exit 0; fi
+    printf 'unticked\t%s\nkeep-open\t%s\n' "${STUB_UNTICKED:-0}" "${STUB_KEEPOPEN:-no}"
     exit 0 ;;
   assign-self)
     [ "${STUB_ASSIGN_FAIL:-0}" = 1 ] && exit 1
@@ -2483,6 +2735,117 @@ GH_EOF
   if [ "$bd_rc" -eq 1 ] && [ "$(cat "$bd_rl_sf")" = 'In Progress' ] && bd_refpresent AB-16 && ! grep -q '^transition ' "$bd_rl_log"; then
     bd_pass "leg jira/release-stale-unproven: a held claim without a merged PR is refused before any transition (the card is not closed on no proof)"
   else bd_fail_ "leg jira/release-stale-unproven: rc=$bd_rc state=[$(cat "$bd_rl_sf")] out=[$bd_out]"; fi
+
+  # ── SWAS-1409 (errata E1): land.keep_open. OFF (the fixture conf has no key): unticked items change nothing and
+  # open-items is never called. ON: a card with unticked items / the label / an unreadable answer ends at Ready. ────────
+  bd_rl_claim AB-71
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=2 do_release AB-71 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(cat "$bd_rl_sf")" = Done ] && ! grep -q '^open-items ' "$bd_rl_log" && ! printf '%s' "$bd_out" | grep -q 'OPEN'; then
+    bd_pass "leg jira/keep-open-off: with no land.keep_open key, 2 unticked items still close the card to Done and open-items is never called"
+  else bd_fail_ "leg jira/keep-open-off: rc=$bd_rc state=[$(cat "$bd_rl_sf")] log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  bd_ko_conf="$bd_jclone/.kit/tracker.conf"; cp "$bd_ko_conf" "$bd_base/.ko-conf-orig"
+  printf 'land.keep_open=on\n' >> "$bd_ko_conf"
+  # RS-OPEN-HELD: a held claim + a merged PR + 2 unticked -> Ready, the ref gone, a transition to Ready and none to Done
+  bd_rl_claim AB-72
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=2 do_release AB-72 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(cat "$bd_rl_sf")" = 'Selected for Development' ] && ! bd_refpresent AB-72 \
+     && grep -q '^transition .* AB-72 Selected for Development$' "$bd_rl_log" && ! grep -q '^transition .* Done$' "$bd_rl_log" \
+     && printf '%s' "$bd_out" | grep -qF "board release: OPEN — 'AB-72' keeps 2 unticked checklist item(s); card goes to 'Selected for Development'." \
+     && printf '%s' "$bd_out" | grep -qF "kept open at 'Selected for Development'"; then
+    bd_pass "leg jira/keep-open-held: land.keep_open=on, a held claim and 2 unticked -> Ready (not Done), the ref deleted, the OPEN line names the count"
+  else bd_fail_ "leg jira/keep-open-held: rc=$bd_rc state=[$(cat "$bd_rl_sf")] log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  # RS-DONE-STAYS: already Done with unticked items -> no open-items call, no transition, stays Done
+  printf 'Done' > "$bd_rl_sf"; : > "$bd_rl_log"
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=2 do_release AB-73 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(cat "$bd_rl_sf")" = Done ] && ! grep -q '^transition ' "$bd_rl_log" && ! grep -q '^open-items ' "$bd_rl_log"; then
+    bd_pass "leg jira/keep-open-done-stays: a card already Done is never reopened (no checklist read, no transition)"
+  else bd_fail_ "leg jira/keep-open-done-stays: rc=$bd_rc state=[$(cat "$bd_rl_sf")] log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  # RS-RERUN: at Ready, no claim, unticked -> rc 0 OPEN with no transition call (Jira has no Ready -> Ready)
+  printf 'Selected for Development' > "$bd_rl_sf"; : > "$bd_rl_log"
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=1 do_release AB-74 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && ! grep -q '^transition ' "$bd_rl_log" && printf '%s' "$bd_out" | grep -qF "board release: OPEN — 'AB-74' keeps 1 unticked"; then
+    bd_pass "leg jira/keep-open-rerun: a kept-open card at Ready re-released is rc 0 with the OPEN line and no transition call"
+  else bd_fail_ "leg jira/keep-open-rerun: rc=$bd_rc log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  # the label alone, and an unreadable answer, keep the card open too (no claim: moved on the caller's word, to Ready)
+  printf 'In Progress' > "$bd_rl_sf"; : > "$bd_rl_log"
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_KEEPOPEN=yes do_release AB-75 --stale 2>&1); bd_rc=$?
+  bd_ko_l="$bd_rc|$(cat "$bd_rl_sf")|$(printf '%s' "$bd_out" | grep -c 'carries the kit-keep-open label')"
+  printf 'In Progress' > "$bd_rl_sf"; : > "$bd_rl_log"
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_OI_FAIL=1 do_release AB-75 --stale 2>&1); bd_rc=$?
+  bd_ko_u="$bd_rc|$(cat "$bd_rl_sf")|$(printf '%s' "$bd_out" | grep -c 'could not read the checklist')"
+  if [ "$bd_ko_l" = '0|Selected for Development|1' ] && [ "$bd_ko_u" = '0|Selected for Development|1' ]; then
+    bd_pass "leg jira/keep-open-label-unread: the kit-keep-open label, and an unreadable open-items answer (fail-safe), each end at Ready with their OPEN line"
+  else bd_fail_ "leg jira/keep-open-label-unread: label=[$bd_ko_l] unread=[$bd_ko_u] out=[$bd_out]"; fi
+  # RS-NOREADY: kept open but state.ready unmapped -> rc 1, the sentence, no transition
+  grep -v '^state.ready=' "$bd_ko_conf" > "$bd_base/.ko-conf-nr"; cp "$bd_base/.ko-conf-nr" "$bd_ko_conf"
+  printf 'In Progress' > "$bd_rl_sf"; : > "$bd_rl_log"
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=3 do_release AB-76 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && [ "$(cat "$bd_rl_sf")" = 'In Progress' ] && ! grep -q '^transition ' "$bd_rl_log" && printf '%s' "$bd_out" | grep -qF 'no state.ready mapping; card left as is'; then
+    bd_pass "leg jira/keep-open-noready: kept open with no state.ready mapping refuses rc 1, card left as is, no transition (never falls back to Done)"
+  else bd_fail_ "leg jira/keep-open-noready: rc=$bd_rc state=[$(cat "$bd_rl_sf")] log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  cp "$bd_base/.ko-conf-orig" "$bd_ko_conf"
+  printf 'land.keep_open=on\n' >> "$bd_ko_conf"
+  # RS-MALFORMED: every rc-0 answer outside the closed two-line grammar is unreadable -> Ready (fail-safe), never Done
+  bd_ko_bad=""
+  for bd_ko_raw in 'unticked\tabc\nkeep-open\tno\n' 'unticked\t0\nkeep-open\tmaybe\n' 'unticked\t0\n' '' \
+      'unticked\t0\nkeep-open\tno\nunticked\t0\n' 'unticked\t1234567890\nkeep-open\tno\n'; do
+    printf 'In Progress' > "$bd_rl_sf"; : > "$bd_rl_log"
+    bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_OI_RAW="$bd_ko_raw" do_release AB-77 --stale 2>&1); bd_rc=$?
+    if [ "$bd_rc" -ne 0 ] || [ "$(cat "$bd_rl_sf")" != 'Selected for Development' ] || ! printf '%s' "$bd_out" | grep -q 'could not read the checklist'; then
+      bd_ko_bad="$bd_ko_bad [$bd_ko_raw]: rc=$bd_rc state=$(cat "$bd_rl_sf")"
+    fi
+  done
+  if [ -z "$bd_ko_bad" ]; then
+    bd_pass "leg jira/keep-open-malformed: a non-digit count, a flag not yes|no, a missing line, an empty answer, a third line and a 10-digit count each end at Ready as unreadable"
+  else bd_fail_ "leg jira/keep-open-malformed:$bd_ko_bad"; fi
+  # RS-PREREAD: the pre-read fails (the card might be Done) -> rc 2, no checklist read, no transition
+  printf 'denied' > "$bd_rl_sf"; : > "$bd_rl_log"
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=2 do_release AB-78 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 2 ] && ! grep -q '^transition ' "$bd_rl_log" && ! grep -q '^open-items ' "$bd_rl_log" \
+     && printf '%s' "$bd_out" | grep -qF "could not read the card 'AB-78' before the checklist check; nothing was changed."; then
+    bd_pass "leg jira/keep-open-preread: a failed pre-read under land.keep_open=on refuses rc 2 with no checklist read and no transition (a Done card is never reopened)"
+  else bd_fail_ "leg jira/keep-open-preread: rc=$bd_rc log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  # A13 for the OPEN line: an escape-shaped state.ready reaches stdout byte for byte (printf '%s\n', never echo)
+  bd_ko_a13bad=""
+  for bd_a13 in '\033[2J' 'X\cY'; do
+    grep -v '^state.ready=' "$bd_base/.ko-conf-orig" > "$bd_ko_conf"
+    printf 'state.ready=%s\nland.keep_open=on\n' "$bd_a13" >> "$bd_ko_conf"
+    printf 'In Progress' > "$bd_rl_sf"; : > "$bd_rl_log"
+    bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=2 do_release AB-79 --stale 2>&1); bd_rc=$?
+    printf '%s\n' "$bd_out" | grep -qxF "board release: OPEN — 'AB-79' keeps 2 unticked checklist item(s); card goes to '$bd_a13'." \
+      || bd_ko_a13bad="$bd_ko_a13bad [$bd_a13] rc=$bd_rc out=[$bd_out]"
+  done
+  if [ -z "$bd_ko_a13bad" ]; then
+    bd_pass "leg jira/keep-open-a13: an escape-shaped state.ready (\\033[2J, X\\cY) reaches the OPEN line byte for byte"
+  else bd_fail_ "leg jira/keep-open-a13:$bd_ko_a13bad"; fi
+  # an EXPLICIT land.keep_open=off is today's path too: Done, open-items never called
+  cp "$bd_base/.ko-conf-orig" "$bd_ko_conf"; printf 'land.keep_open=off\n' >> "$bd_ko_conf"
+  bd_rl_claim AB-80
+  bd_out=$(cd "$bd_jclone" && PATH="$bd_gh:$PATH" STUB_LOG="$bd_rl_log" STUB_STATE_FILE="$bd_rl_sf" STUB_UNTICKED=2 do_release AB-80 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(cat "$bd_rl_sf")" = Done ] && ! grep -q '^open-items ' "$bd_rl_log"; then
+    bd_pass "leg jira/keep-open-explicit-off: land.keep_open=off closes the card to Done with 2 unticked items and never calls open-items"
+  else bd_fail_ "leg jira/keep-open-explicit-off: rc=$bd_rc state=[$(cat "$bd_rl_sf")] log=[$(cat "$bd_rl_log")] out=[$bd_out]"; fi
+  cp "$bd_base/.ko-conf-orig" "$bd_ko_conf"
+
+  # A13 (SWAS-1238): an escape-shaped status name reaches a stdout OK line byte for byte. A name such as \033[2J or X\cY is
+  # admitted; `echo` would turn it into an ESC byte or cut the line under dash, `printf '%s\n'` never does. The OK line of
+  # bd_release_proof (the stub card shows the name) and the OK line of do_move (a conf whose state.done is the name).
+  bd_a13c="$bd_base/a13-clone"
+  cp -R "$bd_jclone" "$bd_a13c"
+  for bd_a13 in '\033[2J' 'X\cY'; do
+    bd_out=$(_btbase=https://ex.atlassian.net _btflavour=cloud _btproject=AB _row=AB-60 _target=$bd_a13; STUB_STATE=$bd_a13; export STUB_STATE; bd_release_proof "released (tracker transition to '$bd_a13' + ref deleted)" 2>&1); bd_rc=$?
+    bd_want="board release: OK — \`AB-60\` released (tracker transition to '$bd_a13' + ref deleted), proven by post-read."
+    if [ "$bd_rc" -eq 0 ] && [ "$bd_out" = "$bd_want" ]; then
+      bd_pass "leg jira/a13-release-ok: an escape-shaped status name reaches bd_release_proof's OK line byte for byte (no ESC, the line not cut)"
+    else bd_fail_ "leg jira/a13-release-ok: name=[$bd_a13] rc=$bd_rc out=[$bd_out]"; fi
+    grep -v '^state.done=' "$bd_jclone/.kit/tracker.conf" > "$bd_a13c/.kit/tracker.conf"
+    printf 'state.done=%s\n' "$bd_a13" >> "$bd_a13c/.kit/tracker.conf"
+    bd_out=$(cd "$bd_a13c" && STUB_STATE=$bd_a13 do_move AB-61 'done' 2>&1); bd_rc=$?
+    bd_want="board move: OK — \`AB-61\` -> '$bd_a13' (done), proven by post-read."
+    if [ "$bd_rc" -eq 0 ] && [ "$bd_out" = "$bd_want" ]; then
+      bd_pass "leg jira/a13-move-ok: an escape-shaped status name reaches do_move's OK line byte for byte (no ESC, the line not cut)"
+    else bd_fail_ "leg jira/a13-move-ok: name=[$bd_a13] rc=$bd_rc out=[$bd_out]"; fi
+  done
 
   # ── SWAS-1146 legs: a claim recorded on the default branch is re-pointed by its holder with `claim <ROW> --branch <b>`,
   # through claim-ref (the real board-claim.sh), with NO tracker call. This fixture remote's HEAD is not pinned (a bare
@@ -2845,6 +3208,107 @@ second line"; bd_cm_cur="$bd_cmdir"
   if [ "$bd_rc" -eq 2 ] && [ "$(bd_posts)" = 0 ] && printf '%s' "$bd_out" | grep -qF 'create screen'; then
     bd_pass "leg jira/create-metric-screen: a mapped field.metric that is not on the type's create screen is refused (rc 2, zero POSTs)"
   else bd_fail_ "leg jira/create-metric-screen: rc=$bd_rc posts=$(bd_posts) out=[$bd_out]"; fi
+
+  # ── scope legs (SWAS-1228, D6): a conf with scope.label=repo-a makes claim/move prove the card is in scope, create
+  # always write the label, edit refuse to remove it, list/rank pass the scope. With no scope key nothing changes (D7).
+  # Each leg names the hand mutant that turns it red. ─────────────────────────────────────────────────────────────────
+  bd_scl="$bd_base/jira-clone-scope"; bd_sclog="$bd_base/.sclog"; bd_scsf="$bd_base/.scsf"
+  cp -R "$bd_jclone" "$bd_scl"
+  printf 'scope.label=repo-a\n' >> "$bd_scl/.kit/tracker.conf"
+  ( cd "$bd_scl" && git add -A && git commit -q -m "fixture: scope.label" )
+  bd_sc_gi() { grep -c "^get-issue --scope repo-a https://ex.atlassian.net cloud AB $1\$" "$bd_sclog" 2>/dev/null || true; }
+  # claim in scope: both reads (pre and post) carry --scope. Mutant: drop --scope from either read in bd_read_issue's callers -> count 1.
+  : > "$bd_sclog"; printf 'Selected for Development' > "$bd_scsf"
+  bd_out=$(cd "$bd_scl" && STUB_LOG="$bd_sclog" STUB_STATE_FILE="$bd_scsf" do_claim ROW-SC-1 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(bd_sc_gi ROW-SC-1)" = 2 ]; then bd_pass "leg scope/claim-in-scope: a scoped claim reads the card twice with --scope repo-a after the op name and succeeds"
+  else bd_fail_ "leg scope/claim-in-scope: rc=$bd_rc reads=$(bd_sc_gi ROW-SC-1) out=[$bd_out]"; fi
+  git --git-dir="$bd_remote" update-ref -d refs/claims/ROW-SC-1 2>/dev/null || true
+  # claim pre-read refuses in-scope no: rc 1, no ref, no tracker write. Mutant: remove bd_scope_gate from the pre-read.
+  : > "$bd_sclog"; printf 'Selected for Development' > "$bd_scsf"
+  bd_out=$(cd "$bd_scl" && STUB_IN_SCOPE=no STUB_LOG="$bd_sclog" STUB_STATE_FILE="$bd_scsf" do_claim ROW-SC-2 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && printf '%s' "$bd_out" | grep -qF "outside this repo's scope" && ! bd_refpresent ROW-SC-2 \
+     && ! grep -q -e '^assign-self ' -e '^transition ' "$bd_sclog"; then bd_pass "leg scope/claim-refuse-out-of-scope: an in-scope=no card is refused by name (rc 1) before any ref or tracker write"
+  else bd_fail_ "leg scope/claim-refuse-out-of-scope: rc=$bd_rc out=[$bd_out] log=[$(cat "$bd_sclog")]"; fi
+  # claim pre-read that cannot prove the scope refuses too (fail-closed). Mutant: treat a missing in-scope line as yes.
+  : > "$bd_sclog"; printf 'Selected for Development' > "$bd_scsf"
+  bd_out=$(cd "$bd_scl" && STUB_IN_SCOPE=unverified STUB_LOG="$bd_sclog" STUB_STATE_FILE="$bd_scsf" do_claim ROW-SC-3 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && printf '%s' "$bd_out" | grep -qF 'could not verify' && ! bd_refpresent ROW-SC-3; then bd_pass "leg scope/claim-refuse-unverified: a card whose scope cannot be read is refused (rc 1), no ref"
+  else bd_fail_ "leg scope/claim-refuse-unverified: rc=$bd_rc out=[$bd_out]"; fi
+  # claim post-read refuses in-scope no (pre-read said yes). Mutant: remove bd_scope_gate from the post-read.
+  : > "$bd_sclog"; printf 'Selected for Development' > "$bd_scsf"
+  bd_out=$(cd "$bd_scl" && STUB_IN_SCOPE=yes STUB_IN_SCOPE_POST=no STUB_LOG="$bd_sclog" STUB_STATE_FILE="$bd_scsf" do_claim ROW-SC-5 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && printf '%s' "$bd_out" | grep -qF "outside this repo's scope" && printf '%s' "$bd_out" | grep -qF 'release does not unassign'; then bd_pass "leg scope/claim-refuse-postread: a post-read that shows the card out of scope is refused (rc 1) and the sentence says how to undo it"
+  else bd_fail_ "leg scope/claim-refuse-postread: rc=$bd_rc out=[$bd_out]"; fi
+  git --git-dir="$bd_remote" update-ref -d refs/claims/ROW-SC-5 2>/dev/null || true
+  # two in-scope lines (one forged) refuse as unverified. Mutant: bd_scope_gate back to the first match (bd_field only).
+  : > "$bd_sclog"; printf 'Selected for Development' > "$bd_scsf"
+  bd_out=$(cd "$bd_scl" && STUB_IN_SCOPE=dup STUB_LOG="$bd_sclog" STUB_STATE_FILE="$bd_scsf" do_claim ROW-SC-8 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && printf '%s' "$bd_out" | grep -qF 'could not verify' && ! bd_refpresent ROW-SC-8; then bd_pass "leg scope/gate-duplicate-line: two in-scope lines in one read refuse as unverified (rc 1), no ref"
+  else bd_fail_ "leg scope/gate-duplicate-line: rc=$bd_rc out=[$bd_out]"; fi
+  # release --stale with no claim ref moves on the caller's word: under a scope an out-of-scope card is refused first.
+  # Mutant: drop the gate in bd_release_jira_stale.
+  : > "$bd_sclog"
+  bd_out=$(cd "$bd_scl" && PATH="$bd_gh:$PATH" STUB_IN_SCOPE=no STUB_STATE='In Progress' STUB_LOG="$bd_sclog" do_release ROW-SC-9 --stale 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && printf '%s' "$bd_out" | grep -qF "outside this repo's scope" && ! grep -q '^transition ' "$bd_sclog"; then bd_pass "leg scope/release-refuse-out-of-scope: a no-ref release --stale of an out-of-scope card is refused (rc 1), no transition"
+  else bd_fail_ "leg scope/release-refuse-out-of-scope: rc=$bd_rc out=[$bd_out] log=[$(cat "$bd_sclog")]"; fi
+  # move in scope and out of scope. Mutant: remove the pre-read gate in do_move -> the out-of-scope move reaches `transition`.
+  : > "$bd_sclog"
+  bd_out=$(cd "$bd_scl" && STUB_STATE=Done STUB_LOG="$bd_sclog" do_move ROW-SC-6 'done' 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(bd_sc_gi ROW-SC-6)" -ge 1 ]; then bd_pass "leg scope/move-in-scope: a scoped move reads the card with --scope first and succeeds"
+  else bd_fail_ "leg scope/move-in-scope: rc=$bd_rc out=[$bd_out]"; fi
+  : > "$bd_sclog"
+  bd_out=$(cd "$bd_scl" && STUB_IN_SCOPE=no STUB_STATE=Done STUB_LOG="$bd_sclog" do_move ROW-SC-7 'done' 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 1 ] && printf '%s' "$bd_out" | grep -qF "outside this repo's scope" && ! grep -q '^transition ' "$bd_sclog"; then bd_pass "leg scope/move-refuse-out-of-scope: an in-scope=no card is refused (rc 1) and no transition is sent"
+  else bd_fail_ "leg scope/move-refuse-out-of-scope: rc=$bd_rc out=[$bd_out] log=[$(cat "$bd_sclog")]"; fi
+  # unset: a claim in the unscoped clone sends no --scope and adds no read. Mutant: always pass --scope.
+  : > "$bd_sclog"; printf 'Selected for Development' > "$bd_scsf"
+  bd_out=$(cd "$bd_jclone" && STUB_LOG="$bd_sclog" STUB_STATE_FILE="$bd_scsf" do_claim ROW-SC-0 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && [ "$(grep -c '^get-issue https://ex.atlassian.net cloud AB ROW-SC-0$' "$bd_sclog" || true)" = 2 ] && ! grep -q -e '--scope' "$bd_sclog"; then bd_pass "leg scope/unset-claim-argv: with no scope.label the claim's reads are byte-for-byte unscoped"
+  else bd_fail_ "leg scope/unset-claim-argv: rc=$bd_rc log=[$(cat "$bd_sclog")] out=[$bd_out]"; fi
+  git --git-dir="$bd_remote" update-ref -d refs/claims/ROW-SC-0 2>/dev/null || true
+  # create: the scope label is always written (first), a repeated --label of it is not doubled, the cap is 9, and a
+  # screen with no labels field is refused by name. Mutants: skip the scope label; leave the cap at 10; allow a no-labels type.
+  bd_cx='scope.label=repo-a'; bd_conf label:size label:risk cloud
+  printf 'issuetype\tTask\nlabels\trepo-a\n' > "$bd_cr_gf"
+  bd_cr --title "x"
+  if [ "$bd_rc" -eq 0 ] && [ "$(cat "$bd_cr_body")" = '{"labels":["repo-a"]}' ] && [ "$(bd_posts)" = 1 ]; then bd_pass "leg scope/create-adds-label: with no --label the create body still carries the scope label, proven by the post-read"
+  else bd_fail_ "leg scope/create-adds-label: rc=$bd_rc posts=$(bd_posts) body=[$(cat "$bd_cr_body" 2>/dev/null)] out=[$bd_out]"; fi
+  printf 'issuetype\tTask\nlabels\trepo-a parked\n' > "$bd_cr_gf"
+  bd_cr --title "x" --label parked --label repo-a
+  if [ "$bd_rc" -eq 0 ] && [ "$(cat "$bd_cr_body")" = '{"labels":["repo-a","parked"]}' ]; then bd_pass "leg scope/create-label-merge: the scope label comes first, --label values follow, a repeated scope label is not doubled"
+  else bd_fail_ "leg scope/create-label-merge: rc=$bd_rc body=[$(cat "$bd_cr_body" 2>/dev/null)] out=[$bd_out]"; fi
+  printf 'issuetype\tTask\nlabels\trepo-a l1 l2 l3 l4 l5 l6 l7 l8 l9\n' > "$bd_cr_gf"
+  bd_cr --title "x" --label l1 --label l2 --label l3 --label l4 --label l5 --label l6 --label l7 --label l8 --label l9
+  bd_rc1=$bd_rc; bd_p1=$(bd_posts)
+  bd_cr --title "x" --label l1 --label l2 --label l3 --label l4 --label l5 --label l6 --label l7 --label l8 --label l9 --label l10
+  if [ "$bd_rc1" -eq 0 ] && [ "$bd_p1" = 1 ] && [ "$bd_rc" -eq 2 ] && [ "$(bd_posts)" = 0 ] && printf '%s' "$bd_out" | grep -qF 'at most 9'; then bd_pass "leg scope/create-label-cap: nine --label values plus the scope label are accepted, a tenth is refused with zero POSTs"
+  else bd_fail_ "leg scope/create-label-cap: rc=$bd_rc1/$bd_rc posts=$bd_p1/$(bd_posts) out=[$bd_out]"; fi
+  bd_cm_cur="$bd_cmdir/nolabels"; bd_cr --title "x"; bd_cm_cur="$bd_cmdir"
+  if [ "$bd_rc" -eq 2 ] && [ "$(bd_posts)" = 0 ] && printf '%s' "$bd_out" | grep -qF "scope label 'repo-a'"; then bd_pass "leg scope/create-no-labels-field: a type whose create screen has no labels field is refused by name under a scope, zero POSTs"
+  else bd_fail_ "leg scope/create-no-labels-field: rc=$bd_rc posts=$(bd_posts) out=[$bd_out]"; fi
+  # edit: --label-remove of the scope is refused before any request; another label is not. Mutant: drop the refusal.
+  : > "$bd_cr_log"
+  bd_out=$(cd "$bd_cc" && STUB_LOG="$bd_cr_log" do_edit AB-5 --label-remove repo-a --dry-run 2>&1); bd_rc=$?
+  bd_o1=$bd_out; bd_rc1=$bd_rc; bd_s1=$(wc -c < "$bd_cr_log" | tr -d ' ')
+  bd_out=$(cd "$bd_cc" && STUB_LOG="$bd_cr_log" do_edit AB-5 --label-remove other --dry-run 2>&1); bd_rc=$?
+  if [ "$bd_rc1" -eq 2 ] && [ "$bd_s1" = 0 ] && printf '%s' "$bd_o1" | grep -qF "scope label" && [ "$bd_rc" -eq 0 ] && printf '%s' "$bd_out" | grep -qF 'DRY RUN'; then bd_pass "leg scope/edit-refuse-scope-remove: --label-remove of the scope label is refused (rc 2, no request); another label still plans"
+  else bd_fail_ "leg scope/edit-refuse-scope-remove: rc=$bd_rc1/$bd_rc stub=$bd_s1 o1=[$bd_o1] out=[$bd_out]"; fi
+  # list and rank pass the scope after the op name; the list header says it is narrowed. Mutant: drop the pair.
+  printf 'AB-2\tReady\nAB-1\tReady\n' > "$bd_base/.scranked"
+  : > "$bd_cr_log"
+  bd_out=$(cd "$bd_cc" && STUB_LOG="$bd_cr_log" STUB_RANKED_PRE="$bd_base/.scranked" do_list 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && grep -qxF 'list-ranked --scope repo-a https://ex.atlassian.net cloud AB 5000 -' "$bd_cr_log" && printf '%s' "$bd_out" | grep -qF '(scope repo-a)'; then bd_pass "leg scope/list-passes-scope: list sends --scope repo-a after the op name and says the list is narrowed"
+  else bd_fail_ "leg scope/list-passes-scope: rc=$bd_rc log=[$(cat "$bd_cr_log")] out=[$bd_out]"; fi
+  : > "$bd_cr_log"
+  bd_out=$(cd "$bd_cc" && STUB_LOG="$bd_cr_log" STUB_RANKED_PRE="$bd_base/.scranked" do_rank AB-1 --top --dry-run 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && grep -qxF 'list-ranked --scope repo-a https://ex.atlassian.net cloud AB 5000' "$bd_cr_log"; then bd_pass "leg scope/rank-passes-scope: rank reads the order with --scope repo-a"
+  else bd_fail_ "leg scope/rank-passes-scope: rc=$bd_rc log=[$(cat "$bd_cr_log")] out=[$bd_out]"; fi
+  # unset: the same list and rank with no scope.label send no pair and the header is unchanged.
+  bd_cx=""; bd_conf label:size label:risk cloud
+  : > "$bd_cr_log"
+  bd_out=$(cd "$bd_cc" && STUB_LOG="$bd_cr_log" STUB_RANKED_PRE="$bd_base/.scranked" do_list 2>&1); bd_rc=$?
+  if [ "$bd_rc" -eq 0 ] && grep -qxF 'list-ranked https://ex.atlassian.net cloud AB 5000 -' "$bd_cr_log" && printf '%s\n' "$bd_out" | grep -qxF 'open cards on AB, in rank order:'; then bd_pass "leg scope/unset-list-argv: with no scope.label list sends no pair and prints the same header"
+  else bd_fail_ "leg scope/unset-list-argv: rc=$bd_rc log=[$(cat "$bd_cr_log")] out=[$bd_out]"; fi
 
   # ── comment legs (KIT-TREE-BOARD-SWITCH §6.5 legs 10-13, B1 --from-record): the adapter is the stub; the record carries
   # TOPSECRET so an argv/log/echo leak is visible, and its SECOND line must never reach the stub at all ───────────────
@@ -3382,6 +3846,156 @@ second line"; bd_cm_cur="$bd_cmdir"
      && [ "$bd_rc3" -eq 2 ] && ! printf '%s' "$bd_o3" | grep -qF 'STUB-PUBLISH'; then
     bd_pass "leg publish: on md it delegates to board-claim.sh publish (its rc is passed through); on a tracker backend it refuses rc 2 without delegating; an argument is refused rc 2"
   else bd_fail_ "leg publish: rc=$bd_rc1/$bd_rc2/$bd_rc3 o1=[$bd_o1] o2=[$bd_o2] o3=[$bd_o3]"; fi
+  # ── contributor-mode cells BD01-BD05 (SWAS-1291) ───────────────────────────────────────────────────────────────────────────────────────────────────────
+  # bd_cm_snap <clone>: one digest line of everything a refused verb must not touch (HEAD, work tree, local refs, the remote's refs, the board bytes).
+  bd_cm_snap() {
+    printf 'head=%s status=%s lrefs=%s rrefs=%s board=%s\n' \
+      "$(git -C "$1" rev-parse HEAD 2>/dev/null)" "$(git -C "$1" status --porcelain 2>/dev/null | cksum)" \
+      "$(git -C "$1" for-each-ref 2>/dev/null | cksum)" "$(git --git-dir="$bd_remote" for-each-ref 2>/dev/null | cksum)" \
+      "$( [ -f "$1/BACKLOG.md" ] && cksum < "$1/BACKLOG.md" || echo none )"
+  }
+  # bd_cm_fresh <name>: a scratch md clone ($bd_cmf) on feat/cm with the move fixture's board.
+  bd_cm_fresh() {
+    bd_cmf="$bd_base/cm-$1"
+    git clone -q "$bd_remote" "$bd_cmf" 2>/dev/null
+    ( cd "$bd_cmf" && git config user.name "Fixture Dev" && git config user.email "dev@example.com" && git config commit.gpgsign false \
+      && git checkout -q -b feat/cm && printf '# CLAUDE.md\n\nBacklog backend: md\n' > CLAUDE.md && cp "$bd_mvc/BACKLOG.md" BACKLOG.md \
+      && git add -A && git commit -q -m "fixture: cm" ) >/dev/null 2>&1
+  }
+  # bd_cm_ok <board.sh> <verb> <dest> <clone> <args...>: 0 when the run was refused with status 12, by ONE sentence of the design §3 shape that names <dest>
+  # and (BD_CM_WHY, default: a definite answer) the cause, with no `!`, "dev clone" or "parent Q", and the clone and the remote are byte-unchanged.
+  bd_cm_ok() {
+    _co_self=$1; _co_verb=$2; _co_dest=$3; _co_clone=$4; shift 4
+    _co_why=${BD_CM_WHY:-does not carry the kit}
+    _co_pre=$(bd_cm_snap "$_co_clone")
+    bd_out=$(cd "$_co_clone" && sh "$_co_self" "$@" 2>&1); bd_rc=$?
+    _co_post=$(bd_cm_snap "$_co_clone")
+    [ "$bd_rc" -eq 12 ] && [ "$_co_pre" = "$_co_post" ] || return 1
+    case "$bd_out" in *'
+'*) return 1 ;; esac
+    case "$bd_out" in *'!'*|*'dev clone'*|*'parent Q'*) return 1 ;; esac
+    case "$bd_out" in
+      "$_co_verb: contributor mode ($_co_dest's default branch $_co_why) — $_co_verb refused: "*". Instead: "*.) return 0 ;;
+    esac
+    return 1
+  }
+  bd_cm_cell() { # <cell> <label> <board.sh> <verb> <dest> <clone> <args...>
+    _cc_cell=$1; _cc_label=$2; _cc_self=$3; shift 3
+    if bd_cm_ok "$_cc_self" "$@"; then bd_pass "cell $_cc_cell/$_cc_label: refused with status 12, the one §3 sentence names the destination, and the clone and remote are unchanged"
+    else bd_fail_ "cell $_cc_cell/$_cc_label: rc=$bd_rc out=[$bd_out]"; fi
+  }
+  # bd_cm_adopt_ok <board.sh> <clone>: the adopted control: an md `create` is NOT refused with 12 (rc 2, its own sentence).
+  bd_cm_adopt_ok() {
+    bd_out=$(cd "$2" && sh "$1" create --title "A card" 2>&1); bd_rc=$?
+    [ "$bd_rc" -eq 2 ] && printf '%s' "$bd_out" | grep -qF 'no write adapter'
+  }
+  bd_cm_fresh team
+  bd_cm_team=$bd_cmf
+  bd_cmtop=$(cd "$bd_cm_team" && git rev-parse --show-toplevel)
+  # BD01: a contributor answer refuses each judged verb before its first write (kit-c: definite)
+  bd_cm_cell BD01 release-md "$bd_kitc/scripts/board.sh" "board release" "the write remote" "$bd_mvc" release MV-3
+  bd_cm_cell BD01 release-jira "$bd_kitc/scripts/board.sh" "board release" "the write remote" "$bd_jclone" release AB-5 --stale
+  bd_cm_cell BD01 move-md "$bd_kitc/scripts/board.sh" "board move" "$bd_mvtop/BACKLOG.md" "$bd_mvc" move MV-5 in-review --pr 77
+  bd_cm_cell BD01 publish "$bd_kitc/scripts/board.sh" "board publish" "the write remote" "$bd_base/md-clone" publish
+  bd_cm_cell BD01 create-md "$bd_kitc/scripts/board.sh" "board create" "$bd_mvtop/BACKLOG.md" "$bd_mvc" create --title "A card"
+  bd_cm_cell BD01 migrate-freeze "$bd_kitc/scripts/board.sh" "board migrate --freeze" "BACKLOG.md" "$bd_mvc" migrate --from BACKLOG.md --plan "$bd_base/none.tsv" --freeze --date 2026-12-05
+  if bd_cm_adopt_ok "$bd_kita/scripts/board.sh" "$bd_mvc"; then bd_pass "cell BD01/adopted-control: an adopted md create is not refused with 12 (rc 2, its own sentence)"
+  else bd_fail_ "cell BD01/adopted-control: rc=$bd_rc out=[$bd_out]"; fi
+  # BD02: step 0 refuses before the destination is read: GIT_SSH set reads `unverified env`, whatever the stub library would answer
+  if ( BD_CM_WHY='does not carry the kit, or: could not be read: env'; GIT_SSH=/usr/bin/true; export GIT_SSH
+       bd_cm_ok "$bd_kita/scripts/board.sh" "board release" "the write remote" "$bd_cm_team" release CM-1 ); then
+    bd_pass "cell BD02/step0-push: GIT_SSH set refuses a push verb with status 12 naming step env, the state unchanged"
+  else bd_fail_ "cell BD02/step0-push: failed"; fi
+  if ( BD_CM_WHY='does not carry the kit, or: could not be read: env'; GIT_SSH=/usr/bin/true; export GIT_SSH
+       bd_cm_ok "$bd_kita/scripts/board.sh" "board create" "$bd_cmtop/BACKLOG.md" "$bd_cm_team" create --title "A card" ); then
+    bd_pass "cell BD02/step0-file: GIT_SSH set refuses a file verb with status 12 naming step env, the state unchanged"
+  else bd_fail_ "cell BD02/step0-file: failed"; fi
+  # BD03: the REAL library on real repos: a team clone (origin is a path: `unverified url`) refuses; a repo with no remote is `local` and is not refused
+  bd_cm_lcl="$bd_base/cm-local"; mkdir -p "$bd_cm_lcl"
+  ( cd "$bd_cm_lcl" && git init -q && git config user.name "Fixture Dev" && git config user.email "dev@example.com" && git config commit.gpgsign false \
+    && printf '# CLAUDE.md\n\nBacklog backend: md\n' > CLAUDE.md && cp "$bd_mvc/BACKLOG.md" BACKLOG.md && git add -A && git commit -q -m "fixture: local" ) >/dev/null 2>&1
+  bd_s1=$(bd_cm_snap "$bd_cm_team")
+  bd_out=$(cd "$bd_cm_team" && env -u BOARD_CLAIM_REMOTE -u BOARD_CLAIM_BOARD sh "$bd_real_self" publish 2>&1); bd_rc=$?
+  case "$bd_out" in
+    "board publish: contributor mode (origin's default branch does not carry the kit, or: could not be read: url) — board publish refused: "*) bd_ok1=1 ;;
+    *) bd_ok1=0 ;;
+  esac
+  if [ "$bd_rc" -eq 12 ] && [ "$bd_ok1" = 1 ] && [ "$bd_s1" = "$(bd_cm_snap "$bd_cm_team")" ]; then bd_pass "cell BD03/team-push: the real library refuses a push from a clone whose origin it cannot read (status 12, step url), the state unchanged"
+  else bd_fail_ "cell BD03/team-push: rc=$bd_rc out=[$bd_out]"; fi
+  bd_out=$(cd "$bd_cm_lcl" && env -u BOARD_CLAIM_REMOTE -u BOARD_CLAIM_BOARD sh "$bd_real_self" publish 2>&1); bd_rc=$?
+  if [ "$bd_rc" -ne 12 ] && ! printf '%s' "$bd_out" | grep -qF 'contributor mode'; then bd_pass "cell BD03/local-push: a repo with no remote is local and a push verb is not refused by contributor mode"
+  else bd_fail_ "cell BD03/local-push: rc=$bd_rc out=[$bd_out]"; fi
+  bd_out=$(cd "$bd_cm_lcl" && env -u BOARD_CLAIM_REMOTE BOARD_CLAIM_BOARD="$bd_cm_team/BACKLOG.md" sh "$bd_real_self" move MV-5 in-review --pr 77 2>&1); bd_rc=$?
+  case "$bd_out" in
+    "board move: contributor mode ($bd_cm_team/BACKLOG.md's default branch does not carry the kit, or: could not be read: url) — board move refused: "*) bd_ok1=1 ;;
+    *) bd_ok1=0 ;;
+  esac
+  if [ "$bd_rc" -eq 12 ] && [ "$bd_ok1" = 1 ] && [ "$bd_s1" = "$(bd_cm_snap "$bd_cm_team")" ]; then bd_pass "cell BD03/board-path: the board-path setting is judged: a local repo whose BOARD_CLAIM_BOARD points into a team clone is refused (status 12), the team clone unchanged"
+  else bd_fail_ "cell BD03/board-path: rc=$bd_rc out=[$bd_out]"; fi
+  bd_out=$(cd "$bd_cm_lcl" && env -u BOARD_CLAIM_REMOTE -u BOARD_CLAIM_BOARD sh "$bd_real_self" move MV-5 in-review --pr 77 2>&1); bd_rc=$?
+  if [ "$bd_rc" -ne 12 ] && ! printf '%s' "$bd_out" | grep -qF 'contributor mode'; then bd_pass "cell BD03/board-local: the same move on the local repo's own board is not refused by contributor mode"
+  else bd_fail_ "cell BD03/board-local: rc=$bd_rc out=[$bd_out]"; fi
+  # BD04: a nested board-claim.sh refusal (status 12) is forwarded unchanged; board.sh made no write of its own before it (the claim verb writes only through the delegate)
+  bd_cm_log="$bd_base/.cm-log"
+  printf '#!/bin/sh\necho "STUB-NESTED $*" >&2\nexit 12\n' > "$bd_base/nest-stub.sh"
+  bd_nest_save=$BD_CLAIM_SH; BD_CLAIM_SH="$bd_base/nest-stub.sh"
+  bd_s1=$(bd_cm_snap "$bd_base/md-clone")
+  bd_out=$(cd "$bd_base/md-clone" && do_claim ROW-1 2>&1); bd_rc1=$?; bd_o1=$bd_out
+  bd_s2=$(bd_cm_snap "$bd_base/md-clone")
+  : > "$bd_cm_log"; bd_s3=$(bd_cm_snap "$bd_jclone")
+  bd_out=$(cd "$bd_jclone" && STUB_LOG="$bd_cm_log" STUB_STATE='Selected for Development' do_claim ROW-JIRA-20 2>&1); bd_rc2=$?; bd_o2=$bd_out
+  bd_s4=$(bd_cm_snap "$bd_jclone")
+  BD_CLAIM_SH=$bd_nest_save
+  if [ "$bd_rc1" -eq 12 ] && [ "$bd_o1" = 'STUB-NESTED claim ROW-1' ] && [ "$bd_s1" = "$bd_s2" ]; then bd_pass "cell BD04/md-claim: a nested status 12 comes back from the md claim unchanged, the state unchanged"
+  else bd_fail_ "cell BD04/md-claim: rc=$bd_rc1 out=[$bd_o1]"; fi
+  if [ "$bd_rc2" -eq 12 ] && printf '%s' "$bd_o2" | grep -qF 'STUB-NESTED claim-ref ROW-JIRA-20' && [ "$bd_s3" = "$bd_s4" ] \
+     && ! grep -qE '^(assign-self|transition|create|edit|rank|comment) ' "$bd_cm_log"; then
+    bd_pass "cell BD04/jira-claim: a nested status 12 comes back from the tracker claim unchanged, with no tracker write and the state unchanged"
+  else bd_fail_ "cell BD04/jira-claim: rc=$bd_rc2 out=[$bd_o2] log=[$(cat "$bd_cm_log")]"; fi
+  # BD05: show and list are kept: with a contributor answer they print what an adopted run prints and make no write
+  printf 'key\tAB-1\n' > "$bd_base/.cm-show"
+  bd_cm_lsrun() { # <lib>: one in-process list and one show with that library sourced
+    # shellcheck source=/dev/null
+    ( . "$1"; KM_LIB=$1
+      cd "$bd_jclone" || exit 9
+      : > "$bd_cm_log"
+      STUB_LOG="$bd_cm_log" STUB_RANKED_PRE="$bd_base/.rk-pre" do_list 2>&1; echo "list-rc=$?"
+      STUB_LOG="$bd_cm_log" STUB_SHOW="$bd_base/.cm-show" do_show AB-1 2>&1; echo "show-rc=$?" )
+  }
+  bd_o1=$(bd_cm_lsrun "$bd_kita/scripts/kit-mode-lib.sh"); bd_w1=$(grep -cE '^(assign-self|transition|create|edit|rank|comment) ' "$bd_cm_log")
+  bd_o2=$(bd_cm_lsrun "$bd_kitc/scripts/kit-mode-lib.sh"); bd_w2=$(grep -cE '^(assign-self|transition|create|edit|rank|comment) ' "$bd_cm_log")
+  if [ "$bd_o1" = "$bd_o2" ] && printf '%s' "$bd_o2" | grep -qxF 'list-rc=0' && [ "$bd_w1" = 0 ] && [ "$bd_w2" = 0 ] && ! printf '%s' "$bd_o2" | grep -qF 'contributor mode'; then
+    bd_pass "cell BD05/show-list: list and show print the same and write nothing under a contributor answer"
+  else bd_fail_ "cell BD05/show-list: writes=$bd_w1/$bd_w2 adopted=[$bd_o1] contributor=[$bd_o2]"; fi
+  bd_out=$(cd "$bd_base/md-clone" && sh "$bd_kitc/scripts/board.sh" list 2>&1); bd_rc1=$?; bd_o1=$bd_out
+  bd_out=$(cd "$bd_base/md-clone" && sh "$bd_kitc/scripts/board.sh" show AB-1 2>&1); bd_rc2=$?
+  if [ "$bd_rc1" -eq 2 ] && [ "$bd_rc2" -eq 2 ] && ! printf '%s%s' "$bd_o1" "$bd_out" | grep -qF 'contributor mode'; then
+    bd_pass "cell BD05/md-spawned: spawned from the contributor kit on md, list and show keep their own rc 2 and never name contributor mode"
+  else bd_fail_ "cell BD05/md-spawned: rc=$bd_rc1/$bd_rc2 o1=[$bd_o1] o2=[$bd_out]"; fi
+  # mutants: a copy of the kit with the line(s) ending `# MUT-<TAG>` changed (delegates are recorders); killed when its cell's predicate no longer holds
+  bd_cm_mut() { # <label> <TAG> <sed> <adopted|contributor-definite> <env|plain> <predicate> <predicate args after the script...>
+    _mu_label=$1; _mu_tag=$2; _mu_sed=$3; _mu_kind=$4; _mu_env=$5; _mu_fn=$6; shift 6
+    _mu_dir="$bd_base/mut-$_mu_label"
+    if ! { bd_cp_kit "$_mu_dir" "$_mu_kind" && bd_cm_stubs "$_mu_dir"; }; then bd_fail_ "mutant $_mu_label: the kit copy could not be made"; return 0; fi
+    sed "/# MUT-$_mu_tag\$/$_mu_sed" "$here/board.sh" > "$_mu_dir/scripts/board.sh"
+    if cmp -s "$here/board.sh" "$_mu_dir/scripts/board.sh"; then bd_fail_ "mutant $_mu_label: the mutant did not apply (no line ends with # MUT-$_mu_tag)"; return 0; fi
+    if [ "$_mu_env" = env ]; then
+      if ( BD_CM_WHY='does not carry the kit, or: could not be read: env'; GIT_SSH=/usr/bin/true; export GIT_SSH; "$_mu_fn" "$_mu_dir/scripts/board.sh" "$@" ); then _mu_live=1; else _mu_live=0; fi
+    else
+      if "$_mu_fn" "$_mu_dir/scripts/board.sh" "$@"; then _mu_live=1; else _mu_live=0; fi
+    fi
+    if [ "$_mu_live" = 0 ]; then bd_pass "mutant $_mu_label (MUT-$_mu_tag): killed"; else bd_fail_ "mutant $_mu_label (MUT-$_mu_tag): SURVIVED"; fi
+    rm -rf "$_mu_dir"
+  }
+  bd_cm_mut step0-skipped BD-STEP0 's/.*/  _cj_ans=""; _cj_rc=0/' adopted env bd_cm_ok "board release" "the write remote" "$bd_cm_team" release CM-1                      # killed by BD02/step0-push
+  bd_cm_mut file-arm-passes BD-FILE 's/.*/      *) _cj_ans=adopted ;;/' contributor-definite plain bd_cm_ok "board move" "$bd_mvtop/BACKLOG.md" "$bd_mvc" move MV-5 in-review --pr 77   # BD01/move-md
+  bd_cm_mut adopted-refused BD-PASS 's/adopted|local|own/local|own/' adopted plain bd_cm_adopt_ok "$bd_mvc"                                                            # BD01/adopted-control
+  bd_cm_mut status-not-12 BD-STATUS 's/return 12/return 2/' contributor-definite plain bd_cm_ok "board release" "the write remote" "$bd_mvc" release MV-3                  # BD01/release-md
+  bd_cm_mut release-unjudged BD-RELEASE 's/.*/  :/' contributor-definite plain bd_cm_ok "board release" "the write remote" "$bd_mvc" release MV-3                         # BD01/release-md
+  bd_cm_mut publish-unjudged BD-PUBLISH 's/.*/  :/' contributor-definite plain bd_cm_ok "board publish" "the write remote" "$bd_base/md-clone" publish                    # BD01/publish
+  bd_cm_mut move-unjudged BD-MOVE 's/.*/  :/' contributor-definite plain bd_cm_ok "board move" "$bd_mvtop/BACKLOG.md" "$bd_mvc" move MV-5 in-review --pr 77              # BD01/move-md
+  bd_cm_mut create-unjudged BD-CREATE 's/.*/  :/' contributor-definite plain bd_cm_ok "board create" "$bd_mvtop/BACKLOG.md" "$bd_mvc" create --title "A card"            # BD01/create-md
+  bd_cm_mut freeze-unjudged BD-FREEZE 's/.*/  return 0/' contributor-definite plain bd_cm_ok "board migrate --freeze" "BACKLOG.md" "$bd_mvc" migrate --from BACKLOG.md --plan "$bd_base/none.tsv" --freeze --date 2026-12-05   # BD01/migrate-freeze
   # ── list legs (SWAS-659): the adapter is always asked for the whole board (the ceiling, no limit); --limit only slices what came back ──
   bd_ls() { # <args…>: one list, in-process, adapter log reset; bd_ls_src = the stub's lines, bd_ls_rc = the stub's failure rc
     : > "$bd_rkl"
@@ -3896,7 +4510,7 @@ case "${1:-}" in
   list)       shift; if do_list "$@"; then bd_rc_main=0; else bd_rc_main=$?; fi ;;
   show)       shift; if do_show "$@"; then bd_rc_main=0; else bd_rc_main=$?; fi ;;
   edit)       shift; if do_edit "$@"; then bd_rc_main=0; else bd_rc_main=$?; fi ;;
-  migrate)    shift; exec sh "$here/board-migrate.sh" "$@" ;;
+  migrate)    shift; if bd_migrate_judge "$@"; then exec sh "$here/board-migrate.sh" "$@"; else bd_rc_main=$?; fi ;;   # SWAS-1291: --freeze rewrites the --from board file
   -h|--help)  bd_usage; bd_rc_main=2 ;;
   "")         bd_usage; bd_rc_main=2 ;;
   *)          echo "board.sh: unknown verb '$1'" >&2; bd_usage; bd_rc_main=2 ;;
