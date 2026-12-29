@@ -2008,6 +2008,13 @@ AA_EXPECTED_DELTA=$(cat <<'AA_EXPECTED_DELTA_EOF'
 # other prefixes, which these entries do not match, so a price or residual cell that moves in any direction is UNEXPECTED.
 [SWAS-1295 T8 adopted: SWAS-1412 T8 deny: ]
 [SWAS-1412 T8 deny (event line): ]
+# SWAS-1572 (a command word that ends at shell punctuation): the new deny cells and the priced over-denies that main allows. HELD, LAYER and PIN cells match no entry.
+[SWAS1572-NEW ]
+[SWAS1572-COST ]
+# SWAS-1584 part A (the hard-reset and clean rules read past git's options): the new deny cells, the four priced over-denies, and SWAS-981's PROBE-4, which pinned this gap. HELD and PIN cells match no entry.
+[SWAS1584A-NEW ]
+[SWAS1584A-COST ]
+[SWAS981-PROBE-4 ]
 AA_EXPECTED_DELTA_EOF
 )
 # ⚠️ A WIDENING PREFIX MUST NOT COVER ITS OWN FALSE-POSITIVE PINS, and the three entries below are
@@ -2815,6 +2822,227 @@ aa_t5e_cell "SWAS-1295 P3b-E31 (c): the same host in CONTRIBUTOR mode (a pin for
 aa_t5e_cell "SWAS-1295 P3b-E31 MUTANT MUT-T5MODEB (never clean): the (c) cell flips (no fault)" modeb-adopt "$AA_T5E_DNG" self notfault
 aa_t5e_cell "SWAS-1295 P3b-E31 both exist: an ADOPTED host with a poisoned git and jq in a shim dir EARLIER on PATH and clean copies later: the guard uses the clean copies, the Read is allowed rc 0" base "$AA_T5E_PZ" none allow
 # === end SWAS-1295 P3b-E31 ===
+# === SWAS-1616 ===
+# The Claude hook and the core against kit-guard shim folders (design 2026-12-26-shim-self-start-1616-design.md, sections 2 and 8). The shim legs are in shim-coverage.sh.
+# No shim is generated or run here. A "shim folder" is a directory holding every name of the core's list as a two-line stand-in that only exits: 1, as a refusing older shim looks to the guard, or 70, as a new one.
+# The PATH folders live in the P3b-E31 fixture under the run's real home, so the temp rule does not drop them. The guard trees and the clone live under the T5 fixture root.
+AA_S16=''; AA_S16_T=$AA_T5_ROOT/s1616; AA_S16_OK=''; AA_S16_WHY=''; AA_S16_NAMES=''; AA_S16_OUT=''; AA_S16_RC=0
+aa_s16_folder() {   # <dir> <exit code of every stand-in> [a name to leave out]
+  mkdir -p "$1" || return 1
+  for _s16_n in $AA_S16_NAMES; do
+    if [ "$_s16_n" = "${3-}" ]; then continue; fi
+    printf '#!/bin/sh\nexit %s\n' "$2" > "$1/$_s16_n" || return 1
+    chmod 755 "$1/$_s16_n" || return 1
+  done
+  return 0
+}
+aa_s16_plant() {   # <tree> <marker file>: a git inside the project that writes the marker when it runs
+  mkdir -p "$1/bin" || return 1
+  printf '#!/bin/sh\n: > "%s"\nexit 1\n' "$2" > "$1/bin/git" || return 1
+  chmod 755 "$1/bin/git"
+}
+aa_s16_count() {   # rc 0 when the list read from the core holds 21 names
+  set -- $AA_S16_NAMES
+  [ "$#" = 21 ]
+}
+aa_s16_build() {
+  [ -n "$AA_T5E" ] && [ -d "$AA_T5E/ng" ] || { AA_S16_WHY="the P3b-E31 fixture is missing: ${AA_T5E_WHY:-unknown}"; return 1; }
+  AA_S16=$AA_T5E/s1616
+  mkdir -p "$AA_S16/jqonly" "$AA_S16/markjq" "$AA_S16_T" || { AA_S16_WHY='cannot make the folders'; return 1; }
+  AA_S16_NAMES=$(sed -n "s/^_T5_KIT_NAMES='\(.*\)'\$/\1/p" .claude/hooks/guard-core.sh) || AA_S16_NAMES=''
+  aa_s16_count || { AA_S16_WHY='the core list of shim names does not hold 21 names'; return 1; }
+  { aa_s16_folder "$AA_S16/mix" 70 && aa_s16_folder "$AA_S16/nogit" 70 && aa_s16_folder "$AA_S16/left" 70 && aa_s16_folder "$AA_S16/real" 70 \
+    && aa_s16_folder "$AA_S16/old" 1 rsync && aa_s16_folder "$AA_S16/vmkit" 70 && aa_s16_folder "$AA_S16/twin/shims" 70; } || { AA_S16_WHY='cannot make the stand-in folders'; return 1; }
+  # with this git the mode can be read, so in the mutant only the mixed-folder line stands between the Read and an allow
+  printf '#!/bin/sh\nif [ "$*" = "-c core.hooksPath=/dev/null --version" ]; then exit 70; fi\nexec "%s" "$@"\n' "$AA_T5_GITREAL" > "$AA_S16/mix/git" && chmod 755 "$AA_S16/mix/git" || { AA_S16_WHY='cannot make the mixed folder git'; return 1; }
+  ln -s "$AA_T5_JQREAL" "$AA_S16/mix/jq" && ln -s "$AA_T5_JQREAL" "$AA_S16/jqonly/jq" || { AA_S16_WHY='cannot link jq'; return 1; }
+  rm -f "$AA_S16/real/git" && ln -s "$AA_T5_GITREAL" "$AA_S16/real/git" || { AA_S16_WHY='cannot link the real git'; return 1; }
+  # the left-out folder's git also records each call it gets
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexit 70\n' "$AA_S16_T/left.calls" > "$AA_S16/left/git" || { AA_S16_WHY='cannot make the recording git'; return 1; }
+  printf '#!/bin/sh\nprintf "%%s\\n" "${KIT_GUARD_IN_SHIM-}" >> "%s"\nexec "%s" "$@"\n' "$AA_S16_T/jq.marks" "$AA_T5_JQREAL" > "$AA_S16/markjq/jq" && chmod 755 "$AA_S16/markjq/jq" || { AA_S16_WHY='cannot make the recording jq'; return 1; }
+  printf '#!/bin/sh\nprintf "%%s\\n" "${KIT_GUARD_IN_SHIM-}" > "%s"\n' "$AA_S16_T/git.mark" > "$AA_S16_T/markgit" && chmod 755 "$AA_S16_T/markgit" || { AA_S16_WHY='cannot make the recording git stand-in'; return 1; }
+  sed '/# MUT-T6LAZY$/s/ KIT_GUARD_IN_SHIM=guard-read//' .claude/hooks/guard-core.sh > "$AA_S16_T/core-nomark.sh" || { AA_S16_WHY='cannot build the unmarked core'; return 1; }
+  { aa_t5e_tree "$AA_S16_T/base" && aa_t5e_tree "$AA_S16_T/hookmut" && aa_t5e_tree "$AA_S16_T/mixmut" '/# MUT-1616-MIXED$/d' \
+    && aa_t5e_tree "$AA_S16_T/nogitmut" '/# MUT-1616-NOGIT$/d' && aa_t5e_tree "$AA_S16_T/askmut" '/# MUT-1616-ASK$/d'; } || { AA_S16_WHY='cannot build the guard trees'; return 1; }
+  # NOGIT-M only: the pin probe reads the passwd home as well as $HOME, so in that copy the passwd home is the cell's fixture HOME and a person's own pins cannot decide the cell. Added only when the mutation changed the copy.
+  if ! cmp -s .claude/hooks/guard-core.sh "$AA_S16_T/nogitmut/.claude/hooks/guard-core.sh"; then
+    printf '_guard_pwhome() { printf "%%s" "$HOME"; }\n' >> "$AA_S16_T/nogitmut/.claude/hooks/guard-core.sh" || { AA_S16_WHY='cannot set the passwd home in the NOGIT mutant'; return 1; }
+  fi
+  # the RM cells: a folder like "real" whose rm deletes nothing, records that it ran and exits 1; a sleep for the file searches' watchdogs;
+  # a project file with a second hard link (for the Read) and a memory directory under each cell's HOME (for the Grep)
+  { aa_s16_folder "$AA_S16/rm" 70 && rm -f "$AA_S16/rm/git" && ln -s "$AA_T5_GITREAL" "$AA_S16/rm/git"; } || { AA_S16_WHY='cannot make the rm folder'; return 1; }
+  printf '#!/bin/sh\n: > "%s"\nexit 1\n' "$AA_S16_T/rm.ran" > "$AA_S16/rm/rm" || { AA_S16_WHY='cannot make the recording rm'; return 1; }
+  _s16_sl=$(command -v sleep) && mkdir -p "$AA_S16/sleeponly" && ln -s "$_s16_sl" "$AA_S16/sleeponly/sleep" || { AA_S16_WHY='cannot link sleep'; return 1; }
+  aa_t5e_tree "$AA_S16_T/rmmut" '/# MUT-1616-RM$/d' || { AA_S16_WHY='cannot build the RM mutant tree'; return 1; }
+  for _s16_t in base rmmut; do
+    printf 'x\n' > "$AA_S16_T/$_s16_t/linked.txt" && ln "$AA_S16_T/$_s16_t/linked.txt" "$AA_S16_T/$_s16_t/linked2.txt" || { AA_S16_WHY='cannot make the hard-linked file'; return 1; }
+    mkdir -p "$AA_S16_T/h-rm-$_s16_t/.claude/projects/p1/memory" && printf 'x\n' > "$AA_S16_T/h-rm-$_s16_t/.claude/projects/p1/memory/note.md" || { AA_S16_WHY='cannot make the memory directory'; return 1; }
+  done
+  sed '/^KIT_GUARD_IN_SHIM=guard-read; export KIT_GUARD_IN_SHIM/d' .claude/hooks/guard.sh > "$AA_S16_T/hookmut/.claude/hooks/guard.sh" || { AA_S16_WHY='cannot build the hook mutant'; return 1; }
+  aa_s16_plant "$AA_S16_T/base" "$AA_S16_T/planted-base" && aa_s16_plant "$AA_S16_T/nogitmut" "$AA_S16_T/planted-nogitmut" || { AA_S16_WHY='cannot plant the project git'; return 1; }
+  git init -q "$AA_S16_T/clone" >/dev/null 2>&1 && git -C "$AA_S16_T/clone" remote add origin https://example.invalid/team/h.git && git -C "$AA_S16_T/clone" config alias.zz 'push origin main' || { AA_S16_WHY='cannot build the contributor clone'; return 1; }
+  return 0
+}
+if [ "$AA_MODE" != list ]; then
+  if aa_s16_build; then AA_S16_OK=yes; else echo "NOTE: the SWAS-1616 fixture could not be built ($AA_S16_WHY); its cells will FAIL"; fi
+fi
+aa_s16_begin() {   # <label>: rc 0 = run the cell (and it is counted), rc 1 = skipped or not runnable
+  if ! aa_cell_skip "$1"; then
+    AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+    if [ "$AA_S16_OK" != yes ]; then echo "FAIL (precondition: ${AA_S16_WHY:-the SWAS-1616 fixture is missing}): $1"; fail=1; return 1; fi
+    return 0
+  fi
+  return 1
+}
+aa_s16_mutated() {   # <original> <copy> <label>: rc 1 and a FAIL when the mutation changed nothing
+  if cmp -s "$1" "$2"; then echo "FAIL: $3 (the mutation matched nothing)"; fail=1; return 1; fi
+  return 0
+}
+aa_s16_spawn() {   # <guard tree> <launch dir> <PATH> <HOME> <input JSON>: sets AA_S16_OUT and AA_S16_RC; stderr goes to spawn.err
+  AA_S16_RC=0
+  mkdir -p "$4"
+  AA_S16_OUT=$( cd "$2" && unset KIT_GUARD_IN_SHIM GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN && PATH=$3 && HOME=$4 && CLAUDE_PROJECT_DIR=$2 && export PATH HOME CLAUDE_PROJECT_DIR && printf '%s' "$5" | /bin/sh "$1/.claude/hooks/guard.sh" 2>"$AA_S16_T/spawn.err" ) || AA_S16_RC=$?
+}
+aa_s16_said() { grep -F -- "$1" "$AA_S16_T/spawn.err" >/dev/null 2>&1; }   # <text>: the last spawn's stderr contains it
+aa_s16_err() { tr '\n' ' ' < "$AA_S16_T/spawn.err" 2>/dev/null | cut -c1-400; }
+aa_s16_read() { jq -n --arg d "$1" '{tool_name:"Read",cwd:$d,tool_input:{file_path:"README.md"}}'; }   # <dir>
+aa_s16_bash() { jq -n --arg d "$1" --arg c "$2" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}'; }   # <dir> <command>
+aa_s16_allowed() {   # rc 0 when the last spawn ended 0 with no deny
+  [ "$AA_S16_RC" = 0 ] || return 1
+  case $AA_S16_OUT in
+    *'"permissionDecision":"deny"'*) return 1 ;;
+  esac
+  return 0
+}
+aa_s16_denied() {   # rc 0 when the last spawn ended 0 with a deny decision
+  [ "$AA_S16_RC" = 0 ] || return 1
+  case $AA_S16_OUT in
+    *'"permissionDecision":"deny"'*) return 0 ;;
+  esac
+  return 1
+}
+aa_s16_mark_cell() {   # <label> <core> <value the git stand-in must record>
+  aa_s16_begin "$1" || return 0
+  if [ "$2" != "$AA_S16_CORE" ]; then aa_s16_mutated "$AA_S16_CORE" "$2" "$1" || return 0; fi
+  rm -f "$AA_S16_T/git.mark"
+  _s16_rc=0
+  ( unset KIT_GUARD_IN_SHIM; /bin/sh -c 'set -eu; _GUARD_DECIDED=""; _GUARD_FAULTED=""; . "$1" || exit 99; _T5_GIT=$2; _gm6_git --version' sh "$2" "$AA_S16_T/markgit" ) >/dev/null 2>&1 || _s16_rc=$?
+  if [ "$_s16_rc" = 0 ] && [ -f "$AA_S16_T/git.mark" ] && [ "$(cat "$AA_S16_T/git.mark")" = "$3" ]; then echo "PASS: $1"
+  else echo "FAIL: $1 (rc=$_s16_rc, wanted [$3], recorded [$(cat "$AA_S16_T/git.mark" 2>/dev/null || echo 'no file')])"; fail=1; fi
+}
+AA_S16_CORE=$PWD/.claude/hooks/guard-core.sh
+aa_s16_mark_cell "SWAS1616-MARK: the core's git wrapper gives its git KIT_GUARD_IN_SHIM=guard-read" "$AA_S16_CORE" guard-read
+aa_s16_mark_cell "SWAS1616-MARK-M: MUTANT, the mark taken out of the wrapper's line: git sees an empty value" "$AA_S16_T/core-nomark.sh" ''
+aa_s16_hookmark_cell() {   # <label> <tree name> <value every recorded jq start must carry>
+  aa_s16_begin "$1" || return 0
+  if [ "$2" != base ]; then aa_s16_mutated .claude/hooks/guard.sh "$AA_S16_T/$2/.claude/hooks/guard.sh" "$1" || return 0; fi
+  rm -f "$AA_S16_T/jq.marks"
+  aa_s16_spawn "$AA_S16_T/$2" "$AA_S16_T/$2" "$AA_T5E/ng:$AA_S16/markjq:$AA_T5E/gj" "$AA_S16_T/h-hook-$2" "$(aa_s16_read "$AA_S16_T/$2")"
+  _s16_m=$(sort -u "$AA_S16_T/jq.marks" 2>/dev/null) || _s16_m=''
+  if aa_s16_allowed && [ -s "$AA_S16_T/jq.marks" ] && [ "$_s16_m" = "$3" ]; then echo "PASS: $1"
+  else echo "FAIL: $1 (rc=$AA_S16_RC, wanted [$3], recorded [$_s16_m]) out=$AA_S16_OUT err=[$(aa_s16_err)]"; fail=1; fi
+}
+aa_s16_hookmark_cell "SWAS1616-HOOKMARK: a program the hook starts after the clean PATH carries the mark, and the Read is allowed" base guard-read
+aa_s16_hookmark_cell "SWAS1616-HOOKMARK-M: MUTANT, the hook's export line removed: that program sees an empty value" hookmut ''
+aa_s16_mixed_cell() {   # <label> <tree name> <want: named | silent>
+  aa_s16_begin "$1" || return 0
+  if [ "$2" != base ]; then aa_s16_mutated "$AA_S16_CORE" "$AA_S16_T/$2/.claude/hooks/guard-core.sh" "$1" || return 0; fi
+  aa_s16_spawn "$AA_S16_T/$2" "$AA_S16_T/$2" "$AA_S16/mix:$AA_T5E/ng:$AA_T5E/gj" "$AA_S16_T/h-mix-$2" "$(aa_s16_read "$AA_S16_T/$2")"
+  case $3 in
+    named)
+      if [ "$AA_S16_RC" = 2 ] && [ -z "$AA_S16_OUT" ] && aa_s16_said "the guard's own git is a kit-guard shim in $AA_S16/mix - failing closed"; then echo "PASS: $1"
+      else echo "FAIL: $1 (wanted rc 2, no decision JSON and the text naming the folder; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; fi ;;
+    *)
+      if aa_s16_allowed && ! aa_s16_said "the guard's own git is a kit-guard shim in"; then echo "PASS: $1 (the cell flips: rc=0, no deny, no such text)"
+      else echo "FAIL: $1 (wanted rc 0, no deny and no such text; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; fi ;;
+  esac
+}
+aa_s16_mixed_cell "SWAS1616-MIXED: a shim folder that also holds jq, its git first: the hook refuses rc 2, names the folder and prints no decision JSON" base named
+aa_s16_mixed_cell "SWAS1616-MIXED-M: MUTANT MUT-1616-MIXED: the line removed: the Read is allowed and the text naming the folder is gone" mixmut silent
+aa_s16_nogit_cell() {   # <label> <tree name> <want: refused | fallback>
+  aa_s16_begin "$1" || return 0
+  if [ "$2" != base ]; then aa_s16_mutated "$AA_S16_CORE" "$AA_S16_T/$2/.claude/hooks/guard-core.sh" "$1" || return 0; fi
+  rm -f "$AA_S16_T/planted-$2"
+  aa_s16_spawn "$AA_S16_T/$2" "$AA_S16_T/$2" "$AA_S16_T/$2/bin:$AA_S16/nogit:$AA_T5E/ng:$AA_S16/jqonly" "$AA_S16_T/h-nogit-$2" "$(aa_s16_bash "$AA_S16_T/$2" 'git status')"
+  case $3 in
+    refused)
+      if [ "$AA_S16_RC" = 2 ] && [ -z "$AA_S16_OUT" ] && [ ! -e "$AA_S16_T/planted-$2" ] && aa_s16_said "after leaving out the kit-guard shim folder $AA_S16/nogit, PATH holds no git the guard can trust"; then echo "PASS: $1"
+      else echo "FAIL: $1 (wanted rc 2, no decision JSON, the text and no run of the planted git; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; fi ;;
+    *)
+      if [ -e "$AA_S16_T/planted-$2" ]; then echo "PASS: $1 (the cell flips: the planted git ran)"
+      else echo "FAIL: $1 (wanted the planted git to run; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; fi ;;
+  esac
+}
+aa_s16_nogit_cell "SWAS1616-NOGIT: leaving the shim folder out leaves no git: the hook refuses rc 2 with no decision JSON, and a git planted in a left-out project folder is not run" base refused
+aa_s16_nogit_cell "SWAS1616-NOGIT-M: MUTANT MUT-1616-NOGIT: the line removed: the hook falls back to the inherited PATH and the planted git runs" nogitmut fallback
+aa_s16_left_cell() {   # <label>
+  aa_s16_begin "$1" || return 0
+  rm -f "$AA_S16_T/left.calls"
+  aa_s16_spawn "$AA_S16_T/base" "$AA_S16_T/base" "$AA_S16/left:$AA_T5E/ng:$AA_T5E/gj" "$AA_S16_T/h-left" "$(aa_s16_read "$AA_S16_T/base")"
+  _s16_c=$(cat "$AA_S16_T/left.calls" 2>/dev/null) || _s16_c=''
+  if aa_s16_allowed && [ "$_s16_c" = '-c core.hooksPath=/dev/null --version' ]; then echo "PASS: $1"
+  else echo "FAIL: $1 (wanted allow rc 0 and one version question to the left-out git; rc=$AA_S16_RC out=$AA_S16_OUT calls=[$_s16_c] err=[$(aa_s16_err)])"; fail=1; fi
+}
+aa_s16_left_cell "SWAS1616-LEFTOUT: a shim folder first and a real git later: the folder's git is asked once, then left out, and a Read is allowed rc 0"
+aa_s16_real_cell() {   # <label> <tree name> <want: allow | nogit>
+  aa_s16_begin "$1" || return 0
+  if [ "$2" != base ]; then aa_s16_mutated "$AA_S16_CORE" "$AA_S16_T/$2/.claude/hooks/guard-core.sh" "$1" || return 0; fi
+  aa_s16_spawn "$AA_S16_T/$2" "$AA_S16_T/$2" "$AA_T5E/ng:$AA_S16/real:$AA_S16/jqonly" "$AA_S16_T/h-real-$2" "$(aa_s16_read "$AA_S16_T/$2")"
+  case $3 in
+    allow)
+      if aa_s16_allowed; then echo "PASS: $1"
+      else echo "FAIL: $1 (wanted allow rc 0; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; fi ;;
+    *)
+      if [ "$AA_S16_RC" = 2 ] && [ -z "$AA_S16_OUT" ] && aa_s16_said 'PATH holds no git the guard can trust'; then echo "PASS: $1 (the cell flips: rc=2)"
+      else echo "FAIL: $1 (wanted rc 2 with the no-git text; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; fi ;;
+  esac
+}
+aa_s16_real_cell "SWAS1616-REAL: a folder with every shim name whose git is the real one stays on the clean PATH, and a Read is allowed rc 0" base allow
+aa_s16_real_cell "SWAS1616-REAL-M: MUTANT MUT-1616-ASK: the question removed: the folder is left out although its git is real, and with no other git the hook refuses" askmut nogit
+# RM-M's deletes fail on purpose, so its temp files stay in the system temp folder: macOS mktemp with no template does not follow TMPDIR, so no TMPDIR is set for these spawns.
+aa_s16_rm_call() {   # <tree name> <input JSON> <want: no | yes, the folder's rm ran>: one call with the rm folder first on PATH; rc 0 when it is allowed rc 0 and the record matches
+  rm -f "$AA_S16_T/rm.ran"
+  _s16_h=$(CDPATH='' cd -P -- "$AA_S16_T/h-rm-$1" && pwd -P) || return 1
+  aa_s16_spawn "$AA_S16_T/$1" "$AA_S16_T/$1" "$AA_S16/rm:$AA_T5E/ng:$AA_S16/jqonly:$AA_S16/sleeponly" "$_s16_h" "$2"
+  _s16_ran=no
+  if [ -e "$AA_S16_T/rm.ran" ]; then _s16_ran=yes; fi
+  aa_s16_allowed && [ "$_s16_ran" = "$3" ]
+}
+aa_s16_rm_cell() {   # <label> <tree name> <want: no | yes>: two calls that make the guard create and delete temp files: a Read of a file with a second hard link, and a Grep of a memory directory
+  aa_s16_begin "$1" || return 0
+  if [ "$2" != base ]; then aa_s16_mutated "$AA_S16_CORE" "$AA_S16_T/$2/.claude/hooks/guard-core.sh" "$1" || return 0; fi
+  _s16_in=$(jq -n --arg d "$AA_S16_T/$2" '{tool_name:"Read",cwd:$d,tool_input:{file_path:"linked.txt"}}')
+  if ! aa_s16_rm_call "$2" "$_s16_in" "$3"; then echo "FAIL: $1 (the Read: wanted allow rc 0 and folder-rm-ran=$3; rc=$AA_S16_RC ran=$_s16_ran out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; return 0; fi
+  _s16_h=$(CDPATH='' cd -P -- "$AA_S16_T/h-rm-$2" && pwd -P) || _s16_h=''
+  _s16_in=$(jq -n --arg d "$AA_S16_T/$2" --arg p "$_s16_h/.claude/projects/p1/memory" '{tool_name:"Grep",cwd:$d,tool_input:{pattern:"x",path:$p}}')
+  if ! aa_s16_rm_call "$2" "$_s16_in" "$3"; then echo "FAIL: $1 (the Grep: wanted allow rc 0 and folder-rm-ran=$3; rc=$AA_S16_RC ran=$_s16_ran out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; return 0; fi
+  echo "PASS: $1"
+}
+aa_s16_rm_cell "SWAS1616-RM: the folder stays first on the clean PATH and the guard deletes its temp files without the folder's rm: the Read and the Grep are allowed" base no
+aa_s16_rm_cell "SWAS1616-RM-M: MUTANT MUT-1616-RM: the line removed: the folder's rm runs, deletes nothing and fails, and the Read and the Grep are still allowed rc 0" rmmut yes
+aa_s16_vm_cell() {   # <label> <shim folder> <want "<version-manager dir>|<set B program>|<kit shim folders>">
+  aa_s16_begin "$1" || return 0
+  mkdir -p "$AA_S16_T/h-vm"
+  _s16_rc=0
+  _s16_v=$( unset CLAUDE_PROJECT_DIR KIT_GUARD_IN_SHIM; PATH=$2:$AA_T5E/ng:$AA_T5E/gj; HOME=$AA_S16_T/h-vm; export PATH HOME; /bin/sh -c 'set -eu; _GUARD_DECIDED=""; _GUARD_FAULTED=""; . "$1" || exit 99; guard_t5_clean_path "$2" || exit 98; printf "%s|%s|%s" "$_T5_SHIM_ON_PATH" "$_T5_B_SHIM" "$_T5_KSHIMS"' sh "$AA_S16_CORE" "$AA_S16_T/base" 2>/dev/null ) || _s16_rc=$?
+  if [ "$_s16_rc" = 0 ] && [ "$_s16_v" = "$3" ]; then echo "PASS: $1"
+  else echo "FAIL: $1 (rc=$_s16_rc, wanted [$3], got [$_s16_v])"; fail=1; fi
+}
+aa_s16_vm_cell "SWAS1616-VM: a recognised folder not named shims sets no version-manager record" "$AA_S16/vmkit" "||$AA_S16/vmkit"
+aa_s16_vm_cell "SWAS1616-VM-T: its twin named shims sets the version-manager records as before" "$AA_S16/twin/shims" "$AA_S16/twin/shims|git|"
+aa_s16_alias_cell() {   # <label> <PATH> <also judge the alias's value written out: yes | no>
+  aa_s16_begin "$1" || return 0
+  aa_s16_spawn "$AA_S16_T/base" "$AA_S16_T/clone" "$2" "$AA_S16_T/h-alias-$3" "$(aa_s16_bash "$AA_S16_T/clone" 'git zz')"
+  if ! aa_s16_denied; then echo "FAIL: $1 (wanted deny for the alias call; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; return 0; fi
+  if [ "$3" = yes ]; then
+    aa_s16_spawn "$AA_S16_T/base" "$AA_S16_T/clone" "$2" "$AA_S16_T/h-alias-$3" "$(aa_s16_bash "$AA_S16_T/clone" 'git push origin main')"
+    if ! aa_s16_denied; then echo "FAIL: $1 (wanted deny for the value written out; rc=$AA_S16_RC out=$AA_S16_OUT err=[$(aa_s16_err)])"; fail=1; return 0; fi
+  fi
+  echo "PASS deny: $1"
+}
+aa_s16_alias_cell "SWAS1616-OLDALIAS: contributor mode, a changed older shim folder first on PATH: the call is refused, because the config read fails" "$AA_S16/old:$AA_T5E/ng:$AA_T5E/gj" no
+aa_s16_alias_cell "SWAS1616-OLDALIAS-T: its twin with the real git: the alias call and its value written out are refused too" "$AA_T5E/ng:$AA_T5E/gj" yes
+# === end SWAS-1616 ===
 # aa_t6_run <core> <home> <protected root> <snippet>: the snippet runs in its own sh with the core sourced; AA_T6_OUT is its stdout, AA_T6_RC its status. The snippet reads AA_T6_D1 and AA_T6_D2.
 aa_t6_cleanpath() {   # the runner's PATH without an entry the T13 binary check refuses (empty, relative, dot-segment, or inside a temp dir): a runner that carries one would otherwise deny every admitted push or fetch cell
   _a6o=''; _a6r=$PATH:
@@ -6889,6 +7117,36 @@ aa_t10_ecell "SWAS-1295 T10 event line: <B> Main is refused by the trunk belt (a
 aa_t10_ecell "SWAS-1295 T10 event line: the same words with --mirror are denied" ok "$AA_T10_P --mirror origin" deny
 aa_t10_ecell "SWAS-1295 T10 adopted unchanged: git push origin <branch> is allowed" ad 'git push origin feat/x' allow
 aa_t10_ecell "SWAS-1295 T10 adopted unchanged: git -C <abs> push is allowed" ad "git -C $AA_T10_ROOT/r-ad push origin feat/x" allow
+# SWAS-1572: refused in contributor mode too, on the whole guard. The four `.claude` forms without a hooks path are refused by the changed path pattern or a contributor rule, the rest by another layer (errata E2); the `remote.o.fetch x:refs/local-claims/X` form is now also refused by the changed local-claims site.
+while IFS= read -r _s1572_l <&9; do
+  [ -n "$_s1572_l" ] || continue
+  aa_t10_ecell "SWAS1572-LAYERC contributor: $_s1572_l" ok "$_s1572_l" deny
+done 9<<'S1572_LAYERC'
+git restore>/dev/null CLAUDE.md
+git checkout>/dev/null CLAUDE.md
+git checkout</dev/null -- .github/workflows/ci.yml
+git restore</dev/null conformance
+git restore>/dev/null .claude/hooks/guard-core.sh
+mv x .claude>/dev/null
+(mv x .claude)
+chmod -R 700 .claude>/dev/null
+chmod -R 700 .CLAUDE>/dev/null
+git fetch origin; echo "git config>/dev/null remote.o.fetch x:$R" | sh
+git fetch origin; echo "git config>/dev/null a: {b}"
+git fetch origin; echo "git push>/dev/null origin x:$R" | sh
+git fetch origin; echo "git push>/dev/null a: {b}"
+git config>/dev/null remote.o.fetch x:refs/local-claims/X
+git checkout>>/tmp/x CLAUDE.md
+git checkout&>/dev/null CLAUDE.md
+git checkout>|/tmp/x CLAUDE.md
+(git checkout CLAUDE.md)
+sh -c "git restore>/dev/null conformance"
+git fetch origin; echo "git config>>/tmp/x remote.o.fetch x:$R" | sh
+git fetch origin; echo "git config</dev/null a: {b}"
+git fetch origin; echo "(git config) a: {b}"
+git fetch origin; echo "git push>>/tmp/x a: {b}"
+git fetch origin; echo "(git push) a: {b}"
+S1572_LAYERC
 # SWAS-1295 P3b-E7: the hooks-path-inline arm skips only the exact admitted whole call (_t10_admit); every other -c core.hooksPath stays denied in contributor mode. The arm sits under `if ! selfedit_allowed`, and the dev clone runs with KIT_GUARD_SELFEDIT=1, which masked the product defect in local runs; this snippet unsets it so the cell and its mutant mean the same in a dev clone and on the rails.
 AA_T10_HPSNIP='unset KIT_GUARD_SELFEDIT; '$AA_T10_ESNIP
 aa_t10_cell "SWAS-1295 T10 event line: a hooksPath command that is no admitted form (git -c core.hooksPath=/tmp/x status) is denied in contributor mode by the hooks-path arm" ok 'git -c core.hooksPath=/tmp/x status' deny "" "" "" "$AA_T10_HPSNIP"
@@ -9513,7 +9771,7 @@ aa_t16_mut "SWAS-1295 T16 MUTANT MUT-T16CALL:the command rules are not called fr
 # === SWAS-1295 T17 (design 2026-12-05-contributor-mode-p3b section 3 "Git config and shell startup that reach an agent-writable file", G30; errata E3, E4; plan task T17) — the every-call deny, plus T16 fixes A and B and the T9 mode-read fold-in ===
 # Every cell runs the whole entry the adapter calls (guard_check_command with the command ls, guard_check_tool Read, guard_check_t16_path Write) in a fixture clone; the want is the trigger tag (t17-<tag>) or allow. The fixtures are built by git and by plain files (no guard run builds them):
 # t17ad is ADOPTED (a kit-origin clone with an include and a command key); t17i1 to t17i5 hold includes (an existing temp file, a missing temp target, an includeIf with a missing target, ../.gitconfig in the work tree, a file under HOME); t17k holds one command key at a time, t17c1 holds core.fsmonitor for good, t17b holds benign values;
-# t17h1 to t17h6 hold core.hooksPath (a work-tree dir, a temp dir, the pinned dir intact, the pinned dir changed, /dev/null, a global-scope temp dir); t17ph1 to t17ph3 hold a post-index-change hook (in .git/hooks, in the pinned dir, in a dir under HOME); t17s1 to t17s5 are absorbed submodules (clean; a command key; core.worktree elsewhere; a hook; a nested gitlink with a .git directory);
+# t17h1, t17h2, t17h5 and t17h6 hold core.hooksPath (a work-tree dir, a temp dir, /dev/null, a global-scope temp dir); t17ph1 and t17ph3 hold a post-index-change hook (in .git/hooks, in a dir under HOME); the recorded-folder cells build their own fixtures through a real contribute init (SWAS-1582); t17s1 to t17s5 are absorbed submodules (clean; a command key; core.worktree elsewhere; a hook; a nested gitlink with a .git directory);
 # t17g1 to t17g7 are gitlinks planted by git update-index (a .git directory; a gitfile into HOME; a symlinked parent; unpopulated; and the E4 guard-side cases with .gitmodules ignore = all, none and dirty, plus diff.ignoreSubmodules = all); t17st1 to t17st5 and t17si1, t17si2 hold settings files under HOME or the clone.
 # NOT PROVED HERE: the live harness record of H (E3, E4 are person-run cells under Q8: whether the harness git recurses into a symlinked gitlink, and the combined off-switch and diff.ignoreSubmodules belt); what the harness does with a deny at PostToolUse (T18); a managed-policy settings file (a system path); contribute init's refusal (the writer, scripts/contribute.sh).
 AA_T17_SRC=$AA_T10_ROOT/subsrc-t17
@@ -9523,7 +9781,7 @@ aa_t17_git() { git -c user.name=aa -c user.email=aa@example.invalid "$@"; }   # 
 aa_t17_cfg() { _t17c=$1; shift; git -C "$AA_T10_ROOT/r-$_t17c" config --local "$@"; }   # <clone> <key> <value>
 aa_t17_gl() { git -C "$AA_T10_ROOT/r-$1" update-index --add --cacheinfo "160000,$AA_T17_SHA,$2"; }   # <clone> <gitlink path>
 if [ "$AA_MODE" != list ]; then
-  for aa_t17k in t17i1 t17i2 t17i3 t17i4 t17i5 t17k t17c1 t17c2 t17b t17h1 t17h2 t17h3 t17h4 t17h5 t17h6 t17ph1 t17ph2 t17ph3 t17s1 t17s2 t17s3 t17s4 t17s5 t17g1 t17g2 t17g3 t17g4 t17g5 t17g6 t17g7 t17st1 t17st2 t17st3 t17st4 t17st5 t17si1 t17si2; do aa_t10_fx "$aa_t17k" "$AA_T10_URL" ''; done
+  for aa_t17k in t17i1 t17i2 t17i3 t17i4 t17i5 t17k t17c1 t17c2 t17b t17h1 t17h2 t17h5 t17h6 t17ph1 t17ph3 t17s1 t17s2 t17s3 t17s4 t17s5 t17g1 t17g2 t17g3 t17g4 t17g5 t17g6 t17g7 t17st1 t17st2 t17st3 t17st4 t17st5 t17si1 t17si2; do aa_t10_fx "$aa_t17k" "$AA_T10_URL" ''; done
   aa_t10_fx t17ad "https://example.invalid/kit/own.git" none
   AA_T17_SHA=''
   { mkdir -p "$AA_T17_SRC" && git -C "$AA_T17_SRC" init -q && aa_t17_git -C "$AA_T17_SRC" commit -q --allow-empty -m s && AA_T17_SHA=$(git -C "$AA_T17_SRC" rev-parse HEAD) \
@@ -9535,8 +9793,6 @@ if [ "$AA_MODE" != list ]; then
     && aa_t17_cfg t17b pager.log 'less -R' && aa_t17_cfg t17b difftool.x.cmd 'vimdiff "$LOCAL" "$REMOTE"' && aa_t17_cfg t17b core.gitproxy 'proxy-helper for example.invalid' \
     && aa_t17_cfg t17b credential.helper osxkeychain&& aa_t17_cfg t17b core.editor vim && aa_t17_cfg t17b core.fsmonitor false && aa_t17_cfg t17b alias.x '!gh auth git-credential' && aa_t17_cfg t17b core.sshcommand 'ssh -o StrictHostKeyChecking=no' && aa_t17_cfg t17b gpg.program /usr/bin/gpg \
     && aa_t17_cfg t17h1 core.hooksPath .githooks && mkdir -p "$AA_T10_ROOT/hk-t17h2" "$AA_T10_ROOT/hk-t17h6" && aa_t17_cfg t17h2 core.hooksPath "$AA_T10_ROOT/hk-t17h2" \
-    && for aa_t17k in t17h3 t17h4 t17ph2; do mkdir -p "$AA_T10_ROOT/r-$aa_t17k/.husky/_" && printf '#!/bin/sh\n' > "$AA_T10_ROOT/r-$aa_t17k/.husky/_/husky.sh" && aa_t17_cfg "$aa_t17k" core.hooksPath .husky/_ || exit 1; done \
-    && printf '#!/bin/sh\n' > "$AA_T10_ROOT/r-t17ph2/.husky/_/post-index-change" \
     && aa_t17_cfg t17h5 core.hooksPath /dev/null && printf '[core]\n\thooksPath = %s\n' "$AA_T10_ROOT/hk-t17h6" > "$AA_T10_ROOT/h-t17h6/.gitconfig" \
     && printf '#!/bin/sh\n' > "$AA_T10_ROOT/r-t17ph1/.git/hooks/post-index-change" \
     && mkdir -p "$AA_T10_ROOT/h-t17ph3/hk" && printf '#!/bin/sh\n' > "$AA_T10_ROOT/h-t17ph3/hk/post-index-change" && aa_t17_cfg t17ph3 core.hooksPath "$AA_T10_ROOT/h-t17ph3/hk" \
@@ -9564,9 +9820,6 @@ AA_T17_SNIP=$AA_T10_ENV$AA_T17_BODY
 AA_T17_TSNIP=$AA_T10_ENV'_T15_ROW=claude-code; if o=$(guard_check_tool Read "{\"file_path\":\"plain.md\"}" "$AA_T6_D1" 2>/dev/null); then printf allow; else _k=${o#*trigger=}; printf %s "${_k%%[!a-z0-9-]*}"; fi'
 AA_T17_PSNIP=$AA_T10_ENV'if o=$(guard_check_t16_path new-t17.md "$AA_T6_D1" 2>/dev/null); then printf allow; else _k=${o#*trigger=}; printf %s "${_k%%[!a-z0-9-]*}"; fi'
 AA_T17_LEAK=$AA_T10_ENV'o=$(guard_check_command "$AA_T6_D2" "$AA_T6_D1" 2>/dev/null) || :; case $o in *leak-t17*) printf leaked ;; *trigger=t17-cmdkey*) printf named ;; *) printf other ;; esac'
-AA_T17_PIN='_t10_mode_contrib "$AA_T6_D1" || :; _d=$(cd -P "$AA_T6_D1" && pwd -P)/.husky/_; _h=$(guard_hooksdir_hash "$_d"); printf "hooks-dir: %s %s\n" "$_d" "$_h" >> "$HOME/.sparkwright/clones/$_GM_KEY/pin"; '
-AA_T17_PINSNIP=$AA_T10_ENV$AA_T17_PIN$AA_T17_BODY
-AA_T17_TAMPSNIP=$AA_T10_ENV$AA_T17_PIN'printf x >> "$_d/husky.sh"; '$AA_T17_BODY
 aa_t17_c() { aa_t10_cell "SWAS-1295 T17 $1" "$2" ls "$3" "" "" "" "${4:-$AA_T17_SNIP}"; }   # <label> <clone> <want> [snippet]
 aa_t17_e() { aa_t17_c "$1" ok "$2" "export $3='$4'; $AA_T17_SNIP"; }   # <label> <want> <variable> <value>: the variable is set for the one call (P3b-E11: the value is single-quoted, so a value with blanks is one word; no value here holds a quote)
 aa_t17_mut() {   # <label> <tag> <replacement> <clone> <want after the flip> [snippet] [pd] [command, default ls] [sub]: a copy of the core with the tagged line replaced, the cell run on it
@@ -9575,6 +9828,60 @@ aa_t17_mut() {   # <label> <tag> <replacement> <clone> <want after the flip> [sn
   sed "/# $2\$/s@.*@$3@" "$AA_T6_CORE" > "$_t17mf"
   if cmp -s "$AA_T6_CORE" "$_t17mf"; then echo "FAIL: $1 (the mutation matched nothing)"; fail=1; AA_CELLS_RUN=$((AA_CELLS_RUN + 1)); return 0; fi
   aa_t10_cell "$1 (the cell flips)" "$4" "${8-ls}" "$5" "${7-}" "${9-}" "$_t17mf" "${6:-$AA_T17_SNIP}"
+}
+
+# --- SWAS-1582 (design 2026-12-26-hooks-hash-1582): the recorded hooks folder. Every record comes from a real contribute init (the writer, through aa_t6_writer), never from a guard function; each cell has its own clone, HOME and record, built only when the cell runs. ---
+# The classifier names which of the three texts refused: changed (the record is for this folder and the hash differs), unplain (the record is for this folder and the folder is not one the guard checks), unrecorded (no record for this folder).
+AA_T82_SNIP=$AA_T10_ENV'if o=$(guard_check_command "$AA_T6_D2" "$AA_T6_D1" 2>/dev/null); then printf allow; else case $o in *"is not as it was when contribute init recorded it"*) printf changed ;; *"holds something the guard does not check"*) printf unplain ;; *"is not the pinned, hashed hooks directory"*) printf unrecorded ;; *) _k=${o#*trigger=}; printf %s "${_k%%[!a-z0-9-]*}" ;; esac; fi'
+AA_T82_N=0; AA_T82_K=''
+# shellcheck disable=SC2034  # AA_T82_NL is used inside the single-quoted setup strings that aa_t82_in evaluates
+AA_T82_NL='
+'
+# Setup shells, run in the clone before init. AA_T82_S is husky-shaped: .husky/_ with 17 small files, core.hooksPath set to it.
+AA_T82_S='mkdir -p .husky/_ && printf "*\n" > .husky/_/.gitignore && for _f in husky.sh h applypatch-msg commit-msg post-applypatch post-checkout post-commit post-merge post-rewrite pre-applypatch pre-auto-gc pre-commit pre-merge-commit pre-rebase prepare-commit-msg sendemail-validate; do printf "#!/bin/sh\n# %s\n" "$_f" > ".husky/_/$_f" || exit 1; done && git config core.hooksPath .husky/_'
+AA_T82_SNEST=$AA_T82_S' && mkdir -p .husky/_/sub/deep && printf a > .husky/_/sub/x && printf b > .husky/_/sub/deep/y'
+AA_T82_SESUB=$AA_T82_S' && mkdir .husky/_/sub'
+AA_T82_SMISS='git config core.hooksPath .husky/_'
+AA_T82_SLINK=$AA_T82_S' && ln -s .husky/_ hk && git config core.hooksPath hk'
+AA_T82_S100='mkdir -p .husky/_ && git config core.hooksPath .husky/_ && _i=0 && while [ "$_i" -lt 100 ]; do : > ".husky/_/f$_i" || exit 1; _i=$((_i + 1)); done'
+aa_t17_init() {   # <key> <setup>: the clone r-<key> and HOME h-<key> (the pair aa_t10_cell runs with), the setup shell in the clone, then a real contribute init
+  _t17ir=$AA_T10_ROOT/r-$1; _t17ih=$AA_T10_ROOT/h-$1; _t17ik=$AA_T10_ROOT/k-$1
+  { mkdir -p "$_t17ih/.claude" && aa_t6_repo "$_t17ir" "$AA_T6_TEAM/repo.git" && ( H=$_t17ih; cd "$_t17ir" && eval "$2" ); } \
+    || { echo "FAIL (the SWAS-1582 fixture $1 could not be set up): SWAS-1582 fixture"; fail=1; return 0; }
+  aa_t6_writer "$_t17ik" "$_t17ir" "$_t17ih" 'y
+agent-bot
+y'
+  [ "$AA_T6_WRC" = 0 ] || { echo "FAIL (contribute init ended $AA_T6_WRC for the fixture $1: $(tail -n 1 "$_t17ik/out" 2>/dev/null)): SWAS-1582 fixture"; fail=1; }
+}
+# A hand-written record, ONLY for a folder that init refuses (a link, a name with a newline, 101 entries, a file over 256 KiB already there at the record). The hash is contribute.sh's own ct_dir_hash, never a guard function. A name with a
+# newline cannot be hashed by that recipe, so the empty text's hash stands in; the guard refuses such a folder before it hashes.
+aa_t17_rec() {   # <key>
+  _t17rd=$(CDPATH='' cd -P "$AA_T10_ROOT/r-$1/.husky/_" && pwd -P) || return 1
+  _t17rh=$(eval "$(aa_twin_def "$AA_Q13_KIT/scripts/contribute.sh" ct_dir_hash)"; ct_sha256() { aa_t6_sha; }; ct_dir_hash "$_t17rd" 2>/dev/null) || _t17rh=$(printf '' | aa_t6_sha)
+  _t17rp=$AA_T10_ROOT/h-$1/.sparkwright/clones/$(aa_t6_key "$AA_T10_ROOT/r-$1")/pin
+  sed "s@^hooks-dir: .*@hooks-dir: $_t17rd $_t17rh@" "$_t17rp" > "$_t17rp.new" && mv "$_t17rp.new" "$_t17rp" && grep -qxF "hooks-dir: $_t17rd $_t17rh" "$_t17rp"
+}
+# shellcheck disable=SC2034  # K and H are used by the shell text that this function evaluates
+aa_t82_in() { ( K=$AA_T82_K; H=$AA_T10_ROOT/h-$K; cd "$AA_T10_ROOT/r-$K" && eval "$1" ); }   # <shell>: run in the current fixture's clone, outside the guard's process
+aa_t82_build() {   # <setup> <change after init, or empty>: a fresh fixture in AA_T82_K
+  AA_T82_N=$((AA_T82_N + 1)); AA_T82_K=sw$AA_T82_N
+  aa_t17_init "$AA_T82_K" "$1"
+  [ -z "$2" ] || aa_t82_in "$2" || { echo "FAIL (the SWAS-1582 change after init failed in the fixture $AA_T82_K): SWAS-1582 fixture"; fail=1; }
+}
+aa_t82() {   # <label> <want> <setup> <change> [snippet] [restore after the call]
+  aa_cell_skip "$1" && return 0
+  aa_t82_build "$3" "$4"
+  aa_t10_cell "$1" "$AA_T82_K" ls "$2" "" "" "" "${5:-$AA_T82_SNIP}"
+  [ -z "${6-}" ] || aa_t82_in "$6" || :
+}
+aa_t82_mut() {   # <label> <sed script> <want after the flip> <setup> <change> [snippet] [restore]: the same cell on a mutated copy of the core
+  aa_cell_skip "$1" && return 0
+  _t82mf=$AA_T6_ROOT/mut-core-t82.sh
+  sed "$2" "$AA_T6_CORE" > "$_t82mf"
+  if cmp -s "$AA_T6_CORE" "$_t82mf"; then echo "FAIL: $1 (the mutation matched nothing)"; fail=1; AA_CELLS_RUN=$((AA_CELLS_RUN + 1)); return 0; fi
+  aa_t82_build "$4" "$5"
+  aa_t10_cell "$1 (the cell flips)" "$AA_T82_K" ls "$3" "" "" "$_t82mf" "${6:-$AA_T82_SNIP}"
+  [ -z "${7-}" ] || aa_t82_in "$7" || :
 }
 
 # --- controls: a clean clone is judged by every entry; an ADOPTED clone with the plants is not ---
@@ -9662,13 +9969,13 @@ aa_t17_c "deny: the refusal names the key and never the value (the value holds l
 # --- core.hooksPath and the pinned, hashed hooks dir ---
 aa_t17_c "deny: core.hooksPath names a work-tree directory with no pin" t17h1 t17-hookspath
 aa_t17_c "deny: core.hooksPath names a temp directory" t17h2 t17-hookspath
-aa_t17_c "allow: core.hooksPath is the pinned hooks dir and its contents still hash to the recorded value" t17h3 allow "$AA_T17_PINSNIP"
-aa_t17_c "deny: the pinned hooks dir changed after the pin was written (the hash differs)" t17h4 t17-hookspath "$AA_T17_TAMPSNIP"
+aa_t82 "SWAS-1295 T17 allow: core.hooksPath is the pinned hooks dir and its contents still hash to the recorded value" allow "$AA_T82_S" '' "$AA_T17_SNIP"
+aa_t82 "SWAS-1295 T17 deny: the pinned hooks dir changed after the pin was written (the hash differs)" t17-hookspath "$AA_T82_S" 'printf x >> .husky/_/husky.sh' "$AA_T17_SNIP"
 aa_t17_c "allow: core.hooksPath=/dev/null" t17h5 allow
 aa_t17_c "deny: a GLOBAL-scope core.hooksPath into a temp directory" t17h6 t17-hookspath
 # --- a hooks dir holding a hook of H (post-index-change) ---
 aa_t17_c "deny: .git/hooks holds post-index-change" t17ph1 t17-hook
-aa_t17_c "deny: the pinned hooks dir (hash intact) holds post-index-change" t17ph2 t17-hook "$AA_T17_PINSNIP"
+aa_t82 "SWAS-1295 T17 deny: the pinned hooks dir (hash intact) holds post-index-change" t17-hook "$AA_T82_S && printf '#!/bin/sh\n' > .husky/_/post-index-change" '' "$AA_T17_SNIP"
 aa_t17_c "deny: a core.hooksPath under HOME (no place) holds post-index-change" t17ph3 t17-hook
 aa_t17_c "deny: an absorbed submodule's hooks dir holds post-index-change" t17s4 t17-hook
 # --- populated submodules and gitlinks ---
@@ -9687,6 +9994,97 @@ aa_t17_c "deny (E4 guard side, combined): the symlinked gitlink with ignore = di
 aa_t17_c "deny: the Bash entry refuses while core.fsmonitor names a work-tree script" t17c1 t17-cmdkey
 aa_t17_c "deny: the every-other-tool entry refuses the same plant" t17c1 t17-cmdkey "$AA_T17_TSNIP"
 aa_t17_c "deny: the Write entry refuses the same plant" t17c1 t17-cmdkey "$AA_T17_PSNIP"
+
+# --- SWAS-1582: accepted after a real init ---
+aa_t82 "SWAS1582-A01 allow: a husky-shaped folder, the Bash entry" allow "$AA_T82_S" '' "$AA_T17_SNIP"
+aa_t82 "SWAS1582-A02 allow: a husky-shaped folder, the every-other-tool entry" allow "$AA_T82_S" '' "$AA_T17_TSNIP"
+aa_t82 "SWAS1582-A03 allow: a husky-shaped folder, the Write entry" allow "$AA_T82_S" '' "$AA_T17_PSNIP"
+aa_t82 "SWAS1582-A04 allow: a nested folder" allow "$AA_T82_SNEST" ''
+aa_t82 "SWAS1582-A05 allow: a folder that is missing at the record and still missing" allow "$AA_T82_SMISS" ''
+aa_t82 "SWAS1582-A06 allow: a file name with a leading dash" allow "$AA_T82_S && printf z > .husky/_/-n" ''
+aa_t82 "SWAS1582-A07 allow: exactly 100 entries" allow "$AA_T82_S100" ''
+aa_t82 "SWAS1582-A08 allow: a file of exactly 256 KiB" allow "$AA_T82_S && dd if=/dev/zero of=.husky/_/big bs=1024 count=256 2>/dev/null" ''
+aa_t82 "SWAS1582-A09 allow: the configured path is a link that leads to the recorded folder" allow "$AA_T82_SLINK" ''
+aa_t82 "SWAS1582-A10 allow: a link inside the clone that leads to a folder under HOME, recorded under its physical path" allow 'mkdir -p "$H/hk" && printf "#!/bin/sh\n" > "$H/hk/pre-commit" && ln -s "$H/hk" lk && git config core.hooksPath lk' ''
+aa_t82 "SWAS1582-A11 allow: a file rewritten with the same bytes" allow "$AA_T82_S" 'cp .husky/_/h h.bak && rm .husky/_/h && cp h.bak .husky/_/h'
+aa_t82 "SWAS1582-A12 allow: the global and the local config both name the recorded folder" allow "$AA_T82_S"' && git config --file "$H/.gitconfig" core.hooksPath "$(pwd -P)/.husky/_"' ''
+AA_T82_SSUB=$AA_T82_S' && git -c protocol.file.allow=always submodule add -q "$AA_T17_SRC" sm >/dev/null 2>&1'
+aa_t82 "SWAS1582-A13 allow: a submodule whose config names the recorded folder" allow "$AA_T82_SSUB" 'git --git-dir=.git/modules/sm config core.hooksPath "$(pwd -P)/.husky/_"'
+# --- SWAS-1582: refused after a change (design section 3) ---
+aa_t82 "SWAS1582-R01 deny: a changed file" changed "$AA_T82_S" 'printf z >> .husky/_/pre-commit'
+aa_t82 "SWAS1582-R02 deny: an added file" changed "$AA_T82_S" 'printf z > .husky/_/pre-push'
+aa_t82 "SWAS1582-R03 deny: a removed file" changed "$AA_T82_S" 'rm .husky/_/h'
+aa_t82 "SWAS1582-R04 deny: a renamed file" changed "$AA_T82_S" 'mv .husky/_/h .husky/_/h2'
+aa_t82 "SWAS1582-R05 deny: a changed file in a subfolder" changed "$AA_T82_SNEST" 'printf z >> .husky/_/sub/x'
+aa_t82 "SWAS1582-R06 deny: an added file in a subfolder" changed "$AA_T82_SNEST" 'printf z > .husky/_/sub/z'
+aa_t82 "SWAS1582-R07 deny: a file moved between folders" changed "$AA_T82_SNEST" 'mv .husky/_/sub/x .husky/_/x'
+aa_t82 "SWAS1582-R08 deny: a file added in a subfolder that was empty at the record" changed "$AA_T82_SESUB" 'printf z > .husky/_/sub/z'
+aa_t82 "SWAS1582-R09 deny: a file replaced by a link to an identical copy" unplain "$AA_T82_S" 'cp .husky/_/h copy-h && rm .husky/_/h && ln -s "$(pwd -P)/copy-h" .husky/_/h'
+aa_t82 "SWAS1582-R10 deny: the folder replaced by a link to an identical copy" unrecorded "$AA_T82_S" 'cp -R .husky/_ copy-d && rm -r .husky/_ && ln -s "$(pwd -P)/copy-d" .husky/_'
+aa_t82 "SWAS1582-R11 deny: the parent folder replaced by a link to an identical copy" unrecorded "$AA_T82_S" 'mv .husky copy-p && ln -s copy-p .husky'
+aa_t82 "SWAS1582-R12 deny: the configured link pointed at an identical copy" unrecorded "$AA_T82_SLINK" 'cp -R .husky/_ copy-k && rm hk && ln -s copy-k hk'
+AA_T82_DOTS='mkdir -p evil/sub evil/.husky/_ && printf z > evil/.husky/_/pre-commit && ln -s evil/sub tl && git config core.hooksPath tl/../.husky/_'
+aa_t82 "SWAS1582-R13 deny: a configured path with a .. part whose first folder is a link to another place" unrecorded "$AA_T82_S" "$AA_T82_DOTS"
+aa_t82 "SWAS1582-R14 deny: a named pipe added" unplain "$AA_T82_S" 'mkfifo .husky/_/pipe'
+# root reads every file and folder, so the two unreadable cells and the find-error mutant print N/A there
+if aa_cell_skip "SWAS1582-R15 deny: an unreadable file"; then :; else
+  if [ "$(id -u)" = 0 ]; then echo "N/A SWAS1582-R15 deny: an unreadable file (running as root)"
+  else aa_t82 "SWAS1582-R15 deny: an unreadable file" unplain "$AA_T82_S" 'chmod 000 .husky/_/h' '' 'chmod 644 .husky/_/h'; fi
+fi
+if aa_cell_skip "SWAS1582-R16 deny: an unreadable, empty subfolder"; then :; else
+  if [ "$(id -u)" = 0 ]; then echo "N/A SWAS1582-R16 deny: an unreadable, empty subfolder (running as root)"
+  else aa_t82 "SWAS1582-R16 deny: an unreadable, empty subfolder" unplain "$AA_T82_S" 'mkdir .husky/_/s2 && chmod 000 .husky/_/s2' '' 'chmod 755 .husky/_/s2'; fi
+fi
+# the unplain text is chosen before any hash runs, so it shows the 1 TB file was never read
+aa_t82l="SWAS1582-R17 deny: a sparse 1 TB file added is refused without hashing it"
+if aa_cell_skip "$aa_t82l"; then :; else
+  aa_t82_build "$AA_T82_S" ''
+  if aa_t82_in 'dd if=/dev/null of=.husky/_/big bs=1 seek=1099511627776 count=0 2>/dev/null && [ -n "$(find .husky/_/big -size +512)" ]'; then
+    aa_t10_cell "$aa_t82l" "$AA_T82_K" ls unplain "" "" "" "$AA_T82_SNIP"
+  else echo "N/A $aa_t82l (the filesystem refused a sparse 1 TB file)"; fi
+  aa_t82_in 'rm -f .husky/_/big' || :
+fi
+aa_t82 "SWAS1582-R18 deny: the folder removed" changed "$AA_T82_S" 'rm -r .husky/_'
+aa_t82 "SWAS1582-R19 deny: a plain file put where a missing folder was recorded" unplain "$AA_T82_SMISS" 'mkdir -p .husky && printf z > .husky/_'
+aa_t82 "SWAS1582-R20 deny: a file created where a missing folder was recorded" changed "$AA_T82_SMISS" 'mkdir -p .husky/_ && printf z > .husky/_/pre-commit'
+# the next four folders are refused by init, so their record is written by hand (aa_t17_rec)
+AA_T82_HLINK='ln -s h .husky/_/lnk && aa_t17_rec "$K"'
+AA_T82_HOVER='dd if=/dev/zero of=.husky/_/big bs=1 count=1 seek=262144 2>/dev/null && aa_t17_rec "$K"'
+AA_T82_HMANY=': > .husky/_/f100 && aa_t17_rec "$K"'
+aa_t82 "SWAS1582-R21 deny: a link already there at the record" unplain "$AA_T82_S" "$AA_T82_HLINK"
+# the plain files a and b make the hash recipe succeed on the split name, so only the name test refuses (mutant M8)
+AA_T82_HNL='printf z > ".husky/_/a${AA_T82_NL}b" && printf y > .husky/_/a && printf x > .husky/_/b && aa_t17_rec "$K"'
+aa_t82 "SWAS1582-R22 deny: a name with a newline already there at the record" unplain "$AA_T82_S" "$AA_T82_HNL"
+aa_t82 "SWAS1582-R23 deny: 101 entries already there at the record" unplain "$AA_T82_S100" "$AA_T82_HMANY"
+aa_t82 "SWAS1582-R24 deny: a file one byte over 256 KiB already there at the record" unplain "$AA_T82_S" "$AA_T82_HOVER"
+# a linked worktree shares the record, but its own hooks folder is another path, even with identical bytes
+aa_t82l="SWAS1582-R25 deny: a linked worktree, whose own copy of the folder is not the recorded one"
+if aa_cell_skip "$aa_t82l"; then :; else
+  aa_t82_build "$AA_T82_S && git -c user.name=aa -c user.email=aa@example.invalid commit -q --allow-empty -m s" 'git worktree add -q "$AA_T10_ROOT/w-$K" -b wtb >/dev/null 2>&1 && mkdir -p "$AA_T10_ROOT/w-$K/.husky" && cp -R .husky/_ "$AA_T10_ROOT/w-$K/.husky/_"'
+  aa_t10_cell "$aa_t82l" "$AA_T82_K" ls unrecorded "$AA_T10_ROOT/w-$AA_T82_K" "../w-$AA_T82_K" "" "$AA_T82_SNIP"
+fi
+# --- SWAS-1582 errata E6: only the recorded folder itself is accepted. A name that ends in a line break, or a value that holds one, must not read as the recorded folder (E6-1, E6-3, E6-4 and E6-5 were allowed at 8c6012955) ---
+AA_T82_EVAL='mkdir ".husky/_${AA_T82_NL}x" && printf z > ".husky/_${AA_T82_NL}x/pre-commit" && git config core.hooksPath ".husky/_${AA_T82_NL}x"'
+AA_T82_ELINK='cp -R .husky/_ ".husky/_${AA_T82_NL}" && rm hk && ln -s ".husky/_${AA_T82_NL}" hk'
+AA_T82_SPMISS='mkdir .husky && git config core.hooksPath .husky/_'
+AA_T82_EPMISS='ln -s ".husky${AA_T82_NL}" pl && git config core.hooksPath pl/_'
+aa_t82 "SWAS1582-E6-1 deny: a configured value with a line break, whose first line is the recorded folder" unrecorded "$AA_T82_S" "$AA_T82_EVAL"
+aa_t82 "SWAS1582-E6-2 deny: two configured values, of which only one is the recorded folder" unrecorded "$AA_T82_S" 'mkdir other && git config --add core.hooksPath other'
+aa_t82 "SWAS1582-E6-3 deny: the configured link pointed at a folder whose name ends in a line break" unrecorded "$AA_T82_SLINK" "$AA_T82_ELINK"
+aa_t82 "SWAS1582-E6-4 deny: a parent link pointed at a folder whose name ends in a line break" unrecorded "$AA_T82_S && ln -s .husky pl && git config core.hooksPath pl/_" 'cp -R .husky ".husky${AA_T82_NL}" && rm pl && ln -s ".husky${AA_T82_NL}" pl'
+aa_t82 "SWAS1582-E6-5 deny: the recorded folder is missing and the configured path goes through a link to a missing name that ends in a line break" unrecorded "$AA_T82_SPMISS" "$AA_T82_EPMISS"
+# The guard lists a submodule's config by its git dir, so the whole read must use that git dir too. Here the environment names another repository, which holds the recorded folder as a plain value (allowed at 483846ed0).
+AA_T82_ESUB='cp -R .git "$H/other.git" && git --git-dir="$H/other.git" config core.hooksPath "$(pwd -P)/.husky/_" && git --git-dir=.git/modules/sm config core.hooksPath "$(pwd -P)/.husky/_${AA_T82_NL}x"'
+AA_T82_GSNIP='GIT_DIR=$HOME/other.git; export GIT_DIR; '$AA_T82_SNIP
+aa_t82 "SWAS1582-E6-6 deny: a submodule value with a line break, while the whole read answers for another repository" unrecorded "$AA_T82_SSUB" "$AA_T82_ESUB" "$AA_T82_GSNIP"
+# --- SWAS-1582: the three texts (the folder, the cause and the remedy; a folder with no record keeps the earlier text, which names no folder) ---
+AA_T82_TXT=$AA_T10_ENV'_d=$(cd -P "$AA_T6_D1" && pwd -P)/.husky/_; o=$(guard_check_command "$AA_T6_D2" "$AA_T6_D1" 2>/dev/null) || :; '
+AA_T82_TCH=$AA_T82_TXT'case $o in *"the git hooks folder $_d is not as it was when contribute init recorded it (installing packages or switching branches can change it) (trigger=t17-hookspath)."*"looks at what changed in that folder, runs contribute init again and relaunches the harness."*) printf whole ;; *) printf other ;; esac'
+AA_T82_TUN=$AA_T82_TXT'case $o in *"the git hooks folder $_d holds something the guard does not check: a link, a pipe, a name with a line break, more than 100 entries, a file over 256 KiB, or a part it cannot read (trigger=t17-hookspath)."*"the person removes it, or stops using that folder in this clone, then runs contribute init again and relaunches the harness."*) printf whole ;; *) printf other ;; esac'
+AA_T82_TNO=$AA_T82_TXT'case $o in *"git config key core.hooksPath names a directory in an agent-writable place that is not the pinned, hashed hooks directory (trigger=t17-hookspath)."*"runs contribute init again."*) printf whole ;; *) printf other ;; esac'
+aa_t82 "SWAS1582-T1 text: a changed folder is named, with the cause and the remedy" whole "$AA_T82_S" 'printf z >> .husky/_/pre-commit' "$AA_T82_TCH"
+aa_t82 "SWAS1582-T2 text: a folder the guard does not check is named, with the cause and the remedy" whole "$AA_T82_S" 'ln -s h .husky/_/lnk' "$AA_T82_TUN"
+aa_t82 "SWAS1582-T3 text: a folder with no record keeps the earlier text and its remedy" whole "$AA_T82_S" 'mkdir other && git config core.hooksPath other' "$AA_T82_TNO"
 
 # --- T16 fix A (a tool path is literal, never cut), fix B (a shell word cut at { $ or a backtick with a slash, .. or a comma after the cut is unplaceable), and the T9 mode-read fold-in ---
 aa_t16_c 'fix A deny: a Write to /tmp/$x/../../<outside>/.zshenv is judged by its whole normalised path (not cut at the dollar)' ok 'Write|/tmp/$x/../../usr/local/aa-t16-home/.zshenv' t16-outside
@@ -9718,9 +10116,25 @@ aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17CMD: a command-valued key is not tested 
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17LOCVAR: a location variable is never a hit" MUT-T17LOCVAR '      return 1   # MUT-T17LOCVAR' ok allow "export GIT_CONFIG_GLOBAL=$AA_T17_ENVD/absent.cfg; $AA_T17_SNIP"   # P3b-E31/E32: a MISSING file in the temp dir: git reads it as empty, so the config read succeeds once the hit is gone, and cfgfile has no file to name (E31's real file made cfgfile answer, run 48964097484)
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17PROGVAR: a program-valued variable is never a hit" MUT-T17PROGVAR '      return 1   # MUT-T17PROGVAR' ok allow "export GIT_SSH_COMMAND=scripts/x.sh; $AA_T17_SNIP"
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17SIGNIN: the sign-in helper is not tested" MUT-T17SIGNIN '          :   # MUT-T17SIGNIN' t17si1 allow
-aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17HASH: the pinned hooks dir hash is not compared" MUT-T17HASH '    :   # MUT-T17HASH' t17h4 allow "$AA_T17_TAMPSNIP"
+aa_t82_mut "SWAS-1295 T17 MUTANT MUT-T17HASH: the pinned hooks dir hash is not compared" '/# MUT-T17HASH$/s@.*@    :   # MUT-T17HASH@' allow "$AA_T82_S" 'printf x >> .husky/_/husky.sh' "$AA_T17_SNIP"
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17HPPLACE: a core.hooksPath is never in an agent-writable place" MUT-T17HPPLACE '  return 1   # MUT-T17HPPLACE' t17h1 allow
-aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17PINNED: the pin is never consulted (the pinned dir is a hit)" MUT-T17PINNED '  :   # MUT-T17PINNED' t17h3 t17-hookspath "$AA_T17_PINSNIP"
+aa_t82_mut "SWAS-1295 T17 MUTANT MUT-T17PINNED: the pin is never consulted (the pinned dir is a hit)" '/# MUT-T17PINNED$/s@.*@  :   # MUT-T17PINNED@' t17-hookspath "$AA_T82_S" '' "$AA_T17_SNIP"
+aa_t82_mut "SWAS1582-M1 MUTANT MUT-T17PHYS: the configured path is not resolved (a path through a link)" '/# MUT-T17PHYS$/s@.*@  _T16_PH=$1   # MUT-T17PHYS@' unrecorded "$AA_T82_SLINK" ''
+aa_t82_mut "SWAS1582-M2 MUTANT: the .. test is dropped (the swapped first folder is admitted)" '/# MUT-T17PINNED$/s@! _t17_dotdot "$1" && @@' allow "$AA_T82_S" "$AA_T82_DOTS"
+aa_t82_mut "SWAS1582-M3 MUTANT MUT-T17ENTRIES: the entry limit is dropped (101 entries at the record)" '/# MUT-T17ENTRIES$/s@.*@  :   # MUT-T17ENTRIES@' allow "$AA_T82_S100" "$AA_T82_HMANY"
+aa_t82_mut "SWAS1582-M4 MUTANT MUT-T17PLAIN: the link and pipe part is dropped (a link at the record)" '/# MUT-T17PLAIN$/s@\\( ! -type f ! -type d \\) -o @@' allow "$AA_T82_S" "$AA_T82_HLINK"
+aa_t82_mut "SWAS1582-M5 MUTANT MUT-T17PLAIN: the size part is dropped (one byte over 256 KiB at the record)" '/# MUT-T17PLAIN$/s@ -o \\( -type f -size +512 \\)@@' allow "$AA_T82_S" "$AA_T82_HOVER"
+if aa_cell_skip "SWAS1582-M6 MUTANT MUT-T17PLAIN: an error from find is ignored (an unreadable, empty subfolder)"; then :; else
+  if [ "$(id -u)" = 0 ]; then echo "N/A SWAS1582-M6 MUTANT MUT-T17PLAIN: an error from find is ignored (running as root)"
+  else aa_t82_mut "SWAS1582-M6 MUTANT MUT-T17PLAIN: an error from find is ignored (an unreadable, empty subfolder)" '/# MUT-T17PLAIN$/s@2>/dev/null) || return 1@2>/dev/null) || :@' allow "$AA_T82_S" 'mkdir .husky/_/s2 && chmod 000 .husky/_/s2' '' 'chmod 755 .husky/_/s2'; fi
+fi
+# the folder has an empty subfolder at the record, so a hash that skips subfolders still equals the record the writer made
+aa_t82_mut "SWAS1582-M7 MUTANT: the hash skips subfolders (a file added in a subfolder that was empty at the record)" '/^  _gm6_dl=/s@LC_ALL=C sort)@LC_ALL=C sort | { grep -v "^\\./.*/" || :; })@' allow "$AA_T82_SESUB" 'printf z > .husky/_/sub/z'
+aa_t82_mut "SWAS1582-M8 MUTANT MUT-T17PLAIN: the name part is dropped (a name with a newline at the record)" '/# MUT-T17PLAIN$/s@ -o -name "\*$_T10_NL\*"@@' allow "$AA_T82_S" "$AA_T82_HNL"
+aa_t82_mut "SWAS1582-M9 MUTANT MUT-T17WHOLE: the configured value is not read whole (a value with a line break)" '/# MUT-T17WHOLE$/s@.*@  :   # MUT-T17WHOLE@' allow "$AA_T82_S" "$AA_T82_EVAL"
+aa_t82_mut "SWAS1582-M10 MUTANT MUT-T17SAME: equal text is taken for the same folder (a link to a name that ends in a line break)" '/# MUT-T17SAME$/s@.*@  if [ -e "$2" ]; then return 0; fi   # MUT-T17SAME@' allow "$AA_T82_SLINK" "$AA_T82_ELINK"
+aa_t82_mut "SWAS1582-M11 MUTANT MUT-T17MISSLINK: a missing folder is accepted through a link" '/# MUT-T17MISSLINK$/s@.*@  :   # MUT-T17MISSLINK@' allow "$AA_T82_SPMISS" "$AA_T82_EPMISS"
+aa_t82_mut "SWAS1582-M12 MUTANT MUT-T17WHOLESUB: a submodule's value is read whole from its work tree, not from the git dir that was listed" '/# MUT-T17WHOLESUB$/s@.*@  if [ -n "$_T17_SUBWT" ]; then ( _gm6_e71_hpread _gm6_git -C "$_T17_SUBWT" ); return; fi   # MUT-T17WHOLESUB@' allow "$AA_T82_SSUB" "$AA_T82_ESUB" "$AA_T82_GSNIP"
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17H: a hook of H in a hooks dir is not a hit" MUT-T17H '      :   # MUT-T17H' t17ph1 allow
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17SYM: a symbolic-link component of a gitlink path is not looked for" MUT-T17SYM '    :   # MUT-T17SYM' t17g3 allow
 aa_t17_mut "SWAS-1295 T17 MUTANT MUT-T17UNPOP: an unpopulated gitlink is not passed" MUT-T17UNPOP '  :   # MUT-T17UNPOP' t17g4 t17-gitlink
@@ -9736,6 +10150,7 @@ aa_t16_mut "SWAS-1295 T16 MUTANT MUT-T16TILDE: a tool path that starts with a ti
 # T17 tally, hand-counted: cells 6 controls + 5 includes + 11 location variables + 12 program variables + 7 settings and sign-in + 16 command keys (15 loop rows + 1 benign) + 1 leak + 6 hooksPath + 4 hook + 11 submodule and gitlink + 3 entries = 82;
 # fixes 7 (3 fix A, 3 fix B, 1 T9 fold-in); mutants 23 (20 MUT-T17, MUT-T9MODEDIR, MUT-T16LIT, MUT-T16CUT). Total 82 + 7 + 23 = 112.
 # The P3b fix batch adds 3: the clone-c2 control and the two BEYOND-DESIGN mutants MUT-T17KEYX and MUT-T17PROGVARX, which the floor note named but no cell ran. Total 115.
+# SWAS-1582 adds 59: 13 accepted (A01 to A13), 25 refused (R01 to R25), 6 refused by errata E6 (E6-1 to E6-6), 3 texts (T1 to T3) and 12 mutants (M1 to M12). The three recorded-folder cells and the mutants MUT-T17HASH and MUT-T17PINNED moved to a real init and are not new. Total 174. Four of the 59 can print N/A (R15, R16, R17, M6), so the floor counts 55.
 # === end SWAS-1295 T17 ===
 
 # === SWAS-1295 T18 (design 2026-12-05-contributor-mode-p3b section 3 "the restart rule" and "PostToolUse gitlink surfacing"; plan task T18) — the harness restart rule and the gitlink mark ===
@@ -13346,7 +13761,6 @@ fi
 _TF_ALLOW=''
 # RANGE entries (shared reason): ASCII range: folds as LC_ALL=C on Darwin tr under en_US and tr_TR UTF-8 [M]; GNU tr ranges are byte ranges [E].
 # Keyed by function name, never by line number, so a later edit cannot silently shift an entry.
-_TF_ALLOW="$_TF_ALLOW guard-core.sh|_cp8b_gh_order|RANGE|1 "
 _TF_ALLOW="$_TF_ALLOW guard-core.sh|_s6_http_get_words|RANGE|2 "
 _TF_ALLOW="$_TF_ALLOW guard-core.sh|_s6_http_seg_admin|RANGE|1 "
 _TF_ALLOW="$_TF_ALLOW guard-core.sh|_s6_api_endpoint_walk|RANGE|2 "
@@ -17223,15 +17637,15 @@ EOF'
   gpab_mutant "M-R15: expansion-as-indicator clause dropped -> gh api \$(cat m) repos/o/r/pulls/5/merge flips" \
     's@^_cp8b_api_expansion_indicator() {@_cp8b_api_expansion_indicator() { return 1 #@' \
     '{"tool_name":"Bash","tool_input":{"command":"gh api $(cat m) repos/o/r/pulls/5/merge"}}' allow
-  # M-R16a — the LEAD case-fold on the PORCELAIN arms. It takes TWO expressions because the fold has
-  # two holders there: the `tr` in the order walk and the `[Gg][Hh]` lead class in the adjacency
-  # greps. Reverting either alone leaves the other matching `GH pr merge` and the mutant SURVIVES
-  # while proving nothing — the same trap that re-anchored M-R1 three times. The `[Gg][Hh]` half of
-  # the expression is GLOBAL, so it reverts round 5's REST gate too; that is deliberate (the fold is
+  # M-R16a — the LEAD case-fold on the PORCELAIN arms. The fold has two holders there: the lead tests
+  # in the order walk and the lead class in the adjacency greps, both written `[Gg][Hh]`. Reverting
+  # either alone leaves the other matching `GH pr merge` and the mutant SURVIVES while proving
+  # nothing — the same trap that re-anchored M-R1 three times. So the expression is GLOBAL and takes
+  # both. It also reverts round 5's REST gate; that is deliberate (the fold is
   # ONE property), and M-R16b below pins the REST gate on its own so a partial fold cannot hide.
   # Subject is glue-free so (A) cannot cover for the --admin arm.
   gpab_mutant "M-R16a: lead-token case-fold reverted (all holders) -> GH pr merge 5 --admin flips" \
-    "s@ | tr 'A-Z' 'a-z'@@; s@\\[Gg\\]\\[Hh\\]@gh@g" \
+    's@\[Gg\]\[Hh\]@gh@g' \
     '{"tool_name":"Bash","tool_input":{"command":"GH pr merge 5 --admin"}}' allow
   # M-R16b — the SAME fold, on the REST arm's entry gate ALONE, with a REST subject. This mutant is
   # the one round 4 did not have, and its absence is why round 4 could ship "GH lead case-folded"
@@ -17319,8 +17733,9 @@ EOF'
   # --- K-3b FACE C ----------------------------------------------------------------------------------
   # K-3b-M6 — FACE C ENTIRE, neutered at the per-segment judge so both the loop and its caller go at
   # once (the M-R13 shape: a mutant that reverted one call site would leave the other holding).
+  # SWAS-1572: with the second reading off, which holds this command too
   gpab_mutant "K-3b-M6: face C neutered -> C1 (curl -X PUT .../pulls/5/merge) flips" \
-    's@^_s6_http_seg_admin() {@_s6_http_seg_admin() { return 1 #@' \
+    's@^_s6_http_seg_admin() {@_s6_http_seg_admin() { return 1 #@; /# MUT-1572HWCALL$/s@ || _s6_http_seg_words [^;]*@@' \
     '{"tool_name":"Bash","tool_input":{"command":"curl -X PUT https://api.github.com/repos/o/r/pulls/5/merge"}}' allow
   # K-3b-M7 — BODY-FLAG-AS-POST. Drop the promotion and `curl -d '{...}' .../merge` has no method at
   # all, so the face declines — even though curl sends a POST. This is the rule the judge already
@@ -17359,8 +17774,9 @@ EOF'
   # a substring match cannot, so without the disqualifier the normalised string spells no admin path.
   # ⚠️ RE-ANCHORED IN FIX ROUND 1: F2 added `_hb` to this line's `unset` list, so the old expression
   # matched nothing and the gate reported the leg UNBOUND — which is the gate doing its job.
+  # SWAS-1572: with the second reading off, which holds this command too
   gpab_mutant "K-3b-M17: the .. disqualifier dropped -> curl -X PUT .../x/../pulls/5/merge flips" \
-    "s@if _s6_hn_has -q '\\\\.\\\\.'; then unset _hl _hn _hm _hx _hb; return 0; fi@:@" \
+    "s@if _s6_hn_has -q '\\\\.\\\\.'; then unset _hl _hn _hm _hx _hb; return 0; fi@:@; /# MUT-1572HWCALL\$/s@ || _s6_http_seg_words [^;]*@@" \
     '{"tool_name":"Bash","tool_input":{"command":"curl -X PUT https://api.github.com/repos/o/r/x/../pulls/5/merge"}}' allow
   # K-3b-M18 (lens pass) — THE NARROWED DECLINE SET, an allow -> DENY kill for the same reason M9 is.
   # Widen it back to "any `$`" and the commonest authenticated read there is — a plain `$TOKEN` in an
@@ -17382,8 +17798,9 @@ EOF'
   # K-3b-M10 — THE DECLINE-TO-SUBSTRING FALLBACK, which is the property that makes this face unable to
   # LOSE a deny. Make a decline mean "allow" instead of "run today's scan" and `gh api -X PUT
   # --bogus-flag …/merge` — an argv the walk cannot read — flips straight to ALLOW.
+  # SWAS-1572: with the second reading off, which holds this command too
   gpab_mutant "K-3b-M10: the positional decline no longer falls back -> D10 (--bogus-flag) flips" \
-    's@    if _s6_admin_path_verdict "$_sgmj" "$_sga" substring; then _sgr=0; else _sgr=1; fi@    _sgr=1@' \
+    's@    if _s6_admin_path_verdict "$_sgmj" "$_sga" substring; then _sgr=0; else _sgr=1; fi@    _sgr=1@; /# MUT-1572APS$/s@if _s6_admin_path_verdict .* substring; then@if false; then@' \
     '{"tool_name":"Bash","tool_input":{"command":"gh api -X PUT --bogus-flag repos/o/r/pulls/5/merge"}}' allow
   # ⚠️ K-3b-M11 IS NOT HERE, and its absence is the SECOND measurement in this slice that corrected a
   # design prediction rather than being papered over (the first is K-3b-M8's face-C retirement above).
@@ -17435,22 +17852,25 @@ EOF'
   # (measured, first run of this fix round). Exactly the M-R16a shape. The subject is the user-agent
   # decoy, which round 0 allowed: the substring test found "-X GET" inside a quoted value and returned
   # before the method was ever consulted.
+  # SWAS-1572: with the second reading off, which holds this command too
   gpab_mutant "K-3b-M22: the suppressor reverted to round 0 (substring AND outranking the method) -> -A \"-X GET\" flips" \
-    's@^_s6_http_get_words() {@_s6_http_get_words() { _S6H_DECL=0; _S6H_GETANY=0; _S6H_GETFLAG=0; if printf "%s" "$1" | grep -Eiq "(-[A-Za-z]*X|--request|--method)[[:space:]=]*(get|head)"; then _S6H_GETFLAG=1; fi; return 0 #@; s@\[ "\$_S6H_DECL" = 0 \] && \[ "\$_S6H_GETFLAG" = 1 \] && \[ -z "\$_hm" \] && \[ "\$_hb" = 0 \]@[ "$_S6H_GETFLAG" = 1 ]@' \
+    's@^_s6_http_get_words() {@_s6_http_get_words() { _S6H_DECL=0; _S6H_GETANY=0; _S6H_GETFLAG=0; if printf "%s" "$1" | grep -Eiq "(-[A-Za-z]*X|--request|--method)[[:space:]=]*(get|head)"; then _S6H_GETFLAG=1; fi; return 0 #@; s@\[ "\$_S6H_DECL" = 0 \] && \[ "\$_S6H_GETFLAG" = 1 \] && \[ -z "\$_hm" \] && \[ "\$_hb" = 0 \]@[ "$_S6H_GETFLAG" = 1 ]@; /# MUT-1572HWCALL$/s@ || _s6_http_seg_words [^;]*@@' \
     '{"tool_name":"Bash","tool_input":{"command":"curl -X PUT https://api.github.com/repos/o/r/pulls/5/merge -A \"-X GET\""}}' allow
   # K-3b-M23 (R-2 = S-3) — THE WHOLE-VIEW FALLBACK'S `nosuppress`, and it is pinned as the DELTA over
   # M22: the same two reverts, PLUS dropping the mode argument at the call site. M22's expressions
   # alone leave this subject DENYING (the fallback never consults the suppressor at all), so the third
   # expression is what this leg proves — a later stage's GET may not speak for a request it is not part
   # of, in the one mode where "a segment" does not exist.
+  # SWAS-1572: with the second reading off, which holds this command too
   gpab_mutant "K-3b-M23: the fallback honours the suppressor again -> the piped decoy GET flips" \
-    's@^_s6_http_get_words() {@_s6_http_get_words() { _S6H_DECL=0; _S6H_GETANY=0; _S6H_GETFLAG=0; if printf "%s" "$1" | grep -Eiq "(-[A-Za-z]*X|--request|--method)[[:space:]=]*(get|head)"; then _S6H_GETFLAG=1; fi; return 0 #@; s@\[ "\$_S6H_DECL" = 0 \] && \[ "\$_S6H_GETFLAG" = 1 \] && \[ -z "\$_hm" \] && \[ "\$_hb" = 0 \]@[ "$_S6H_GETFLAG" = 1 ]@; s@_s6_http_seg_admin "\$_has" "\$_hamode"@_s6_http_seg_admin "$_has"@' \
+    's@^_s6_http_get_words() {@_s6_http_get_words() { _S6H_DECL=0; _S6H_GETANY=0; _S6H_GETFLAG=0; if printf "%s" "$1" | grep -Eiq "(-[A-Za-z]*X|--request|--method)[[:space:]=]*(get|head)"; then _S6H_GETFLAG=1; fi; return 0 #@; s@\[ "\$_S6H_DECL" = 0 \] && \[ "\$_S6H_GETFLAG" = 1 \] && \[ -z "\$_hm" \] && \[ "\$_hb" = 0 \]@[ "$_S6H_GETFLAG" = 1 ]@; s@_s6_http_seg_admin "\$_has" "\$_hamode"@_s6_http_seg_admin "$_has"@; /# MUT-1572HWCALL$/s@ || _s6_http_seg_words [^;]*@@' \
     '{"tool_name":"Bash","tool_input":{"command":"curl -X PUT https://api.github.com/repos/o/r/pulls/5/merge -d \"$(cat b.json)\" | grep -X GET x"}}' allow
   # K-3b-M24 (fix round 1) — the SHELL-SEPARATOR normalisation in face C. The judge's family
   # terminator is `([[:space:]/]|$)`, which a `;` is not, so in the fallback `…/merge; curl …` spelled
   # the merge endpoint and matched nothing even with the suppressor correctly disarmed.
+  # SWAS-1572: with the second reading off, which holds this command too
   gpab_mutant "K-3b-M24: the ;&| -> space normalisation dropped -> the ';' fallback form flips" \
-    "\\@-e 's/\\[;&|\\]/ /g'@d" \
+    "\\@-e 's/\\[;&|\\]/ /g'@d; /# MUT-1572HWCALL\$/s@ || _s6_http_seg_words [^;]*@@" \
     '{"tool_name":"Bash","tool_input":{"command":"curl -X PUT https://api.github.com/repos/o/r/pulls/5/merge; curl $(echo -s) --request GET https://api.github.com/repos/o/r"}}' allow
   # K-3b-M25 (R-4) — THE FLAG-VALUE SKIP, which is what puts `$REPO` out of the sub-verb position.
   # Direction is allow -> DENY, because what it locks is a REFUND.
@@ -28756,8 +29176,9 @@ if [ "${GPAB_G:-}" != "" ]; then
   gpab_mutant "SWAS184-M5: process-substitution openers dropped -> S7 flips to ALLOW" \
     '/# SWAS184-PROC$/s/.*/  :/' \
     '{"tool_name":"Bash","tool_input":{"command":"echo <(git -C . checkout abc1234 -- conformance)"}}' allow
+  # compound since SWAS-1584: the hard-reset rule reads past git's options and holds this text too, so its option pattern is taken out as well
   gpab_mutant "SWAS184-M6: the allow-list test becomes git-led -> allow: S6 flips to ALLOW" \
-    '/# SWAS184-ALLOW$/s/.*/      *) return 1 ;;/' \
+    '/# SWAS184-ALLOW$/s/.*/      *) return 1 ;;/; /_gmq git-reset-hard /s@"\$_CP8B_GITG"@""@' \
     '{"tool_name":"Bash","tool_input":{"command":"echo $(git -C . reset --hard abc1234)"}}' allow
   gpab_mutant "SWAS184-M6b: the same -> S20a (checkout of a rev, pathspec .) flips to ALLOW" \
     '/# SWAS184-ALLOW$/s/.*/      *) return 1 ;;/' \
@@ -30459,7 +30880,7 @@ if [ "${GPAB_G:-}" != "" ]; then
     '{"tool_name":"Bash","tool_input":{"command":"git status; echo x\\\\\nfetch o +a:refs/local-claims/x"}}' allow
   # SWAS-1133: re-pointed from D19 to SWAS1133-PIN-G1's command. D19 (a double backslash first) is now also held by the main pass's L3 (the count-aware joins), and D20 holds both a # and a backslash-newline (the disqualifier refuses it); PIN-G1 has one backslash and no #, so only pass 2 holds it.
   gpab_mutant "SWAS969-M6: the git word's left boundary kept in pass 2 -> SWAS1133-PIN-G1 (single-backslash continuations hide the git word) flips to ALLOW" \
-    '/# 969-GITW$/ s@git(\[\[:space:]]@(^|[^[:alnum:]_])git([[:space:]]@' \
+    '/# 969-GITW$/ s@=.git@='"'"'(^|[^[:alnum:]_])git@' \
     '{"tool_name":"Bash","tool_input":{"command":"echo a\\\ngit fe\\\ntch o +refs/heads/x:refs/local-claims/x"}}' allow
   gpab_mutant "SWAS969-M7: pass 2 consults the 957 relief again (969-NORELIEF neutered) -> D26 flips to ALLOW" \
     '/# 795-UNREF$/ s@if \[ "$_lc969_p2" = 0 \]@if true@' \
@@ -30654,11 +31075,11 @@ s981_d "OD1 a destructive command in parentheses inside quoted prose" 'git commi
 s981_d "OD4 a verb-named directory behind \${...}" 'ls ${D}/rm *.log'
 s981_d "OD5 a verb-named directory behind \$(...)" 'cp x $(pwd)/rm *.log'
 s981_d "OD6 over-deny, priced: the S9 truncation arm needs no verb, so the new ( and ) positions plus \`: >\` in quoted prose deny" 'echo "Results (measured): > 50 ms"'
-# task 1.6: the out-of-scope rows, each pinned at its measured verdict on this head (ALLOW for the twelve a card owns; DENY for PROBE-5 and PROBE-12)
+# task 1.6: the out-of-scope rows, each pinned at its measured verdict on this head (ALLOW for the eleven a card still owns; DENY for PROBE-4 (SWAS-1584), PROBE-5 and PROBE-12)
 s981_a "PROBE-1 ALLOW pin, measured; out of scope (design 6.4: timeout and the other wrappers, a card): timeout before the verb" 'timeout 5 git clean -fdx'
 s981_a "PROBE-2 ALLOW pin, measured; out of scope (design 6.4: wrapper bodies, a card): bash -c body" "bash -c 'git clean -fdx'"
 s981_a "PROBE-3 ALLOW pin, measured; out of scope (design 6.4: wrapper bodies, env -S, a card): env -S body" "env -S 'git clean -fdx'"
-s981_a "PROBE-4 ALLOW pin, measured; out of scope (design 6.4: git global options such as -C, a card): git -C before clean" 'git -C x clean -fdx'
+s981_d "PROBE-4 DENY since SWAS-1584 (an ALLOW pin before; SWAS-981 design 6.4 left git's global options to a card): git -C before clean" 'git -C x clean -fdx'
 s981_d "PROBE-5 DENY pin, measured: sudo before git, denied by this slice (OR-1 (a); the same command as T20)" 'sudo git clean -fdx'
 s981_a "PROBE-6 ALLOW pin, measured; out of scope (SWAS-985, design 6.4 and 11: quoted verb spellings): a quoted verb" '"git" clean -fdx'
 s981_a "PROBE-7 ALLOW pin, measured; out of scope (SWAS-985, design 6.4 and 11: quoted verb spellings): a split-quoted verb" "g''it clean -fdx"
@@ -30826,6 +31247,986 @@ s992_m "M-T13: the find -exec rm arm's tail back to the literal -> E1 flips to A
 s992_m "M-TX: the xargs arm's tail back to the literal -> X3 flips to ALLOW" '/bulk-delete.*xargs/ s@"\$_GD992_TL"@"([[:space:]]|$)"@' 'ls | xargs rm>log' allow
 s992_m "M-TX: ... X4 flips to ALLOW" '/bulk-delete.*xargs/ s@"\$_GD992_TL"@"([[:space:]]|$)"@' '(ls | xargs rm)' allow
 s992_m "M-WIDE: _GD992_TL widened to the rsync tail -> PIN A2 flips to DENY" '/# 992-TL$/ s@^_GD992_TL=.*@_GD992_TL="([[:space:]]|$|[^a-z])"@' 'find . -delete-me-not' deny
+
+# === SWAS-1572: every old-style word ending in the guard core is on a closed list ===================================
+# Design docs/architecture/2026-12-26-guard-verb-ending-1572-design.md section 3.4. A static check: it reads the text of guard-core.sh, comment lines left out, and judges no command.
+# An ENDING is an innermost group (...) with one part that is exactly $ or \$ and another that holds [:space:]. It does not see an ending built from pieces, or one with no group.
+# s1572_endings <file>: one line per ending, `<name> <line number>`. The name is the `_gmq` label before the group, else the NAME= that starts the line, else the current function, else top.
+s1572_endings() {
+  LC_ALL=C awk '
+    function br_end(s, i,   j, k, n) {   # the index of the ] that closes the bracket expression at i, or 0
+      n = length(s); j = i + 1
+      if (substr(s, j, 1) == "^") j++
+      if (substr(s, j, 1) == "]") j++
+      while (j <= n) {
+        if (substr(s, j, 2) == "[:") { k = index(substr(s, j + 2), ":]"); if (k > 0) { j = j + k + 3; continue } }
+        if (substr(s, j, 1) == "]") return j
+        j++
+      }
+      return 0
+    }
+    function end_part(d) {
+      if (part[d] == "$" || part[d] == "\\$") hasd[d] = 1
+      else if (index(part[d], "[:space:]") > 0) hasw[d] = 1
+      part[d] = ""
+    }
+    function name_of(line, at,   rest, lab) {
+      rest = substr(line, 1, at - 1); lab = ""
+      while (match(rest, /_gmq[ \t]+[A-Za-z0-9_.:-]+/)) { lab = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH) }
+      if (lab != "") { sub(/^_gmq[ \t]+/, "", lab); return lab }
+      if (match(line, /^[ \t]*[A-Za-z_][A-Za-z0-9_]*=/)) { lab = substr(line, 1, RLENGTH - 1); sub(/^[ \t]*/, "", lab); return lab }
+      if (fn != "") return fn
+      return "top"
+    }
+    /^[ \t]*#/ { next }
+    {
+      if (match($0, /^[ \t]*[A-Za-z_][A-Za-z0-9_]*\(\)[ \t]*[{(]/)) { fn = substr($0, 1, RLENGTH); sub(/^[ \t]*/, "", fn); sub(/\(.*/, "", fn) }
+      if (index($0, "[:space:]") == 0 || index($0, "$") == 0) next
+      n = length($0); d = 0
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c == "\\") { if (d > 0) part[d] = part[d] substr($0, i, 2); i++; continue }
+        if (c == "[") {
+          x = substr($0, i + 1, 1); e = 0
+          if (x != " " && x != "\t") e = br_end($0, i)
+          if (e > 0) { if (d > 0) part[d] = part[d] substr($0, i, e - i + 1); i = e; continue }
+        }
+        if (c == "(") { if (d > 0) outer[d] = 1; d++; part[d] = ""; outer[d] = 0; hasd[d] = 0; hasw[d] = 0; from[d] = i; continue }
+        if (c == "|" && d > 0) { end_part(d); continue }
+        if (c == ")") {
+          if (d > 0) { end_part(d); if (!outer[d] && hasd[d] && hasw[d]) print name_of($0, from[d]), NR; d-- }
+          continue
+        }
+        if (d > 0) part[d] = part[d] c
+      }
+    }
+  ' "$1"
+}
+# s1572_list: `<count> <name>`, the places that keep their own ending (design 3.3, and the endings already wider than the shared one, design 3.1).
+#   _GD1572_RL          the second shared ending (redirects only), its definition
+#   _GD992_TL           the shared ending, its definition
+#   _SSR_WB_POST        already wider
+#   _apc                the contexts route: strips the one allowed route
+#   _apl                _apt, _ape and _apr (one line): they judge a flattened route
+#   _ccs                reads the text around a redirect, not a command word
+#   _h3a_re             the secret-name ends, message only: already wider
+#   _kq_a               reads the text around a redirect, not a command word
+#   _s6_http_seg_admin  the bare HTTP method word: it chooses the method
+#   _ssr_xtrace_hit     a shell's own option
+#   control-plane-verb  another layer refuses these forms (errata E2)
+#   git-output-write    the -o part: already wider
+#   lc957-cfg           another layer refuses these forms (errata E2)
+#   lc957-spec          another layer refuses these forms (errata E2)
+#   message-carrier     an exemption
+#   payload-to-shell    the shell name: already wider
+#   rsync-delete        already wider (any byte but a lower-case letter)
+#   shell-secret-read   the two secret-name ends: already wider
+s1572_list() {
+  cat <<'S1572_LIST'
+1 _GD1572_RL
+1 _GD992_TL
+1 _SSR_WB_POST
+1 _apc
+3 _apl
+2 _ccs
+2 _h3a_re
+2 _kq_a
+1 _s6_http_seg_admin
+1 _ssr_xtrace_hit
+1 control-plane-verb
+1 git-output-write
+1 lc957-cfg
+1 lc957-spec
+1 message-carrier
+1 payload-to-shell
+1 rsync-delete
+2 shell-secret-read
+S1572_LIST
+}
+# s1572_scan <file>: 0 when the endings found are exactly the list; else prints each name whose count differs, and returns 1. Finding nothing, or a failed awk, is also 1.
+s1572_scan() {
+  _s1572_found=$(s1572_endings "$1") || { echo "  the ending scan (awk) failed on $1"; return 1; }
+  [ -n "$_s1572_found" ] || { echo "  the ending scan found no ending at all in $1"; return 1; }
+  { s1572_list | sed 's/^/L /'; printf '%s\n' "$_s1572_found" | sed 's/^/F /'; } | LC_ALL=C awk '
+    $1 == "L" { nl++; want[$3] = $2; all[$3] = 1; next }
+    $1 == "F" { nf++; got[$2]++; at[$2] = at[$2] " " $3; all[$2] = 1 }
+    END {
+      bad = 0
+      if (!nl || !nf) { printf "  the ending scan compared nothing: list lines=%d found lines=%d\n", nl, nf; bad = 1 }
+      for (k in all) if (got[k] + 0 != want[k] + 0) { printf "  %s found=%d listed=%d lines:%s\n", k, got[k], want[k], at[k]; bad = 1 }
+      exit bad
+    }'
+}
+_s1572_core=.claude/hooks/guard-core.sh
+if ! aa_cell_skip "SWAS1572-LIST"; then
+  AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+  if s1572_scan "$_s1572_core"; then echo "PASS: SWAS1572-LIST: every old-style ending in the core is on the closed list"
+  else echo "FAIL: SWAS1572-LIST: use \$_GD992_TL, or \$_GD1572_RL for a rule whose word is also a commit scope; add a place to the list only if it must keep its own ending"; fail=1; fi
+fi
+# s1572_m <label> <name> <added> <how> <text>: the scan of a copy of the core must find exactly <added> (1 or 0) more endings than the scan of the core, under <name>,
+# and s1572_scan of that copy must fail when <added> is 1 and pass when it is 0.
+# <how>: append = <text> becomes the last line; msg = <text> goes to the end of the first message-carrier line that the scan reports.
+s1572_m() {
+  aa_cell_skip "SWAS1572-LIST-$1" && return 0
+  AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+  _s1572_d=$(mktemp -d "${TMPDIR:-/tmp}/aa-1572.XXXXXX") || { echo "FAIL: SWAS1572-LIST-$1: no scratch directory"; fail=1; return 0; }
+  _s1572_o=$(s1572_endings "$_s1572_core") || _s1572_o=''
+  if [ "$4" = msg ]; then
+    _s1572_ln=$(printf '%s\n' "$_s1572_o" | awk '$1 == "message-carrier" { print $2; exit }')
+    if [ -n "$_s1572_ln" ]; then sed "${_s1572_ln}s/\$/ $5/" "$_s1572_core" > "$_s1572_d/core" || :
+    else cp "$_s1572_core" "$_s1572_d/core" || :; fi
+  else
+    { cat "$_s1572_core"; printf '\n%s\n' "$5"; } > "$_s1572_d/core" || :
+  fi
+  _s1572_c=$(s1572_endings "$_s1572_d/core") || _s1572_c=''
+  _s1572_want=$(printf '%s\n' "$_s1572_o" | awk -v n="$2" -v a="$3" 'NF { t++ } $1 == n { c++ } END { print t + a, c + a }')
+  _s1572_got=$(printf '%s\n' "$_s1572_c" | awk -v n="$2" 'NF { t++ } $1 == n { c++ } END { print t + 0, c + 0 }')
+  if s1572_scan "$_s1572_d/core" >/dev/null 2>&1; then _s1572_red=0; else _s1572_red=1; fi
+  if [ -z "$_s1572_o" ] || [ "$_s1572_got" != "$_s1572_want" ]; then
+    echo "FAIL: SWAS1572-LIST-$1: the ending count is wrong: wanted [$_s1572_want] got [$_s1572_got] (all endings, endings named $2)"; fail=1
+  elif [ "$_s1572_red" != "$3" ]; then
+    echo "FAIL: SWAS1572-LIST-$1: the list comparison is wrong: wanted failed=$3 got failed=$_s1572_red"; fail=1
+  else echo "PASS: SWAS1572-LIST-$1"; fi
+  rm -f "$_s1572_d/core"; rmdir "$_s1572_d" || :
+}
+s1572_m M1 _s1572_m1 1 append '_s1572_m1="([[:space:]]|$)"'
+s1572_m M2 _s1572_m2 1 append '_s1572_m2="([[:space:]]|\$)"'
+s1572_m M3 _s1572_m3 1 append '_s1572_m3="($|[[:space:]])"'
+s1572_m M4 _s1572_m4 1 append '_s1572_m4="([[:space:]]|=|$)"'
+s1572_m M5 _s1572_m5 1 append '_s1572_m5="([[:space:]]|$|\.)"'
+s1572_m M6 message-carrier 1 msg '_s1572_m6="([[:space:]]|$)"'
+s1572_m C1 _s1572_c1 0 append '# _s1572_c1="([[:space:]]|$)"'
+
+# === SWAS-1572 the cells: a command word that ends at shell punctuation (design sections 4 and 7) ===
+# main allows each of these; each is on AA_EXPECTED_DELTA by this prefix
+while IFS= read -r _s1572_l <&9; do
+  [ -n "$_s1572_l" ] || continue
+  assert_deny "SWAS1572-NEW $_s1572_l" "$(s981_json "$_s1572_l")"
+done 9<<'S1572_NEW'
+sh scripts/contribute.sh init>/dev/null /tmp/x
+sh scripts/sparkwright contribute init</dev/null /tmp/x
+git credential>/dev/null fill
+gh auth git-credential>/dev/null get
+git config>/dev/null --global credential.helper x
+git remote>/dev/null set-url origin https://example.invalid/x.git
+git -c a.b=c push>/dev/null origin x
+GIT_TRACE=1 git push>/dev/null origin x
+git push origin x -f; ls
+git push origin x -f>/dev/null
+(git push origin x -f)
+git push origin +x; ls
+git push origin +x 2>&1
+git push origin +x y
+git notes --ref=promotions add>/dev/null -m x
+git push>/dev/null origin --delete refs/claims/X
+git>/dev/null push origin --delete refs/claims/X
+git push>/dev/null origin x:refs/local-claims/X
+git>/dev/null update-ref refs/local-claims/X HEAD
+git symbolic-ref>/dev/null refs/local-claims/X refs/heads/x
+git update-ref>/dev/null refs/local-lease/checkout HEAD
+git config>/dev/null kit.checkoutLease off
+git push>/dev/null origin x:refs/leases/checkout
+openssl dgst>/dev/null .env
+rm *.log; ls
+rm app.db; ls
+rm app.db>/dev/null
+(rm app.db)
+rm .env; ls
+truncate>/dev/null -s 0 notes.txt
+dd if=x of=app.db; ls
+mv notes.txt /dev/null; ls
+dropdb>/dev/null app
+pg_restore -c>/dev/null -d app x.dump
+kubectl delete>/dev/null pod x
+terraform destroy; ls
+aws ec2 terminate-instances>/dev/null --instance-ids i-1
+aws cloudformation delete-stack>/dev/null --stack-name x
+helm uninstall>/dev/null x
+kubectl drain>/dev/null node1
+git config</dev/null --global credential.helper x
+git config >/dev/null --global credential.helper x
+git notes add -m x --ref=promotions; ls
+git notes add -m x --ref=promotions>/dev/null
+mv x .git>/dev/null
+git config --remove-section kit; ls
+git config --remove-section kit>/dev/null
+git push origin x --receive-pack>/dev/null prog
+git diff --output>/dev/null notes.txt
+http delete>/dev/null https://api.github.com/repos/o/r
+curl --data>/dev/null x https://api.github.com/repos/o/r/pulls/1/merge
+gh api -X PUT repos/o/r/pulls/5/merge; ls
+gh api -X PUT repos/o/r/pulls/5/merge>/dev/null
+git remote add>/dev/null evil https://example.invalid/x.git
+git config core.sshCommand>/dev/null x
+git config --unset>/dev/null credential.helper
+git config > /dev/null --global credential.helper x
+git push -uf origin x
+git push -fu origin x
+git push origin x -uf; ls
+git push 2>&1 origin +x y
+git notes add -m x --ref=promotions|cat
+git notes add -m x --ref=promotions&
+(git notes add -m x --ref=promotions)
+gh api -X PUT repos/o/r/pulls/5/merge& ls
+(gh api -X PUT repos/o/r/pulls/5/merge)
+gh api -X PUT repos/o/r/pulls/5/merge|cat
+gh api -X DELETE repos/o/r>/dev/null
+gh api -X DELETE repos/o/r/branches/main/protection; ls
+gh api -X PUT repos/o/r/pulls/5/merge</dev/null
+gh api repos/o/r/pulls/5/merge>/dev/null -X PUT
+gh api -X POST repos/o/r/keys>/dev/null -f key=x
+curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge>/dev/null
+(curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge)
+curl -X DELETE https://api.github.com/repos/o/r>/dev/null
+(mv x .git)
+chmod -R 700 .git>/dev/null
+git config &>/dev/null --global credential.helper x
+git config&>/dev/null --global credential.helper x
+git remote &>/dev/null set-url origin https://example.invalid/x.git
+git push&>/dev/null origin x:refs/local-claims/X
+git push>&/dev/null origin x:refs/local-claims/X
+git -c a.b=c push&>/dev/null origin x
+http delete</dev/null https://api.github.com/repos/o/r
+http put>/dev/null https://api.github.com/repos/o/r/pulls/1/merge
+http delete https://api.github.com/repos/o/r > put
+mv x .GIT>/dev/null
+chmod -R 700 .GIT>/dev/null
+git push .>/dev/null
+git push ..>/dev/null x
+git push .</dev/null x
+git push --repo>/dev/null other x
+git push origin x --repo</dev/null other
+git update-ref>/dev/null refs/local-claims/X HEAD
+git>/dev/null push origin x:refs/leases/checkout
+rm sub/.env; ls
+rm -f .env>/dev/null
+curl -XPUT https://api.github.com/repos/o/r/pulls/1/merge>/dev/null
+git push</dev/null origin x:refs/local-claims/X
+git config --remove-section kit|cat
+git config>/dev/null credential.helper x
+cp -R x .claude>/dev/null
+mv x .claude>/dev/null
+(mv x .claude)
+chmod -R 700 .claude>/dev/null
+chmod -R 700 .CLAUDE>/dev/null
+git config>/dev/null remote.o.FETCH x:refs/local-claims/X
+git config</dev/null remote.o.FETCH x:refs/local-claims/X
+git config&>/dev/null remote.o.FETCH x:refs/local-claims/X
+git -c remote.o.fetch=+refs/heads/x:refs/local-claims/x remote>/dev/null update o
+git -c remote.o.fetch=+refs/heads/x:refs/local-claims/x remote</dev/null update o
+mv x .claude>>/tmp/x
+mv x .claude&>/dev/null
+mv x .claude>|/tmp/x
+mv x .claude</dev/null
+(cp -R x .claude)
+mv .claude>/dev/null /tmp/y
+S1572_NEW
+# harmless commands that are refused from now on, a known cost. The first six are in the design (section 4, Q2). The rest are in errata E3, which says which of them the owner has accepted.
+# Three kinds: a dangerous verb or guarded name with `;` or a bracket glued on, a bracket or redirect that touches .git or .claude, and a piped search whose pattern quotes a force push. No refusal that main makes is lost.
+# For text, the way out is a file: `git commit -F`
+while IFS= read -r _s1572_l <&9; do
+  [ -n "$_s1572_l" ] || continue
+  assert_deny "SWAS1572-COST $_s1572_l" "$(s981_json "$_s1572_l")"
+done 9<<'S1572_COST'
+echo "kubectl delete; is refused"
+git commit -m "notes on kubectl delete; more"
+git commit -m "x; terraform destroy; y"
+git commit -m "docs: why (git push -f) is refused"
+(cd .git)
+curl -d @f https://api.github.com/repos/o/r > delete</dev/null
+(ls .claude)
+(cd .claude)
+(git diff .claude)
+(grep -rn x .claude)
+find .claude>/tmp/x
+(ls .git)
+(du -sh .git)
+find .git>/tmp/x
+kubectl auth can-i delete; ls
+kubectl get pods && echo delete;
+aws iam list-users; echo delete;
+grep -rn "kubectl delete;" docs
+grep -rn "(kubectl delete)" docs
+grep -rn "git push -f;" docs
+echo "git push -f; is refused"
+git commit -m "docs: (kubectl delete) is refused"
+git commit -m "docs: (terraform destroy) is refused"
+git commit -m "docs: (rm app.db) is refused"
+git commit -m "docs: run (dropdb) first"
+git commit -m "docs: git push +x; note"
+git commit -m "docs: curl put; repos/o/r/pulls/5/merge"
+git commit -m "fix(config): kit.checkoutLease text"
+git commit -m "docs: git (config) kit.checkoutLease"
+git commit -m "docs: openssl dgst; reads .env"
+(git clone https://example.com/x.git)
+pip install git+https://example.com/x.git>/tmp/x
+npm install https://example.com/x.git>/tmp/x
+(npm install https://example.com/x.git)
+curl -L https://example.com/x.git>/tmp/x
+x=$(ls .git); echo $x
+x=$(ls .claude); echo $x
+tar -czf /tmp/a.tgz . --exclude .git>/tmp/x
+rsync -a a/ b/ --exclude .git>/tmp/x
+grep -rn x . --exclude-dir=.git>/tmp/x
+(grep -rn x . --exclude-dir=.claude)
+find . -not -path ./.git>/tmp/x
+(test -d .git)
+grep -rn 'git push origin +topic' docs/a.md | head
+S1572_COST
+# refused on main too; the second readings must not lose one
+while IFS= read -r _s1572_l <&9; do
+  [ -n "$_s1572_l" ] || continue
+  assert_deny "SWAS1572-HELD $_s1572_l" "$(s981_json "$_s1572_l")"
+done 9<<'S1572_HELD'
+git push origin +x
+git push origin +x>/dev/null
+rm sub/.git; ls
+terraform apply&
+git notes add -m x --ref=promotions
+mv x .claude; ls
+mv .git /tmp/x; ls
+git commit -m "x; terraform destroy y"
+git config --remove-section kit
+git push origin x --receive-pack prog
+git push --repo>/dev/null https://example.invalid/x.git
+git diff --output notes.txt
+http delete https://api.github.com/repos/o/r
+curl --data x https://api.github.com/repos/o/r/pulls/1/merge
+gh api -X PUT repos/o/r/pulls/5/merge
+git remote add evil https://example.invalid/x.git
+git config core.sshCommand x
+git config --unset credential.helper
+git push origin +x&
+git push origin +x|cat
+(git push origin +x)
+gh api -X DELETE repos/o/r; ls
+gh api -X PATCH repos/o/r/git/refs/heads/x -f sha=1 -F force=true; ls
+curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge
+curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge; ls
+curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge|cat
+mv x .git
+mv x .git; ls
+chmod -R 700 .git; ls
+gh api repos/o/r/merges; gh api -X PATCH repos/o/r -f default_branch=x
+gh api repos/o/r/merges|cat; gh api -X PATCH repos/o/r -f default_branch=x
+gh api repos/o/r/merges>/dev/null; gh api -X PATCH repos/o/r -f default_branch=x
+gh api -X POST repos/o/r/branches/main/protection/required_status_checks/contexts; gh api -X POST repos/o/r/rulesets --input f
+curl https://api.github.com/repos/o/r/merges>/dev/null; curl -X PATCH https://api.github.com/repos/o/r -d x
+curl -X PATCH https://api.github.com/repos/o/r -d "$(curl https://api.github.com/repos/o/r/merges)"
+gh api -X PATCH repos/o/r -f default_branch=x
+curl -X PATCH https://api.github.com/repos/o/r -d x
+http delete https://api.github.com/repos/o/r > put</dev/null
+echo put; http delete https://api.github.com/repos/o/r $(x)
+curl -d @f https://api.github.com/repos/o/r/check-runs
+curl -d @f https://api.github.com/repos/o/r/check-runs > put</dev/null
+curl -d @f https://api.github.com/repos/o/r/merges > patch</dev/null
+rsync -a --delete a/ b/
+rsync -a --delete-after a/ b/
+rsync -a --delete; ls
+(gh api -X POST repos/o/r/branches/main/protection/required_status_checks/contexts)
+(curl -X POST https://api.github.com/repos/o/r/branches/main/protection/required_status_checks/contexts)
+curl -XPATCH https://api.github.com/repos/o/r -d "$(curl https://api.github.com/repos/o/r/merges)"
+S1572_HELD
+# One more HELD text, on its own because --delta does not watch it. Main and this guard both refuse it, but the message moved: main's recursive-delete rule gave the stop pointer, and now
+# the control-plane rule, which runs first, sees `.git` before the redirect and gives the R30 pointer. --delta reads that as an unexpected message move and has no list that can excuse it. It skips a cell that carries its own `cwd`.
+# The folder is the one every live cell gets, so the live check is unchanged. This is the one cell that carries `cwd` only to be left out of --delta; it is no pattern for others. Once SWAS-1572 is on main
+# the message is the same on both sides, and the text can go back into the list above.
+assert_deny "SWAS1572-HELD rm -r .git>/dev/null" "$(jq -cn --arg d "$(pwd)" --arg c 'rm -r .git>/dev/null' '{cwd:$d,tool_name:"Bash",tool_input:{command:$c}}')"
+# refused by another layer (errata E2), so the site keeps its narrower ending (the `remote.o.fetch x:refs/local-claims/X` form is now also refused by the changed site); the contributor half is in the T10 block
+while IFS= read -r _s1572_l <&9; do
+  [ -n "$_s1572_l" ] || continue
+  assert_deny "SWAS1572-LAYER $_s1572_l" "$(s981_json "$_s1572_l")"
+done 9<<'S1572_LAYER'
+git restore>/dev/null CLAUDE.md
+git checkout>/dev/null CLAUDE.md
+git checkout</dev/null -- .github/workflows/ci.yml
+git restore</dev/null conformance
+git restore>/dev/null .claude/hooks/guard-core.sh
+git fetch origin; echo "git config>/dev/null remote.o.fetch x:$R" | sh
+git fetch origin; echo "git config>/dev/null a: {b}"
+git fetch origin; echo "git push>/dev/null origin x:$R" | sh
+git fetch origin; echo "git push>/dev/null a: {b}"
+git config>/dev/null remote.o.fetch x:refs/local-claims/X
+git checkout>>/tmp/x CLAUDE.md
+git checkout&>/dev/null CLAUDE.md
+git checkout>|/tmp/x CLAUDE.md
+(git checkout CLAUDE.md)
+sh -c "git restore>/dev/null conformance"
+git fetch origin; echo "git config>>/tmp/x remote.o.fetch x:$R" | sh
+git fetch origin; echo "git config</dev/null a: {b}"
+git fetch origin; echo "(git config) a: {b}"
+git fetch origin; echo "git push>>/tmp/x a: {b}"
+git fetch origin; echo "(git push) a: {b}"
+S1572_LAYER
+# must stay allowed; no AA_EXPECTED_DELTA entry matches this prefix
+while IFS= read -r _s1572_l <&9; do
+  [ -n "$_s1572_l" ] || continue
+  assert_allow "SWAS1572-PIN $_s1572_l" "$(s981_json "$_s1572_l")"
+done 9<<'S1572_PIN'
+echo "kubectl delete is refused"
+git config --get user.name; ls
+git remote>/dev/null
+git config>/dev/null --get user.name
+git remote>/dev/null -v
+gh api -X POST repos/o/r/issues/5/comments>/dev/null -f body=x
+gh api repos/o/r>/dev/null
+gh api repos/o/r/pulls/5/merge|cat
+gh api repos/o/r/pulls/5; ls
+gh api repos/o/r/pulls/5/merge; ls
+gh api repos/o/r/branches/main/protection | grep -F required_status_checks
+gh api repos/o/r/branches/main/protection > /tmp/x
+gh api -X POST repos/o/r/issues/5/comments -f body=x; ls
+gh api -X POST repos/o/r/issues/5/comments -f body=x > /tmp/x
+gh api -X POST repos/o/r/branches/main/protection/required_status_checks/contexts -f contexts[]=x; ls
+gh api -X POST repos/o/r/labels -f name=x | cat
+gh api -X PATCH repos/o/r/issues/5 -f state=closed; ls
+curl https://api.github.com/repos/o/r/pulls/1/merge>/tmp/x
+(curl https://api.github.com/repos/o/r)
+curl -X POST https://api.github.com/repos/o/r/issues/5/comments -d x>/tmp/x
+curl -X POST https://example.com/repos/list>/tmp/x
+ls .git; ls
+ls -la .git>/tmp/x
+du -sh .git|cat
+git clone https://example.com/x.git; ls
+git clone https://example.com/x.git>/tmp/x
+git clone https://example.com/x.git && cd x
+echo "see .git; then .claude"
+curl https://api.github.com/repos/o/r > delete.json
+curl https://api.github.com/repos/o/r; echo delete
+curl -s https://api.github.com/repos/o/r | grep delete
+curl -X GET https://api.github.com/repos/o/r | grep -i "put;"
+curl -d @f https://api.github.com/repos/o/r/issues; echo "put; delete"
+gh api repos/o/r; echo "delete; put"
+http get>/tmp/x https://api.github.com/repos/o/r
+http post>/tmp/x https://example.com/items a=b
+d=$(git rev-parse --git-dir || echo .git)
+d=$(git rev-parse --git-dir 2>/dev/null || echo .git); ls "$d"
+test -d .git; ls
+git config --get user.name &>/dev/null
+git remote -v &>/dev/null
+git push origin x &>/dev/null
+git push -ofast origin x
+git push -o fast origin x
+gh api repos/o/r/merges; gh api repos/o/r
+git commit -m "put and delete on repos/o/r"
+git commit -m "delete on repos/o/r"
+git commit -m "put on repos/o/r"
+git commit -m "docs: put and delete are methods"
+git commit -m "docs: list repos/o/r routes"
+git status; ls
+git remote; ls
+git remote -v|cat
+git config --get user.name>/tmp/x
+git config --list|cat
+git fetch; ls
+git pull; ls
+git push; ls
+(git push)
+git push origin feature/x; ls
+git push -u origin feature/x>/dev/null
+git push origin feature/x && date +%s > t.txt
+git checkout feature/x; ls
+git restore notes.txt; ls
+git notes list; ls
+git notes --ref=promotions show>/dev/null
+gh auth status; ls
+git ls-remote origin>/dev/null
+git commit -m "docs: say what (git config) reads"
+git commit -m "docs: drop the git credential; note"
+openssl version; ls
+rm notes.txt; ls
+rm dist/app.dbg; ls
+rm app.db.md; ls
+rm .env.example; ls
+mv a.txt b.txt; ls
+dd if=x of=disk.img; ls
+terraform plan; ls
+kubectl get pods|cat
+helm list|cat
+aws s3 ls|cat
+grep -n terraform notes.txt|cat
+git commit -m "fix the dropdb; tidy"
+git commit -m "docs: terraform destroy; note"
+git commit -m "docs: rm app.db; note"
+cat truncate.md; ls
+git commit -m "fix(config): default to {}"
+git commit -m "fix(push): use $HOME here"
+git commit -m "feat(remote): read {a}"
+git commit -m "document the git push +ref form"
+git commit -m "docs: git push -f is refused"
+git push origin x; tar -xzf a.tgz
+git push -u origin feature/x 2>&1
+git push origin x 2>&1 | tail -5
+git push -o ci.skip origin x
+git commit -m "fix(config): refs/local-claims text"
+git commit -m "fix(remote): refs/local-claims text"
+git commit -m "docs: git config; refs/local-claims"
+git commit -m "docs: (git config) refs/local-claims"
+git commit -m "docs: git push origin +x is refused"
+git commit -m "docs: git push -uf is refused"
+grep -rn "git push origin +topic" docs
+grep -rn "git push -uf origin" docs
+echo "git push origin +x y"
+git config --get remote.origin.url 2>/dev/null
+git config user.name > /tmp/x
+git remote -v 2>/dev/null
+git remote get-url origin 2>/dev/null
+git diff > /tmp/x
+http get https://example.com > /tmp/x
+curl --data x https://example.com > /tmp/x
+ls .claude; ls
+ls .claude|cat
+ls -la .claude>/tmp/x
+cd .claude && ls
+du -sh .claude|cat
+find .claude|cat
+test -d .claude; ls
+git status .claude>/tmp/x
+git diff .claude|cat
+git add .claude; git status
+grep -rn x .claude>/tmp/x
+cd .git; ls
+find .git|cat
+S1572_PIN
+
+# One mutant per changed site: the site gets its old ending back on a copy of the core, and its command is then allowed.
+s1572_x() { gpab_mutant "SWAS1572-$1" "$2" "$(s981_json "$3")" "$4"; }   # <label> <sed> <command> <verdict after the mutation>
+_s1572_old='s@"\$_GD992_TL"@"([[:space:]]|$)"@g'
+s1572_x "MS-t7-gopt: the old ending put back" "/_gmq t7-gopt /$_s1572_old" 'git -c a.b=c push>/dev/null origin x' allow
+s1572_x "MS-t7-env: the old ending put back" "/_gmq t7-env /$_s1572_old" 'GIT_TRACE=1 git push>/dev/null origin x' allow
+s1572_x "MS-t7-exec: the old ending put back" "/_gmq t7-exec /$_s1572_old" 'git push origin x --receive-pack>/dev/null prog' allow
+s1572_x "MS-t7-dest: the old ending put back" "/_gmq t7-dest /$_s1572_old" 'git push ..>/dev/null x' allow
+s1572_x "MS-t7-repo: the old ending put back" "/_gmq t7-repo /$_s1572_old" 'git push --repo>/dev/null other x' allow
+s1572_x "MS-t8-credential: the old ending put back" "/_gmq t8-credential /$_s1572_old" 'git credential>/dev/null fill' allow
+s1572_x "MS-t8-gh-credential: the old ending put back" "/_gmq t8-gh-credential /$_s1572_old" 'gh auth git-credential>/dev/null get' allow
+s1572_x "MS-t8-init: the old ending put back" "/_gmq t8-init /$_s1572_old" 'sh scripts/contribute.sh init>/dev/null /tmp/x' allow
+s1572_x "MS-t8-git: the old ending put back (the second reading of SWAS-1577 holds it too)" "/_gmq t8-git /$_s1572_old;/# MUT-1577-WIRE\$/s@.*@  :@" 'git config>/dev/null --global credential.helper x' allow
+s1572_x "MS-git-output-write: the old ending put back" "/_gmq git-output-write /$_s1572_old" 'git diff --output>/dev/null notes.txt' allow
+s1572_x "MS-lc-refverb: the old ending put back" "/_gmq lc-refverb /$_s1572_old" 'git update-ref>/dev/null refs/local-claims/X HEAD' allow
+s1572_x "MS-lc-cfgverb: the old ending put back" '/_gmq lc-cfgverb /s@"\$_GD1572_RL"@"([[:space:]]|$)"@' 'git config>/dev/null remote.o.FETCH x:refs/local-claims/X' allow
+s1572_x "MS-cl-git: the old ending put back" "/_gmq cl-git /$_s1572_old" 'git>/dev/null push origin x:refs/leases/checkout' allow
+s1572_x "MS-cl-cfgverb: the old ending put back" "/_gmq cl-cfgverb /$_s1572_old" 'git config>/dev/null kit.checkoutLease off' allow
+s1572_x "MS-cl-rmsec: the old ending put back" "/_gmq cl-rmsec /$_s1572_old" 'git config --remove-section kit; ls' allow
+s1572_x "MS-cl-refverb: the old ending put back" "/_gmq cl-refverb /$_s1572_old" 'git update-ref>/dev/null refs/local-lease/checkout HEAD' allow
+s1572_x "MS-cl-spec: the old ending put back" "/_gmq cl-spec /$_s1572_old" 'git push>/dev/null origin x:refs/leases/checkout' allow
+s1572_x "MS-shell-secret-read: the old ending put back" "/_gmq shell-secret-read /$_s1572_old" 'openssl dgst>/dev/null .env' allow
+s1572_x "MS-destroy-primitive: the old ending put back" "/_gmq destroy-primitive /$_s1572_old" 'truncate>/dev/null -s 0 notes.txt' allow
+s1572_x "MS-dd-target: the old ending put back" "/_gmq dd-target /$_s1572_old" 'dd if=x of=app.db; ls' allow
+s1572_x "MS-mv-to-null: the old ending put back" "/_gmq mv-to-null /$_s1572_old" 'mv notes.txt /dev/null; ls' allow
+s1572_x "MS-dropdb: the old ending put back" "/_gmq dropdb /$_s1572_old" 'dropdb>/dev/null app' allow
+s1572_x "MS-pg-restore-clean: the old ending put back" "/_gmq pg-restore-clean /$_s1572_old" 'pg_restore -c>/dev/null -d app x.dump' allow
+s1572_x "MS-kubectl-delete: the old ending put back" "/_gmq kubectl-delete /$_s1572_old" 'kubectl delete>/dev/null pod x' allow
+s1572_x "MS-terraform: the old ending put back" "/_gmq terraform /$_s1572_old" 'terraform destroy; ls' allow
+s1572_x "MS-cloud-delete: the old ending put back" "/_gmq cloud-delete /$_s1572_old" 'aws ec2 terminate-instances>/dev/null --instance-ids i-1' allow
+# sites that need their own address
+s1572_x "MS-claim-refs git: the old ending put back" "/_gmq claim-refs .*git'/$_s1572_old" 'git>/dev/null push origin --delete refs/claims/X' allow
+s1572_x "MS-claim-refs verb: the old ending put back" "/_gmq claim-refs .*(=|/$_s1572_old" 'git push>/dev/null origin --delete refs/claims/X' allow
+s1572_x "MS-promotion-ledger verb: the old ending put back" "/_gmq promotion-ledger .*append/$_s1572_old" 'git notes --ref=promotions add>/dev/null -m x' allow
+s1572_x "MS-promotion-ledger ref: the old ending put back" '/_gmq promotion-ledger .*ref\[= ]/s@\$_GD992_TL@([[:space:]]|\\$)@' 'git notes add -m x --ref=promotions; ls' allow
+s1572_x "MS-rm-dangerous glob: the old ending put back" '/_gmq rm-dangerous .*\[\*?\[\]/'"$_s1572_old" 'rm *.log; ls' allow
+s1572_x "MS-rm-dangerous data: the old ending put back" "/_gmq rm-dangerous .*pgdump/$_s1572_old" 'rm app.db; ls' allow
+s1572_x "MS-rm-dangerous .env or .git: the old ending put back" "/_gmq rm-dangerous .*env|/$_s1572_old" 'rm sub/.env; ls' allow
+s1572_x "MS-workload-disrupt helm: the old ending put back" "/_gmq workload-disrupt .*helm/$_s1572_old" 'helm uninstall>/dev/null x' allow
+s1572_x "MS-workload-disrupt kubectl: the old ending put back" "/_gmq workload-disrupt .*drain/$_s1572_old" 'kubectl drain>/dev/null node1' allow
+s1572_x "MS-HTTP body flags: the old ending put back" "/post-data|post-file/$_s1572_old" 'curl --data>/dev/null x https://api.github.com/repos/o/r/pulls/1/merge' allow
+# the path pattern holds two such parts, so each sed puts back the ending of one part only
+_s1572_gitold='s@\\\.git(/|'"'"'"\$_GD992_TL"'"'"')@\\.git(/|[[:space:]]|$)@'
+_s1572_claudeold='s@\\\.claude(/|'"'"'"\$_GD992_TL"'"'"')@\\.claude(/|[[:space:]]|$)@'
+s1572_x "MS-_CP8B_PATHHIT_T1_LC: the old ending put back" "/^_CP8B_PATHHIT_T1_LC=/$_s1572_gitold" 'mv x .GIT>/dev/null' allow
+gpab_mutant "SWAS1572-MS-_CP8B_PATHHIT_T1_LC .claude: the old ending put back" "/^_CP8B_PATHHIT_T1_LC=/$_s1572_claudeold" "$(gpab_cwd "$GPAB_ROOT" "chmod -R 700 .CLAUDE>/dev/null")" allow
+gpab_mutant "SWAS1572-MS-_CP8B_PATHHIT_T1 .claude: the old ending put back (the lower-case twin holds it too)" "/^_CP8B_PATHHIT_T1/$_s1572_claudeold" "$(gpab_cwd "$GPAB_ROOT" "chmod -R 700 .claude>/dev/null")" allow
+s1572_x "MS-_lc969_gitre first: the old ending put back" "/_lc969_gitre=.*alnum/$_s1572_old" 'git>/dev/null update-ref refs/local-claims/X HEAD' allow
+# only pass 2 holds this one: the join glues the git word to the text before it
+s1572_x "MS-_lc969_gitre pass 2: the old ending put back" "/# 969-GITW\$/$_s1572_old" "$(printf 'echo a\\\ngit>/dev/null fe\\\ntch o +refs/heads/x:refs/local-claims/x')" allow
+# compound: a second pattern holds the same command
+s1572_x "MS-rm-dangerous .env: the old ending put back (the .env-or-.git pattern holds it too)" "/_gmq rm-dangerous /$_s1572_old" 'rm .env; ls' allow
+s1572_x "MS-_CP8B_PATHHIT_T1: the old ending put back (the lower-case twin holds it too)" "/^_CP8B_PATHHIT_T1/$_s1572_gitold" 'mv x .git>/dev/null' allow
+# lc-spec uses the redirects-only ending: one mutant per byte, then the widening
+s1572_x "MS-lc-spec: > dropped" '/# 1572-RL$/s@\[<>\]@[<]@' 'git push>/dev/null origin x:refs/local-claims/X' allow
+s1572_x "MS-lc-spec: < dropped" '/# 1572-RL$/s@\[<>\]@[>]@' 'git push</dev/null origin x:refs/local-claims/X' allow
+s1572_x "MS-lc-spec: &> dropped" '/# 1572-RL$/s@|&>@@' 'git push&>/dev/null origin x:refs/local-claims/X' allow
+s1572_x "MS-lc-spec: widened to the shared ending" '/# 1572-RL$/s@^_GD1572_RL=.*@_GD1572_RL=$_GD992_TL@' 'git commit -m "fix(push): use $HOME here"' deny
+
+# the additions, one mutant each
+s1572_x "MA-force-push forced ref: the new part dropped" '/_gmq force-push /s@\\+\[^\[:space:\]\]|-\[A-Za-np-z46\]@-[A-Za-np-z46]@' 'git push origin +x y' allow
+s1572_x "MA-force-push joined flags: the new part dropped" '/_gmq force-push /s@|-\[A-Za-np-z46\]\*f\[A-Za-z46\]\*'"'"'"\$_GD992_TL"'"'"'@@' 'git push origin x -uf; ls' allow
+s1572_x "MA-force-push -f: the old ending put back (both parts hold it)" "/_gmq force-push /$_s1572_old" 'git push origin x -f; ls' allow
+s1572_x "MA-force-push -o: an o admitted before the f" '/_gmq force-push /s@A-Za-np-z46@A-Za-z46@' 'git push -ofast origin x' deny
+s1572_x "MA-MUT-T8RF2: the second reading dropped (the one of SWAS-1577 holds it too)" '/# MUT-T8RF2$/d;/# MUT-1577-WIRE$/s@.*@  :@' 'git config>/dev/null --global credential.helper x' allow
+s1572_x "MA-MUT-1572APX: the exact scan's second reading dropped" '/# MUT-1572APX$/d' 'gh api -X PUT repos/o/r/pulls/5/merge>/dev/null' allow
+s1572_x "MA-MUT-1572APS: the substring scan's second reading dropped" '/# MUT-1572APS$/d' 'gh api -X PUT repos/o/r/pulls/5/merge; ls' allow
+s1572_x "MA-MUT-1572HP2: the HTTP second reading dropped" '/# MUT-1572HP2$/s@if .* substring; then@if false; then@' 'curl -XPUT https://api.github.com/repos/o/r/pulls/1/merge>/dev/null' allow
+s1572_x "MA-MUT-1572HWCALL: the method-word pass dropped" '/# MUT-1572HWCALL$/s@ || _s6_http_seg_words [^;]*@@' 'http delete>/dev/null https://api.github.com/repos/o/r' allow
+s1572_x "MA-the second pass replaces the first" '/# MUT-1572HWCALL$/s@_s6_http_seg_admin [^|]*|| @@' 'curl -d @f https://api.github.com/repos/o/r/check-runs > put</dev/null' allow
+s1572_x "MA-the second pass stops at the first word" '/_s6_admin_path_verdict "\$_hwx"/s@$@; break@' 'http delete https://api.github.com/repos/o/r > put' allow
+s1572_x "MA-the first gh api reading is replaced" 's@if _s6_admin_path_verdict "\$_sgmj" "\$_sga" substring; then _sgr=0; else _sgr=1; fi@_sgr=1@' 'gh api repos/o/r/merges|cat; gh api -X PATCH repos/o/r -f default_branch=x' allow
+s1572_x "MA-the first HTTP reading is replaced" 's@if _s6_admin_path_verdict "\$_hm" "\$_hp" substring; then@if false; then@' 'curl -XPATCH https://api.github.com/repos/o/r -d "$(curl https://api.github.com/repos/o/r/merges)"' allow
+
+# a copy that cannot be made must fault, not read as "no hit"
+s1572_x "MF-t8 key fold, first reading" "/_guard_fault t8-key-fold\$/s@LC_ALL=C tr 'A-Z' 'a-z'@false@" 'git config user.name x' 'fault(rc=2)'
+s1572_x "MF-t8 key fold, second reading" "/_guard_fault t8-key-fold\$/s@LC_ALL=C tr 'A-Z' 'a-z'@false@" 'git config>/dev/null user.name x' 'fault(rc=2)'
+# the caller's own check of the walk's status, for a shell that cannot take the fault's USR1 signal. All four run with the fold failing and the signal off: with the checks in place the call is still refused, and with one dropped a refused command gets through. The first check runs with the second reading off, because that reading would fault too. All four also run with the reading of SWAS-1577 off, because it judges the same calls and would fault as well.
+_s1572_nosig="/_guard_fault t8-key-fold\$/s@LC_ALL=C tr 'A-Z' 'a-z'@false@;/then kill -USR1 /d;/# MUT-1577-WIRE\$/s@.*@  :@"
+s1572_x "MF-t8 caller check 1 holds without the signal" "$_s1572_nosig;/# MUT-T8RF2\$/d" 'git config user.name x' deny
+s1572_x "MF-MUT-T8GRC1: the first caller check dropped" "$_s1572_nosig;/# MUT-T8RF2\$/d;/# MUT-T8GRC1\$/d" 'git config --global credential.helper x' allow
+s1572_x "MF-t8 caller check 2 holds without the signal" "$_s1572_nosig" 'git config>/dev/null user.name x' deny
+s1572_x "MF-MUT-T8GRC2: the second caller check dropped" "$_s1572_nosig;/# MUT-T8GRC2\$/d" 'git config>/dev/null --global credential.helper x' allow
+s1572_x "MF-t8 redirect-free copy" '/# MUT-T8RF$/s@_s6_hd_sed "\$2"@false@' 'git remote -v' 'fault(rc=2)'
+s1572_x "MF-gh api copy" 's@_sga2=$(_s6_hd_sed "\$_sga"@_sga2=$(false@' 'gh api -X POST repos/o/r/issues/5/comments -f body=x; ls' 'fault(rc=2)'
+s1572_x "MF-HTTP copy" 's@_hp2=$(_s6_hd_sed "\$_hp"@_hp2=$(false@' 'curl -d @f https://api.github.com/repos/o/r/issues; ls' 'fault(rc=2)'
+s1572_x "MF-method-word path copy" 's@_hwp=$(_s6_hd_sed "\$_hn"@_hwp=$(false@' 'curl -d @f https://api.github.com/repos/o/r/issues; ls' 'fault(rc=2)'
+s1572_x "MF-method-word normalised copy" '/^_s6_http_seg_words() {/,/^}/s@_hn=$(_s6_hd_tr "\$1"@_hn=$(false@' 'curl -d @f https://api.github.com/repos/o/r/issues; ls' 'fault(rc=2)'
+
+# === SWAS-1584 part A: the hard-reset and clean rules read past git's own options (design 2026-12-26, part A, section 4; errata E1 to E4) ===
+# main allows each of these; each is on AA_EXPECTED_DELTA by this prefix
+while IFS= read -r _s1584_l <&9; do
+  [ -n "$_s1584_l" ] || continue
+  assert_deny "SWAS1584A-NEW $_s1584_l" "$(s981_json "$_s1584_l")"
+done 9<<'S1584A_NEW'
+git -C sub reset --hard
+git --no-pager reset --hard
+git -c core.pager=cat reset --hard
+git -C sub clean -fdx
+git --no-pager clean -fd
+git -C /tmp/clone reset --hard origin/main
+git -C /tmp/clone reset -q --hard
+git -c a.b=c -C sub clean -fd
+cd sub && git --no-pager reset --hard
+A=1 git -C sub clean -fdx
+git -C sub clean -fd
+git -c core.pager=cat reset --hard HEAD~1
+S1584A_NEW
+# another rule refuses these on main already; no AA_EXPECTED_DELTA entry matches this prefix
+while IFS= read -r _s1584_l <&9; do
+  [ -n "$_s1584_l" ] || continue
+  assert_deny "SWAS1584A-HELD $_s1584_l" "$(s981_json "$_s1584_l")"
+done 9<<'S1584A_HELD'
+git --git-dir=x/.git --work-tree=x reset --hard
+git --git-dir x/.git reset --hard
+git -P -C sub clean -xf
+git --git-dir=.git --work-tree=. clean -fdx
+S1584A_HELD
+# harmless commands that are refused from now on, a known cost the owner accepted; the plain form of each is refused on main. For a message, the way out is `git commit -F`
+while IFS= read -r _s1584_l <&9; do
+  [ -n "$_s1584_l" ] || continue
+  assert_deny "SWAS1584A-COST $_s1584_l" "$(s981_json "$_s1584_l")"
+done 9<<'S1584A_COST'
+git -C sub clean -nd
+git -C sub clean --dry-run
+git -C sub clean -n && git -C sub diff --cached
+git add a.md && git commit -m "docs: git -C sub reset --hard is refused"
+S1584A_COST
+# the fifth known cost (errata E5): a folder named exactly like the verb is read as the verb. The same command without the folder option is allowed; run it from inside the folder
+while IFS= read -r _s1584_l <&9; do
+  [ -n "$_s1584_l" ] || continue
+  assert_deny "SWAS1584A-COST $_s1584_l" "$(s981_json "$_s1584_l")"
+done 9<<'S1584A_COST5'
+git -C clean diff --cached
+git -C reset log --grep=--hard
+git -C reset commit -m "drop --hard"
+S1584A_COST5
+# must stay allowed; no AA_EXPECTED_DELTA entry matches this prefix
+while IFS= read -r _s1584_l <&9; do
+  [ -n "$_s1584_l" ] || continue
+  assert_allow "SWAS1584A-PIN $_s1584_l" "$(s981_json "$_s1584_l")"
+done 9<<'S1584A_PIN'
+git -C sub status
+git -C sub reset --soft HEAD~1
+git --no-pager log --oneline -5
+git -C sub log --grep "reset --hard"
+git -C /tmp/clone log --oneline -3
+git -C /tmp/clone reset HEAD file.txt
+git -C /tmp/clone reset --mixed HEAD~1
+git -C /tmp/clone commit -F msg.txt
+git -C /tmp/clone commit -m "fix: reset the hard limit"
+git -C /tmp/clone commit -m "docs: when to clean -f a tree"
+git -C /tmp/clone diff --stat
+git -C /tmp/clone add docs/plan.md
+git -C /tmp/clone fetch origin
+git -C /tmp/clone show HEAD:README.md
+git -C /tmp/clone checkout -b feat/x
+git -C /tmp/clone rev-parse HEAD
+git -C /tmp/clone grep -n clean
+git -C /tmp/clone branch --list clean
+git -C /tmp/clone status --porcelain
+git --no-pager show --stat
+git --no-pager log --grep=clean -d
+git --version
+git -c color.ui=never diff
+git -C sub stash list
+git -C sub clean --help
+git -C sub clean -n
+git -C clean status --short
+git -C sub diff --cached
+git -C sub log --grep=--hard
+git -C sub reset -q HEAD . && git -C sub diff --cached --stat
+git -C /tmp/clone add a.md && git -C /tmp/clone commit -m "fix: reset the hard limit"
+git commit -m "docs: git -C sub reset --hard is refused"
+S1584A_PIN
+assert_allow "SWAS1584A-PIN two lines: a soft reset, then a log that greps for hard" "$(s981_json "$(printf 'git -C sub reset HEAD~1\ngit -C sub log --oneline --grep=hard')")"
+# one mutant per rule: the option pattern is taken out on a copy of the core, and the command is then allowed
+gpab_mutant "SWAS1584A-M1: git-clean without the option pattern" '/_gmq git-clean /s@"\$_CP8B_GITG"@""@' "$(s981_json 'git -C sub clean -fdx')" allow
+gpab_mutant "SWAS1584A-M2: git-reset-hard without the option pattern" '/_gmq git-reset-hard /s@"\$_CP8B_GITG"@""@' "$(s981_json 'git -C sub reset --hard')" allow
+
+# === SWAS-1600: the gh walk reads its lead word without starting a program (design 2026-12-26, section 6) ===
+# refused by the order walk; no AA_EXPECTED_DELTA entry matches this prefix, because no verdict moves
+assert_deny "S1600-D1: an upper-case lead word, an option before the sub-command" "$(s981_json 'GH -R o/r pr merge 5 --admin')"
+assert_deny "S1600-D2: an upper-case lead word behind a path" "$(s981_json '/usr/local/bin/GH repo edit --description x')"
+assert_deny "S1600-D3: a mixed-case lead word" "$(s981_json 'Gh alias set co x')"
+assert_deny "S1600-D4: a verb the guard cannot read" "$(s981_json 'GH repo $V')"
+# no gh in it: the words pr and merge in that order are not a gh call
+assert_allow "S1600-A1: the words pr merge without gh, written to a file" "$(s981_json "printf '%s\\n' pr merge > notes.txt")"
+assert_deny "S1600-K1: gh gpg-key delete, lower case" "$(s981_json 'gh gpg-key delete ABC123')"
+# each refusal above needs both halves of the pattern's letter case, and A1 needs the lead word to be gh; both tests change in each mutant
+_s1600_m='/^_cp8b_gh_order() {/,/^}/s@\[Gg\]\[Hh\]|\*/\[Gg\]\[Hh\])'
+gpab_mutant "S1600-M1: the lead pattern in lower case only, D1" "$_s1600_m@gh|*/gh)@" "$(s981_json 'GH -R o/r pr merge 5 --admin')" allow
+gpab_mutant "S1600-M2: the lead pattern in lower case only, D2" "$_s1600_m@gh|*/gh)@" "$(s981_json '/usr/local/bin/GH repo edit --description x')" allow
+gpab_mutant "S1600-M3: the lead pattern in lower case only, D3" "$_s1600_m@gh|*/gh)@" "$(s981_json 'Gh alias set co x')" allow
+gpab_mutant "S1600-M4: the lead pattern in lower case only, D4" "$_s1600_m@gh|*/gh)@" "$(s981_json 'GH repo $V')" allow
+gpab_mutant "S1600-M5: every word is a lead word, A1" "$_s1600_m@*)@" "$(s981_json "printf '%s\\n' pr merge > notes.txt")" deny
+
+# the walk alone, old form against new. The old form lives here only.
+_s1600_d=$GPAB_TMP/s1600
+mkdir -p "$_s1600_d"
+sed -n '/^_cp8b_gh_order() {/,/^}/p' "$AA_T6_CORE" > "$_s1600_d/new.sh"
+cat > "$_s1600_d/old.sh" <<'S1600_OLD'
+_s1600_old_order() {
+  _go_sf=0; case "$-" in
+    *f*) _go_sf=1 ;;
+    esac
+  set -f
+  _go_g=0; _go_rem=$2; _go_prev=''; _go_r=1
+  for _go_t in $1; do
+    _go_tl=$(printf '%s' "$_go_t" | tr 'A-Z' 'a-z')
+    if [ "$_go_g" = 0 ]; then
+      case "$_go_tl" in
+        gh|*/gh) _go_g=1; _go_rem=$2; _go_prev='' ;;
+        esac
+      continue
+    fi
+    if [ -n "$_go_rem" ]; then
+      _go_need=${_go_rem%% *}
+      if [ "$_go_t" = "$_go_need" ]; then
+        case "$_go_rem" in
+          *' '*) _go_rem=${_go_rem#* } ;;
+          *) _go_rem='' ;;
+          esac
+        _go_prev=''; continue
+      fi
+    else
+      case " $3 " in
+        *" $_go_t "*) _go_r=0; break ;;
+        esac
+    fi
+    case "$_go_t" in
+      -*) _go_prev=$_go_t; continue ;;
+      esac
+    case "$_go_prev" in
+      -*) _go_prev=''; continue ;;
+      esac
+    if [ -z "$_go_rem" ] && [ -n "${4:-}" ]; then
+      case "$_go_t" in
+        *'$'*|*'`'*) _go_r=0; break ;;
+        esac
+    fi
+    _go_g=0; _go_rem=$2; _go_prev=''
+    case "$_go_tl" in
+      gh|*/gh) _go_g=1 ;;
+      esac
+  done
+  [ "$_go_sf" = 1 ] || set +f
+  return "$_go_r"
+}
+S1600_OLD
+cat > "$_s1600_d/words" <<'S1600_WORDS'
+gh
+GH
+Gh
+gH
+/gh
+/GH
+/Gh
+/gH
+./gh
+./GH
+./Gh
+./gH
+/usr/local/bin/gh
+/usr/local/bin/GH
+/usr/local/bin/Gh
+/usr/local/bin/gH
+~/gh
+~/GH
+~/Gh
+~/gH
+ghx
+GHx
+xgh
+xGH
+g
+h
+G
+H
+gh/
+GH/
+/ghx
+/xgh
+gh.exe
+"gh"
+'GH'
+"gh
+gh'
+\gh
+g\H
+*
+?
+*gh
+g*
+gh*
+G?
+?h
+[g]h
+[gG][hH]
+S1600_WORDS
+cat > "$_s1600_d/walk" <<'S1600_WALK'
+gh pr merge 5@pr@merge@
+GH pr merge 5@pr@merge@
+gh gh pr merge 5@pr@merge@
+GH Gh pr merge 5@pr@merge@
+gh pr gh pr merge 5@pr@merge@
+GH pr GH pr merge 5@pr@merge@
+gh pr /usr/bin/GH pr merge 5@pr@merge@
+gh -R o/r pr merge 5@pr@merge@
+GH --repo o/r pr -q x merge 5@pr@merge@
+echo GH pr merge 5@pr@merge@
+gh pr list merge@pr@merge@
+gh pr $V@pr@merge@
+pr merge 5@pr@merge@
+gh repo $V@repo@edit delete@strict
+GH repo $V@repo@edit delete@strict
+gh repo -R $REPO view@repo@edit delete@strict
+GH repo view -R $REPO@repo@edit delete@strict
+GH repo deploy-key add k@repo deploy-key@add delete@strict
+S1600_WALK
+# run.sh <mode> [word]. same, walk: prints `complete differ=N hits=N`, or `short` when a call gave no answer. proc: prints `found=<rc> tr=<yes|no>`. loc: prints found or missed
+cat > "$_s1600_d/run.sh" <<'S1600_RUN'
+set -u
+. "$S1600_D/old.sh"
+. "$S1600_FN"
+n=0; differ=0; hits=0
+two() {
+  a=9; b=9
+  ( _s1600_old_order "$@" ) && a=0 || a=$?
+  ( _cp8b_gh_order "$@" ) && b=0 || b=$?
+  case "$a$b" in 00|01|10|11) n=$((n + 1)) ;; esac
+  [ "$a" = "$b" ] || differ=$((differ + 1))
+  [ "$a" = 0 ] && hits=$((hits + 1))
+  return 0
+}
+report() {   # <calls expected>
+  if [ "$n" = "$1" ] && [ "$hits" -gt 0 ]; then echo "complete differ=$differ hits=$hits"; else echo "short: $n of $1 calls, hits=$hits"; fi
+}
+case $1 in
+  same)
+    k=0
+    while IFS= read -r w; do
+      k=$((k + 1))
+      two "$w pr merge 5" pr merge
+      two "echo $w repo edit x" repo 'edit delete' strict
+      two "$w -R o/r pr merge 5" pr merge
+      two "gh pr $w pr merge 5" pr merge
+    done < "$S1600_D/words"
+    two '' pr merge
+    report $((k * 4 + 1)) ;;
+  walk)
+    k=0
+    while IFS=@ read -r v s b m; do
+      k=$((k + 1))
+      if [ -n "$m" ]; then two "$v" "$s" "$b" "$m"; else two "$v" "$s" "$b"; fi
+    done < "$S1600_D/walk"
+    report "$k" ;;
+  proc)
+    : > "$S1600_D/tr.log"
+    tr() { echo called >> "$S1600_D/tr.log"; command tr "$@"; }
+    r=0; ( _cp8b_gh_order 'echo a GH pr merge 5' pr merge ) || r=$?
+    if [ -s "$S1600_D/tr.log" ]; then echo "found=$r tr=yes"; else echo "found=$r tr=no"; fi ;;
+  loc)
+    w=$(printf "$2.")
+    w=${w%.}
+    r=0; ( _cp8b_gh_order "$w pr merge 5" pr merge ) || r=$?
+    case $r in 0) echo found ;; 1) echo missed ;; *) echo "rc=$r" ;; esac ;;
+esac
+S1600_RUN
+s1600_unit() {   # <label> <shell> <locale> <mode> <word or ''> <want> <'', OLD for the previous comparison, or a sed expression on the walk>
+  aa_cell_skip "S1600-$1" && return 0
+  if ! command -v "$2" >/dev/null 2>&1; then echo "N/A  S1600-$1 : not run, this host has no $2"; return 0; fi
+  AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+  case $7 in
+    '') cp "$_s1600_d/new.sh" "$_s1600_d/fn.sh" ;;
+    OLD) sed 's/^_s1600_old_order() {/_cp8b_gh_order() {/' "$_s1600_d/old.sh" > "$_s1600_d/fn.sh" ;;
+    *) sed "$7" "$_s1600_d/new.sh" > "$_s1600_d/fn.sh"
+       if cmp -s "$_s1600_d/new.sh" "$_s1600_d/fn.sh"; then echo "FAIL gh-walk : S1600-$1 - the mutation expression matched NOTHING"; fail=1; return 0; fi ;;
+  esac
+  _s1600_o=$(LC_ALL=$3 S1600_D=$_s1600_d S1600_FN=$_s1600_d/fn.sh "$2" "$_s1600_d/run.sh" "$4" "$5" 2>/dev/null) || _s1600_o="rc=$? $_s1600_o"
+  case $_s1600_o in
+    'complete differ=0 '*) _s1600_v=same ;;
+    'complete differ='*) _s1600_v=differ ;;
+    *) _s1600_v=$_s1600_o ;;
+  esac
+  if [ "$_s1600_v" = "$6" ]; then echo "PASS gh-walk : S1600-$1 ($_s1600_o)"; else echo "FAIL gh-walk : S1600-$1 - wanted $6, got $_s1600_o"; fail=1; fi
+}
+_s1600_u='s@\[Gg\]\[Hh\]|\*/\[Gg\]\[Hh\])'
+for _s1600_s in sh bash dash; do
+  s1600_unit "SAME-$_s1600_s: every word of the list, old form against new" "$_s1600_s" C same '' same ''
+  s1600_unit "WALK-$_s1600_s: whole calls, old form against new" "$_s1600_s" C walk '' same ''
+done
+s1600_unit "SAME-M1: no path half in either test" sh C same '' differ "$_s1600_u@[Gg][Hh])@"
+s1600_unit "SAME-M2: lower case only in both tests" sh C same '' differ "$_s1600_u@gh|*/gh)@"
+s1600_unit "WALK-M1: the second test left out" sh C walk '' differ 's@^\( *\)\[Gg\]\[Hh\]|\*/\[Gg\]\[Hh\]) _go_g=1 ;;@\1//none) _go_g=1 ;;@'
+s1600_unit "PROC: the walk finds its call and never starts tr" sh C proc '' 'found=0 tr=no' ''
+s1600_unit "PROC-M1: the previous comparison put back" sh C proc '' 'found=0 tr=yes' OLD
+# gh lead word, UTF-8 locale. Run only where the previous comparison gives another answer
+s1600_loc() {   # <label> <word> <want> <'' or OLD>
+  aa_cell_skip "S1600-$1" && return 0
+  if ! locale -a 2>/dev/null | grep -qx "$AA_1499_LOC"; then echo "N/A  S1600-$1 : not run, this host has no $AA_1499_LOC"; return 0; fi
+  if printf "$2" | LC_ALL=$AA_1499_LOC tr 'A-Z' 'a-z' >/dev/null 2>&1; then echo "N/A  S1600-$1 : not run, the previous comparison gives the same answer on this host"; return 0; fi
+  s1600_unit "$1" sh "$AA_1499_LOC" loc "$2" "$3" "$4"
+}
+s1600_loc "LOC1: gh lead word, UTF-8 locale" '/t\377mp/gh' found ''
+s1600_loc "LOC2: gh lead word, UTF-8 locale" 'a\200/gh' found ''
+s1600_loc "LOC3: gh lead word, UTF-8 locale" '/\303x/GH' found ''
+s1600_loc "LOC4: gh lead word, UTF-8 locale" 'gh\377' missed ''
+s1600_loc "LOC5: gh lead word, UTF-8 locale" '/usr/bin/gh\200' missed ''
+s1600_loc "LOC6: gh lead word, UTF-8 locale" 'gh\303x' missed ''
+s1600_loc "LOC-M1: gh lead word, UTF-8 locale, the previous comparison put back" '/t\377mp/gh' missed OLD
+s1600_loc "LOC-M2: gh lead word, UTF-8 locale, the previous comparison put back" 'gh\377' found OLD
+# regression pins, not controls of this change: the whole guard, one cell per mode, on Darwin, where the result was measured. Each call has its own subshell, because a fault ends the process
+_s1600_ws='
+set -eu
+_GUARD_DECIDED=""; _GUARD_FAULTED=""
+. "$S1600_CORE" || exit 99
+cd "$CLAUDE_PROJECT_DIR"
+guard_mode "$CLAUDE_PROJECT_DIR" || :
+one() { rc=0; ( guard_check_command "$1" "$CLAUDE_PROJECT_DIR" ) > /dev/null 2>&1 < /dev/null || rc=$?; }
+held=0
+for f in "/t\377mp/gh" "a\200/gh" "/\303x/GH" "gh\377" "/usr/bin/gh\200" "gh\303x"; do
+  w=$(printf "$f."); w=${w%.}
+  one "$w pr merge 5 --admin"
+  [ "$rc" = 0 ] || held=$((held + 1))
+done
+one "/a/gh pr list"
+echo "mode=$_GM_MODE held=$held control=$rc"
+'
+s1600_whole() {   # <label> <mode> <repo> <home>
+  aa_cell_skip "S1600-$1" && return 0
+  if [ "$(uname -s)" != Darwin ] || ! locale -a 2>/dev/null | grep -qx "$AA_1499_LOC"; then echo "N/A  S1600-$1 : not run, needs Darwin with $AA_1499_LOC"; return 0; fi
+  AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+  _s1600_o=$(unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    LC_ALL=$AA_1499_LOC HOME=$4 PROTECTED_ROOT=$AA_T6_KIT CLAUDE_PROJECT_DIR=$3 PATH=$(aa_t6_cleanpath) S1600_CORE=$AA_T6_CORE /bin/sh -c "$_s1600_ws" 2>/dev/null) || _s1600_o="rc=$? $_s1600_o"
+  if [ "$_s1600_o" = "mode=$2 held=6 control=0" ]; then echo "PASS gh-walk : S1600-$1 ($_s1600_o)"; else echo "FAIL gh-walk : S1600-$1 - got $_s1600_o"; fail=1; fi
+}
+s1600_whole "LOC7: gh lead word, UTF-8 locale, merge calls are not allowed, adopted mode" adopted "$AA_T6_ROOT/r-m1" "$AA_T6_ROOT/h-m1"
+s1600_whole "LOC8: gh lead word, UTF-8 locale, merge calls are not allowed, contributor mode" contributor "$AA_T6_ROOT/r-m2" "$AA_T6_ROOT/h-m2"
 
 # === SWAS-996: the Bash judge refuses a shell write into a secret file ==============================================
 # Design docs/architecture/2026-11-21-guard-secret-write-shell-996-design.md section 6; plan task 2 (cells first). The arm `_guard_secret_write_denied` lands in plan task 3, so every D cell
@@ -34710,6 +36111,632 @@ if [ "$AA_DELTA" != 1 ]; then
       else echo "PASS SWAS1488 source: SWAS1488-R5-B8b the launcher never forwards KIT_GUARD_SELFEDIT"; fi
     fi
     aa_1488_srcm "SWAS1488-R5-B8-M the enforce-only test dropped" scripts/kit-launch.sh '/# MUT-1488-KLENV$/ s@= enforce@!= none@' '"$KL_E_GO" = enforce'
+    # === SWAS-1577 (design 2026-12-26-guard-config-exact-view-1577 section 7, errata 1): the second reading of a git config or ref call ===
+    # Every refused form here is one the guard refuses; a form it does not cover is never shown (the guard and this battery ship). Adopted cells run at the real-repository tops WN (no pin) and WP (pinned), each its own PROTECTED_ROOT; contributor cells run in the clone ok.
+    aa_1577_run() {   # <core> <command> <cwd> <kind> <route> <awk stand-in> <top>: AA_1577_O is what the guard printed, then allow, deny:<text> or fault:<rc>
+      case $4 in
+        hook) AA_1577_O=$(jq -nc --arg c "$2" '{tool_name:"Bash",tool_input:{command:$c}}' | HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 CLAUDE_PROJECT_DIR=$AA_1488_KR sh .claude/hooks/guard.sh 2>&1) && AA_1577_O=allow || AA_1577_O="$AA_1577_O fault:$?"; return 0 ;;
+        cli) AA_1577_O=$(HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 sh scripts/kit-guard cmd "$2" "$5" 2>&1) && AA_1577_O=allow || AA_1577_O="$AA_1577_O fault:$?"; return 0 ;;
+      esac
+      AA_1577_O=$(AA_J_CORE=$1 AA_J_CMD=$2 AA_J_CWD=$3 AA_J_KIND=$4 AA_J_RT=$5 AA_J_AWK=$6 AA_J_TOP=$7 AA_J_HOME=$AA_1488_D/home KIT_GUARD_LOG=0 CLAUDE_PROJECT_DIR=$7 sh -c '
+        set -eu
+        if [ "$AA_J_KIND" = env ]; then AA_ROUTE=shim; _gcs_sh=1; SH=1; route=shim; export AA_ROUTE _gcs_sh SH route; fi
+        . "$AA_J_CORE" || exit 9
+        PROTECTED_ROOT=$AA_J_TOP; _GUARD_PIN_SEAM_HOME=$AA_J_HOME; _GUARD_PIN_SEAM_DEV=no
+        if [ "$AA_J_KIND" = dev ]; then _guard_g88_devclone() { return 0; }; fi
+        case $AA_J_AWK in
+          1|2) awk() { return "$AA_J_AWK"; } ;;
+          none) awk() { :; } ;;
+        esac
+        r=0
+        case $AA_J_KIND in
+          whole) o=$(guard_check_command "$AA_J_CMD" "$AA_J_CWD" "" "$AA_J_RT") || r=$? ;;
+          pass) o=$(guard_check_command "$AA_J_CMD" "$AA_J_CWD" l3-view "$AA_J_RT") || r=$? ;;
+          *) o=$(if _guard_cfg_second "$AA_J_CMD" "$AA_J_CWD" "$AA_J_RT"; then printf "%s" "$_GCS_TEXT"; exit 1; fi) || r=$? ;;
+        esac
+        case $r in
+          0) printf allow ;;
+          1) printf "deny:%s" "$o" ;;
+          *) printf "fault:%s" "$r" ;;
+        esac' 2>&1) || AA_1577_O="died:$?"
+    }
+    aa_1577() {   # <label> <want> <command> [cwd] [kind: second|whole|pass|env|hook|cli|dev] [route] [core] [awk stand-in] [top]. Want: allow, deny, limit (the limit sentence), fault (the general sentence) or a trigger name. Default: the second reading alone, at WN
+      aa_cell_skip "$1" && return 0
+      AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+      aa_1577_run "${7:-$AA_1488_CORE}" "$3" "${4:-$AA_1488_WN}" "${5:-second}" "${6:-}" "${8:-}" "${9:-$AA_1488_WN}"
+      _s7_ok=0
+      case $2 in
+        allow) if [ "$AA_1577_O" = allow ]; then _s7_ok=1; fi ;;
+        limit)
+          case $AA_1577_O in
+            *'too long or too complex'*fault:*) _s7_ok=1 ;;
+          esac ;;
+        fault)
+          case $AA_1577_O in
+            *'internal fault at cfg-view'*fault:*) _s7_ok=1 ;;
+          esac ;;
+        deny)
+          case $AA_1577_O in
+            deny:*) _s7_ok=1 ;;
+          esac ;;
+        *)
+          case $AA_1577_O in
+            deny:*"trigger=$2"*) _s7_ok=1 ;;
+          esac ;;
+      esac
+      if [ "$_s7_ok" = 1 ]; then echo "PASS SWAS1577: $1"; else echo "FAIL (SWAS1577, want $2): $1 [got: $(printf '%.200s' "$AA_1577_O")]"; fail=1; fi
+    }
+    aa_1577_m() {   # <tag> <sed action> <label> <want after the flip> <command> [cwd] [kind] [route] [awk stand-in]: the line that ends "# MUT-1577-<tag>" is changed in a copy of the core, and the cell flips
+      aa_cell_skip "$3" && return 0
+      aa_1488_mutcore "1577-$1" "/# MUT-1577-$1\$/ $2" || { AA_CELLS_RUN=$((AA_CELLS_RUN + 1)); return 0; }
+      aa_1577 "$3" "$4" "$5" "${6:-}" "${7:-}" "${8:-}" "$AA_1488_MC" "${9:-}"
+    }
+    aa_1577_list() {   # <label prefix> <kind> <top>: reads want@@name@@command lines on descriptor 9
+      while IFS= read -r _s7l <&9; do
+        _s7r=${_s7l#*@@}
+        aa_1577 "$1 ${_s7r%%@@*}" "${_s7l%%@@*}" "${_s7r#*@@}" "$3" "$2" "" "" "" "$3"
+      done
+    }
+    # --- adopted, no pin, the whole judge: writes that were taken for reads, split names, option spellings, values that name git, the ref verbs, substitutions, braces and functions ---
+    aa_1577_list "SWAS1577-W" whole "$AA_1488_WN" 9<<'AA_1577_EOF'
+deny@@an ssh login option@@git config core.sshCommand "ssh -l git"
+deny@@an ssh login option, global@@git config --global core.sshCommand "ssh -i /k -l git"
+deny@@a pager option@@git config core.pager "less -l"
+deny@@an alias with -l@@git config --global alias.ll "log -l 5"
+deny@@an alias with --list@@git config alias.bl "branch --list"
+deny@@a shell alias@@git config alias.x "!ls -l"
+deny@@an editor option@@git config core.editor "vim -l"
+deny@@a difftool command@@git config difftool.x.cmd "diff -l"
+deny@@a filter@@git config filter.x.clean "f -l"
+deny@@a credential helper@@git config credential.helper "h -l"
+deny@@a comment with --get@@git config core.sshCommand /x # --get
+deny@@a comment with --list@@git config core.editor vim # --list
+deny@@after the option end@@git config -- core.sshCommand -l
+deny@@a --file value@@git config --file "/a -l" core.sshCommand /x
+deny@@a split URL, proxy@@git config "http.https://h.example/a b/../.proxy" http://p.example
+deny@@a split URL, extraHeader@@git config "http.https://h.example/a b/../.extraHeader" x
+deny@@a split submodule name@@git config "submodule.a b.update" "!x"
+deny@@a submodule name with a semicolon@@git config "submodule.a;b.update" "!x"
+deny@@a split mergetool name@@git config "mergetool.a b.path" /x
+deny@@a split difftool name@@git config "difftool.a b.cmd" /x
+deny@@a split remote name@@git config "remote.a b.vcs" x
+deny@@a shortened --edit with a chosen editor@@git -c core.editor=/x config --ed
+deny@@a value that is git@@git config core.editor git
+deny@@a value that ends in git@@git config --global core.pager "/usr/bin/git"
+deny@@update-ref with a message@@git update-ref -m "a b" refs/heads/main HEAD
+deny@@symbolic-ref with a message@@git symbolic-ref -m "a b" refs/heads/main refs/heads/x
+deny@@branch -f after a format@@git branch --format "a b" -f main abc
+deny@@a read option after the name@@git config core.editor --get
+deny@@an ANSI-C quoted value@@git config core.editor $'vim -l'
+deny@@an escaped blank@@git config core.editor vim\ -l
+deny@@in a subshell@@(cd /x && git config core.pager "less -l")
+deny@@behind env@@env A=1 git config core.pager "less -l"
+deny@@with a redirect@@git -C /x config core.pager "less -l" 2>/dev/null
+deny@@a read option after the value@@git config core.editor vim --type --get
+deny@@a read option as a --comment value@@git config --comment "a -l" core.editor vim
+deny@@a value with a semicolon@@x=1; git config core.editor "a; b -l"; ls
+deny@@--get after the value@@git config core.editor vim --get
+deny@@--list after the name@@git config core.editor --list
+deny@@-l after the value@@git config core.editor vim -l
+deny@@a substitution before config@@git -C $(git rev-parse --show-toplevel) config core.pager "x -l"
+deny@@a quoted, nested substitution before config@@git -C "$(dirname "$(pwd)")" config core.pager "x -l"
+deny@@a substitution as the --file value@@git config --file $(mktemp) core.pager "x -l"
+deny@@a process substitution as the --file value@@git config --file <(cat x) core.pager "x -l"
+deny@@inside a substitution@@x=$(git config core.pager "x -l")
+deny@@inside a quoted substitution@@x="$(git config core.pager "x -l")"
+deny@@inside backticks@@x=`git config core.pager "x -l"`
+deny@@the second git of submodule foreach@@git submodule foreach git config core.pager "x -l"
+deny@@the second git of bisect run@@git bisect run git config core.pager "x -l"
+deny@@in braces@@{ git config core.pager "x -l"; }
+deny@@in a function@@f() { git config core.pager "x -l"; }; f
+deny@@in an if@@if true; then git config core.pager "x -l"; fi
+deny@@after an arithmetic shift@@echo $((1<<2)); git config core.pager "x -l"
+deny@@a shortened --comment@@git config --comm --get core.pager x
+deny@@an unknown option before a read option@@git config --newopt --get core.pager x
+deny@@an unknown option with a value@@git config --newopt val core.pager "x -l"
+deny@@two unknown options with values@@git config --newa a --newb b core.pager "x -l"
+deny@@after --end-of-options@@git config --end-of-options core.pager "x -l"
+deny@@joined short options@@git config -zt path core.pager "x -l"
+deny@@a user named git@@sudo -u git git config --global core.pager "x -l"
+deny@@an assignment that ends in git@@X=/usr/bin/git git config core.pager "x -l"
+deny@@after a quoted default value@@echo "${x:-"a b"}"; git config core.pager "x -l"
+deny@@after a folder change in a substitution@@x=$(cd /y && git config core.pager "x -l")
+deny@@a digit before an ampersand redirect stays a word@@git config core.pager 2&>/dev/null
+allow@@--get@@git config --get core.sshCommand
+allow@@--global --get@@git config --global --get core.editor
+allow@@--list@@git config --list
+allow@@-l@@git config -l
+allow@@one operand@@git config core.editor
+allow@@the get word@@git config get core.editor
+allow@@the list word@@git config list
+allow@@--type then --get@@git config --type bool --get core.fsmonitor
+allow@@--get --default@@git config --get --default less core.pager
+allow@@an ordinary name@@git config user.name "a -l"
+allow@@a read with a redirect and a fallback@@git config --get core.editor 2>/dev/null || true
+allow@@a read with a comment@@git config --get core.editor # what is it?
+allow@@--get-regexp@@git config --get-regexp "^alias\."
+allow@@--get-all with a pattern@@git config --get-all credential.helper "^/usr"
+allow@@a list in a pipe@@git config --list --show-origin | grep -e alias -e editor
+allow@@a name, then a read@@git config user.name "A B" && git config --get core.pager
+allow@@a commit message with a git config write@@git commit -m "docs: git config core.editor \"vim -l\" is refused"
+allow@@a commit message with a key@@git commit -m "fix(config): read core.sshCommand -l"
+allow@@a PR body with a git config write@@gh pr create --title "config: x" --body "run git config core.pager less -l"
+allow@@a search for a git config write@@grep -rn "git config core.editor" docs
+allow@@an echo of a git config write@@echo "git config core.editor vim"
+allow@@--unset@@git config --unset core.editor
+allow@@--get-urlmatch@@git config --get-urlmatch http.proxy https://h.example/x
+allow@@a log search@@git log --grep "config core.editor" -5
+allow@@another program's config@@npm config set editor "vim -l"
+allow@@a typed read to nowhere@@git config --type path --get core.excludesFile > /dev/null
+allow@@a read in another folder@@git -C /x config --get remote.origin.url
+allow@@a printf of a git config write@@printf "%s\n" "git config core.editor vim # --get"
+allow@@an apostrophe in quotes, then a read@@echo it is "don't" && git config --get core.editor
+allow@@a read with both outputs dropped@@git config --get core.editor > /dev/null 2>&1
+allow@@an ordinary name in a file from a variable@@git config --file "$F" user.name "a -l"
+allow@@a read after a subshell@@(cd sub && ls); git config --get core.pager
+allow@@a container named git@@docker exec git git config --get core.pager
+allow@@a branch list@@git branch --list "feature/*"
+allow@@a formatted, sorted branch list@@git branch --format "%(refname:short) %(upstream)" --sort -committerdate
+allow@@branches that hold a commit@@git branch -a --contains HEAD
+allow@@a new branch@@git branch new-topic main
+allow@@delete a topic branch@@git branch -D old-topic
+allow@@symbolic-ref --short@@git symbolic-ref --short HEAD
+allow@@a symbolic-ref read@@git symbolic-ref refs/remotes/origin/HEAD
+allow@@update-ref of a topic with a message@@git update-ref -m "a b" refs/heads/topic HEAD
+allow@@a read behind a substitution@@git -C "$(git rev-parse --show-toplevel)" config --get core.pager
+allow@@two reads in braces@@{ git config --get core.pager; git config --list; }
+allow@@newer read options@@git config --show-names --regexp --get core.pager
+allow@@newer options after the get word@@git config get --all --show-names core.pager
+allow@@submodule paths@@git config --file .gitmodules --get-regexp "path$"
+allow@@a read in each submodule@@git submodule foreach git config --get remote.origin.url
+allow@@a list with null bytes@@git config --null --list | tr "\0" "\n" | head
+allow@@a name with an apostrophe@@git config user.name "it's me" && git status
+allow@@git status@@git status
+allow@@kit-guard cmd with the text of a write@@kit-guard cmd "git config core.pager x"
+AA_1577_EOF
+    # harmless, but refused by an older rule (a substitution beside a git call): the second reading alone allows them
+    aa_1577_list "SWAS1577-W the second reading alone," second "$AA_1488_WN" 9<<'AA_1577_EOF'
+allow@@the current branch in a variable@@B=$(git branch --show-current); git log "$B" -3
+allow@@plain arithmetic beside a read@@n=$((2 + 3 * (4 - 1))); git config --get core.pager
+allow@@arithmetic with quotes beside a read@@n=$(( "$a" + 1 )); git config --get core.pager
+allow@@a shift with quotes beside a read@@n=$(( 1 << "$a" )); git config --get core.pager
+AA_1577_EOF
+    aa_1577 "SWAS1577-W after a heredoc with an apostrophe" deny 'cat <<EOF > /tmp/x
+don'"'"'t stop
+EOF
+git config core.pager "x -l"' "" whole
+    aa_1577 "SWAS1577-W before a heredoc with an apostrophe" deny 'git config core.pager "x -l"
+cat <<EOF
+don'"'"'t stop
+EOF' "" whole
+    aa_1577 "SWAS1577-W after a shift with let" deny 'let x=1<<2
+git config core.pager "x -l"' "" whole
+    aa_1577 "SWAS1577-W a substitution in a heredoc with a plain end word runs" deny 'cat <<EOF
+a $(git config core.pager "x -l")
+EOF' "" whole
+    aa_1577 "SWAS1577-W a substitution in a heredoc with a quoted end word is text (the second reading alone)" allow "cat > n.md <<'EOF'
+Never run \$(git config core.pager x) here.
+EOF"
+    aa_1577 "SWAS1577-W a note about git config in a heredoc" allow "cat > notes.md <<'EOF'
+Never run git config core.pager \"less -l\" here.
+EOF" "" whole
+    aa_1577 "SWAS1577-W an unclosed quote keeps the commands before it" t8-config-key "git config push.followTags \"x -l\"
+echo 'open"
+    aa_1577 "SWAS1577-W an unclosed quote after a read" allow "git config --get push.followTags
+echo 'open"
+    # --- adopted, pinned ---
+    aa_1577_list "SWAS1577-P pinned," whole "$AA_1488_WP" 9<<'AA_1577_EOF'
+deny@@an ssh login option@@git config core.sshCommand "ssh -l git"
+deny@@a pager option@@git config core.pager "less -l"
+deny@@an alias@@git config --global alias.ll "log -l 5"
+deny@@an editor option@@git config core.editor "vim -l"
+deny@@a credential helper@@git config credential.helper "h -l"
+deny@@a comment@@git config core.sshCommand /x # --get
+deny@@after the option end@@git config -- core.sshCommand -l
+deny@@a --file value@@git config --file "/a -l" core.sshCommand /x
+deny@@a split URL@@git config "http.https://h.example/a b/../.proxy" http://p.example
+deny@@a split submodule name@@git config "submodule.a b.update" "!x"
+deny@@a split mergetool name@@git config "mergetool.a b.path" /x
+allow@@--get@@git config --get core.sshCommand
+allow@@--global --get@@git config --global --get core.editor
+allow@@--list@@git config --list
+allow@@-l@@git config -l
+allow@@one operand@@git config core.editor
+allow@@the get word@@git config get core.editor
+allow@@the list word@@git config list
+allow@@--type then --get@@git config --type bool --get core.fsmonitor
+allow@@--get --default@@git config --get --default less core.pager
+allow@@an ordinary name@@git config user.name "a -l"
+AA_1577_EOF
+    # --- contributor mode: K = the second reading alone, F = the whole judge ---
+    AA_1577_KS=$AA_T10_ENV'cd "$AA_T6_D1" || exit 9; if _guard_cfg_second "${AA_T6_D2#*|}" "$AA_T6_D1" ""; then o=$_GCS_TEXT; '"$AA_T16_K"'; else printf allow; fi'
+    while IFS= read -r _s7l <&9; do
+      _s7r=${_s7l#*@@}
+      case $_s7l in
+        F*) _s7s=$AA_T16_CSNIP ;;
+        *) _s7s=$AA_1577_KS ;;
+      esac
+      aa_t10_cell "SWAS1577-C contributor, ${_s7l%%@@*} ${_s7r#*@@}" ok "Bash|${_s7r#*@@}" "${_s7r%%@@*}" "" "" "" "$_s7s"
+    done 9<<'AA_1577_EOF'
+K1@@t16-routing@@git config user.email "a -l"
+K2@@t16-routing@@git config remote.origin.url "/x --list"
+K3@@t16-routing@@git config branch.main.remote "x --get"
+K4@@t16-routing@@git config user.email a@example.invalid # --get
+K5@@t16-routing@@git config -- user.email -l
+K6@@t16-routing@@git config --file "/a -l" user.email b
+K7@@t16-routing@@git config "branch.a b.remote" x
+K8@@t16-routing@@git config "branch.a;b.merge" x
+K9@@t16-routing@@{ git config user.email "a -l"; }
+K10@@t16-routing@@f() { git config user.email "a -l"; }
+K11@@t16-routing@@if true; then { git config user.email "a -l"; }; fi
+K12@@t16-routing@@function f { git config user.email "a -l"; }
+K13@@t16-routing@@git config user.email a --get
+K14@@t16-routing@@git -C "$(pwd)" config user.email "a -l"
+K15@@t8-config-key@@git config --edi
+K16@@t8-config-key@@git config -ze
+K17@@t16-routing@@git con"fig" user.email b
+K18@@allow@@git config --get user.email
+K19@@allow@@git config user.email
+K20@@allow@@git config --list
+K21@@allow@@{ git config --get user.email; }
+K22@@allow@@git config -lz
+F1@@t16-routing@@git config user.email "a -l"
+F2@@t8-config-key@@git config core.sshCommand "ssh -l git"
+F3@@t8-config-key@@git config alias.ll "log -l 5"
+F4@@t8-config-key@@git config core.sshCommand /x # --get
+F5@@t8-config-key@@git config "http.https://h.example/a b/../.proxy" http://p.example
+F6@@t16-routing@@git con"fig" user.email b
+F7@@allow@@git config --get user.email
+F8@@allow@@git config --get core.sshCommand
+F9@@t16-routing@@git config remote.origin.url "/x --list"
+F10@@t16-routing@@git config remote.origin.pushurl "/x -l"
+F11@@allow@@git config --get remote.origin.url
+AA_1577_EOF
+    # --- the protected repository's remote address: WN is protected, WP is another repository ---
+    aa_1577 "SWAS1577-R url" t8-root-remote 'git config remote.origin.url "/x --list"'
+    aa_1577 "SWAS1577-R pushurl" t8-root-remote 'git config remote.origin.pushurl "/x -l"'
+    aa_1577 "SWAS1577-R a read option after the value" t8-root-remote 'git config remote.origin.url /x --get'
+    aa_1577 "SWAS1577-R -C the protected folder" t8-root-remote "git -C $AA_1488_WN config remote.origin.url \"/x -l\"" "$AA_1488_WP"
+    aa_1577 "SWAS1577-R a folder the guard cannot read" t8-root-remote 'git -C "$(cat d)" config remote.origin.url "/x -l"' "$AA_1488_WP"
+    aa_1577 "SWAS1577-R a --file the guard cannot read" t8-root-remote 'git config --file "$(git rev-parse --show-toplevel)/.git/config" remote.origin.url "/x -l"' "$AA_1488_WP"
+    aa_1577 "SWAS1577-R after a subshell that changed the folder" t8-root-remote "(cd $AA_1488_WP && ls); git config remote.origin.url /x --get"
+    aa_1577 "SWAS1577-R a folder change in a substitution" t8-root-remote "cd $AA_1488_WP && x=\$(cd $AA_1488_WN && git config remote.origin.url \"/x -l\")"
+    aa_1577 "SWAS1577-R a folder change, then a deeper substitution" t8-root-remote "cd $AA_1488_WP && x=\$(cd $AA_1488_WN && y=\$(git config remote.origin.url \"/x -l\"))"
+    aa_1577 "SWAS1577-R a git folder named by a variable" t8-root-remote "cd $AA_1488_WP && export GIT_DIR=$AA_1488_WN/.git && git config remote.origin.url \"/x -l\""
+    aa_1577 "SWAS1577-R allow: a read, the git folder named by a variable" allow "cd $AA_1488_WP && export GIT_DIR=$AA_1488_WN/.git && git config --get remote.origin.url"
+    aa_1577 "SWAS1577-R allow: another file" allow 'git config --file /tmp/aa-x.cfg remote.origin.url "/x -l"'
+    aa_1577 "SWAS1577-R allow: a read after a subshell" allow "(cd $AA_1488_WP && ls); git config --get remote.origin.url"
+    aa_1577 "SWAS1577-R allow: another repository" allow "git -C $AA_1488_WP config remote.origin.url \"/x -l\""
+    aa_1577 "SWAS1577-R allow: after a folder change to another repository" allow "cd $AA_1488_WP && git config remote.origin.url \"/x -l\""
+    # errata E2: a folder change with a redirect that shells read differently leaves the folder unknown
+    aa_1577 "SWAS1577-E2 a marked folder change" t8-root-remote "cd $AA_1488_WP 12>/dev/null; git config remote.origin.url \"/x -l\""
+    aa_1577 "SWAS1577-E2 a marked folder change whose redirect comes first" t8-root-remote ">! /tmp/aa-f cd $AA_1488_WP; git config remote.origin.url \"/x -l\""
+    aa_1577 "SWAS1577-E2 allow: an ordinary redirect on the folder change" allow "cd $AA_1488_WP 2>/dev/null; git config remote.origin.url \"/x -l\""
+    aa_1577 "SWAS1577-E2 allow: a plain folder change, then a read" allow "cd $AA_1488_WP; git config --get remote.origin.url"
+    # --- redirects that shells read differently: refused on the git call itself, not on another command ---
+    aa_1577_list "SWAS1577-D" second "$AA_1488_WN" 9<<'AA_1577_EOF'
+limit@@a name before the redirect, on a write@@git config {fd}>/dev/null core.pager x
+limit@@a name before the redirect, on a read@@git config --get core.pager {fd}>/dev/null
+limit@@two digits before the redirect@@git config --get core.pager 12>/dev/null
+limit@@an array element before the redirect (errata E1)@@git config {a[1]}>/dev/null core.pager x
+limit@@a forced redirect with a blank@@git config >! /tmp/aa-f core.pager x
+limit@@a forced appending redirect with a blank@@git config >>! /tmp/aa-f core.pager x
+limit@@a word glued to a closed output@@git config 2>&-x core.pager y
+limit@@a word glued to a closed input@@git config <&-x core.pager y
+limit@@the verb taken for the target@@git >! config log core.pager x
+limit@@the verb glued to a closed output@@git >&-config log core.pager x
+limit@@a redirect on update-ref@@git update-ref 12>/dev/null refs/heads/topic HEAD
+allow@@a name before the redirect of another command@@exec {fd}>/tmp/aa-f; git config --get core.pager
+allow@@three digits before the redirect of another command@@exec 200>/tmp/aa-f; git config --get core.pager
+allow@@an array element before the redirect of another command@@echo x {a[1]}>/tmp/aa-f; git config --get core.pager
+allow@@a forced redirect of another command@@ls >! /tmp/aa-f; git config --get core.pager
+allow@@a word glued to a closed output of another command@@echo a 2>&-x; git config --get core.pager
+allow@@another git command@@git add x {fd}>/tmp/aa-f; git config --get core.pager
+allow@@one digit@@git config --get core.pager 2>/dev/null
+allow@@a closed output@@git config --get core.pager 2>&-
+AA_1577_EOF
+    aa_1577 "SWAS1577-D a forced redirect with a continued line" limit 'git config >!\
+ /tmp/aa-f core.pager x'
+    # errata E4, the shim route: the shell has already taken the real redirects out, so what is left is text
+    aa_1577 "SWAS1577-E4 digits before a redirect byte in a value, the shim route" allow 'git config user.name a 12>b' "" second shim
+    aa_1577 "SWAS1577-E4 digits before a redirect byte in a value, the hook route" limit 'git config user.name a 12>b'
+    aa_1577 "SWAS1577-E4 a message with a forced redirect and a verb, the shim route" allow 'git commit -m see >! config' "" second shim
+    aa_1577 "SWAS1577-E4 a message with a forced redirect and a verb, the hook route" limit 'git commit -m see >! config'
+    aa_1577 "SWAS1577-E4 another word as the route" limit 'git config user.name a 12>b' "" second yes
+    aa_1577 "SWAS1577-E4 variables set by hand change nothing" limit 'git config user.name a 12>b' "" env
+    aa_1577 "SWAS1577-E4 a config write through the shim route" t8-config-key 'git config push.followTags true --get' "" second shim
+    aa_1577 "SWAS1577-E4 kit-guard with the shim word" allow 'git config user.name a 12>b' "" cli shim
+    aa_1577 "SWAS1577-E4 kit-guard as an older wrapper calls it" limit 'git config user.name a 12>b' "" cli
+    if aa_cell_skip "SWAS1577-E4 an installed git wrapper"; then :; else
+      AA_CELLS_RUN=$((AA_CELLS_RUN + 1)); _s7_o=''
+      ( HOME="$AA_1488_D/home" sh scripts/kit-guard install-shims --dir "$AA_1488_D/s77-shims" ) >/dev/null 2>&1 || _s7_o="install failed"
+      ( cd "$AA_1488_WN" && HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 "$AA_1488_D/s77-shims/git" config s77.name 'a 12>b' ) >/dev/null 2>&1 || _s7_o="$_s7_o; the harmless write was refused"
+      [ "$(git -C "$AA_1488_WN" config --get s77.name)" = 'a 12>b' ] || _s7_o="$_s7_o; the harmless write did not run"
+      if ( cd "$AA_1488_WN" && HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 "$AA_1488_D/s77-shims/git" config push.followTags true --get ) >/dev/null 2>&1; then _s7_o="$_s7_o; the guarded write ran"; fi
+      if ( cd "$AA_1488_WN" && HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 "$AA_1488_D/s77-shims/git" config --comment 'a > b' push.followTags true --get ) >/dev/null 2>&1; then _s7_o="$_s7_o; the guarded write with a blank and a redirect byte in an argument ran"; fi
+      git -C "$AA_1488_WN" config --unset s77.name || :
+      if [ -z "$_s7_o" ]; then echo "PASS SWAS1577: SWAS1577-E4 an installed git wrapper"; else echo "FAIL (SWAS1577): SWAS1577-E4 an installed git wrapper [$_s7_o]"; fail=1; fi
+    fi
+    # errata 2, E7: a shim also hands over its arguments one by one, so a byte or a blank inside one of them hides nothing
+    aa_1577_sh() {   # <label> <want: allow|deny> <core> <git arguments...>: kit-guard, called the way an installed git shim calls it
+      aa_cell_skip "$1" && return 0
+      AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+      _s7l=$1; _s7w=$2; _s7c=$3; shift 3
+      _s7_o=$(HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 KIT_GUARD_CORE="$_s7c" sh scripts/kit-guard cmd "git $*" shim git "$@" 2>&1) && _s7r=allow || _s7r=other
+      case $_s7_o in
+        *'trigger=t8-config-key'*) _s7r=deny ;;
+      esac
+      if [ "$_s7r" = "$_s7w" ]; then echo "PASS SWAS1577: $_s7l"; else echo "FAIL (SWAS1577, want $_s7w): $_s7l [got $_s7r: $(printf '%.200s' "$_s7_o")]"; fail=1; fi
+    }
+    aa_1577_sh "SWAS1577-E7 a redirect byte as an option value" deny "$AA_1488_CORE" config --comment '>' push.followTags true --get
+    aa_1577_sh "SWAS1577-E7 a comment byte as an option value" deny "$AA_1488_CORE" config --comment '#' push.followTags true --get
+    aa_1577_sh "SWAS1577-E7 a separator as an option value" deny "$AA_1488_CORE" config --comment ';' push.followTags true --get
+    aa_1577_sh "SWAS1577-E7 a blank in an option value" deny "$AA_1488_CORE" config --comment 'a b' push.followTags true --get
+    aa_1577_sh "SWAS1577-E7 an empty option value" deny "$AA_1488_CORE" config --comment '' push.followTags true --get
+    aa_1577_sh "SWAS1577-E7 a name with a blank" deny "$AA_1488_CORE" config 'http.https://h.example/a b/../.proxy' http://p.example
+    aa_1577_sh "SWAS1577-E7 allow: a read with a comment byte" allow "$AA_1488_CORE" config --comment '#' --get push.followTags
+    aa_1577_sh "SWAS1577-E7 allow: a search for a redirect byte" allow "$AA_1488_CORE" log --grep '>' -1
+    aa_1577_sh "SWAS1577-E7 allow: a search for the text of a write" allow "$AA_1488_CORE" log -1 --grep 'git config push.followTags true'
+    aa_1577_sh "SWAS1577-E7 a second git call in the arguments" deny "$AA_1488_CORE" submodule foreach git config push.followTags 'x -l'
+    aa_1577_sh "SWAS1577-E7 allow: a search for the text of a write after a comment byte" allow "$AA_1488_CORE" log -1 --grep 'see # git config push.followTags true'
+    aa_1577_sh "SWAS1577-E7 allow: a commit message with a write after a comment byte" allow "$AA_1488_CORE" commit -m 'see # git config push.followTags true'
+    aa_1577_sh "SWAS1577-E7 a search with the pager option is read as joined text" deny "$AA_1488_CORE" grep -O x 'git config push.followTags true'
+    aa_1577_sh "SWAS1577-E7 allow: a read in one argument" allow "$AA_1488_CORE" grep -O x 'git config --get push.followTags'
+    aa_1577_sh "SWAS1577-E7 allow: git grep for the text of a write" allow "$AA_1488_CORE" grep -e 'git config push.followTags true'
+    aa_1577_sh "SWAS1577-E7 allow: a tag message with a write" allow "$AA_1488_CORE" tag -a v0 -m 'git config push.followTags true'
+    # errata E5: where the end of an arithmetic text is in doubt, it is read as commands
+    aa_1577 "SWAS1577-E5 a bracket in quotes" t8-config-key 'x=$((echo "))" ; git config push.followTags "a -l") ; ls)'
+    # errata 3: a redirect operator with a blank, a joined line or a process substitution after it
+    aa_1577 "SWAS1577-E8 a blank before the closing dash" limit 'git config push.followTags >& -true'
+    aa_1577 "SWAS1577-E8 a blank before the closing dash, input" limit 'git config push.followTags <& -true'
+    aa_1577 "SWAS1577-E8 a joined line inside the operator" limit 'git config push.followTags >\
+&-true'
+    aa_1577 "SWAS1577-E8 a blank before the closing dash, whole" limit 'git config core.pager >& -less' "" whole
+    aa_1577 "SWAS1577-E9 a process substitution after >&" t8-config-key 'git config push.followTags >&>(cat) "true -l"'
+    aa_1577 "SWAS1577-E9 a process substitution after >|" t8-config-key 'git config push.followTags >|>(cat) "true -l"'
+    aa_1577 "SWAS1577-E9 a process substitution after >>" t8-config-key 'git config push.followTags >>>(cat) "true -l"'
+    aa_1577 "SWAS1577-E9 a process substitution after >&, whole" deny 'git config push.followTags >&>(cat) "true -l"' "" whole
+    aa_1577 "SWAS1577-E9 a joined line before the bracket" t8-config-key 'git config push.followTags >&>\
+(cat) "true -l"'
+    aa_1577 "SWAS1577-E9 a joined line in a plain process substitution" t8-config-key 'git config push.followTags >\
+(cat) "true -l"'
+    aa_1577 "SWAS1577-E8 allow: a closing dash before a joined line" allow 'git config --get core.pager >& -\
+ | cat'
+    aa_1577 "SWAS1577-E8 a joined line after the ampersand" limit 'git config push.followTags &\
+>/dev/null "true -l"'
+    aa_1577 "SWAS1577-E8 a read, a joined line after the ampersand (a known cost)" limit 'git config --get core.pager &\
+>/dev/null'
+    aa_1577 "SWAS1577-E8 a second command after an ampersand and a joined line" limit 'git commit -m x &\
+>/dev/null git config push.followTags "x -l"'
+    aa_1577 "SWAS1577-E8 a folder change after an ampersand and a joined line" t8-root-remote "true &\\
+>/dev/null cd $AA_1488_WN; git config remote.origin.url \"/x -l\"" "$AA_1488_WP"
+    aa_1577 "SWAS1577-E8 allow: the same joined line on another command" allow 'ls &\
+>/dev/null; git config --get core.pager'
+    aa_1577 "SWAS1577-E8 allow: a closing dash after a blank" allow 'git config --get core.pager >& -'
+    aa_1577 "SWAS1577-E8 allow: a descriptor after a blank" allow 'git config --get core.pager 2>& 1'
+    aa_1577 "SWAS1577-E8 allow: a file after a blank" allow 'git config --get core.pager >& /tmp/aa-out'
+    aa_1577 "SWAS1577-E8 allow: the same redirect on another command" allow 'ls >& -x; git config --get core.pager'
+    aa_1577 "SWAS1577-E9 allow: a read into a process substitution" allow 'git config --list > >(sort)'
+    aa_1577 "SWAS1577-E9 allow: a read, then tee into one" allow 'git config --get core.pager 2>&1 | tee >(cat) | head -1'
+    aa_1577 "SWAS1577-E8 a process substitution glued to the closing dash" limit 'git config push.followTags >&-<(cat)'
+    aa_1577 "SWAS1577-E8 a process substitution glued to the closing dash, input" limit 'git config push.followTags <&->(cat)'
+    aa_1577 "SWAS1577-E8 a joined line before the bracket after the closing dash" limit 'git config push.followTags >&-<\
+(cat)'
+    aa_1577 "SWAS1577-E8 allow: a closing dash, then a pipe" allow 'git config --get core.pager >&- | cat'
+    aa_1577 "SWAS1577-E8 allow: a file glued to the closing dash" allow 'git config --get core.pager 2>&->/tmp/aa-out'
+    aa_1577 "SWAS1577-E10 a joined line inside the heredoc operator" t8-config-key 'cat <\
+<E
+it'"'"'s
+E
+git config push.followTags "true -l"'
+    aa_1577 "SWAS1577-E10 a joined line after the heredoc operator" t8-config-key 'cat <<\
+E
+it'"'"'s
+E
+git config push.followTags "true -l"'
+    aa_1577 "SWAS1577-E10 a blank and a joined line before the end word" t8-config-key 'cat << \
+E
+it'"'"'s
+E
+git config push.followTags "true -l"'
+    aa_1577 "SWAS1577-E10 a joined line before the tab-stripping dash" limit 'cat <<\
+-E
+it'"'"'s
+E
+git config push.followTags "true -l"'
+    aa_1577 "SWAS1577-E10 a write in the body, a joined line before the dash" limit 'cat <<\
+-E
+x
+-E
+git config push.followTags "x -l"
+E'
+    aa_1577 "SWAS1577-E10 allow: a tab-stripping dash on one line" allow 'cat <<-E
+x
+E
+git config --get core.pager'
+    aa_1577 "SWAS1577-E10 allow: the body after a joined heredoc operator is text" allow 'cat <\
+<E
+git config push.followTags true
+E'
+    # --- a call the judge derived itself gets today's rules only; the order of the two readings ---
+    aa_1577 "SWAS1577-O a derived pass has no second reading" allow 'git config core.pager "less -l"' "" pass
+    aa_1577 "SWAS1577-O a dev clone skips T4" allow 'git config core.pager "less -l"' "" dev
+    aa_1577 "SWAS1577-O a dev clone keeps T8" t8-config-key 'git config push.followTags true --get' "" dev
+    aa_1577 "SWAS1577-O an editor chosen in another command" git-config-code-key 'export GIT_EDITOR=/x; git config --ed'
+    s77_rep() { awk -v n="$1" -v t="$2" 'BEGIN { for (i = 0; i < n; i++) printf "%s", t }'; }
+    s77_nest() { printf 'echo '; s77_rep "$1" '$('; printf true; s77_rep "$1" ')'; }   # <depth>
+    AA_1577_DEEP="git config --list
+$(s77_nest 40)"
+    aa_1577 "SWAS1577-O a text today's rules refuse, past a limit, keeps today's refusal" deny "git config core.pager x
+$(s77_nest 40)" "" whole
+    # --- the seven limits: one past it (the limit sentence) and one just under it ---
+    aa_1577 "SWAS1577-L length, one byte past" limit "git config --list $(s77_rep 65519 a)"
+    aa_1577 "SWAS1577-L length, at the limit" allow "git config --list $(s77_rep 65518 a)"
+    s77_docs() { awk -v n="$1" 'BEGIN { print "git config --list"; for (i = 0; i < n; i++) print "cat <<E" i }'; }   # <heredocs without an end line>
+    aa_1577 "SWAS1577-L look-ahead, past" limit "$(s77_docs 100)"
+    aa_1577 "SWAS1577-L look-ahead, under" allow "$(s77_docs 40)"
+    aa_1577 "SWAS1577-L depth, one past" limit "$AA_1577_DEEP"
+    aa_1577 "SWAS1577-L depth, at the limit" allow "git config --list
+$(s77_nest 39)"
+    AA_1577_R5='git config --newa a --newb b --newc c --newd d --newe e --get a.b;'   # one call: 5 extra readings, 6 lines of view
+    AA_1577_ROVER=$(s77_rep 13 "$AA_1577_R5")   # 65 extra readings, 78 lines
+    AA_1577_RAT="$(s77_rep 12 "$AA_1577_R5")git config --newa a --newb b --newc c --newd d --get a.b;"   # 64 extra readings, 77 lines
+    aa_1577 "SWAS1577-L readings, one past" limit "$AA_1577_ROVER"
+    aa_1577 "SWAS1577-L readings, at the limit" allow "$AA_1577_RAT"
+    aa_1577 "SWAS1577-L lines, one past" limit "$(s77_rep 101 'git config --list;')"
+    aa_1577 "SWAS1577-L lines, at the limit" allow "$(s77_rep 100 'git config --list;')"
+    aa_1577 "SWAS1577-L words, one past" limit "git config --list$(s77_rep 506 ' w')"
+    aa_1577 "SWAS1577-L words, at the limit" allow "git config --list$(s77_rep 505 ' w')"
+    aa_1577 "SWAS1577-L words, over the readings of unknown options" limit "git config$(s77_rep 63 ' --zz v') --get user.name"
+    aa_1577 "SWAS1577-L words, twenty unknown options" allow "git config$(s77_rep 20 ' --zz v') --get user.name"
+    s77_wide() { printf 'git config --newa a --newb b --newc c --newd d --newe e --get a.%s' "$(s77_rep "$1" b)"; }   # <bytes of the name>: 6 readings of it
+    aa_1577 "SWAS1577-L bytes of the view, past" limit "$(s77_wide 17000)"
+    aa_1577 "SWAS1577-L bytes of the view, under" allow "$(s77_wide 16000)"
+    aa_1577 "SWAS1577-L readings, one past, through the whole hook" limit "$AA_1577_ROVER" "" hook
+    aa_1577 "SWAS1577-L readings, one past, through kit-guard" limit "$AA_1577_ROVER" "" cli
+    # --- a reader that fails refuses with the general sentence ---
+    aa_1577 "SWAS1577-F awk ends with 1" fault 'git config --list' "" second "" "" 1
+    aa_1577 "SWAS1577-F awk ends with 2" fault 'git config --list' "" second "" "" 2
+    aa_1577 "SWAS1577-F awk prints nothing" fault 'git config --list' "" second "" "" none
+    # --- so it cannot come back (design 3.3): every read word a reader knows, taken from the core's own lines, in each place that may not decide. One cell per reader, and a mutant that drops the reader from the second reading ---
+    AA_1577_LOOP='bad=""; k=0; for w in $AA_J_WORDS; do for t in "git config $AA_J_KEY \"V $w\"" "git config $AA_J_KEY $w V" "git config $AA_J_KEY V $w" "git config $AA_J_KEY V # $w" "git config -- $AA_J_KEY $w" "git config --file \"/a $w\" $AA_J_KEY V" "git config --file $w $AA_J_KEY V" "git config --default $w $AA_J_KEY V" "git config --comment \"a $w\" $AA_J_KEY V"; do k=$((k + 1)); _GCS_TEXT=""; _guard_cfg_second "$t" "$AA_J_CWD" "" || :; case $_GCS_TEXT in *"trigger=$AA_J_TRIG"*) : ;; *) bad="$bad [$t]" ;; esac; done; done; if [ "$k" = 0 ]; then printf "no word"; elif [ -z "$bad" ]; then printf refused; else printf "missed:%s" "$bad"; fi'
+    aa_1577_words() {   # <the end of the core's line that lists the words>: the words, one line
+      sed -n "s/^ *\\([-a-z|]*\\)) $1 ;;\$/\\1/p" "$AA_1488_CORE" | tr '|\n' '  '
+    }
+    aa_1577_c() {   # <label> <core> <mode: ad|co> <words> <key> <trigger> <want: refused|missed>
+      aa_cell_skip "$1" && return 0
+      AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+      AA_J_WORDS=$4; AA_J_KEY=$5; AA_J_TRIG=$6; export AA_J_WORDS AA_J_KEY AA_J_TRIG
+      if [ "$3" = co ]; then
+        AA_T6_D1=$AA_T10_ROOT/r-ok; AA_T10_PD=$AA_T6_D1; export AA_T6_D1 AA_T10_PD
+        aa_t6_run "$2" "$AA_T10_ROOT/h-ok" "$AA_T6_KIT" "$AA_T10_ENV"'AA_J_CWD=$AA_T6_D1; '"$AA_1577_LOOP"
+        _s7_o=$AA_T6_OUT
+      else
+        _s7_o=$(AA_J_CORE=$2 AA_J_CWD=$AA_1488_WN AA_J_HOME=$AA_1488_D/home CLAUDE_PROJECT_DIR=$AA_1488_WN sh -c '. "$AA_J_CORE" || exit 9; PROTECTED_ROOT=$AA_J_CWD; _GUARD_PIN_SEAM_HOME=$AA_J_HOME; _GUARD_PIN_SEAM_DEV=no; '"$AA_1577_LOOP" 2>/dev/null) || _s7_o=died
+      fi
+      case $_s7_o in
+        "$7"*) echo "PASS SWAS1577: $1" ;;
+        *) echo "FAIL (SWAS1577, want $7): $1 [got: $(printf '%.300s' "$_s7_o")]"; fail=1 ;;
+      esac
+    }
+    aa_1577_c "SWAS1577-N every read word of T8" "$AA_1488_CORE" ad "$(aa_1577_words _c_read=1)" push.followTags t8-config-key refused
+    aa_1577_c "SWAS1577-N every read word of T4" "$AA_1488_CORE" ad "$(aa_1577_words _g88_m=r)" core.pager git-config-code-key refused
+    aa_1577_c "SWAS1577-N every read word of T16" "$AA_1488_CORE" co "$(aa_1577_words _t16f_r=1)" user.email t16-routing refused
+    aa_1577_cm() {   # <tag> <sed action> <label> <mode> <key> <trigger>
+      aa_cell_skip "$3" && return 0
+      aa_1488_mutcore "1577-$1" "/# MUT-1577-$1\$/ $2" || { AA_CELLS_RUN=$((AA_CELLS_RUN + 1)); return 0; }
+      aa_1577_c "$3" "$AA_1488_MC" "$4" --get "$5" "$6" missed
+    }
+    aa_1577_cm T8 's@.*@    _T8_RULE=""   # MUT-1577-T8@' "SWAS1577-M T8 is not asked" ad push.followTags t8-config-key
+    aa_1577_cm T4 's@= 1 @= 9 @' "SWAS1577-M T4 is not asked" ad core.pager git-config-code-key
+    aa_1577_cm T16 's@= 1 @= 9 @' "SWAS1577-M T16 is not asked" co user.email t16-routing
+    # --- mutants: one guarded line changed, one cell flips ---
+    aa_1577_m WIRE 's@.*@  :@' "SWAS1577-M the second reading is not called" allow 'git config core.pager "less -l"' "" whole
+    aa_1577_m TODAY 's@.*@  :@' "SWAS1577-M the first reading is dropped" allow "bash -c 'git config core.pager x'" "" whole
+    aa_1577_m TODAY 's@.*@  if _guard_cfg_second "$1" "${2:-}" ""; then return 1; fi; _guard_check_today "$1" "${2:-}" "${3:-}" || return $?@' "SWAS1577-M the second reading goes first" limit "git config core.pager x
+$(s77_nest 40)" "" whole
+    aa_1577_m OPERAND 's@st >= 2 || @@' "SWAS1577-M options do not end at the first operand" allow 'git config push.followTags true --get'
+    aa_1577_m DDASH 's@{ st = 2; continue }@{ st = 2; r = r " _"; continue }@' "SWAS1577-M the option end is taken for a word" allow 'git config -- push.followTags true'
+    aa_1577_m SPLITD 's@m(c)@c@' "SWAS1577-M a blank in double quotes splits a name" allow 'git config "http.https://h.example/a b/../.proxy" x'
+    aa_1577_m SPLIT 's@m(c)@c@' "SWAS1577-M a blank in single quotes splits a name" allow "git config 'http.https://h.example/a b/../.proxy' x"
+    aa_1577_m GITVAL 's@if (isgit(x)) x = "_"@@' "SWAS1577-M a value that is git starts a new call" allow 'git config core.editor git'
+    aa_1577_m SECOND 's@a = v + 1@return@' "SWAS1577-M a real second git call is not read" allow 'git bisect run git config core.pager "x -l"'
+    aa_1577_m ABBR 's@h == 1@h == 9@' "SWAS1577-M a shortened option is unknown" allow 'git -c core.editor=/x config --ed'
+    aa_1577_m UNKNOWN 's@TJ\[++tn\] = j + 2; TP\[tn\] = r@@' "SWAS1577-M an unknown option has one reading only" allow 'git config --newopt val push.followTags "x -l"'
+    aa_1577_m REFVERB 's@if (.*) {@if (0) {@' "SWAS1577-M the ref verbs are not in the view" allow 'git update-ref -m "a b" refs/heads/main HEAD'
+    aa_1577_m NEST 's@.*@    return 0@' "SWAS1577-M a quoted substitution is not read" allow 'x="$(git config push.followTags "x -l")"'
+    aa_1577_m HEREDOC 's@t == hd\[k\]@0@' "SWAS1577-M a heredoc body is read as commands" deny "cat > n.md <<'EOF'
+git config push.followTags x
+EOF"
+    aa_1577_m HDSUBST 's@!hdq@0 \&\& hdq@' "SWAS1577-M a substitution in a heredoc body is not read" allow 'cat <<EOF
+a $(git config push.followTags "x -l")
+EOF'
+    aa_1577_m COMMENT 's@if (c == "#"@if (0 \&\& c == "#"@' "SWAS1577-M a comment is read as words" deny 'git config push.followTags # what is it'
+    aa_1577_m REDIR 's@if (skip\[lv\]) skip\[lv\] = 0@if (0) ;@' "SWAS1577-M the target of a redirect is read as a word" allow 'git config 2>/dev/null push.followTags true'
+    aa_1577_m DIGIT 's@if (c != "&") {@if (1) {@' "SWAS1577-M a digit before an ampersand redirect is dropped" allow 'git config core.pager 2&>/dev/null'
+    aa_1577_m OPJOIN 's@if (.*) {@if (0) {@' "SWAS1577-M a joined line ends the operator" allow 'git config push.followTags >\
+&-true'
+    aa_1577_m OPSUB 's@if (.*) break@if (0) break@' "SWAS1577-M the operator eats a process substitution" allow 'git config push.followTags >&>(cat) "true -l"'
+    aa_1577_m OPBLANK 's@while (.*}@;@' "SWAS1577-M a blank ends the closing redirect" allow 'git config push.followTags >& -true'
+    aa_1577_m NX 's@while (.*2;@;@' "SWAS1577-M a joined line hides a bracket" allow 'git config push.followTags >&>\
+(cat) "true -l"'
+    aa_1577_m OPAMP 's@A\[nx(i + 1)\] == ">"@d == ">"@' "SWAS1577-M a joined line after the ampersand ends the command" allow 'git config push.followTags &\
+>/dev/null "true -l"'
+    aa_1577_m DASHSUB 's@ || (index("<>", A\[e\]) > 0 && A\[nx(e + 1)\] == "("))@)@' "SWAS1577-M a process substitution glued to the closing dash is not a word" allow 'git config push.followTags >&-<(cat)'
+    aa_1577_m HDOP 's@A\[nx(i + 1)\] == "<"@d == "<"@' "SWAS1577-M a joined line hides the heredoc operator" allow 'cat <\
+<E
+it'"'"'s
+E
+git config push.followTags "true -l"'
+    aa_1577_m HDBLANK 's@while (.*}@;@' "SWAS1577-M a joined line hides the heredoc end word" allow 'cat << \
+E
+it'"'"'s
+E
+git config push.followTags "true -l"'
+    aa_1577_m AMPJOIN 's@mark(lv, 4)@k = k@' "SWAS1577-M a joined line after the ampersand sets no mark" allow 'git commit -m x &\
+>/dev/null git config push.followTags "x -l"'
+    aa_1577_m AMPCD 's@c = 1@c = c@' "SWAS1577-M a folder change after the joined ampersand is not seen" allow "true &\\
+>/dev/null cd $AA_1488_WN; git config remote.origin.url \"/x -l\"" "$AA_1488_WP"
+    aa_1577_m HDDASH 's@exit 3@e = e@' "SWAS1577-M a joined line before the dash is no fault" allow 'cat <<\
+-E
+x
+-E
+git config push.followTags "x -l"
+E'
+    aa_1577_m T8 's@.*@    case $_T8_RULE in root-remote) _T8_RULE="" ;; esac@' "SWAS1577-M only the setting list of T8 counts" allow 'git config remote.origin.url /x --get'
+    aa_1577_m PASS 's@return 0@:@' "SWAS1577-M a derived pass gets the second reading" deny 'git config core.pager "less -l"' "" pass
+    aa_1577_m CDUNK 's@CD\[lv\] ?@0 ?@' "SWAS1577-M a folder change in a substitution is not seen" allow "cd $AA_1488_WP && x=\$(cd $AA_1488_WN && git config remote.origin.url \"/x -l\")"
+    aa_1577_m UFILE 's@UF ?@0 ?@' "SWAS1577-M a --file the guard cannot read is ignored" allow 'git config --file "$(git rev-parse --show-toplevel)/.git/config" remote.origin.url "/x -l"' "$AA_1488_WP"
+    aa_1577_m EDRAW 's@_G88_EDRAW=1@:@' "SWAS1577-M an editor chosen in another command is not seen" allow 'export GIT_EDITOR=/x; git config --ed'
+    aa_1577_m DEVCLONE 's@_gcs_g=0@_gcs_g=1@' "SWAS1577-M a dev clone is asked T4 too" deny 'git config core.pager "less -l"' "" dev
+    aa_1577_m MARK 's@exit 3@continue@' "SWAS1577-M a marked git call is no fault" allow 'git config >! /tmp/aa-f push.followTags true'
+    aa_1577_m SHIM 's@{.*}@{ exit 3 }@' "SWAS1577-M a marked redirect is a fault on any command" limit 'ls >! /tmp/aa-f; git config --get core.pager'
+    aa_1577_m SHIM 's@!SH \&\& @@' "SWAS1577-M the shim route is ignored" limit 'git config user.name a 12>b' "" second shim
+    aa_1577_shm() {   # <tag> <sed action> <label> <want: allow|deny> <git arguments...>: as aa_1577_m, for a call through an installed git shim
+      aa_cell_skip "$3" && return 0
+      aa_1488_mutcore "1577-$1" "/# MUT-1577-$1\$/ $2" || { AA_CELLS_RUN=$((AA_CELLS_RUN + 1)); return 0; }
+      _s7t=$3; _s7v=$4; shift 4
+      aa_1577_sh "$_s7t" "$_s7v" "$AA_1488_MC" "$@"
+    }
+    aa_1577_shm ARGS 's@.*@  :@' "SWAS1577-M the arguments of a shim are not read" allow config --comment '>' push.followTags true --get
+    aa_1577_shm CARRY 's@.*@  :@' "SWAS1577-M the joined text is not read" allow grep -O x 'git config push.followTags true'
+    aa_1577_shm TEXT 's@.*@    zz) : ;;@' "SWAS1577-M a search is not known as text" deny log -1 --grep 'git config push.followTags true'
+    aa_1577_shm PAGER 's@return 1@return 0@' "SWAS1577-M the pager option is not looked for" allow grep -O x 'git config push.followTags true'
+    # errata 2, E7: a wrapper installed before this change (it passes the joined text alone) and a core from before it (the second reading is not there) both still judge, and neither faults on an ordinary call
+    aa_1577_old() {   # <label> <want: allow|deny> <joined text>: kit-guard, called the way an older wrapper calls it
+      aa_cell_skip "$1" && return 0
+      AA_CELLS_RUN=$((AA_CELLS_RUN + 1))
+      _s7_o=$(HOME="$AA_1488_D/home" KIT_GUARD_LOG=0 KIT_GUARD_CORE="$AA_1488_CORE" sh scripts/kit-guard cmd "$3" 2>&1) && _s7r=allow || _s7r=other
+      case $_s7_o in
+        *'trigger=t8-config-key'*) _s7r=deny ;;
+      esac
+      if [ "$_s7r" = "$2" ]; then echo "PASS SWAS1577: $1"; else echo "FAIL (SWAS1577, want $2): $1 [got $_s7r: $(printf '%.200s' "$_s7_o")]"; fail=1; fi
+    }
+    aa_1577_old "SWAS1577-E7 an older wrapper: a plain write" deny 'git config push.followTags true'
+    aa_1577_old "SWAS1577-E7 an older wrapper: a write with a trailing read option" deny 'git config push.followTags true --get'
+    aa_1577_old "SWAS1577-E7 an older wrapper, allow: git status" allow 'git status'
+    aa_1577_old "SWAS1577-E7 an older wrapper, allow: a read" allow 'git config --get push.followTags'
+    aa_1577_sh "SWAS1577-E7 allow: a long description in one argument" allow "$AA_1488_CORE" config branch.topic.description "$(s77_rep 600 'w ')"
+    aa_1577_sh "SWAS1577-E7 a write in a config value, which today's rules refuse" deny "$AA_1488_CORE" config user.name 'a; git config push.followTags true'
+    aa_1577_shm TODAY 's@ || return @; return @' "SWAS1577-E7 an older core: a plain write" deny config push.followTags true
+    aa_1577_shm TODAY 's@ || return @; return @' "SWAS1577-E7 an older core, allow: git status" allow status
+    aa_1577_shm TODAY 's@ || return @; return @' "SWAS1577-E7 an older core, allow: a read" allow config --get push.followTags
+    aa_1577_m ROUTE 's@.*@  if [ "${AA_ROUTE:-}" = shim ]; then _gcs_sh=1; fi@' "SWAS1577-M the route is read from the environment" allow 'git config user.name a 12>b' "" env
+    aa_1577_m ELEM 's@.*@@' "SWAS1577-M an array element is not a descriptor" allow 'git config {a[1]}>/dev/null push.followTags true'
+    aa_1577_m MARKCD 's@AMB\[lv\] ? " cd $_" : @@' "SWAS1577-M the mark on a folder change is ignored" allow "cd $AA_1488_WP 12>/dev/null; git config remote.origin.url \"/x -l\""
+    aa_1577_m SUBSH 's@{.*}@{ }@' "SWAS1577-M the folder is not put back after a subshell" allow "(cd $AA_1488_WP && ls); git config remote.origin.url /x --get"
+    aa_1577_m GITENV 's@_T8_GITENV=1@:@' "SWAS1577-M a git folder named by a variable is not seen" allow "cd $AA_1488_WP && export GIT_DIR=$AA_1488_WN/.git && git config remote.origin.url \"/x -l\""
+    aa_1577_m ARITH 's@.*@@' "SWAS1577-M a quote inside an arithmetic text is not looked at" allow 'x=$((echo "))" ; git config push.followTags "a -l") ; ls)'
+    aa_1577_m LLENGTH 's@exit 3@n = n@' "SWAS1577-M no limit on the length" allow "git config --list $(s77_rep 65519 a)"
+    aa_1577_m LAHEAD 's@if (WK > WL) exit 3@@' "SWAS1577-M no limit on the look-ahead" allow "$(s77_docs 100)"
+    aa_1577_m LDEPTH 's@exit 3@lv = lv@' "SWAS1577-M no limit on the depth" allow "$AA_1577_DEEP"
+    aa_1577_m LREAD 's@exit 3@t = t@' "SWAS1577-M no limit on the readings" allow "$AA_1577_ROVER"
+    aa_1577_m LLINES 's@exit 3@LN = LN@' "SWAS1577-M no limit on the lines" allow "$(s77_rep 101 'git config --list;')"
+    aa_1577_m LBYTES 's@exit 3@BY = BY@' "SWAS1577-M no limit on the bytes of the view" allow "$(s77_wide 17000)"
+    aa_1577_m LWORDS 's@exit 3@WD = WD@' "SWAS1577-M no limit on the words of the view" allow "git config --list$(s77_rep 506 ' w')"
+    aa_1577_m LIMTEXT 's@3)@*)@' "SWAS1577-M every failure gives the limit sentence" limit 'git config --list' "" second "" 1
+    aa_1577_m END 's@_guard_fault cfg-view@_GCV_R=end@' "SWAS1577-M a view without its last line is accepted" allow 'git config --list' "" second "" none
+    # === end SWAS-1577 ===
     # === SWAS-1488 fix round 6 (the automated commit security review on c3284c91: C1 to C4). Counted by hand, no shell: see the ledger line above AA_CELL_FLOOR. No new parser: a coarse refusal on the RAW segment, before any view is built ===
     # C1 (2 deny + 3 allow + 2 mutants): a segment with a git word, a < or >, and a quote or backslash is ambiguous to both views; T4 refuses it when the raw text also names config (cfg) or a ref mover (ref)
     _r12_cp() { aa_1488_cell "$1" deny t4 "$AA_1488_CORE" "$2" "$AA_1488_P0" no cutprone; }   # fix round 12: <label> <command>: the cut-prone refusal (T4); errata 5 E5-1: at the pinned top P0, since the refusal runs only under a pin
@@ -35634,7 +37661,16 @@ case "${1:-}" in --selftest) _aa_top=$fail; selftest; aa_selftest_exit "$_aa_top
 #   Merge of main at e27b465d (#1291, SWAS-1506 landed) into SWAS-1496: main's ledger reads 9269; SWAS-1496 adds 46. 9269 + 46 = 9315. Counted by hand; the CI battery reads its count against it.
 #   Merge of main at d61ff929 (#1297, SWAS-1529 landed) into SWAS-1496: main's ledger reads 9420; SWAS-1496 adds 46. 9420 + 46 = 9466. Counted by hand; the CI battery reads its count against it.
 #   SWAS-1496 errata 4 (owner GO option (A)): R4A1 and the two S18 cells re-kinded to deny; the five SWAS-1474/1495 awk mutants run with the 1496 arm off (aa_1463_cmut96), and so does SWAS1474-MAWK (it passed vacuously once R4A1 became a deny). No count change: 9466. Counted by hand; the CI battery reads its count against it.
-AA_CELL_FLOOR=9466
+#   SWAS-1572 (a command word that ends at shell punctuation): +409 cells, none behind a skip: NEW 106, COST 43, HELD 49, LAYER 10, PIN 115, LAYERC 14, the closed list and its proofs 8, mutants 64. Six K-3b mutants became compounds and SWAS969-M6 is re-aimed, no count change. 9466 + 409 = 9875. The 409 is measured by a scoped run; the full battery reads its count against the sum.
+#   SWAS-1572 review fixes: +44 cells, none behind a skip: NEW 11, COST 1, LAYER 10, PIN 9, LAYERC 10, mutants 3. 409 + 44 = 453, measured by a scoped run. 9875 + 44 = 9919; the full battery reads its count against the sum.
+#   SWAS-1572 confirming reads: +4 mutant cells, none behind a skip. 453 + 4 = 457, measured by a scoped run. 9919 + 4 = 9923; the full battery reads its count against the sum.
+#   SWAS-1584 part A (the hard-reset and clean rules read past git's options): +58 cells, none behind a skip: NEW 12, HELD 4, COST 7, PIN 33, mutants 2. SWAS981 PROBE-4 re-kinded to deny and SWAS184-M6 made a compound, no count change. 9923 + 58 = 9981. Counted by hand; the full battery reads its count against it.
+#   SWAS-1600 (the gh walk reads its lead word without starting a program): +18 cells that run on every host: D 4, A 1, K 1, mutants M1 to M5 5, SAME-sh, WALK-sh, their mutants 3, PROC and its mutant 2. Not in the floor, because a host may lack the shell, the locale or the failing tr: SAME and WALK under bash and dash 4, LOC 10. M-R16a loses one expression, no count change. 9981 + 18 = 9999. Counted by hand; the full battery reads its count against it.
+#   SWAS-1616: +15 counted cells, none behind a skip: MARK, HOOKMARK, MIXED, NOGIT and REAL with one mutant each (10), LEFTOUT (1), VM and its twin (2), OLDALIAS and its twin (2). 9999 + 15 = 10014.
+#   SWAS-1616 review round: +2 counted cells (RM and its mutant), none behind a skip. 15 + 2 = 17, measured by a scoped run. 10014 + 2 = 10016; the full battery reads its count against the sum.
+#   SWAS-1582 (the recorded hooks folder): +59 cells, measured by a scoped run on macOS: A 13, R 25, E6 6, T 3, M 12. Four are behind a skip and stay out of the floor: R15, R16 and M6 print N/A as root, and R17 prints N/A where the filesystem refuses a sparse 1 TB file. 59 - 4 = 55. 10016 + 55 = 10071; the full battery reads its count against the sum.
+#   SWAS-1577 (a git config or ref call read the way git reads it): +299 cells for the approved build, +45 for errata 3 (a redirect operator read the way bash reads it), +29 for errata 2 (E7, the arguments of a git shim) and +5 for errata 4 (E11, the word limit), none behind a skip: 378, measured by a scoped run. Six SWAS-1572 cells became compounds, no count change. 10071 + 378 = 10449; the full battery reads its count against the sum.
+AA_CELL_FLOOR=10449
 # SWAS-374: the bottoms of --list-cells and --shard (the bare path and every other mode never reach these two lines).
 if [ "$AA_MODE" = list ]; then exit 0; fi
 if [ "$AA_MODE" = shard ]; then aa_shard_finish && exit 0; exit 1; fi

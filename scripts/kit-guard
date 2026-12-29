@@ -44,6 +44,11 @@ install_shims() {
   shim_abs=$(CDPATH= cd -- "$shim_dir" && pwd) || { echo "kit-guard: cannot resolve $shim_dir" >&2; exit 2; }
   kg_abs="$SELF_DIR/$(basename -- "$0")"
   made=0; skipped=0
+  # The marker tells the guard this is a shim folder, so it leaves it off its own PATH (guard_t5_clean_path). Written first, so a partial install is marked too.
+  # Anything already of that name stays as it is: writing through a link would overwrite the link's target.
+  if [ ! -e "$shim_abs/.kit-guard-shims" ] && [ ! -L "$shim_abs/.kit-guard-shims" ]; then
+    printf '%s\n' 'kit-guard shim folder, written by kit-guard install-shims: the guard leaves it off its own PATH.' > "$shim_abs/.kit-guard-shims" || { echo "kit-guard: cannot write $shim_abs/.kit-guard-shims" >&2; exit 2; }
+  fi
   for b in $SHIM_BINS; do
     target="$shim_abs/$b"
     if [ -e "$target" ] && [ "$force" -eq 0 ]; then
@@ -65,14 +70,20 @@ KG='$kg_abs'
 SHIM_DIR='$shim_abs'
 EOF_HEADER
       cat <<'EOF_BODY'
+# The mark: set while the guard judges a call or reads for itself. A shim started then must not ask the guard again, or it starts itself without end.
+if [ -n "${KIT_GUARD_IN_SHIM-}" ]; then echo "kit-guard shim: '$self' was started from inside a guard check - refusing, so that it cannot start itself again. If you set KIT_GUARD_IN_SHIM yourself, unset it." >&2; exit 70; fi   # MUT-1616-SHIMMARK
 c=$self
 for a in "$@"; do c="$c $a"; done
-if ! "$KG" cmd "$c"; then
+# The mark goes to the guard call only, never to the real program.
+mark=''
+mark=$SHIM_DIR   # MUT-1616-SHIMSET
+if ! KIT_GUARD_IN_SHIM="$mark" "$KG" cmd "$c" shim "$self" "$@"; then
   echo "kit-guard: blocked single-invocation '$self' (reason above)" >&2
   exit 1
 fi
-# Circuit-breaker: even if real-binary resolution below ever fails to skip this shim, a bounded
-# re-entry depth makes the shim ABORT (block) rather than exec itself forever (fork-/spin-bomb).
+# Circuit-breaker for ONE loop: a shim whose search for the real program finds another shim. The count
+# below rises on each such hop, so the shims abort (block) at 25. It does not stop a shim started from
+# inside a guard check, which happens before the count rises; the mark above stops that one.
 # Legit self-invoking tools (git→git) nest only a few levels; a PATH loop blows past 25 instantly.
 # This is also the fail-safe on a shell lacking test's -ef: the self-skip inverts, but the depth
 # cap turns that into a clean block (exit 70), never a spin. (dash/bash/busybox/macOS sh have -ef.)
@@ -112,6 +123,7 @@ EOF_BODY
   fi
   echo "Add the shim dir FIRST on PATH so the agent's commands hit it:"
   echo "    export PATH=\"$shim_abs:\$PATH\""
+  echo "Give the shims a folder of their own, with no other programs in it."
   echo "Ceiling: SINGLE-INVOCATION only — blind to pipes/redirects/chaining, absolute-path calls, and"
   echo "interpreters. The full-string check is 'kit-guard cmd' (docs/operations/runtime-guards.md)."
 }
@@ -209,6 +221,8 @@ cmd=${1:-}
 case "$cmd" in
   cmd)
     [ $# -ge 2 ] || { echo "usage: kit-guard cmd \"<command>\"" >&2; exit 2; }
+    # SWAS-1616: a guard's own git read never has a reason to ask the guard; this also stops shims of an older kit, which pass the mark on.
+    if [ "${KIT_GUARD_IN_SHIM-}" = guard-read ]; then echo "kit-guard shim: 'kit-guard' was started from inside a guard check - refusing, so that it cannot start itself again. If you set KIT_GUARD_IN_SHIM yourself, unset it." >&2; exit 1; fi   # MUT-1616-READMARK
     # GUARD-DENY-LOG: the REASON IS REPORTED FIRST, then logged (C1b, review round 1 — same ordering
     # as guard.sh's emit_deny). A logging pathology (a planted FIFO at the log path used to block the
     # `>>` forever) must never be able to preempt the verdict reaching the caller.
@@ -218,12 +232,27 @@ case "$cmd" in
     # T5 parity with guard.sh (the Architect's ruling (a)): the same clean PATH, built by the same core function, BEFORE the core reads anything. Under install-shims this process is started by a git shim with the inherited PATH,
     # so without it the core's own git reads (_gm6_git runs ${_T5_GIT:-git}) would resolve `git` to the shim again, or to a planted binary; the core's own git reads must never resolve to a shim or a planted binary.
     # One line on purpose: the mutant removes it whole, so the shim-coverage leg sees the original recursion (no separate _T5_GIT check left to fail closed and hide it).
-    { guard_t5_clean_path "$SELF_DIR/.." && [ -n "${_T5_GIT-}" ]; } || { echo "kit-guard: the clean PATH could not be built, or holds no git - failing closed (SWAS-1295 T5)" >&2; exit 1; }   # MUT-KGT5
+    { guard_t5_clean_path "$SELF_DIR/.." && [ -n "${_T5_GIT-}" ]; } || { printf 'kit-guard: %s\n' "${_T5_KITFAULT:-the clean PATH could not be built, or holds no git - failing closed (SWAS-1295 T5)}" >&2; exit 1; }   # MUT-KGT5
+    # SWAS-1616: the calling shim's folder was not recognised, yet the guard's git is its `git`. Compares the variable, not a new search; reads the shim's mark, so it stands before the export below.
+    if [ -n "${KIT_GUARD_IN_SHIM-}" ] && [ -n "${_T5_GIT-}" ] && [ "$_T5_GIT" -ef "$KIT_GUARD_IN_SHIM/git" ] && ! _t5_git_is_real "$_T5_GIT"; then _t5_fault_own "$KIT_GUARD_IN_SHIM"; printf 'kit-guard: %s\n' "$_T5_KITFAULT" >&2; exit 1; fi   # MUT-1616-CALLER
+    KIT_GUARD_IN_SHIM=guard-read; export KIT_GUARD_IN_SHIM   # every program the guard starts from here carries the mark
     PROTECTED_ROOT=$(CDPATH='' cd "$SELF_DIR/.." 2>/dev/null && pwd -P || printf '')   # KG-PR1
     # SWAS-1295 P3b-E31 (ruling (b), append): the same mode-decided PATH as guard.sh. Adopted/full appends the inherited PATH after the clean one; contributor keeps the clean PATH. The clean git exists here
     # (the line above fails closed without one), so the shim-recursion fix holds: _T5_GIT stays the clean copy. Case (a) does not arise here: a host with no clean git still fails closed in this CLI (disclosed).
     guard_t5_mode_path "${CLAUDE_PROJECT_DIR:-$PWD}" || :   # KG-MODEPATH
-    if reason=$(guard_check_command "$2"); then exit 0; else echo "$reason" >&2; guard_log_deny kit-guard "$reason" Bash || :; exit 1; fi ;;
+    # SWAS-1577: the word "shim" as a third argument comes from an installed git shim. The shell has already taken the redirects out of its text, so a redirect byte there is text. It is an argument, never an environment variable.
+    # The shim's own words follow: each one goes to the guard in single quotes, so that a blank or a shell byte inside an argument stays inside it.
+    _kg_c=$2; _kg_r=${3:-}; _kg_a=''
+    if [ "$_kg_r" = shim ] && [ $# -gt 3 ]; then
+      shift 3
+      for _kg_w in "$@"; do
+        case $_kg_w in
+          *"'"*) _kg_w=$(printf '%s' "$_kg_w" | LC_ALL=C sed "s/'/'\\\\''/g") || { echo "kit-guard: an argument could not be read - failing closed (SWAS-1577)" >&2; exit 1; } ;;
+        esac
+        _kg_a="$_kg_a '$_kg_w'"
+      done
+    fi
+    if reason=$(guard_check_command "$_kg_c" "" "" "$_kg_r" "$_kg_a"); then exit 0; else echo "$reason" >&2; guard_log_deny kit-guard "$reason" Bash || :; exit 1; fi ;;
   path)
     [ $# -ge 2 ] || { echo "usage: kit-guard path \"<file>\" [protected-root]" >&2; exit 2; }
     if reason=$(guard_check_path "$2" "${3:-}"); then exit 0; else echo "$reason" >&2; guard_log_deny kit-guard "$reason" Write || :; exit 1; fi ;;  # 966-PATH

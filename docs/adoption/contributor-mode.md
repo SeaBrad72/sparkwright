@@ -114,7 +114,8 @@ It works as follows.
 - the remote choice refuses, you decline it, or the kit's mode check does not answer "contributor, definite" for it;
 - the remote is a path, `file://` or `.` URL, or an `https` URL with any userinfo (`https://token@host/...` included);
 - the remote has no single agreed URL (its URL, push URL and any rewrite disagree), or the default branch cannot be read from the forge;
-- a question goes unanswered or gets an answer it cannot record (a bad login or branch name, a hooks path with whitespace or a byte outside printable ASCII, two agent-writable hooks directories).
+- a question goes unanswered or gets an answer it cannot record (a bad login or branch name, a hooks path with whitespace or a byte outside printable ASCII, two agent-writable hooks directories);
+- the hooks folder is one the guard does not check: it holds a link, a pipe, a name with a line break, more than 100 entries, a file over 256 KiB or a part that cannot be read, or its path goes through a link that leads nowhere. When the path leads into a place an agent can write, it is refused too if it contains `..`, or if it goes through a link to a folder that does not exist yet. The message says which.
 
 An `ssh://` or scp-like URL with a `git@` user is admitted.
 
@@ -128,7 +129,7 @@ An `ssh://` or scp-like URL with a `git@` user is admitted.
 | `brief-source:` | the repo-brief source URL and branch |
 | `pre-push:` | `none`, `present-opted-in` or `present-not-opted-in` |
 | `lfs:` | `yes` when any `.gitattributes`, `info/attributes`, local LFS config or `.git/lfs/` shows LFS (or a read fails), else `no` |
-| `hooks-dir:` | `none`, or a hooks directory in a place an agent can write (husky's `.husky/_`, for example) with a hash of its file names and contents; a change denies every call until you run `contribute init` again |
+| `hooks-dir:` | `none`, or the real path of a hooks folder in a place an agent can write (husky's `.husky/_`, for example) with a hash of its file names and contents, subfolders included. File modes are not covered. A change denies every call until the folder is as it was, or you run `contribute init` again (see "If the team uses husky or another hooks folder" below) |
 | `sign-in-helper:` | `none`, or one line per sign-in helper you confirmed: its settings key and command |
 | `written-at:` | when the pin was written; a harness process that started before it is denied until relaunched |
 
@@ -137,6 +138,40 @@ The sign-in helpers in your user settings (a helper the session needs to sign in
 The pin records no `launchers:` field. Contributor mode never loads the team's harness config, so no per-repo launcher opt-in is offered, and a session the guard cannot confirm is denied.
 
 Run `contribute init` again after any of these: the default branch changes, the hooks directory changes, you answer a sticky question differently, or the guard names it in a message.
+
+### If the team uses husky or another hooks folder
+
+This applies when the repository sets `core.hooksPath` to a folder an agent can write, as husky does. Install the project's packages first, then run `contribute init`. "Run init again" always includes relaunching the harness.
+
+| Event | What happens |
+|---|---|
+| `contribute init` before the first `npm install` | The pin says `none`. Husky then sets the path, and every call is refused. Run init again. |
+| `npm install` with the same husky version | The files come back with the same bytes, so calls stay allowed. |
+| `npm install` after a husky version change | The files can differ. If they do, every call is refused until you run init again. |
+| A branch switch that changes a tracked hooks folder, such as `.githooks` | Every call is refused until you run init again, or switch back. |
+| The agent edits a file in a tracked hooks folder | Its next call is refused. Do such a task yourself. |
+| A clean deletes the untracked `.husky/_` | Every call is refused. `npm install` with the same husky version brings it back, with no init. |
+| A session in a linked worktree, with a relative path such as husky's | Refused, unless that worktree is where you last ran init. |
+
+**What the check does not cover:**
+
+- Husky runs your team's scripts from `.husky/` itself, for example `.husky/pre-commit`. They are not in the recorded folder `.husky/_`, and an agent can edit or create them.
+- Husky puts `node_modules/.bin` first on `PATH`. A program changed there does not show in `git status`.
+- The guard does not block a file-tool write into the recorded folder. It refuses the next call, but if the write was the session's last call, nobody is told. No sandbox rule protects the folder yet.
+- A program that an agent left running can change a hook and put it back between two calls. Nothing then shows.
+- The record does not cover whether a file is executable. A hook can be switched off, for example a secret scan, and no call is refused.
+- All worktrees share one record. A session in one worktree does not notice a change to another worktree's hooks folder. The same holds for submodules when the hooks path comes from your global git config.
+- A hooks path outside the places an agent can write is not checked. Known limit (SWAS-1613): that includes a path with `..` that reads as outside those places, although git can end up in another folder when a part of the path is a link. If your team shares a hooks folder beside the clone, set its full path, without `..`.
+- Hooks that newer git versions read from git config (`hook.<name>.command`) are not judged.
+
+**After an agent session,** before you run a git command that runs hooks (commit, switch, merge, pull, push):
+
+1. Look at `git status` and at the files in `.husky/`, new ones included.
+2. To check `.husky/_`, start a new agent session. If a file's name or contents changed, its first call is refused. That does not show a changed executable bit; `ls -l .husky/_` does.
+3. Do not run `contribute init` as a check. It records what is there now, so run it only after you have looked at a change and accepted it.
+4. If you doubt `node_modules/.bin`, delete `node_modules` and install again.
+
+### The repo brief
 
 **Route-A verb: the repo brief.** The agent runs these as whole, literal calls, with no other argument. The steps are in [`contributor-mode-workflow.md`](contributor-mode-workflow.md), section 5A.
 

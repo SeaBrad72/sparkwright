@@ -24,7 +24,7 @@
 #            `pre-push:`, `lfs:`, `hooks-dir:`, `sign-in-helper:` and `written-at:`, plus the outbox directory <repo-root>/outbox/<key>/;
 #            (T4, SWAS-1295, design p3b §0.1 and §3: init detects a pre-push hook in every scope's hooks directory, `.git/hooks`, any
 #            `hook.<name>.event=pre-push` and the tracked hook sources, and asks the one opt-in question only when it finds one; detects LFS;
-#            records the one core.hooksPath directory that lies in an agent-writable place, with a hash of its file names and contents; and
+#            records the one core.hooksPath directory that lies in an agent-writable place, with a hash of its file names and contents, and refuses one that is not plain or is spelled with .. (SWAS-1582); and
 #            lists the user-scope sign-in helper commands, one confirmation each. No `launchers:` field: errata E10 retired it.)
 #         5. prints what it wrote, the settings text, the recipe path, the per-repo root and the C12 notice.
 #         An adopted repo or a repo whose mode is not contributor writes nothing and says so. Every refusal writes no pin.
@@ -295,6 +295,8 @@ ct_brief_pick() {
 CT_NL='
 '
 CT_HELPER_KEYS='apiKeyHelper awsAuthRefresh awsCredentialExport'
+# the temp roots of the guard's _T13_TEMPS; keep the two lists the same
+CT_TEMPS='/tmp /private/tmp /var/tmp /private/var/tmp /var/folders /private/var/folders'   # MUT-CTHDTEMPS
 
 ct_head_ok() { ct_git -C "$1" rev-parse --verify -q HEAD > /dev/null 2>&1; }
 
@@ -395,14 +397,88 @@ ct_phys() {
   printf '%s%s\n' "${_ct_yp%/}" "$_ct_yr"
 }
 
-# ct_writable <abs path> <toplevel> <common git dir> — succeeds when the path lies in an agent-writable place: the work tree, a git dir, a temp root
-ct_writable() {
-  case "$1/" in "$2/"*|"$3/"*|/tmp/*|/private/tmp/*) return 0 ;; esac
-  _ct_wm=${TMPDIR:-/tmp}; _ct_wm=${_ct_wm%/}
-  if [ -n "$_ct_wm" ]; then case "$1/" in "$_ct_wm/"*) return 0 ;; esac; fi
-  _ct_wm=$(CDPATH='' cd -P -- "$_ct_wm" 2>/dev/null && pwd -P) || return 1
-  if [ -n "$_ct_wm" ]; then case "$1/" in "$_ct_wm/"*) return 0 ;; esac; fi
+# ct_dangling <abs path> — succeeds when a part of the path is a link that leads nowhere. The guard follows such a link and ct_phys does not, so
+# the two would name different folders.
+ct_dangling() {
+  _ct_gp=${1%/}
+  while [ -n "$_ct_gp" ] && [ ! -e "$_ct_gp" ]; do
+    [ ! -L "$_ct_gp" ] || return 0
+    _ct_gp=${_ct_gp%/*}
+  done
   return 1
+}
+
+# ct_norm <abs path> — prints the path read as text, as the guard's _t15_norm does: // and . dropped, .. removes the word before it
+ct_norm() {
+  _ct_nr=${1#/}; _ct_no=
+  while [ -n "$_ct_nr" ]; do
+    case $_ct_nr in
+      */*) _ct_nc=${_ct_nr%%/*}; _ct_nr=${_ct_nr#*/} ;;
+      *) _ct_nc=$_ct_nr; _ct_nr= ;;
+    esac
+    case $_ct_nc in
+      ''|.) ;;
+      ..) _ct_no=${_ct_no%/*} ;;
+      *) _ct_no=$_ct_no/$_ct_nc ;;
+    esac
+  done
+  printf '%s\n' "${_ct_no:-/}"
+}
+
+# ct_under <path> <dir> — succeeds when the path is the dir or lies under it; an empty dir (or /) holds nothing
+ct_under() {
+  _ct_ud=${2%/}
+  [ -n "$_ct_ud" ] || return 1
+  case "$1/" in "$_ct_ud/"*) return 0 ;; esac
+  return 1
+}
+
+# ct_under_home <path> — succeeds when the path lies under HOME, as written or physical
+ct_under_home() {
+  ct_under "$1" "${HOME-}" && return 0
+  [ -n "${HOME-}" ] || return 1
+  _ct_wh=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P) || return 1
+  ct_under "$1" "$_ct_wh"
+}
+
+# ct_writable <abs path> <toplevel> <common git dir> — succeeds when the path lies in an agent-writable place: the work tree, a git dir, or a
+# temp root. The same answers as the guard's _t17_inplace: a path under HOME is never a temp path.
+ct_writable() {
+  case "$1/" in "$2/"*|"$3/"*) return 0 ;; esac
+  ct_under_home "$1" && return 1
+  for _ct_wt in $CT_TEMPS "${TMPDIR-}"; do
+    ct_under "$1" "$_ct_wt" && return 0
+  done
+  return 1
+}
+
+# ct_dir_none <dir> <reason> <find test...> — succeeds when nothing in the dir matches; else CT_DP_WHY names the reason
+ct_dir_none() {
+  _ct_qd=$1; _ct_qr=$2; shift 2
+  _ct_qo=$(CDPATH='' cd "$_ct_qd" 2>/dev/null && LC_ALL=C find . "$@" 2>/dev/null) || { CT_DP_WHY='a part of it cannot be read'; return 1; }
+  [ -z "$_ct_qo" ] || { CT_DP_WHY=$_ct_qr; return 1; }
+}
+
+# ct_dir_top <path that is no folder> — succeeds when nothing is there
+ct_dir_top() {
+  if [ -L "$1" ]; then CT_DP_WHY='it is a link'; return 1; fi
+  [ -e "$1" ] || return 0
+  if [ -f "$1" ]; then CT_DP_WHY='it is a plain file where a folder should be'; return 1; fi
+  CT_DP_WHY='it is a pipe, socket or device'
+  return 1
+}
+
+# ct_dir_plain <dir> — the guard's _t17_plain: succeeds when nothing is there, or a folder of at most 100 plain files and folders, none over
+# 256 KiB, no newline in a name, all of it readable. Else CT_DP_WHY says why. It opens no file.
+ct_dir_plain() {
+  CT_DP_WHY=
+  if [ ! -d "$1" ]; then ct_dir_top "$1"; return; fi
+  _ct_qn=$(CDPATH='' cd "$1" 2>/dev/null && find . 2>/dev/null | head -n 102 | wc -l) || { CT_DP_WHY='a part of it cannot be read'; return 1; }
+  [ "$_ct_qn" -le 101 ] || { CT_DP_WHY='it holds more than 100 entries'; return 1; }
+  ct_dir_none "$1" 'it holds a link' -type l || return 1
+  ct_dir_none "$1" 'it holds a pipe, socket or device' ! -type f ! -type d || return 1
+  ct_dir_none "$1" 'it holds a name with a line break' -name "*$CT_NL*" || return 1
+  ct_dir_none "$1" 'it holds a file over 256 KiB' -type f -size +512
 }
 
 # ct_dir_hash <dir> — sha256 of the text: one `<sha256 of the file> <name relative to the dir>` line per file or link, names sorted bytewise (LC_ALL=C),
@@ -422,7 +498,16 @@ CTEOF
   printf '%s' "$_ct_dd" | ct_sha256
 }
 
-# ct_hooks_dir <clone> — sets CT_P_HOOKSDIR: none, or "<abs dir> <sha256>" for the one core.hooksPath directory (any scope) that lies in an agent-writable place
+# ct_phys_why <value> — the refusal for a core.hooksPath value ct_phys cannot place
+ct_phys_why() {
+  case "$1/" in
+    */../*) ct_refuse "hooks-dir: core.hooksPath $1 contains .. and cannot be placed; write the path without it and rerun" ;;
+    *) ct_refuse "hooks-dir: core.hooksPath $1 cannot be judged (a . or .. word past its last existing directory); fix it and rerun" ;;
+  esac
+}
+
+# ct_hooks_dir <clone> — sets CT_P_HOOKSDIR: none, or "<abs dir> <sha256>" for the one core.hooksPath directory (any scope) that lies in an
+# agent-writable place, read as text or by where it leads. The recorded path is the physical one.
 ct_hooks_dir() {
   CT_P_HOOKSDIR=none
   _ct_hl=$(ct_hooks_paths "$1") || { ct_refuse "hooks-dir: core.hooksPath could not be read"; return 1; }
@@ -431,8 +516,13 @@ ct_hooks_dir() {
   _ct_hf=
   while IFS= read -r _ct_hq; do
     [ -n "$_ct_hq" ] || continue
-    _ct_hq=$(ct_phys "$_ct_hq") || { ct_refuse "hooks-dir: core.hooksPath $_ct_hq cannot be judged (a . or .. word past its last existing directory); fix it and rerun"; return 1; }   # MUT-CTHDPHYS
-    ct_writable "$_ct_hq" "$_ct_ht" "$_ct_hg" || continue
+    _ct_raw=$_ct_hq
+    if ct_dangling "$_ct_raw"; then ct_refuse "hooks-dir: core.hooksPath $_ct_raw goes through a link that leads nowhere; fix or remove the link and rerun"; return 1; fi   # MUT-CTHDDANGLE
+    _ct_hx=$(ct_norm "$_ct_raw")   # MUT-CTHDTEXT
+    _ct_hq=$(ct_phys "$_ct_raw") || { ct_phys_why "$_ct_raw"; return 1; }   # MUT-CTHDPHYS
+    ct_writable "$_ct_hx" "$_ct_ht" "$_ct_hg" || ct_writable "$_ct_hq" "$_ct_ht" "$_ct_hg" || continue
+    case "$_ct_raw/" in */../*) ct_refuse "hooks-dir: core.hooksPath $_ct_raw contains .. and the guard never accepts such a path; write it without .. and rerun"; return 1 ;; esac   # MUT-CTHDDOTS
+    if [ ! -e "$_ct_hq" ] && [ "$_ct_hx" != "$_ct_hq" ]; then ct_refuse "hooks-dir: core.hooksPath $_ct_raw goes through a link to a folder that does not exist; create the folder (for example, install the project's packages) and rerun"; return 1; fi   # MUT-CTHDLINKMISS
     ct_ascii "$_ct_hq" || { ct_refuse "hooks-dir: the path $_ct_hq holds a byte outside printable ASCII, which the pin does not record; rename it"; return 1; }
     case "$_ct_hq" in *[[:space:]]*) ct_refuse "hooks-dir: the path $_ct_hq contains whitespace, which the pin cannot record; rename it"; return 1 ;; esac   # MUT-CTHDSPACE
     if [ -n "$_ct_hf" ] && [ "$_ct_hf" != "$_ct_hq" ]; then ct_refuse "hooks-dir: core.hooksPath names more than one directory in a place an agent can write ($_ct_hf and $_ct_hq); the pin records one"; return 1; fi   # MUT-CTHDMANY
@@ -441,7 +531,8 @@ ct_hooks_dir() {
 $_ct_hl
 CTEOF
   [ -n "$_ct_hf" ] || return 0
-  _ct_hh=$(ct_dir_hash "$_ct_hf") || { ct_refuse "hooks-dir: $_ct_hf could not be hashed"; return 1; }
+  ct_dir_plain "$_ct_hf" || { ct_refuse "hooks-dir: the guard does not check the folder $_ct_hf: $CT_DP_WHY; remove that, or stop using the folder in this clone, and rerun"; return 1; }   # MUT-CTHDPLAIN
+  _ct_hh=$(ct_dir_hash "$_ct_hf") || { ct_refuse "hooks-dir: the folder $_ct_hf could not be hashed: a file in it cannot be read, or no sha256 tool works; fix that and rerun"; return 1; }
   CT_P_HOOKSDIR="$_ct_hf $_ct_hh"
 }
 
@@ -991,7 +1082,7 @@ ct_t18() {  # lfs: each detection source gives yes; a .gitattributes that does n
   ct_ppcell plain '' "lfs: no"
   ct_unsub
 }
-ct_t19() {  # hooks-dir: the one hooks directory in an agent-writable place, hashed over names and contents; none; more than one and whitespace refused
+ct_t19() {  # hooks-dir: the one hooks directory in an agent-writable place, hashed over names and contents; none; more than one, whitespace, .. and a folder that is not plain refused
   ct_pp_repo hd || { ct_unsub; return 0; }
   git -C "$_cw/r" config core.hooksPath .husky/_ && mkdir -p "$_cw/r/.husky/_" && printf x > "$_cw/r/.husky/_/a" && printf y > "$_cw/r/.husky/_/b" || ct_fail "$_cn hd no fixture"
   _hp=$(CDPATH='' cd "$_cw/r/.husky/_" && pwd -P)
@@ -1021,11 +1112,124 @@ ct_t19() {  # hooks-dir: the one hooks directory in an agent-writable place, has
   ct_pp_repo dotdot || { ct_unsub; return 0; }
   git -C "$_cw/r" config core.hooksPath gone/../x || ct_fail "$_cn dotdot no fixture"
   _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
-  ct_refused dotdot "$_cw/r" "cannot be judged"
+  ct_refused dotdot "$_cw/r" "contains .."
   ct_unsub
   ct_pp_repo lnkdot || { ct_unsub; return 0; }
   ln -s /usr/share "$_cw/r/lnk" && git -C "$_cw/r" config core.hooksPath lnk/../ct-nohooks || ct_fail "$_cn lnkdot no fixture"
-  ct_ppcell lnkdot '' "hooks-dir: none"
+  _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
+  ct_refused lnkdot "$_cw/r" "contains .."
+  ct_unsub
+  ct_t19_refused
+  ct_t19_recorded
+}
+ct_hdrepo() {  # <tag> — a sub-cell whose core.hooksPath is the empty folder $_hd inside a fresh repo (the caller runs ct_unsub)
+  ct_pp_repo "$1" || return 1
+  _hd="$_cw/r/.h"
+  mkdir -p "$_hd" && git -C "$_cw/r" config core.hooksPath .h || ct_fail "$_cn $1 no fixture"
+}
+ct_hdrefused() {  # <tag> <reason>: init refuses the sub-cell's repo, naming the reason; ends the sub-cell
+  _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
+  ct_refused "$1" "$_cw/r" "$2"
+  ct_unsub
+}
+ct_hdrecorded() {  # <tag> <folder>: init accepts the sub-cell's repo and records that folder's physical path with a hash
+  _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
+  [ "$_rc" = 0 ] || ct_fail "$_cn $1 expected 0, got $_rc"
+  _hp=$(CDPATH='' cd "$2" && pwd -P)
+  _hl=$(sed -n 's/^hooks-dir: //p' "$(ct_pinpath "$_cw/r" "$_cw/home")" 2>/dev/null) || _hl=
+  [ "${_hl% *}" = "$_hp" ] || ct_fail "$_cn $1 the pin does not record the folder $_hp"
+  _hh=${_hl##* }
+  [ "${#_hh}" = 64 ] || ct_fail "$_cn $1 the pin records no hash"
+}
+ct_files_sum() {  # <dir>...: every path under the folders, then a checksum of every plain file
+  find "$@" -print | LC_ALL=C sort && find "$@" -type f -exec cksum {} + | LC_ALL=C sort
+}
+ct_fill() {  # <dir> <n>: n empty files
+  _fi=0
+  while [ "$_fi" -lt "$2" ]; do _fi=$((_fi+1)); : > "$1/f$_fi" || return 1; done
+}
+ct_run_capped() {  # <kit> <target> <pipe>: ct_run that is stopped after 10 seconds (no timeout program on macOS); sets _rc
+  mkdir -p "$_cw/home"
+  printf '%s\n' "$CT_ANS_OK" > "$1/answers"
+  (cd "$_cw" && HOME="$_cw/home" KM_REC="$_cw/rec" exec sh "$1/scripts/contribute.sh" init "$2") > "$_cw/out" 2>&1 &
+  _rp=$!
+  # opening the pipe read-write never blocks, and it releases a reader left waiting on it
+  ( sleep 10; kill "$_rp"; : <> "$3" ) > /dev/null 2>&1 &
+  _wp=$!
+  _rc=0; wait "$_rp" || _rc=$?
+  kill "$_wp" 2> /dev/null || :
+  wait "$_wp" 2> /dev/null || :
+}
+ct_t19_refused() {  # each shape the guard does not check is refused, naming its reason
+  ct_hdrepo plink || { ct_unsub; return 0; }
+  printf x > "$_cw/target" && ln -s "$_cw/target" "$_hd/pre-commit" || ct_fail "$_cn plink no fixture"
+  ct_hdrefused plink "it holds a link"
+  ct_hdrepo ppipe || { ct_unsub; return 0; }
+  mkfifo "$_hd/p" || ct_fail "$_cn ppipe no fixture"
+  ct_run_capped "$_ck" "$_cw/r" "$_hd/p"
+  ct_refused ppipe "$_cw/r" "it holds a pipe, socket or device"
+  ct_unsub
+  ct_hdrepo pnl || { ct_unsub; return 0; }
+  : > "$_hd/a${CT_NL}b" || ct_fail "$_cn pnl no fixture"
+  ct_hdrefused pnl "it holds a name with a line break"
+  ct_hdrepo pmany || { ct_unsub; return 0; }
+  ct_fill "$_hd" 101 || ct_fail "$_cn pmany no fixture"
+  ct_hdrefused pmany "it holds more than 100 entries"
+  ct_hdrepo pbig || { ct_unsub; return 0; }
+  head -c 262145 /dev/zero > "$_hd/big" || ct_fail "$_cn pbig no fixture"
+  ct_hdrefused pbig "it holds a file over 256 KiB"
+  ct_hdrepo pfile || { ct_unsub; return 0; }
+  rmdir "$_hd" && printf x > "$_hd" || ct_fail "$_cn pfile no fixture"
+  ct_hdrefused pfile "it is a plain file where a folder should be"
+  ct_hdrepo dangle || { ct_unsub; return 0; }
+  ln -s gone "$_cw/r/.dl" && git -C "$_cw/r" config core.hooksPath .dl/hooks || ct_fail "$_cn dangle no fixture"
+  ct_hdrefused dangle "a link that leads nowhere"
+  ct_pp_repo lnkmiss || { ct_unsub; return 0; }
+  mkdir "$_cw/r/.hk" && ln -s .hk "$_cw/r/.pl" && git -C "$_cw/r" config core.hooksPath .pl/_ || ct_fail "$_cn lnkmiss no fixture"
+  mkdir -p "$_cw/home"
+  _s1=$(ct_files_sum "$_cw/r" "$_cw/home") || ct_fail "$_cn lnkmiss the files could not be listed"
+  _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
+  ct_refused lnkmiss "$_cw/r" "a link to a folder that does not exist"
+  _s2=$(ct_files_sum "$_cw/r" "$_cw/home") || ct_fail "$_cn lnkmiss the files could not be listed again"
+  [ -n "$_s1" ] && [ "$_s1" = "$_s2" ] || ct_fail "$_cn lnkmiss the refused init changed a file"
+  mkdir "$_cw/r/.hk/_" || ct_fail "$_cn lnkmiss the folder could not be made"
+  ct_hdrecorded lnkmiss "$_cw/r/.hk/_"   # the rerun, now that the folder exists
+  ct_unsub
+  ct_t19_unread
+}
+ct_t19_unread() {  # an unreadable, empty subfolder, and an unreadable file; root reads both anyway, so the cell is skipped there
+  if [ "$(id -u)" = 0 ]; then echo "N/A CT19 unreadable subfolder (running as root): its mode does not stop a read"; return 0; fi
+  ct_hdrepo punread || { ct_unsub; return 0; }
+  mkdir "$_hd/sub" && chmod 000 "$_hd/sub" || ct_fail "$_cn punread no fixture"
+  _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
+  chmod 755 "$_hd/sub" || ct_fail "$_cn punread the mode was not restored"
+  ct_refused punread "$_cw/r" "a part of it cannot be read"
+  ct_unsub
+  ct_hdrepo pfunread || { ct_unsub; return 0; }
+  printf x > "$_hd/f" && chmod 000 "$_hd/f" || ct_fail "$_cn pfunread no fixture"
+  _rc=0; ct_run "$_ck" "$_cw/r" || _rc=$?
+  chmod 644 "$_hd/f" || ct_fail "$_cn pfunread the mode was not restored"
+  ct_refused pfunread "$_cw/r" "a file in it cannot be read"
+  ct_unsub
+}
+ct_t19_recorded() {  # the limits themselves, a folder reached through a link, and a folder in /var/tmp are recorded
+  ct_hdrepo ok100 || { ct_unsub; return 0; }
+  ct_fill "$_hd" 100 || ct_fail "$_cn ok100 no fixture"
+  ct_hdrecorded ok100 "$_hd"
+  ct_unsub
+  ct_hdrepo ok256 || { ct_unsub; return 0; }
+  head -c 262144 /dev/zero > "$_hd/big" || ct_fail "$_cn ok256 no fixture"
+  ct_hdrecorded ok256 "$_hd"
+  ct_unsub
+  ct_pp_repo vialink || { ct_unsub; return 0; }
+  mkdir -p "$_cw/real-hooks" && ln -s "$_cw/real-hooks" "$_cw/r/.ln" && git -C "$_cw/r" config core.hooksPath .ln || ct_fail "$_cn vialink no fixture"
+  ct_hdrecorded vialink "$_cw/real-hooks"
+  ct_unsub
+  ct_pp_repo vartmp || { ct_unsub; return 0; }
+  _vt=$(mktemp -d /var/tmp/kit-ct.XXXXXX) || { ct_fail "$_cn vartmp no fixture"; ct_unsub; return 0; }
+  git -C "$_cw/r" config core.hooksPath "$_vt" || ct_fail "$_cn vartmp no fixture"
+  ct_hdrecorded vartmp "$_vt"
+  rmdir "$_vt" || ct_fail "$_cn vartmp the fixture folder was not removed"
   ct_unsub
 }
 ct_t20() {  # sign-in helper: listed from the user settings, confirmed or not; no answer, unreadable settings refused (needs jq)
@@ -1226,6 +1430,13 @@ selftest() {
   ct_mut "hooks-dir-many-admitted" contributor-definite '/# MUT-CTHDMANY$/s/.*/  :/' CT19
   ct_mut "hooks-dir-whitespace-admitted" contributor-definite '/# MUT-CTHDSPACE$/s/.*/  :/' CT19
   ct_mut "hooks-dir-literal-path" contributor-definite '/# MUT-CTHDPHYS$/s/.*/  :/' CT19
+  # killed, in order, by the CT19 sub-cells dangle, plink, lnkdot, lnkdot and vartmp
+  ct_mut "hooks-dir-dangling-link-admitted" contributor-definite '/# MUT-CTHDDANGLE$/s/.*/  :/' CT19
+  ct_mut "hooks-dir-missing-through-link-admitted" contributor-definite '/# MUT-CTHDLINKMISS$/s/.*/  :/' CT19   # killed by lnkmiss
+  ct_mut "hooks-dir-plain-test-dropped" contributor-definite '/# MUT-CTHDPLAIN$/s/.*/  :/' CT19
+  ct_mut "hooks-dir-dotdot-admitted" contributor-definite '/# MUT-CTHDDOTS$/s/.*/  :/' CT19
+  ct_mut "hooks-dir-text-reading-dropped" contributor-definite '/# MUT-CTHDTEXT$/s,.*,  _ct_hx=/ct-no-text-reading,' CT19
+  ct_mut "hooks-dir-temp-list-shortened" contributor-definite "/# MUT-CTHDTEMPS\$/s,.*,CT_TEMPS='/tmp /private/tmp'," CT19
   ct_mut "typed-url-rewrite-admitted" contributor-definite '/# MUT-CTNOREWRITE$/s/.*/  :/' CT25
   ct_mut "brief-not-run" contributor-definite '/# MUT-CTBRIEFRUN$/s/.*/  :/' CT26
   if [ "${_ct24_ran-0}" = 1 ]; then ct_mut "ambiguous-key-admitted" contributor-definite '/# MUT-CTAMBIG$/s/.*/  :/' CT24; fi
